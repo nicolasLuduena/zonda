@@ -161,6 +161,9 @@ pub struct SmartMedia {
     pub size_bytes: u64,
     pub width: u32,
     pub height: u32,
+    /// Exact probed media duration in `zonda-time` ticks for video assets (`None` for still images).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<Ticks>,
 }
 
 impl SmartMedia {
@@ -174,6 +177,7 @@ impl SmartMedia {
             size_bytes,
             width,
             height,
+            duration,
         } = self;
 
         validate_identifier(id, "media.id")?;
@@ -213,6 +217,21 @@ impl SmartMedia {
                     });
                 }
             }
+        }
+        match (kind, duration) {
+            (MediaKind::Image, Some(_)) => {
+                return Err(DocError::InvalidField {
+                    field: "media.duration",
+                    reason: "image smart media cannot declare a temporal duration",
+                });
+            }
+            (MediaKind::Video | MediaKind::Audio, Some(dur)) if *dur <= Ticks::ZERO => {
+                return Err(DocError::InvalidField {
+                    field: "media.duration",
+                    reason: "timed smart media duration must be strictly positive",
+                });
+            }
+            (MediaKind::Image, None) | (MediaKind::Video | MediaKind::Audio, Some(_) | None) => {}
         }
         Ok(())
     }
@@ -689,6 +708,12 @@ impl Clip {
         )?)
     }
 
+    /// Returns the exact floored source-media end tick `source_in + floor(duration * playback_rate)`.
+    pub fn source_out(&self) -> Result<Ticks, DocError> {
+        let scaled = self.duration.checked_mul_rational(self.playback_rate)?;
+        Ok(self.source_in.checked_add(scaled)?)
+    }
+
     pub fn validate_structure(&self) -> Result<TimeRange, DocError> {
         let Self {
             id,
@@ -739,8 +764,14 @@ impl Clip {
         transform.validate()?;
 
         let range = self.timeline_range()?;
-        // Verify source_out computation cannot overflow i64 ticks.
+        // Verify source_out computation cannot overflow i64 ticks and stays strictly positive.
         let scaled_dur = duration.checked_mul_rational(*playback_rate)?;
+        if scaled_dur <= Ticks::ZERO {
+            return Err(DocError::InvalidField {
+                field: "clip.duration",
+                reason: "clip source span must be strictly positive",
+            });
+        }
         let _ = source_in.checked_add(scaled_dur)?;
 
         Ok(range)
@@ -785,6 +816,28 @@ impl Clip {
                         return Err(DocError::InvalidField {
                             field: "clip.media_id",
                             reason: "video track clip must reference video SmartMedia",
+                        });
+                    }
+                }
+                if let Some(media_duration) = asset.duration {
+                    // Exact i128 rational inequality:
+                    // source_in + duration * (num / den) <= media_duration
+                    let den = i128::from(self.playback_rate.den());
+                    let lhs = i128::from(self.source_in.as_i64())
+                        .checked_mul(den)
+                        .and_then(|s| {
+                            i128::from(self.duration.as_i64())
+                                .checked_mul(i128::from(self.playback_rate.num()))
+                                .and_then(|d| s.checked_add(d))
+                        })
+                        .ok_or(TimeError::Overflow)?;
+                    let rhs = i128::from(media_duration.as_i64())
+                        .checked_mul(den)
+                        .ok_or(TimeError::Overflow)?;
+                    if lhs > rhs {
+                        return Err(DocError::InvalidField {
+                            field: "clip.source_in",
+                            reason: "clip source interval exceeds source media duration",
                         });
                     }
                 }
@@ -1436,6 +1489,7 @@ mod tests {
                 size_bytes: 1024,
                 width: 128,
                 height: 96,
+                duration: None,
             },
         );
         let one_sec = Ticks::from_seconds(1).expect("1s");

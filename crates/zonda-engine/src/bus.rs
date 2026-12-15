@@ -12,6 +12,11 @@ use zonda_proto::{
 
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
+use crate::timeline::{
+    apply_move_clip, apply_ripple_delete, apply_split_clip, apply_trim_clip, replay_clip_moved,
+    replay_clip_split, replay_clip_split_reverted, replay_clip_trimmed,
+    replay_timeline_ripple_applied,
+};
 
 /// In-memory typed Command Bus owning a [`Project`], attached Copy Doc contents, monotonic
 /// `revision: u64`, and deterministic Undo/Redo stacks.
@@ -1193,6 +1198,56 @@ fn apply_command(
                 },
             ))
         }
+        Command::TrimClip {
+            composition_id,
+            track_id,
+            clip_id,
+            timeline_in,
+            duration,
+            source_in,
+        } => apply_trim_clip(
+            project,
+            composition_id,
+            track_id,
+            clip_id,
+            timeline_in,
+            duration,
+            source_in,
+        ),
+        Command::SplitClip {
+            composition_id,
+            track_id,
+            clip_id,
+            split_at,
+            new_clip_id,
+            new_clip_name,
+        } => apply_split_clip(
+            project,
+            composition_id,
+            track_id,
+            clip_id,
+            split_at,
+            new_clip_id,
+            new_clip_name,
+        ),
+        Command::MoveClip {
+            composition_id,
+            track_id,
+            clip_id,
+            target_track_id,
+            new_timeline_in,
+        } => apply_move_clip(
+            project,
+            composition_id,
+            track_id,
+            clip_id,
+            target_track_id,
+            new_timeline_in,
+        ),
+        Command::RippleDelete {
+            composition_id,
+            target,
+        } => apply_ripple_delete(project, composition_id, target),
     }
 }
 
@@ -1806,6 +1861,89 @@ fn apply_diff_op(
             let _ = timeline.tracks.remove(*index);
             Ok(())
         }
+        DiffOp::ClipTrimmed {
+            composition_id,
+            track_id,
+            clip_id,
+            old_timeline_in,
+            old_duration,
+            old_source_in,
+            new_timeline_in,
+            new_duration,
+            new_source_in,
+        } => replay_clip_trimmed(
+            project,
+            composition_id,
+            track_id,
+            clip_id,
+            *old_timeline_in,
+            *old_duration,
+            *old_source_in,
+            *new_timeline_in,
+            *new_duration,
+            *new_source_in,
+        ),
+        DiffOp::ClipSplit {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            old_duration,
+            left_duration,
+            right_clip,
+        } => replay_clip_split(
+            project,
+            composition_id,
+            track_id,
+            clip_id,
+            *clip_index,
+            *old_duration,
+            *left_duration,
+            right_clip,
+        ),
+        DiffOp::ClipSplitReverted {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            left_duration,
+            restored_duration,
+            right_clip_id,
+        } => replay_clip_split_reverted(
+            project,
+            composition_id,
+            track_id,
+            clip_id,
+            *clip_index,
+            *left_duration,
+            *restored_duration,
+            right_clip_id,
+        ),
+        DiffOp::ClipMoved {
+            composition_id,
+            from_track_id,
+            from_index,
+            to_track_id,
+            to_index,
+            clip_id,
+            old_timeline_in,
+            new_timeline_in,
+        } => replay_clip_moved(
+            project,
+            composition_id,
+            from_track_id,
+            *from_index,
+            to_track_id,
+            *to_index,
+            clip_id,
+            *old_timeline_in,
+            *new_timeline_in,
+        ),
+        DiffOp::TimelineRippleApplied {
+            composition_id,
+            removed_range: _,
+            track_transitions,
+        } => replay_timeline_ripple_applied(project, composition_id, track_transitions),
     }
 }
 

@@ -25,6 +25,7 @@ fn sample_project() -> Project {
             size_bytes: 120,
             width: 32,
             height: 32,
+            duration: None,
         },
     );
     project.compositions.insert(

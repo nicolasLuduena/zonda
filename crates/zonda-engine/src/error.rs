@@ -29,6 +29,28 @@ pub enum EngineError {
     #[error("layer `{layer_id}` is locked and cannot be modified")]
     LayerLocked { layer_id: String },
 
+    #[error("clip `{clip_id}` overlaps existing clip `{conflicting_clip_id}` on track `{track_id}`")]
+    ClipOverlap {
+        track_id: String,
+        clip_id: String,
+        conflicting_clip_id: String,
+    },
+
+    #[error("clip `{clip_id}` cannot move to incompatible track `{target_track_id}`")]
+    IncompatibleTrackKind {
+        clip_id: String,
+        target_track_id: String,
+    },
+
+    #[error("clip `{clip_id}` source interval exceeds valid media bounds: {reason}")]
+    SourceBoundsOutOfRange {
+        clip_id: String,
+        reason: &'static str,
+    },
+
+    #[error("invalid timeline edit: {reason}")]
+    InvalidTimelineEdit { reason: &'static str },
+
     #[error("nothing to undo")]
     NothingToUndo,
 

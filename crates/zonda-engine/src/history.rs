@@ -5,7 +5,7 @@ use zonda_doc::{
     DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_json_depth,
     validate_label, verify_existing_child_within_root, write_atomic,
 };
-use zonda_proto::{DEFAULT_MAX_COMMANDS_PER_TX, DiffOp};
+use zonda_proto::{DEFAULT_MAX_COMMANDS_PER_TX, DiffOp, TrackClipsTransition};
 
 use crate::error::EngineError;
 
@@ -194,6 +194,41 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             composition_id: _,
             index: _,
             track: _,
+        }
+        | DiffOp::ClipTrimmed {
+            composition_id: _,
+            track_id: _,
+            clip_id: _,
+            old_timeline_in: _,
+            old_duration: _,
+            old_source_in: _,
+            new_timeline_in: _,
+            new_duration: _,
+            new_source_in: _,
+        }
+        | DiffOp::ClipSplit {
+            composition_id: _,
+            track_id: _,
+            clip_id: _,
+            clip_index: _,
+            old_duration: _,
+            left_duration: _,
+            right_clip: _,
+        }
+        | DiffOp::ClipMoved {
+            composition_id: _,
+            from_track_id: _,
+            from_index: _,
+            to_track_id: _,
+            to_index: _,
+            clip_id: _,
+            old_timeline_in: _,
+            new_timeline_in: _,
+        }
+        | DiffOp::TimelineRippleApplied {
+            composition_id: _,
+            removed_range: _,
+            track_transitions: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::LayerRemoved {
@@ -213,6 +248,15 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             deliverable_id: _,
             copy_doc_id: _,
             path: _,
+        }
+        | DiffOp::ClipSplitReverted {
+            composition_id: _,
+            track_id: _,
+            clip_id: _,
+            clip_index: _,
+            left_duration: _,
+            restored_duration: _,
+            right_clip_id: _,
         } => false,
     }
 }
@@ -414,6 +458,88 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             index: _,
             track_id: _,
         } => None,
+        DiffOp::ClipTrimmed {
+            composition_id,
+            track_id,
+            clip_id,
+            old_timeline_in,
+            old_duration,
+            old_source_in,
+            new_timeline_in,
+            new_duration,
+            new_source_in,
+        } => Some(DiffOp::ClipTrimmed {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            old_timeline_in: *new_timeline_in,
+            old_duration: *new_duration,
+            old_source_in: *new_source_in,
+            new_timeline_in: *old_timeline_in,
+            new_duration: *old_duration,
+            new_source_in: *old_source_in,
+        }),
+        DiffOp::ClipSplit {
+            composition_id,
+            track_id,
+            clip_id,
+            clip_index,
+            old_duration,
+            left_duration,
+            right_clip,
+        } => Some(DiffOp::ClipSplitReverted {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            clip_index: *clip_index,
+            left_duration: *left_duration,
+            restored_duration: *old_duration,
+            right_clip_id: right_clip.id.clone(),
+        }),
+        DiffOp::ClipSplitReverted {
+            composition_id: _,
+            track_id: _,
+            clip_id: _,
+            clip_index: _,
+            left_duration: _,
+            restored_duration: _,
+            right_clip_id: _,
+        } => None,
+        DiffOp::ClipMoved {
+            composition_id,
+            from_track_id,
+            from_index,
+            to_track_id,
+            to_index,
+            clip_id,
+            old_timeline_in,
+            new_timeline_in,
+        } => Some(DiffOp::ClipMoved {
+            composition_id: composition_id.clone(),
+            from_track_id: to_track_id.clone(),
+            from_index: *to_index,
+            to_track_id: from_track_id.clone(),
+            to_index: *from_index,
+            clip_id: clip_id.clone(),
+            old_timeline_in: *new_timeline_in,
+            new_timeline_in: *old_timeline_in,
+        }),
+        DiffOp::TimelineRippleApplied {
+            composition_id,
+            removed_range,
+            track_transitions,
+        } => Some(DiffOp::TimelineRippleApplied {
+            composition_id: composition_id.clone(),
+            removed_range: *removed_range,
+            track_transitions: track_transitions
+                .iter()
+                .map(|t| TrackClipsTransition {
+                    track_id: t.track_id.clone(),
+                    old_clips: t.new_clips.clone(),
+                    new_clips: t.old_clips.clone(),
+                })
+                .collect(),
+        }),
     }
 }
 
