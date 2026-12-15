@@ -13,10 +13,20 @@ use zonda_time::{Rational, TICKS_PER_SECOND, Ticks, TimeError};
 
 pub use crate::audio_extract::{
     AudioExtractReport, MAX_EXTRACTED_AUDIO_BYTES, WHISPER_AUDIO_CHANNELS,
-    WHISPER_AUDIO_SAMPLE_RATE, extract_audio_to_wav, extract_audio_to_wav_with_limit,
+    WHISPER_AUDIO_SAMPLE_RATE, extract_audio_to_wav_with_limit,
 };
 use crate::decode::ensure_ffmpeg_initialized;
 use crate::error::MediaError;
+
+/// Decodes the best audio stream of `source_path` read-only via `ffmpeg-next`, resamples to
+/// 16 kHz mono signed 16-bit PCM, and writes a standard RIFF/WAVE file atomically to
+/// `output_wav_path` without mutating `source_path`.
+pub fn extract_audio_to_wav(
+    source_path: &Path,
+    output_wav_path: &Path,
+) -> Result<AudioExtractReport, MediaError> {
+    extract_audio_to_wav_with_limit(source_path, output_wav_path, MAX_EXTRACTED_AUDIO_BYTES)
+}
 
 /// Canonical target audio sample rate for mixing and AAC export (`48_000 Hz`).
 ///
