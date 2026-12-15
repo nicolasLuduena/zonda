@@ -386,13 +386,38 @@ fn apply_single_op(
         DiffOp::DocumentReplaced {
             previous: _,
             next,
-            previous_copy_docs: _,
+            previous_copy_docs,
             next_copy_docs,
         } => {
-            *project = (**next).clone();
             if let Some(docs) = copy_docs {
-                *docs = next_copy_docs.clone();
+                for (path, expected_old) in previous_copy_docs {
+                    if docs.get(path) != Some(expected_old) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "copy doc `{path}` diverged before DocumentReplaced"
+                            ),
+                        });
+                    }
+                }
+                for path in next_copy_docs.keys() {
+                    if !previous_copy_docs.contains_key(path) && docs.contains_key(path) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "copy doc `{path}` unexpectedly exists before DocumentReplaced"
+                            ),
+                        });
+                    }
+                }
+                for path in previous_copy_docs.keys() {
+                    if !next_copy_docs.contains_key(path) {
+                        let _ = docs.remove(path);
+                    }
+                }
+                for (path, new_content) in next_copy_docs {
+                    docs.insert(path.clone(), new_content.clone());
+                }
             }
+            *project = (**next).clone();
             Ok(())
         }
         DiffOp::CopyDocCreated {

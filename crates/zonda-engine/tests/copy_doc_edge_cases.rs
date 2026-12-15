@@ -411,3 +411,184 @@ fn unattached_file_on_disk_is_never_overwritten_or_deleted_by_create_copy_doc_un
         manual_bytes
     );
 }
+
+#[test]
+fn large_copy_doc_snapshot_near_limit_restores_and_undoes_with_delta_history() {
+    use zonda_doc::ParseLimits;
+    use zonda_proto::DiffOp;
+
+    // 1. Default 4 MiB limit with 9 attached Copy Docs of ~240 KiB each (~2.16 MiB total):
+    // full 2x copy would exceed 4 MiB, but delta DocumentReplaced stores only changed docs.
+    let tmp = TempDir::new().expect("tempdir");
+    let (canonical_dir, _) = seed_two_deliverable_project(&tmp, "large-nine-docs");
+    let mut engine = ProjectEngine::open(&canonical_dir).expect("open default limits");
+
+    let mut original_contents = Vec::new();
+    for idx in 0..9usize {
+        let mut body = format!("# Copy Doc {idx}\n\n");
+        let line = format!("Section {idx}: ¡Diseño creativo y precisión! áéíóúñ¿¡ — row ");
+        while body.len() < 240 * 1024 {
+            body.push_str(&line);
+            body.push_str(&body.len().to_string());
+            body.push('\n');
+        }
+        assert!(body.len() >= 240 * 1024 && body.len() <= 241 * 1024);
+        let tx = Transaction::single(
+            format!("Attach doc {idx}"),
+            Command::CreateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc: CopyDoc {
+                    id: format!("doc-{idx}"),
+                    title: format!("Doc {idx}"),
+                    path: format!("docs/doc-{idx}.md"),
+                    language: Some("es".to_string()),
+                },
+                content: body.clone(),
+            },
+        )
+        .expect("tx");
+        let _ = engine
+            .commit(tx, format!("2026-12-15T21:00:{idx:02}Z"))
+            .expect("commit attach");
+        original_contents.push(body);
+    }
+
+    let snap = engine
+        .create_named_snapshot("Nine 240 KiB docs", "2026-12-15T21:01:00Z")
+        .expect("create snapshot of 9x240 KiB docs");
+
+    // Mutate deliverable name + 1 of the 9 docs (leaving 8 docs unchanged).
+    let edited_doc0 = "# Copy Doc 0 — Edited\n\nShort updated draft.\n".to_string();
+    let tx_edit = Transaction::new(
+        "Edit doc-0 and rename deliverable",
+        vec![
+            Command::RenameDeliverable {
+                deliverable_id: "d1".to_string(),
+                name: "Deliverable 1 Edited".to_string(),
+            },
+            Command::UpdateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc_id: "doc-0".to_string(),
+                content: edited_doc0.clone(),
+            },
+        ],
+    )
+    .expect("tx_edit");
+    let _ = engine
+        .commit(tx_edit, "2026-12-15T21:02:00Z")
+        .expect("commit edit");
+
+    // Restore succeeds cleanly and records ONLY the 1 changed doc in DocumentReplaced!
+    let restore_diff = engine
+        .restore_snapshot(&snap.snapshot_id)
+        .expect("restore snapshot of 9x240 KiB docs must succeed");
+    assert_eq!(restore_diff.ops.len(), 1);
+    match &restore_diff.ops[0] {
+        DiffOp::DocumentReplaced {
+            previous_copy_docs,
+            next_copy_docs,
+            ..
+        } => {
+            assert_eq!(previous_copy_docs.len(), 1);
+            assert_eq!(next_copy_docs.len(), 1);
+            assert_eq!(
+                previous_copy_docs.get("docs/doc-0.md"),
+                Some(&edited_doc0)
+            );
+            assert_eq!(
+                next_copy_docs.get("docs/doc-0.md"),
+                Some(&original_contents[0])
+            );
+        }
+        other => panic!("expected DocumentReplaced, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(canonical_dir.join(DOCS_DIR_NAME).join("doc-0.md")).expect("read doc-0"),
+        original_contents[0]
+    );
+
+    // Reopen from disk and verify undo/redo roundtrip cleanly across restarts.
+    drop(engine);
+    let mut reopened = ProjectEngine::open(&canonical_dir).expect("reopen after restore");
+    let _ = reopened.undo().expect("undo restore");
+    assert_eq!(
+        fs::read_to_string(canonical_dir.join(DOCS_DIR_NAME).join("doc-0.md")).expect("undone"),
+        edited_doc0
+    );
+    assert_eq!(
+        fs::read_to_string(canonical_dir.join(DOCS_DIR_NAME).join("doc-8.md")).expect("unchanged"),
+        original_contents[8]
+    );
+    let _ = reopened.redo().expect("redo restore");
+    assert_eq!(
+        fs::read_to_string(canonical_dir.join(DOCS_DIR_NAME).join("doc-0.md")).expect("redone"),
+        original_contents[0]
+    );
+
+    // 2. Tight ParseLimits (64 KiB) with ~48 KiB of Copy Docs across 6 docs (~75% of limit):
+    // snapshot near the limit must still restore cleanly when 1 doc changes.
+    let tight_limits = ParseLimits {
+        max_bytes: 64 * 1024,
+        max_depth: 64,
+    };
+    let (tight_dir, _) = seed_two_deliverable_project(&tmp, "tight-near-limit");
+    let mut tight_engine =
+        ProjectEngine::open_with_limits(&tight_dir, tight_limits).expect("open tight");
+    for idx in 0..6usize {
+        let body = format!("# Tight {idx}\n{}\n", "a".repeat(8 * 1024));
+        let tx = Transaction::single(
+            format!("Attach tight {idx}"),
+            Command::CreateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc: CopyDoc {
+                    id: format!("t-{idx}"),
+                    title: format!("Tight {idx}"),
+                    path: format!("docs/tight-{idx}.md"),
+                    language: None,
+                },
+                content: body,
+            },
+        )
+        .expect("tx");
+        let _ = tight_engine
+            .commit(tx, format!("2026-12-15T21:10:{idx:02}Z"))
+            .expect("commit tight");
+    }
+    let tight_snap = tight_engine
+        .create_named_snapshot("Near 64 KiB cap", "2026-12-15T21:11:00Z")
+        .expect("create tight snapshot");
+    assert!(
+        tight_snap.uncompressed_bytes > 48 * 1024 && tight_snap.uncompressed_bytes < 64 * 1024,
+        "tight snapshot uncompressed={} should be near 64 KiB limit",
+        tight_snap.uncompressed_bytes
+    );
+
+    let edit_tight = Transaction::single(
+        "Edit tight-0",
+        Command::UpdateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc_id: "t-0".to_string(),
+            content: "# Tight 0 updated\n".to_string(),
+        },
+    )
+    .expect("edit tight");
+    let _ = tight_engine
+        .commit(edit_tight, "2026-12-15T21:12:00Z")
+        .expect("commit tight edit");
+
+    let _ = tight_engine
+        .restore_snapshot(&tight_snap.snapshot_id)
+        .expect("restore near-limit snapshot must succeed");
+    assert!(
+        tight_engine
+            .copy_doc_content("docs/tight-0.md")
+            .expect("tight-0")
+            .len()
+            > 8 * 1024
+    );
+    let _ = tight_engine.undo().expect("undo tight restore");
+    assert_eq!(
+        tight_engine.copy_doc_content("docs/tight-0.md"),
+        Some("# Tight 0 updated\n")
+    );
+}

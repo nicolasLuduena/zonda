@@ -565,6 +565,91 @@ pub(crate) fn validate_copy_docs_map(
     Ok(())
 }
 
+/// Validates delta `previous_copy_docs` / `next_copy_docs` maps on [`crate::DiffOp::DocumentReplaced`].
+///
+/// Unchanged Copy Docs attached in both `previous` and `next` may be omitted from both maps so
+/// undo history stays proportional to the change rather than duplicating every unchanged file.
+pub(crate) fn validate_document_replaced_copy_docs(
+    previous: &Project,
+    next: &Project,
+    previous_copy_docs: &BTreeMap<String, String>,
+    next_copy_docs: &BTreeMap<String, String>,
+) -> Result<(), ProtoError> {
+    for (path, content) in previous_copy_docs {
+        let _ = validate_copy_doc_rel_path(path)?;
+        validate_copy_doc_content(content)?;
+    }
+    for (path, content) in next_copy_docs {
+        let _ = validate_copy_doc_rel_path(path)?;
+        validate_copy_doc_content(content)?;
+    }
+
+    let prev_attached: BTreeSet<&str> = previous
+        .deliverables
+        .values()
+        .flat_map(|d| d.copy_docs.iter().map(|c| c.path.as_str()))
+        .collect();
+    let next_attached: BTreeSet<&str> = next
+        .deliverables
+        .values()
+        .flat_map(|d| d.copy_docs.iter().map(|c| c.path.as_str()))
+        .collect();
+
+    // Every recorded key must belong to its respective project's attached Copy Docs.
+    if previous_copy_docs
+        .keys()
+        .any(|path| !prev_attached.contains(path.as_str()))
+    {
+        return Err(ProtoError::InvalidField {
+            field: "diff.previous_copy_docs",
+            reason: "previous_copy_docs contains a path not attached in previous project",
+        });
+    }
+    if next_copy_docs
+        .keys()
+        .any(|path| !next_attached.contains(path.as_str()))
+    {
+        return Err(ProtoError::InvalidField {
+            field: "diff.next_copy_docs",
+            reason: "next_copy_docs contains a path not attached in next project",
+        });
+    }
+
+    // Every removed path (in prev_attached \ next_attached) must carry its old content.
+    for path in prev_attached.difference(&next_attached) {
+        if !previous_copy_docs.contains_key(*path) {
+            return Err(ProtoError::InvalidField {
+                field: "diff.previous_copy_docs",
+                reason: "removed CopyDoc path missing from previous_copy_docs",
+            });
+        }
+    }
+
+    // Every added path (in next_attached \ prev_attached) must carry its new content.
+    for path in next_attached.difference(&prev_attached) {
+        if !next_copy_docs.contains_key(*path) {
+            return Err(ProtoError::InvalidField {
+                field: "diff.next_copy_docs",
+                reason: "added CopyDoc path missing from next_copy_docs",
+            });
+        }
+    }
+
+    // For paths attached in both projects, either both old and new contents are present or neither.
+    for path in prev_attached.intersection(&next_attached) {
+        let in_prev = previous_copy_docs.contains_key(*path);
+        let in_next = next_copy_docs.contains_key(*path);
+        if in_prev != in_next {
+            return Err(ProtoError::InvalidField {
+                field: "diff.copy_docs",
+                reason: "shared CopyDoc path must be present in both previous_copy_docs and next_copy_docs or omitted from both",
+            });
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(), ProtoError> {
     let Deliverable {
         id,

@@ -680,21 +680,36 @@ fn apply_command(
             document.validate()?;
             validate_copy_docs_consistency(&document, &next_copy_docs)?;
             let previous = Box::new(project.clone());
-            let previous_copy_docs = copy_docs.clone();
+
+            // Store only changed, added, or removed Copy Docs in DocumentReplaced so undo history
+            // stays proportional to the change instead of duplicating unchanged Markdown files.
+            let mut diff_prev_copy_docs = BTreeMap::new();
+            for (path, old_val) in copy_docs.iter() {
+                if next_copy_docs.get(path) != Some(old_val) {
+                    diff_prev_copy_docs.insert(path.clone(), old_val.clone());
+                }
+            }
+            let mut diff_next_copy_docs = BTreeMap::new();
+            for (path, new_val) in &next_copy_docs {
+                if copy_docs.get(path) != Some(new_val) {
+                    diff_next_copy_docs.insert(path.clone(), new_val.clone());
+                }
+            }
+
             *project = (*document).clone();
-            *copy_docs = next_copy_docs.clone();
+            *copy_docs = next_copy_docs;
             Ok((
                 DiffOp::DocumentReplaced {
                     previous: previous.clone(),
                     next: document.clone(),
-                    previous_copy_docs: previous_copy_docs.clone(),
-                    next_copy_docs: next_copy_docs.clone(),
+                    previous_copy_docs: diff_prev_copy_docs.clone(),
+                    next_copy_docs: diff_next_copy_docs.clone(),
                 },
                 DiffOp::DocumentReplaced {
                     previous: document,
                     next: previous,
-                    previous_copy_docs: next_copy_docs,
-                    next_copy_docs: previous_copy_docs,
+                    previous_copy_docs: diff_next_copy_docs,
+                    next_copy_docs: diff_prev_copy_docs,
                 },
             ))
         }
@@ -1412,17 +1427,39 @@ fn apply_diff_op(
         } => {
             previous.validate()?;
             next.validate()?;
-            validate_copy_docs_consistency(previous, previous_copy_docs)?;
-            validate_copy_docs_consistency(next, next_copy_docs)?;
-            if !projects_match_ignoring_updated_at(project, previous)
-                || copy_docs != previous_copy_docs
-            {
+            if !projects_match_ignoring_updated_at(project, previous) {
                 return Err(EngineError::CorruptHistory {
-                    reason: "document or copy doc state diverged from undo history",
+                    reason: "document state diverged from undo history",
                 });
             }
+            for (path, expected_old) in previous_copy_docs {
+                if copy_docs.get(path) != Some(expected_old) {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "copy doc state diverged from undo history",
+                    });
+                }
+            }
+            for path in next_copy_docs.keys() {
+                if !previous_copy_docs.contains_key(path) && copy_docs.contains_key(path) {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "copy doc state diverged from undo history",
+                    });
+                }
+            }
+
+            let mut updated_copy_docs = copy_docs.clone();
+            for path in previous_copy_docs.keys() {
+                if !next_copy_docs.contains_key(path) {
+                    let _ = updated_copy_docs.remove(path);
+                }
+            }
+            for (path, new_content) in next_copy_docs {
+                updated_copy_docs.insert(path.clone(), new_content.clone());
+            }
+            validate_copy_docs_consistency(next, &updated_copy_docs)?;
+
             *project = (**next).clone();
-            *copy_docs = next_copy_docs.clone();
+            *copy_docs = updated_copy_docs;
             Ok(())
         }
         DiffOp::CopyDocCreated {

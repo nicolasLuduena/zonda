@@ -9,7 +9,7 @@ use zonda_doc::{
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_canvas_dimensions, validate_copy_docs_map, validate_deliverable_static,
+    validate_canvas_dimensions, validate_deliverable_static, validate_document_replaced_copy_docs,
     validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
     validate_layer_static, validate_variable_proto,
 };
@@ -340,8 +340,12 @@ impl DiffOp {
             } => {
                 previous.validate()?;
                 next.validate()?;
-                validate_copy_docs_map(previous, previous_copy_docs)?;
-                validate_copy_docs_map(next, next_copy_docs)?;
+                validate_document_replaced_copy_docs(
+                    previous,
+                    next,
+                    previous_copy_docs,
+                    next_copy_docs,
+                )?;
                 Ok(())
             }
             Self::CopyDocCreated {
