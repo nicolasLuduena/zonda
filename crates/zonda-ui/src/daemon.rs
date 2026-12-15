@@ -287,6 +287,8 @@ pub struct ProjectSnapshot {
     pub can_undo: bool,
     pub can_redo: bool,
     pub project: Project,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub copy_docs: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -963,8 +965,102 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                     })?;
                 layer.locked = *new_locked;
             }
-            DiffOp::DocumentReplaced { previous: _, next } => {
+            DiffOp::DocumentReplaced {
+                previous: _,
+                next,
+                previous_copy_docs: _,
+                next_copy_docs: _,
+            } => {
                 *project = (**next).clone();
+            }
+            DiffOp::CopyDocCreated {
+                deliverable_id,
+                copy_doc,
+                content: _,
+            } => {
+                let path_in_use = project.deliverables.values().any(|d| {
+                    d.copy_docs
+                        .iter()
+                        .any(|existing| existing.path == copy_doc.path)
+                });
+                if path_in_use {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc path `{}` already exists", copy_doc.path),
+                    });
+                }
+                let deliv = project
+                    .deliverables
+                    .get_mut(deliverable_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("deliverable `{deliverable_id}` not found"),
+                    })?;
+                if deliv
+                    .copy_docs
+                    .iter()
+                    .any(|existing| existing.id == copy_doc.id)
+                {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc `{}` already exists", copy_doc.id),
+                    });
+                }
+                deliv.copy_docs.push(copy_doc.clone());
+            }
+            DiffOp::CopyDocRemoved {
+                deliverable_id,
+                copy_doc_id,
+                path,
+            } => {
+                let deliv = project
+                    .deliverables
+                    .get_mut(deliverable_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("deliverable `{deliverable_id}` not found"),
+                    })?;
+                let Some(pos) = deliv
+                    .copy_docs
+                    .iter()
+                    .position(|existing| existing.id == *copy_doc_id)
+                else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc `{copy_doc_id}` not found"),
+                    });
+                };
+                let matches_path = deliv
+                    .copy_docs
+                    .get(pos)
+                    .is_some_and(|existing| existing.path == *path);
+                if !matches_path {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc `{copy_doc_id}` path mismatch during removal"),
+                    });
+                }
+                let _ = deliv.copy_docs.remove(pos);
+            }
+            DiffOp::CopyDocUpdated {
+                deliverable_id,
+                copy_doc_id,
+                path,
+                old_content: _,
+                new_content: _,
+            } => {
+                let deliv = project
+                    .deliverables
+                    .get(deliverable_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("deliverable `{deliverable_id}` not found"),
+                    })?;
+                let found = deliv
+                    .copy_docs
+                    .iter()
+                    .find(|existing| existing.id == *copy_doc_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("copy doc `{copy_doc_id}` not found"),
+                    })?;
+                if found.path != *path {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc `{copy_doc_id}` path mismatch"),
+                    });
+                }
             }
             DiffOp::CompositionResized {
                 composition_id,
