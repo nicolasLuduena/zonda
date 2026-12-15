@@ -73,7 +73,7 @@ async fn copy_doc_commands_undo_redo_and_resync_stream_over_zondad_ws_mirror() {
 
     let client = DaemonClient::from_discovery(daemon.discovery().clone());
     let mut ws = client
-        .subscribe_ws(Some(&canonical_project))
+        .connect_ws(Some(&canonical_project))
         .await
         .expect("connect ws");
 
@@ -108,7 +108,7 @@ async fn copy_doc_commands_undo_redo_and_resync_stream_over_zondad_ws_mirror() {
     )
     .expect("tx_create");
     let resp1 = client
-        .dispatch_tx(&canonical_project, &tx_create)
+        .dispatch_tx(&canonical_project, tx_create)
         .await
         .expect("dispatch create");
     assert_eq!(resp1.revision, 1);
@@ -156,7 +156,7 @@ async fn copy_doc_commands_undo_redo_and_resync_stream_over_zondad_ws_mirror() {
     )
     .expect("tx_update");
     let resp2 = client
-        .dispatch_tx(&canonical_project, &tx_update)
+        .dispatch_tx(&canonical_project, tx_update)
         .await
         .expect("dispatch update");
     assert_eq!(resp2.revision, 2);
@@ -229,7 +229,7 @@ async fn copy_doc_commands_undo_redo_and_resync_stream_over_zondad_ws_mirror() {
         }],
     };
     assert!(
-        client.dispatch_tx(&canonical_project, &bad_tx).await.is_err(),
+        client.dispatch_tx(&canonical_project, bad_tx).await.is_err(),
         "traversal CopyDoc transaction over HTTP must be rejected"
     );
     assert!(!tmp.path().join("evil.md").exists());
