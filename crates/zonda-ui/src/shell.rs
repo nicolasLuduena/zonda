@@ -1,23 +1,31 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rune::tok::motion;
-use rune::{App, AppSpec, Cx, El, LiveText, TextEdit, Tx, Waker, col, el, row, text, text_input};
+use rune::{
+    App, AppSpec, Cursor, Cx, Drag, El, LiveText, Phase, ScrollSpec, TextEdit, Tx, Waker, col, el,
+    row, text, text_input,
+};
 
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, DaemonBridge, DaemonPaths, ReadOnlyMirror,
     RegistryEntry,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::layout::{
+    ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
+    WorkspaceMode,
+};
 use crate::theme::DirectionCTheme;
 
-const WINDOW_W: f32 = 1160.0;
+const WINDOW_W: f32 = DEFAULT_WINDOW_WIDTH;
 const WINDOW_H: f32 = 720.0;
 const MIN_WINDOW_W: f32 = 860.0;
 const MIN_WINDOW_H: f32 = 560.0;
 const TOP_BAR_H: f32 = 52.0;
-const SIDEBAR_W: f32 = 296.0;
+const COMPACT_TIMELINE_H: f32 = 132.0;
+const MULTITRACK_TIMELINE_H: f32 = 200.0;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -31,6 +39,7 @@ pub struct LaunchConfig {
     pub project: Option<PathBuf>,
     pub new_project_name: Option<String>,
     pub open_folder_path: Option<PathBuf>,
+    pub layout: Option<WorkspaceMode>,
 }
 
 impl LaunchConfig {
@@ -92,6 +101,13 @@ impl LaunchConfig {
                         continue;
                     }
                 }
+                "--layout" => {
+                    if let Some(val) = args.get(i + 1) {
+                        cfg.layout = WorkspaceMode::from_cli_arg(val);
+                        i += 2;
+                        continue;
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -123,6 +139,8 @@ struct ShellState {
     error_banner: Option<String>,
     headless: bool,
     live_metrics: LiveText,
+    layout: WorkspaceLayout,
+    dragging_splitter: Option<SplitterHandle>,
 }
 
 impl ShellState {
@@ -173,6 +191,11 @@ impl ShellState {
             open_folder_input.text = folder.to_string_lossy().into_owned();
         }
 
+        let mut layout = WorkspaceLayout::new(WINDOW_W);
+        if let Some(initial_mode) = config.layout {
+            layout.set_mode(initial_mode);
+        }
+
         let mut state = Self {
             catalog,
             theme: DirectionCTheme::default(),
@@ -189,6 +212,8 @@ impl ShellState {
             error_banner: None,
             headless,
             live_metrics: LiveText::new(String::new()),
+            layout,
+            dragging_splitter: None,
         };
 
         if let Some(ev) = initial_event {
@@ -259,8 +284,7 @@ impl ShellState {
                     format!("{rate} · {pid_label}")
                 }
             }
-            DaemonStatus::Connecting => rate,
-            DaemonStatus::Disconnected(_) => rate,
+            DaemonStatus::Connecting | DaemonStatus::Disconnected(_) => rate,
         };
         self.live_metrics.set(text);
     }
@@ -327,6 +351,30 @@ impl ShellState {
             self.refresh_live_metrics();
         }
     }
+
+    fn set_workspace_mode(&mut self, mode: WorkspaceMode) {
+        self.layout.set_mode(mode);
+    }
+}
+
+fn display_project_path(path: &Path, headless: bool) -> String {
+    if headless {
+        // Keep headless snapshot pixels deterministic (no ephemeral temp directory prefixes).
+        if let Some(folder) = path.file_name().and_then(|n| n.to_str()) {
+            return format!("{folder}/zonda.json");
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn display_recent_path(raw: &str, headless: bool) -> String {
+    if headless {
+        let path = Path::new(raw);
+        if let Some(folder) = path.file_name().and_then(|n| n.to_str()) {
+            return folder.to_string();
+        }
+    }
+    raw.to_string()
 }
 
 fn setup(s: &mut ShellState, waker: Waker) {
@@ -345,6 +393,74 @@ fn poll(s: &mut ShellState, _t: f64, tx: &mut Tx) -> bool {
     // Zero-rebuild 120Hz steady state: no structural state changed, skip view() and layout.
     tx.live_only();
     false
+}
+
+fn view_mode_toggle(s: &ShellState) -> El {
+    let t = s.theme;
+    let active_mode = s.layout.mode();
+    let group_label = s.catalog.lookup("layout-mode-switcher-label");
+
+    let make_mode_btn = |mode: WorkspaceMode, key: &'static str| {
+        let is_active = active_mode == mode;
+        let label = s.catalog.lookup(mode.label_key());
+        let tooltip = s.catalog.lookup(mode.tooltip_key());
+
+        el().key(key)
+            .role("button")
+            .label(label.clone())
+            .help(tooltip)
+            .focusable(true)
+            .focus_selected(is_active)
+            .h(26.0)
+            .px(12.0)
+            .radius(6.0)
+            .fill(if is_active {
+                t.bg_surface_raised
+            } else {
+                t.bg_canvas
+            })
+            .hover_fill(t.bg_surface_hover)
+            .border(
+                1.0,
+                if is_active {
+                    t.accent_amber.alpha(0.45)
+                } else {
+                    t.bg_canvas
+                },
+            )
+            .center()
+            .motion(motion::SNAPPY)
+            .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                s.set_workspace_mode(mode);
+                tx.instant();
+            })
+            .child(
+                text(label)
+                    .font(DirectionCTheme::sans(12.0, if is_active { 600.0 } else { 500.0 }))
+                    .color(if is_active {
+                        t.accent_amber
+                    } else {
+                        t.text_secondary
+                    }),
+            )
+    };
+
+    row()
+        .key("workspace-mode-toggle")
+        .label(group_label)
+        .h(32.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(8.0)
+        .fill(t.bg_canvas)
+        .border(1.0, t.border_subtle)
+        .items_center()
+        .gap(3.0)
+        .child(make_mode_btn(WorkspaceMode::ChatFirst, "mode-btn-chat-first"))
+        .child(make_mode_btn(
+            WorkspaceMode::EditorFirst,
+            "mode-btn-editor-first",
+        ))
 }
 
 fn view_top_bar(s: &ShellState) -> El {
@@ -373,7 +489,7 @@ fn view_top_bar(s: &ShellState) -> El {
     let brand_cluster = row()
         .key("brand-cluster")
         .items_center()
-        .gap(9.0)
+        .gap(8.0)
         .child(brand_mark)
         .child(
             text(brand_name)
@@ -387,7 +503,7 @@ fn view_top_bar(s: &ShellState) -> El {
         .label(active_title.clone())
         .focusable(true)
         .h(32.0)
-        .px(12.0)
+        .px(11.0)
         .radius(7.0)
         .fill(t.bg_canvas)
         .hover_fill(t.bg_surface_raised)
@@ -400,7 +516,7 @@ fn view_top_bar(s: &ShellState) -> El {
             },
         )
         .items_center()
-        .gap(8.0)
+        .gap(7.0)
         .motion(motion::SNAPPY)
         .on_press(|s: &mut ShellState| {
             s.switcher_expanded = !s.switcher_expanded;
@@ -418,7 +534,7 @@ fn view_top_bar(s: &ShellState) -> El {
         )
         .child(
             text(active_title)
-                .w(156.0)
+                .w(128.0)
                 .truncate()
                 .font(DirectionCTheme::sans(12.5, 500.0))
                 .color(t.text_primary),
@@ -455,7 +571,7 @@ fn view_top_bar(s: &ShellState) -> El {
             .label(display.clone())
             .focusable(true)
             .h(24.0)
-            .px(9.0)
+            .px(8.0)
             .radius(5.0)
             .fill(if is_selected {
                 t.bg_surface_raised
@@ -465,8 +581,9 @@ fn view_top_bar(s: &ShellState) -> El {
             .hover_fill(t.bg_surface_hover)
             .center()
             .motion(motion::SNAPPY)
-            .on_press(move |s: &mut ShellState| {
+            .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                 s.set_locale(&tag_for_click);
+                tx.instant();
             })
             .child(
                 text(display)
@@ -505,22 +622,22 @@ fn view_top_bar(s: &ShellState) -> El {
         .key("daemon-status-chip")
         .label(status_text.clone())
         .h(30.0)
-        .px(11.0)
+        .px(10.0)
         .radius(15.0)
         .fill(chip_bg)
         .border(1.0, chip_border)
         .items_center()
-        .gap(7.0)
+        .gap(6.0)
         .child(
             el().key("daemon-status-dot")
-                .size(8.0, 8.0)
+                .size(7.0, 7.0)
                 .radius(4.0)
                 .fill(dot_color)
                 .a11y_hidden(),
         )
         .child(
             text(status_text)
-                .font(DirectionCTheme::sans(12.0, 600.0))
+                .font(DirectionCTheme::sans(11.5, 600.0))
                 .color(dot_color),
         )
         .child(
@@ -532,24 +649,29 @@ fn view_top_bar(s: &ShellState) -> El {
         .child(
             text("")
                 .key("daemon-status-metrics")
-                .w(88.0)
+                .w(84.0)
                 .truncate()
                 .live_text(&s.live_metrics)
-                .font(DirectionCTheme::mono_tabular(11.0, 500.0))
+                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
                 .color(t.text_secondary),
         );
 
     let left_group = row()
         .key("top-bar-left")
         .items_center()
-        .gap(16.0)
+        .gap(12.0)
         .child(brand_cluster)
         .child(switcher_trigger);
+
+    let center_group = row()
+        .key("top-bar-center")
+        .items_center()
+        .child(view_mode_toggle(s));
 
     let right_group = row()
         .key("top-bar-right")
         .items_center()
-        .gap(12.0)
+        .gap(10.0)
         .child(locale_row)
         .child(status_chip);
 
@@ -557,12 +679,13 @@ fn view_top_bar(s: &ShellState) -> El {
         .key("top-chrome-bar")
         .w_full()
         .h(TOP_BAR_H)
-        .px(18.0)
+        .px(16.0)
         .fill(t.bg_surface)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
         .items_center()
         .justify_between()
         .child(left_group)
+        .child(center_group)
         .child(right_group)
 }
 
@@ -584,34 +707,38 @@ fn view_projects_switcher(s: &ShellState) -> El {
     let header = row()
         .key("switcher-header-row")
         .w_full()
+        .min_w(0.0)
         .items_center()
         .justify_between()
+        .gap(6.0)
         .child(
             text(projects_heading)
-                .font(DirectionCTheme::sans(11.0, 600.0).tracking(0.8))
+                .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
                 .color(t.text_muted),
         )
         .child(
             text(count_badge)
-                .font(DirectionCTheme::mono_tabular(11.0, 500.0))
+                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
                 .color(t.text_secondary),
         );
 
     let new_name_field = row()
         .key("new-project-input-box")
         .w_full()
-        .h(32.0)
-        .px(10.0)
+        .min_w(0.0)
+        .h(30.0)
+        .px(8.0)
         .radius(6.0)
         .fill(t.bg_input)
         .border(1.0, t.border_subtle)
         .items_center()
         .child(
-            text_input(&s.new_project_input, DirectionCTheme::sans(12.5, 400.0))
+            text_input(&s.new_project_input, DirectionCTheme::sans(12.0, 400.0))
                 .key("new-project-name-input")
                 .label(new_project_placeholder.clone())
                 .single_line()
                 .w_full()
+                .min_w(0.0)
                 .color(t.text_primary)
                 .placeholder(new_project_placeholder, t.text_muted)
                 .on_edit(|s: &mut ShellState| &mut s.new_project_input)
@@ -626,8 +753,8 @@ fn view_projects_switcher(s: &ShellState) -> El {
         .label(new_project_label.clone())
         .focusable(true)
         .w_full()
-        .h(34.0)
-        .px(12.0)
+        .h(30.0)
+        .px(10.0)
         .radius(6.0)
         .fill(t.accent_amber)
         .hover_fill(t.accent_amber_hover)
@@ -638,37 +765,41 @@ fn view_projects_switcher(s: &ShellState) -> El {
         })
         .child(
             text(new_project_label)
-                .font(DirectionCTheme::sans(12.5, 600.0))
+                .truncate()
+                .font(DirectionCTheme::sans(12.0, 600.0))
                 .color(t.accent_amber_ink),
         );
 
     let new_project_card = col()
         .key("new-project-card")
         .w_full()
-        .px(10.0)
-        .py(10.0)
+        .min_w(0.0)
+        .px(8.0)
+        .py(8.0)
         .radius(8.0)
         .fill(t.bg_canvas)
         .border(1.0, t.border_subtle)
-        .gap(8.0)
+        .gap(6.0)
         .child(new_name_field)
         .child(btn_new);
 
     let open_path_field = row()
         .key("open-folder-input-box")
         .w_full()
-        .h(32.0)
-        .px(10.0)
+        .min_w(0.0)
+        .h(30.0)
+        .px(8.0)
         .radius(6.0)
         .fill(t.bg_input)
         .border(1.0, t.border_subtle)
         .items_center()
         .child(
-            text_input(&s.open_folder_input, DirectionCTheme::mono_tabular(11.5, 400.0))
+            text_input(&s.open_folder_input, DirectionCTheme::mono_tabular(11.0, 400.0))
                 .key("open-folder-path-input")
                 .label(open_folder_placeholder.clone())
                 .single_line()
                 .w_full()
+                .min_w(0.0)
                 .color(t.text_primary)
                 .placeholder(open_folder_placeholder, t.text_muted)
                 .on_edit(|s: &mut ShellState| &mut s.open_folder_input)
@@ -683,8 +814,8 @@ fn view_projects_switcher(s: &ShellState) -> El {
         .label(open_folder_label.clone())
         .focusable(true)
         .w_full()
-        .h(32.0)
-        .px(12.0)
+        .h(30.0)
+        .px(10.0)
         .radius(6.0)
         .fill(t.bg_surface_raised)
         .hover_fill(t.bg_surface_hover)
@@ -696,19 +827,21 @@ fn view_projects_switcher(s: &ShellState) -> El {
         })
         .child(
             text(open_folder_label)
-                .font(DirectionCTheme::sans(12.5, 500.0))
+                .truncate()
+                .font(DirectionCTheme::sans(12.0, 500.0))
                 .color(t.text_primary),
         );
 
     let open_folder_card = col()
         .key("open-folder-card")
         .w_full()
-        .px(10.0)
-        .py(10.0)
+        .min_w(0.0)
+        .px(8.0)
+        .py(8.0)
         .radius(8.0)
         .fill(t.bg_canvas)
         .border(1.0, t.border_subtle)
-        .gap(8.0)
+        .gap(6.0)
         .child(open_path_field)
         .child(btn_open);
 
@@ -720,11 +853,11 @@ fn view_projects_switcher(s: &ShellState) -> El {
     let mut recent_list = col()
         .key("recent-projects-list")
         .w_full()
-        .grow(1.0)
-        .gap(6.0)
+        .min_w(0.0)
+        .gap(5.0)
         .child(
             text(recent_heading)
-                .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
+                .font(DirectionCTheme::sans(10.0, 600.0).tracking(0.8))
                 .color(t.text_muted),
         );
 
@@ -732,36 +865,43 @@ fn view_projects_switcher(s: &ShellState) -> El {
         recent_list = recent_list.child(
             el().key("recent-projects-empty")
                 .w_full()
-                .px(10.0)
-                .py(12.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(9.0)
                 .radius(7.0)
                 .fill(t.bg_canvas)
                 .border(1.0, t.border_subtle)
                 .child(
                     text(recent_empty)
-                        .font(DirectionCTheme::sans(12.0, 400.0))
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.5, 400.0))
                         .color(t.text_muted),
                 ),
         );
     } else {
-        for (idx, entry) in s.recent_projects.iter().take(8).enumerate() {
+        for (idx, entry) in s.recent_projects.iter().take(6).enumerate() {
             let is_active = active_dir.as_deref() == Some(entry.path.as_str());
             let entry_path = PathBuf::from(&entry.path);
             let item_key = format!("recent-project-{idx}");
             let title_text = entry.title.clone();
-            let path_display = entry.path.clone();
+            let path_display = display_recent_path(&entry.path, s.headless);
 
             let mut title_row = row()
                 .key(format!("recent-project-title-row-{idx}"))
                 .w_full()
+                .min_w(0.0)
                 .items_center()
                 .justify_between()
                 .gap(6.0)
                 .child(
                     row()
                         .key(format!("recent-project-title-left-{idx}"))
+                        .grow(1.0)
+                        .min_w(0.0)
                         .items_center()
-                        .gap(7.0)
+                        .gap(6.0)
                         .child(
                             el().key(format!("recent-project-dot-{idx}"))
                                 .size(6.0, 6.0)
@@ -775,9 +915,13 @@ fn view_projects_switcher(s: &ShellState) -> El {
                         )
                         .child(
                             text(title_text.clone())
-                                .w(165.0)
+                                .grow(1.0)
+                                .min_w(0.0)
                                 .truncate()
-                                .font(DirectionCTheme::sans(12.5, if is_active { 600.0 } else { 500.0 }))
+                                .font(DirectionCTheme::sans(
+                                    12.0,
+                                    if is_active { 600.0 } else { 500.0 },
+                                ))
                                 .color(t.text_primary),
                         ),
                 );
@@ -785,13 +929,13 @@ fn view_projects_switcher(s: &ShellState) -> El {
             if is_active {
                 title_row = title_row.child(
                     el().key(format!("recent-project-active-pill-{idx}"))
-                        .px(6.0)
+                        .px(5.0)
                         .py(2.0)
                         .radius(4.0)
                         .fill(t.accent_amber_soft)
                         .child(
                             text(active_badge.clone())
-                                .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
                                 .color(t.accent_amber),
                         ),
                 );
@@ -802,9 +946,11 @@ fn view_projects_switcher(s: &ShellState) -> El {
                 .role("button")
                 .label(title_text)
                 .focusable(true)
+                .focus_selected(is_active)
                 .w_full()
-                .px(10.0)
-                .py(8.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(7.0)
                 .radius(7.0)
                 .fill(if is_active {
                     t.bg_surface_raised
@@ -820,7 +966,7 @@ fn view_projects_switcher(s: &ShellState) -> El {
                         t.border_subtle
                     },
                 )
-                .gap(3.0)
+                .gap(2.0)
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut ShellState| {
                     s.trigger_switch_project(entry_path.clone());
@@ -828,9 +974,10 @@ fn view_projects_switcher(s: &ShellState) -> El {
                 .child(title_row)
                 .child(
                     text(path_display)
-                        .w(236.0)
+                        .w_full()
+                        .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                        .font(DirectionCTheme::mono_tabular(10.0, 400.0))
                         .color(t.text_muted),
                 );
 
@@ -840,45 +987,295 @@ fn view_projects_switcher(s: &ShellState) -> El {
 
     col()
         .key("projects-switcher-panel")
-        .w(SIDEBAR_W)
-        .h_full()
-        .px(16.0)
-        .py(16.0)
-        .fill(t.bg_surface)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.border_subtle)
-        .gap(12.0)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
         .child(header)
         .child(new_project_card)
         .child(open_folder_card)
         .child(recent_list)
 }
 
-fn view_workspace_stage(s: &ShellState) -> El {
+fn view_resource_sections(s: &ShellState) -> El {
     let t = s.theme;
+    let active_section = s.layout.selection().active_resource_section;
+    let deliv_count = s
+        .active_mirror
+        .as_ref()
+        .map(|m| m.project().deliverables.len());
 
-    let mut stage = col()
-        .key("workspace-stage")
+    let mut sections = col()
+        .key("slot-resources-sections")
+        .w_full()
+        .min_w(0.0)
+        .pt(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(5.0);
+
+    for section in ResourceSection::ALL {
+        let is_selected = active_section == section;
+        let label = s.catalog.lookup(section.label_key());
+
+        let mut row_el = row()
+            .key(section.element_key())
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .focus_selected(is_selected)
+            .w_full()
+            .min_w(0.0)
+            .h(30.0)
+            .px(9.0)
+            .radius(6.0)
+            .fill(if is_selected {
+                t.bg_surface_raised
+            } else {
+                t.bg_surface
+            })
+            .hover_fill(t.bg_surface_hover)
+            .border(
+                1.0,
+                if is_selected {
+                    t.accent_amber.alpha(0.45)
+                } else {
+                    t.border_subtle
+                },
+            )
+            .items_center()
+            .justify_between()
+            .gap(6.0)
+            .motion(motion::SNAPPY)
+            .on_press(move |s: &mut ShellState| {
+                s.layout.selection_mut().active_resource_section = section;
+            })
+            .child(
+                row()
+                    .key(format!("{}-left", section.element_key()))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(7.0)
+                    .child(
+                        el().key(format!("{}-dot", section.element_key()))
+                            .size(6.0, 6.0)
+                            .radius(3.0)
+                            .fill(if is_selected {
+                                t.accent_amber
+                            } else {
+                                t.text_muted
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(label)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(
+                                12.0,
+                                if is_selected { 600.0 } else { 500.0 },
+                            ))
+                            .color(if is_selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }),
+                    ),
+            );
+
+        if section == ResourceSection::Deliverables
+            && let Some(count) = deliv_count
+        {
+            row_el = row_el.child(
+                text(format!("{count}"))
+                    .font(DirectionCTheme::mono_tabular(10.5, 600.0))
+                    .color(if is_selected {
+                        t.accent_amber
+                    } else {
+                        t.text_muted
+                    }),
+            );
+        }
+
+        sections = sections.child(row_el);
+    }
+
+    let hint = s.catalog.lookup("resource-slot-ready-hint");
+    sections.child(
+        text(hint)
+            .key("resource-slot-hint")
+            .w_full()
+            .min_w(0.0)
+            .wrap()
+            .pt(4.0)
+            .font(DirectionCTheme::sans(11.0, 400.0).lh(15.5))
+            .color(t.text_muted),
+    )
+}
+
+fn view_resources_pane(s: &ShellState, width: f32) -> El {
+    let t = s.theme;
+    let title = s.catalog.lookup(PaneSlot::Resources.title_key(s.layout.mode()));
+
+    let header = row()
+        .key("pane-resources-header")
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .items_center()
+        .justify_between()
+        .child(
+            text(title)
+                .truncate()
+                .font(DirectionCTheme::sans(10.5, 700.0).tracking(0.9))
+                .color(t.text_muted),
+        );
+
+    let mut scroll_body = col()
+        .key("pane-resources-scroll")
+        .w_full()
         .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .px(12.0)
+        .py(10.0)
+        .gap(12.0);
+
+    if s.switcher_expanded {
+        scroll_body = scroll_body.child(view_projects_switcher(s));
+    }
+    scroll_body = scroll_body.child(view_resource_sections(s));
+
+    col()
+        .key(PaneSlot::Resources.element_key())
+        .w(width)
         .h_full()
-        .px(28.0)
-        .py(24.0)
-        .fill(t.bg_canvas)
-        .gap(16.0);
+        .fill(t.bg_surface)
+        .clip_x()
+        .child(header)
+        .child(scroll_body)
+}
+
+fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
+    let t = s.theme;
+    let mode = s.layout.mode();
+    let title = s.catalog.lookup(PaneSlot::Chat.title_key(mode));
+    let subtitle = s.catalog.lookup(PaneSlot::Chat.subtitle_key(mode));
+    let active_tab = s.layout.selection().active_chat_tab;
+
+    let mut tabs = row()
+        .key("chat-pane-tabs")
+        .w_full()
+        .min_w(0.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(7.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .items_center()
+        .gap(3.0);
+
+    for tab in ChatPaneTab::ALL {
+        let is_selected = active_tab == tab;
+        let tab_label = s.catalog.lookup(tab.label_key());
+        tabs = tabs.child(
+            el().key(tab.element_key())
+                .role("button")
+                .label(tab_label.clone())
+                .focusable(true)
+                .focus_selected(is_selected)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(24.0)
+                .px(6.0)
+                .radius(5.0)
+                .fill(if is_selected {
+                    t.bg_surface_raised
+                } else {
+                    t.bg_surface
+                })
+                .hover_fill(t.bg_surface_hover)
+                .center()
+                .motion(motion::SNAPPY)
+                .on_press(move |s: &mut ShellState| {
+                    s.layout.selection_mut().active_chat_tab = tab;
+                })
+                .child(
+                    text(tab_label)
+                        .truncate()
+                        .font(DirectionCTheme::sans(
+                            11.5,
+                            if is_selected { 600.0 } else { 500.0 },
+                        ))
+                        .color(if is_selected {
+                            t.accent_amber
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+        );
+    }
+
+    let header = col()
+        .key("pane-chat-header")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .gap(8.0)
+        .child(
+            col()
+                .key("pane-chat-heading-group")
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.5, 600.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(subtitle)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .color(t.text_muted),
+                ),
+        )
+        .child(tabs);
+
+    let mut content = col()
+        .key("slot-chat-content")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0);
 
     if let Some(err_msg) = &s.error_banner {
-        stage = stage.child(
+        content = content.child(
             el().key("shell-error-banner")
                 .w_full()
-                .px(14.0)
-                .py(10.0)
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
                 .radius(8.0)
                 .fill(t.status_error_soft)
                 .border(1.0, t.status_error.alpha(0.4))
                 .child(
                     text(err_msg.clone())
                         .w_full()
+                        .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(12.5, 500.0))
+                        .font(DirectionCTheme::sans(12.0, 500.0))
                         .color(t.status_error),
                 ),
         );
@@ -914,53 +1311,56 @@ fn view_workspace_stage(s: &ShellState) -> El {
         let header_badges = row()
             .key("active-project-badges")
             .items_center()
-            .gap(8.0)
+            .gap(6.0)
             .child(
                 el().key("active-revision-badge")
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(6.0)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(5.0)
                     .fill(t.accent_amber_soft)
                     .border(1.0, t.accent_amber.alpha(0.35))
                     .child(
                         text(rev_label)
-                            .font(DirectionCTheme::mono_tabular(11.5, 600.0))
+                            .font(DirectionCTheme::mono_tabular(10.5, 600.0))
                             .color(t.accent_amber),
                     ),
             )
             .child(
                 row()
                     .key("active-ws-badge")
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(6.0)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(5.0)
                     .fill(t.status_emerald_soft)
                     .border(1.0, t.status_emerald.alpha(0.35))
                     .items_center()
-                    .gap(6.0)
+                    .gap(5.0)
                     .child(
                         el().key("active-ws-dot")
-                            .size(6.0, 6.0)
+                            .size(5.0, 5.0)
                             .radius(3.0)
                             .fill(t.status_emerald)
                             .a11y_hidden(),
                     )
                     .child(
                         text(ws_label)
-                            .font(DirectionCTheme::mono_tabular(11.5, 600.0))
+                            .font(DirectionCTheme::mono_tabular(10.5, 600.0))
                             .color(t.status_emerald),
                     ),
             );
 
-        let card_top = row()
+        let card_top = col()
             .key("active-project-header")
             .w_full()
-            .items_center()
-            .justify_between()
+            .min_w(0.0)
+            .gap(6.0)
             .child(
                 text(proj.title.clone())
                     .key("active-project-title")
-                    .font(DirectionCTheme::sans(21.0, 600.0))
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(16.0, 600.0))
                     .color(t.text_primary),
             )
             .child(header_badges);
@@ -968,47 +1368,57 @@ fn view_workspace_stage(s: &ShellState) -> El {
         let path_box = col()
             .key("active-project-path-box")
             .w_full()
-            .px(14.0)
-            .py(11.0)
-            .radius(8.0)
+            .min_w(0.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(7.0)
             .fill(t.bg_canvas)
             .border(1.0, t.border_subtle)
-            .gap(4.0)
+            .gap(3.0)
             .child(
                 text(path_heading)
-                    .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
+                    .font(DirectionCTheme::sans(9.5, 600.0).tracking(0.8))
                     .color(t.text_muted),
             )
             .child(
-                text(mirror.project_dir().to_string_lossy().into_owned())
-                    .w(620.0)
+                text(display_project_path(mirror.project_dir(), s.headless))
+                    .w_full()
+                    .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(12.0, 400.0))
+                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
                     .color(t.text_secondary),
             );
 
         let stats_row = row()
             .key("active-mirror-stats")
             .w_full()
-            .gap(12.0)
+            .min_w(0.0)
+            .gap(8.0)
             .child(
                 col()
                     .key("mirror-deliverables-tile")
                     .grow(1.0)
-                    .px(14.0)
-                    .py(12.0)
-                    .radius(8.0)
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(7.0)
                     .fill(t.bg_canvas)
                     .border(1.0, t.border_subtle)
-                    .gap(4.0)
+                    .gap(3.0)
                     .child(
                         text(mirror_heading.clone())
-                            .font(DirectionCTheme::sans(10.0, 600.0).tracking(0.8))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(9.0, 600.0).tracking(0.7))
                             .color(t.text_muted),
                     )
                     .child(
                         text(deliv_label)
-                            .font(DirectionCTheme::mono_tabular(13.5, 600.0))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::mono_tabular(12.0, 600.0))
                             .color(t.text_primary),
                     ),
             )
@@ -1016,20 +1426,27 @@ fn view_workspace_stage(s: &ShellState) -> El {
                 col()
                     .key("mirror-compositions-tile")
                     .grow(1.0)
-                    .px(14.0)
-                    .py(12.0)
-                    .radius(8.0)
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(7.0)
                     .fill(t.bg_canvas)
                     .border(1.0, t.border_subtle)
-                    .gap(4.0)
+                    .gap(3.0)
                     .child(
                         text(mirror_heading)
-                            .font(DirectionCTheme::sans(10.0, 600.0).tracking(0.8))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(9.0, 600.0).tracking(0.7))
                             .color(t.text_muted),
                     )
                     .child(
                         text(comp_label)
-                            .font(DirectionCTheme::mono_tabular(13.5, 600.0))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::mono_tabular(12.0, 600.0))
                             .color(t.text_primary),
                     ),
             );
@@ -1037,67 +1454,536 @@ fn view_workspace_stage(s: &ShellState) -> El {
         let project_card = col()
             .key("active-project-card")
             .w_full()
-            .px(22.0)
-            .py(20.0)
-            .radius(10.0)
+            .min_w(0.0)
+            .px(14.0)
+            .py(12.0)
+            .radius(9.0)
             .fill(t.bg_surface)
             .border(1.0, t.border_subtle)
-            .gap(16.0)
+            .gap(10.0)
             .child(card_top)
             .child(path_box)
             .child(stats_row);
 
-        stage = stage.child(project_card);
+        content = content.child(project_card);
     } else {
         let empty_title = s.catalog.lookup("stage-empty-title");
         let empty_subtitle = s.catalog.lookup("stage-empty-subtitle");
 
         let empty_card = col()
             .key("stage-empty-card")
-            .w(520.0)
-            .px(28.0)
-            .py(26.0)
-            .radius(10.0)
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .py(16.0)
+            .radius(9.0)
             .fill(t.bg_surface)
             .border(1.0, t.border_subtle)
-            .gap(12.0)
+            .gap(9.0)
             .child(
                 el().key("stage-empty-accent-bar")
-                    .size(36.0, 4.0)
+                    .size(32.0, 3.0)
                     .radius(2.0)
                     .fill(t.accent_amber)
                     .a11y_hidden(),
             )
             .child(
                 text(empty_title)
-                    .font(DirectionCTheme::sans(20.0, 600.0))
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .font(DirectionCTheme::sans(17.0, 600.0))
                     .color(t.text_primary),
             )
             .child(
                 text(empty_subtitle)
                     .w_full()
+                    .min_w(0.0)
                     .wrap()
-                    .font(DirectionCTheme::sans(13.5, 400.0).lh(20.0))
+                    .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
                     .color(t.text_secondary),
             );
 
-        stage = stage.center().child(empty_card);
+        content = content.child(empty_card);
     }
 
-    stage
+    let active_tab_title = s.catalog.lookup(active_tab.label_key());
+    let slot_hint = s.catalog.lookup("chat-slot-ready-hint");
+    let slot_card = col()
+        .key("slot-chat-active-panel")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(9.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .gap(6.0)
+        .child(
+            text(active_tab_title)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(12.5, 600.0))
+                .color(t.text_primary),
+        )
+        .child(
+            text(slot_hint)
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
+                .color(t.text_secondary),
+        );
+    content = content.child(slot_card);
+
+    let composer_placeholder = s.catalog.lookup("chat-composer-placeholder");
+    let composer_dock = el()
+        .key("slot-chat-composer")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .child(
+            row()
+                .key("chat-composer-bar")
+                .w_full()
+                .min_w(0.0)
+                .h(38.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.bg_surface)
+                .border(1.0, t.border_subtle)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(composer_placeholder)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(12.0, 400.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    el().key("chat-composer-send-badge")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .fill(t.accent_amber)
+                        .center()
+                        .a11y_hidden()
+                        .child(
+                            text(">")
+                                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+                                .color(t.accent_amber_ink),
+                        ),
+                ),
+        );
+
+    let mut pane = col()
+        .key(PaneSlot::Chat.element_key())
+        .h_full()
+        .fill(t.bg_canvas)
+        .clip_x()
+        .child(header)
+        .child(content)
+        .child(composer_dock);
+
+    pane = match fixed_width {
+        Some(w) => pane.w(w),
+        None => pane.grow(1.0).min_w(0.0),
+    };
+    pane
+}
+
+fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
+    let t = s.theme;
+    let mode = s.layout.mode();
+    let is_editor_first = mode == WorkspaceMode::EditorFirst;
+    let title = s.catalog.lookup(PaneSlot::Canvas.title_key(mode));
+    let subtitle = s.catalog.lookup(PaneSlot::Canvas.subtitle_key(mode));
+    let density_label = if is_editor_first {
+        s.catalog.lookup("pane-canvas-mode-expanded")
+    } else {
+        s.catalog.lookup("pane-canvas-mode-compact")
+    };
+
+    let header = row()
+        .key("pane-canvas-header")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            col()
+                .key("pane-canvas-heading-group")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.5, 600.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(subtitle)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .color(t.text_muted),
+                ),
+        )
+        .child(
+            el().key("pane-canvas-density-badge")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(if is_editor_first {
+                    t.accent_amber_soft
+                } else {
+                    t.bg_surface_raised
+                })
+                .border(
+                    1.0,
+                    if is_editor_first {
+                        t.accent_amber.alpha(0.4)
+                    } else {
+                        t.border_subtle
+                    },
+                )
+                .child(
+                    text(density_label)
+                        .font(DirectionCTheme::mono_tabular(10.5, 600.0))
+                        .color(if is_editor_first {
+                            t.accent_amber
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+        );
+
+    let viewport_title = s.catalog.lookup("pane-viewport-ready-title");
+    let viewport_subtitle = s.catalog.lookup("pane-viewport-ready-subtitle");
+    let active_proj_name = s.active_mirror.as_ref().map(|m| m.project().title.clone());
+
+    let mut stage_frame = col()
+        .key("slot-canvas-stage-frame")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(18.0)
+        .radius(10.0)
+        .fill(t.bg_canvas)
+        .border(1.0, t.border_strong)
+        .center()
+        .gap(8.0)
+        .child(
+            el().key("viewport-frame-accent")
+                .size(44.0, 3.0)
+                .radius(2.0)
+                .fill(t.accent_amber)
+                .a11y_hidden(),
+        )
+        .child(
+            text(viewport_title)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(14.5, 600.0))
+                .color(t.text_primary),
+        );
+
+    if let Some(proj_name) = active_proj_name {
+        stage_frame = stage_frame.child(
+            el().key("viewport-active-project-pill")
+                .px(9.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(t.accent_amber_soft)
+                .border(1.0, t.accent_amber.alpha(0.35))
+                .child(
+                    text(proj_name)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(11.0, 600.0))
+                        .color(t.accent_amber),
+                ),
+        );
+    }
+
+    stage_frame = stage_frame.child(
+        text(viewport_subtitle)
+            .w_full()
+            .min_w(0.0)
+            .wrap()
+            .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
+            .color(t.text_secondary),
+    );
+
+    let viewport_slot = col()
+        .key("slot-canvas-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(160.0)
+        .px(14.0)
+        .py(14.0)
+        .fill(t.bg_canvas)
+        .child(
+            col()
+                .key("slot-canvas-viewport-surface")
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(18.0)
+                .py(18.0)
+                .radius(10.0)
+                .fill(t.bg_surface)
+                .border(1.0, t.border_subtle)
+                .center()
+                .child(stage_frame),
+        );
+
+    let timeline_heading = if is_editor_first {
+        s.catalog.lookup("pane-timeline-multitrack-heading")
+    } else {
+        s.catalog.lookup("pane-timeline-compact-heading")
+    };
+    let timeline_h = if is_editor_first {
+        MULTITRACK_TIMELINE_H
+    } else {
+        COMPACT_TIMELINE_H
+    };
+
+    let mut timeline_dock = col()
+        .key("slot-canvas-timeline")
+        .w_full()
+        .min_w(0.0)
+        .h(timeline_h)
+        .px(14.0)
+        .py(10.0)
+        .fill(t.bg_surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(8.0)
+        .child(
+            row()
+                .key("timeline-slot-header")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(timeline_heading)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
+                        .color(t.text_muted),
+                )
+                .child(
+                    el().key("timeline-playhead-marker")
+                        .size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(t.accent_amber)
+                        .a11y_hidden(),
+                ),
+        );
+
+    if is_editor_first {
+        let track_keys = [
+            ("timeline-lane-video", "timeline-track-video", t.accent_amber.alpha(0.24)),
+            ("timeline-lane-audio", "timeline-track-audio", t.status_emerald_soft),
+            ("timeline-lane-captions", "timeline-track-captions", t.bg_surface_raised),
+        ];
+        for (lane_key, label_key, clip_fill) in track_keys {
+            let lane_label = s.catalog.lookup(label_key);
+            timeline_dock = timeline_dock.child(
+                row()
+                    .key(lane_key)
+                    .w_full()
+                    .min_w(0.0)
+                    .h(36.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .fill(t.bg_canvas)
+                    .border(1.0, t.border_subtle)
+                    .items_center()
+                    .gap(10.0)
+                    .child(
+                        text(lane_label)
+                            .w(74.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(11.0, 600.0))
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        el().key(format!("{lane_key}-clip"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(20.0)
+                            .radius(4.0)
+                            .fill(clip_fill)
+                            .border(1.0, t.border_strong)
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+    } else {
+        let video_label = s.catalog.lookup("timeline-track-video");
+        timeline_dock = timeline_dock.child(
+            row()
+                .key("timeline-compact-strip")
+                .w_full()
+                .min_w(0.0)
+                .grow(1.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(7.0)
+                .fill(t.bg_canvas)
+                .border(1.0, t.border_subtle)
+                .items_center()
+                .gap(10.0)
+                .child(
+                    text(video_label)
+                        .w(60.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .color(t.text_secondary),
+                )
+                .child(
+                    el().key("timeline-compact-bar")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .radius(5.0)
+                        .fill(t.accent_amber_soft)
+                        .border(1.0, t.accent_amber.alpha(0.35))
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    let mut pane = col()
+        .key(PaneSlot::Canvas.element_key())
+        .h_full()
+        .fill(t.bg_canvas)
+        .clip_x()
+        .child(header)
+        .child(viewport_slot)
+        .child(timeline_dock);
+
+    pane = match fixed_width {
+        Some(w) => pane.w(w),
+        None => pane.grow(1.0).min_w(0.0),
+    };
+    pane
+}
+
+fn view_splitter(s: &ShellState, handle: SplitterHandle, width: f32) -> El {
+    let t = s.theme;
+    let is_dragging = s.dragging_splitter == Some(handle);
+    let label = s.catalog.lookup(handle.label_key());
+    let tooltip = s.catalog.lookup(handle.tooltip_key());
+
+    el().key(handle.element_key())
+        .role("separator")
+        .label(label)
+        .help(tooltip)
+        .focusable(true)
+        .cursor(Cursor::ResizeColumn)
+        .w(width)
+        .h_full()
+        .fill(if is_dragging {
+            t.accent_amber.alpha(0.2)
+        } else {
+            t.bg_canvas
+        })
+        .hover_fill(t.accent_amber.alpha(0.16))
+        .center()
+        .on_drag(move |s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            match d.phase {
+                Phase::Down => {
+                    let widths = s.layout.resolved_widths();
+                    d.data = match handle {
+                        SplitterHandle::LeftCenter => widths.left,
+                        SplitterHandle::CenterRight => widths.right,
+                    };
+                    s.dragging_splitter = Some(handle);
+                }
+                Phase::Move => {
+                    s.layout
+                        .resize_splitter_from_start(handle, d.data, d.dx);
+                }
+                Phase::Up => {
+                    s.layout
+                        .resize_splitter_from_start(handle, d.data, d.dx);
+                    s.dragging_splitter = None;
+                }
+            }
+        })
+        .on_double_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.layout.reset_widths();
+            tx.instant();
+        })
+        .child(
+            el().key(format!("{}-rail", handle.element_key()))
+                .w(if is_dragging { 2.0 } else { 1.0 })
+                .h_full()
+                .fill(if is_dragging {
+                    t.accent_amber
+                } else {
+                    t.border_subtle
+                })
+                .a11y_hidden(),
+        )
+}
+
+fn view_slot_pane(s: &ShellState, slot: PaneSlot, fixed_width: Option<f32>) -> El {
+    match slot {
+        PaneSlot::Resources => view_resources_pane(
+            s,
+            fixed_width.unwrap_or_else(|| s.layout.resolved_widths().left),
+        ),
+        PaneSlot::Chat => view_chat_pane(s, fixed_width),
+        PaneSlot::Canvas => view_canvas_pane(s, fixed_width),
+    }
 }
 
 fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
     let t = s.theme;
-    let mut body = row()
-        .key("shell-body")
-        .w_full()
-        .grow(1.0);
+    let widths = s.layout.resolved_widths();
+    let [left_slot, center_slot, right_slot] = s.layout.pane_order();
 
-    if s.switcher_expanded {
-        body = body.child(view_projects_switcher(s));
-    }
-    body = body.child(view_workspace_stage(s));
+    let body = row()
+        .key("workspace-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
+            if (rect[2] - s.layout.viewport_width()).abs() > 0.5 {
+                s.layout.set_viewport_width(rect[2]);
+            } else {
+                tx.live_only();
+            }
+        })
+        .child(view_slot_pane(s, left_slot, Some(widths.left)))
+        .child(view_splitter(s, SplitterHandle::LeftCenter, widths.splitter))
+        .child(view_slot_pane(s, center_slot, None))
+        .child(view_splitter(
+            s,
+            SplitterHandle::CenterRight,
+            widths.splitter,
+        ))
+        .child(view_slot_pane(s, right_slot, Some(widths.right)));
 
     col()
         .key("zonda-shell-root")

@@ -1040,6 +1040,8 @@ impl.Bind(ref.component("zonda_ui")) {
     owns = [impl.glob("crates/zonda-ui/src/**")]
     code = [
         impl.symbol("i18n::I18nCatalog")
+        impl.symbol("layout::WorkspaceLayout")
+        impl.symbol("layout::WorkspaceMode")
         impl.symbol("theme::DirectionCTheme")
         impl.symbol("daemon::DaemonConnection")
         impl.symbol("daemon::ReadOnlyMirror")
@@ -1169,6 +1171,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
     verified_by = [
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_workspace_layout.rs")
     ]
 }
 
