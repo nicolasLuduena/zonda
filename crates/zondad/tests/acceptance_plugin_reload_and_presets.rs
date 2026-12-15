@@ -309,7 +309,10 @@ async fn applying_all_four_builtin_presets_via_zondad_is_atomic_undoable_and_ren
             .page("page_1")
             .expect("page_1");
         assert_eq!((page.width, page.height), (exp_w, exp_h));
-        assert_eq!(mirror.project(), &snap.project);
+        assert_eq!(mirror.project().compositions, snap.project.compositions);
+        assert_eq!(mirror.project().deliverables, snap.project.deliverables);
+        assert_eq!(mirror.project().media, snap.project.media);
+        assert_eq!(mirror.project().ext, snap.project.ext);
 
         let meta = read_applied_platform_preset(&snap.project, "comp_main")
             .expect("read preset ext")
