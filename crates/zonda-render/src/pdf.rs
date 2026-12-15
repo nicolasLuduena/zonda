@@ -129,6 +129,11 @@ pub fn encode_pdf_bytes(pages: &[RgbaImageBuffer]) -> Result<Vec<u8>, RenderErro
     out.extend_from_slice(xref_header.as_bytes());
     for obj_id in 1..=total_objs {
         let offset = offsets.get(obj_id).copied().unwrap_or(0);
+        if offset > 9_999_999_999 {
+            return Err(RenderError::ImageEncode {
+                message: "PDF byte offset exceeds 10-digit xref limit".to_string(),
+            });
+        }
         let entry = format!("{offset:010} 00000 n \n");
         out.extend_from_slice(entry.as_bytes());
     }
