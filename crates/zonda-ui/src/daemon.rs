@@ -24,7 +24,7 @@ use zonda_doc::{
     CompositionKind, DocError, Page, ParseLimits, Project, read_bounded_file, validate_json_depth,
     validate_no_traversal, verify_existing_child_within_root,
 };
-use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff};
+use zonda_proto::{CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff};
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
@@ -305,6 +305,13 @@ pub enum WsEvent {
     ResyncRequired {
         project_dir: String,
         latest_revision: u64,
+    },
+    AgentEvent {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        sequence: u64,
+        event: serde_json::Value,
     },
 }
 
@@ -727,7 +734,7 @@ impl ReadOnlyMirror {
         event: &WsEvent,
     ) -> Result<bool, DaemonError> {
         match event {
-            WsEvent::Hello { .. } => Ok(false),
+            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } => Ok(false),
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -937,6 +944,74 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                     })?;
                 layer.locked = *new_locked;
             }
+            DiffOp::DocumentReplaced { previous: _, next } => {
+                *project = (**next).clone();
+            }
+            DiffOp::CompositionResized {
+                composition_id,
+                old_dimensions: _,
+                new_dimensions,
+            } => {
+                let comp =
+                    project
+                        .compositions
+                        .get_mut(composition_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("composition `{composition_id}` not found"),
+                        })?;
+                match (&mut comp.body, new_dimensions) {
+                    (
+                        CompositionKind::Static { pages },
+                        CompositionDimensions::Static { pages: new_pages },
+                    ) => {
+                        if pages.len() != new_pages.len() {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` page count mismatch during resize"
+                                ),
+                            });
+                        }
+                        for (page, new_p) in pages.iter_mut().zip(new_pages.iter()) {
+                            if page.id != new_p.page_id {
+                                return Err(DaemonError::MirrorApply {
+                                    reason: format!(
+                                        "composition `{composition_id}` page id mismatch during resize"
+                                    ),
+                                });
+                            }
+                            page.width = new_p.width;
+                            page.height = new_p.height;
+                        }
+                    }
+                    (
+                        CompositionKind::Timed { timeline },
+                        CompositionDimensions::Timed { width, height },
+                    ) => {
+                        timeline.width = *width;
+                        timeline.height = *height;
+                    }
+                    (CompositionKind::Static { .. }, CompositionDimensions::Timed { .. })
+                    | (CompositionKind::Timed { .. }, CompositionDimensions::Static { .. }) => {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` kind mismatch during resize"
+                            ),
+                        });
+                    }
+                }
+            }
+            DiffOp::ProjectExtUpdated {
+                namespace,
+                old_value: _,
+                new_value,
+            } => match new_value {
+                Some(val) => {
+                    project.ext.insert(namespace.clone(), val.clone());
+                }
+                None => {
+                    let _ = project.ext.remove(namespace);
+                }
+            },
         }
     }
     Ok(())
