@@ -96,8 +96,6 @@ pub struct ProjectSnapshot {
     pub project: Project,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub copy_docs: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub transcript_docs: BTreeMap<String, TranscriptDocument>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_media: Vec<MissingMedia>,
 }
@@ -534,6 +532,24 @@ pub struct ConsolidateMediaResponse {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<DocumentDiff>,
+}
+
+/// Request payload for `POST /v1/projects/transcript/doc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptDocRequest {
+    pub project_dir: String,
+    pub transcript_id: String,
+}
+
+/// Bounded response returned by `POST /v1/projects/transcript/doc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptDocResponse {
+    pub project_dir: String,
+    pub transcript_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<TranscriptDocument>,
 }
 
 /// Request payload for `POST /v1/projects/transcript/cut`.

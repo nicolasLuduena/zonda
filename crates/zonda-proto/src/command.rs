@@ -18,6 +18,10 @@ use crate::error::ProtoError;
 /// Maximum number of word or silence spans accepted in a single [`Command::TranscriptCut`].
 pub const MAX_TRANSCRIPT_CUT_SPANS: usize = 4_096;
 
+/// Maximum number of transcript document updates permitted in a single
+/// [`Command::RestoreTranscriptDocs`] or [`crate::DiffOp::TranscriptDocsUpdated`].
+pub const MAX_RESTORE_TRANSCRIPT_DOCS: usize = 256;
+
 /// Cutting mode for [`Command::TranscriptCut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,12 +222,12 @@ pub enum Command {
         copy_docs: BTreeMap<String, String>,
     },
 
-    /// Replaces (when `Some`) or clears (when `None`) a persisted [`TranscriptDocument`] in memory
-    /// and on disk (used alongside [`Command::RestoreDocument`] during Time Travel Snapshot restore).
-    RestoreTranscriptDoc {
-        transcript_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        transcript: Option<Box<TranscriptDocument>>,
+    /// Atomically replaces (`Some`) or clears (`None`) a batch of persisted [`TranscriptDocument`]s
+    /// in memory and on disk (used alongside [`Command::RestoreDocument`] during Time Travel Snapshot
+    /// restore so restoring up to 128 captured + 128 removed transcripts stays within the
+    /// transaction command limit).
+    RestoreTranscriptDocs {
+        transcripts: BTreeMap<String, Option<Box<TranscriptDocument>>>,
     },
 
     /// Creates a new attached Markdown [`CopyDoc`] on an existing [`Deliverable`] and writes its
@@ -467,18 +471,23 @@ impl Command {
                 validate_copy_docs_map(document, copy_docs)?;
                 Ok(())
             }
-            Self::RestoreTranscriptDoc {
-                transcript_id,
-                transcript,
-            } => {
-                validate_identifier(transcript_id, "command.transcript_id")?;
-                if let Some(doc) = transcript {
-                    doc.validate()?;
-                    if doc.id != *transcript_id {
-                        return Err(ProtoError::InvalidField {
-                            field: "command.transcript_id",
-                            reason: "transcript document id must match transcript_id",
-                        });
+            Self::RestoreTranscriptDocs { transcripts } => {
+                if transcripts.is_empty() || transcripts.len() > MAX_RESTORE_TRANSCRIPT_DOCS {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.transcripts",
+                        reason: "restore_transcript_docs must contain between 1 and MAX_RESTORE_TRANSCRIPT_DOCS entries",
+                    });
+                }
+                for (transcript_id, transcript) in transcripts {
+                    validate_identifier(transcript_id, "command.transcripts")?;
+                    if let Some(doc) = transcript {
+                        doc.validate()?;
+                        if doc.id != *transcript_id {
+                            return Err(ProtoError::InvalidField {
+                                field: "command.transcripts",
+                                reason: "transcript document id must match transcript_id key",
+                            });
+                        }
                     }
                 }
                 Ok(())

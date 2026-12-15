@@ -1035,6 +1035,15 @@ fn restoring_pre_cut_time_travel_snapshot_restores_timeline_transcript_file_and_
         bus.transcript_doc("tr-snap").is_none(),
         "stale post-cut in-memory transcript doc must be dropped when standalone RestoreDocument reverts TranscriptAsset"
     );
+    // Undoing standalone RestoreDocument restores the discarded cut transcript doc, so undoing
+    // the earlier TranscriptCut succeeds and restores the original 4-word transcript!
+    let _ = bus.undo().expect("undo standalone RestoreDocument");
+    assert_eq!(bus.transcript_doc("tr-snap").expect("restored cut doc").words.len(), 3);
+    let _ = bus.undo().expect("undo TranscriptCut after undoing RestoreDocument");
+    assert_eq!(
+        bus.transcript_doc("tr-snap"),
+        Some(&seeded.initial_transcript)
+    );
 }
 
 #[test]
@@ -1486,10 +1495,15 @@ fn restoring_snapshot_without_transcript_row_after_cut_still_reopens_cleanly() {
         .commit(reg_tx, "2026-12-15T12:33:00Z")
         .expect("commit RegisterTranscript");
     let _ = reopened.undo().expect("undo RegisterTranscript (TranscriptRemoved)");
-    let _ = reopened.redo().expect("redo RegisterTranscript");
     assert!(
         reopened.transcript_doc("tr-redo").is_none(),
-        "redoing RegisterTranscript after TranscriptRemoved leaves doc unloaded in memory"
+        "undoing RegisterTranscript unloads doc from memory"
+    );
+    let _ = reopened.redo().expect("redo RegisterTranscript");
+    assert_eq!(
+        reopened.transcript_doc("tr-redo"),
+        Some(&second_doc),
+        "redoing RegisterTranscript reloads matching on-disk transcript doc"
     );
 
     let snap_after_redo = reopened
@@ -1709,5 +1723,252 @@ fn restoring_metadata_only_transcript_checkpoint_after_file_appears_preserves_fi
     assert_eq!(
         reopened.transcript_doc("tr-meta"),
         Some(&seeded.initial_transcript)
+    );
+}
+
+#[test]
+fn transcript_cut_hardening_invariants_cover_recovery_shared_assets_and_single_tx_register_cut() {
+    // 1. Deleted or damaged on-disk transcript file is healed on restore_snapshot (even when the
+    // cached transcript already matches) and never prevents ProjectEngine::open recovery.
+    let tmp = TempDir::new().expect("tempdir");
+    let seeded = seed_av_caption_project(
+        &tmp,
+        "recovery-and-hardening-project",
+        "en",
+        "tr-hard",
+        make_words(&[
+            ("Hello", 0, 200),
+            ("um", 300, 450),
+            ("Zonda", 550, 750),
+            ("world", 800, 950),
+        ]),
+        1000,
+        Ticks::ZERO,
+    );
+    let tr_path = seeded.project_dir.join(&seeded.transcript_rel_path);
+    let orig_tr_bytes = fs::read(&tr_path).expect("read orig tr");
+
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("open");
+    let snap = engine
+        .create_named_snapshot("Good checkpoint", "2026-12-15T13:00:00Z")
+        .expect("create snapshot");
+
+    // 1a. Delete file while engine is open (cached doc still matches captured doc) -> restore recreates file.
+    fs::remove_file(&tr_path).expect("delete tr file");
+    assert!(!tr_path.exists());
+    let _ = engine
+        .restore_snapshot(&snap.snapshot_id)
+        .expect("restore must recreate deleted transcript file even when cache matches");
+    assert_eq!(fs::read(&tr_path).expect("recreated tr"), orig_tr_bytes);
+
+    // 1b. Corrupt file with malformed JSON -> ProjectEngine::open still succeeds and restore heals it.
+    fs::write(&tr_path, b"{not valid json!!!").expect("corrupt tr file");
+    drop(engine);
+    let mut recovering = ProjectEngine::open(&seeded.project_dir)
+        .expect("damaged transcript file must not block ProjectEngine::open recovery");
+    assert!(recovering.transcript_doc("tr-hard").is_none());
+    let _ = recovering
+        .restore_snapshot(&snap.snapshot_id)
+        .expect("restore_snapshot must heal damaged transcript file");
+    assert_eq!(fs::read(&tr_path).expect("healed tr"), orig_tr_bytes);
+    drop(recovering);
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("reopen healed");
+    assert_eq!(
+        engine.transcript_doc("tr-hard"),
+        Some(&seeded.initial_transcript)
+    );
+
+    // 2. 4,096 duplicate SilencesOver selectors scan once cleanly (no O(spans * words) blowup).
+    let many_silences = Transaction::single(
+        "Many identical SilencesOver selectors",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-hard".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![
+                TranscriptCutSpan::SilencesOver {
+                    min_duration: ms(100),
+                };
+                zonda_proto::MAX_TRANSCRIPT_CUT_SPANS
+            ],
+            timeline_offset: None,
+        },
+    )
+    .expect("valid tx");
+    let _ = engine
+        .commit(many_silences, "2026-12-15T13:01:00Z")
+        .expect("duplicate SilencesOver selectors must compile in a single scan");
+    let _ = engine.undo().expect("undo silences cut");
+
+    // 3. Reject cuts on a transcript shared by another timed composition.
+    let mut shared_project = engine.project().clone();
+    let comp_clone = shared_project
+        .compositions
+        .get("comp-timed")
+        .expect("comp-timed")
+        .clone();
+    let mut second_comp = comp_clone;
+    second_comp.id = "comp-second".to_string();
+    second_comp.name = "Second Cut".to_string();
+    shared_project
+        .compositions
+        .insert("comp-second".to_string(), second_comp);
+    let mut shared_docs = std::collections::BTreeMap::new();
+    shared_docs.insert("tr-hard".to_string(), seeded.initial_transcript.clone());
+    let mut shared_bus = CommandBus::new_with_assets(
+        shared_project,
+        std::collections::BTreeMap::new(),
+        shared_docs,
+    )
+    .expect("shared bus");
+    let shared_cut = Transaction::single(
+        "Cut shared transcript",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-hard".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 1,
+                end_index: 1,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("shared cut tx");
+    let err = shared_bus
+        .commit(shared_cut, "2026-12-15T13:02:00Z")
+        .expect_err("cut on transcript shared across compositions must be rejected");
+    assert!(matches!(err, EngineError::InvalidTranscriptCut { .. }));
+
+    // 4. Reject cuts on a noncanonical JSON transcript (mismatched canonical sha256) before mutating.
+    let mut noncanon_project = engine.project().clone();
+    let noncanon_bytes = format!(
+        "{}\n",
+        seeded
+            .initial_transcript
+            .to_json_pretty()
+            .expect("pretty json")
+    );
+    noncanon_project
+        .transcripts
+        .get_mut("tr-hard")
+        .expect("tr-hard")
+        .sha256 = zonda_doc::sha256_bytes(noncanon_bytes.as_bytes());
+    let mut noncanon_docs = std::collections::BTreeMap::new();
+    noncanon_docs.insert("tr-hard".to_string(), seeded.initial_transcript.clone());
+    let mut noncanon_bus = CommandBus::new_with_assets(
+        noncanon_project,
+        std::collections::BTreeMap::new(),
+        noncanon_docs,
+    )
+    .expect("noncanon bus");
+    let noncanon_cut = Transaction::single(
+        "Cut noncanonical transcript",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-hard".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 1,
+                end_index: 1,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("tx");
+    let err = noncanon_bus
+        .commit(noncanon_cut, "2026-12-15T13:03:00Z")
+        .expect_err("noncanonical transcript sha256 must be rejected before mutating");
+    assert!(matches!(err, EngineError::InvalidTranscriptCut { .. }));
+
+    // 5. RestoreDocument switching a transcript ID to a different file with identical summary
+    // metadata (same language, word_count, duration, different sha256) must invalidate cache.
+    let mut alt_doc = seeded.initial_transcript.clone();
+    alt_doc.words[1].text = "uh".to_string();
+    let alt_json = alt_doc.to_json_pretty().expect("alt json");
+    let mut alt_project = engine.project().clone();
+    {
+        let asset = alt_project.transcripts.get_mut("tr-hard").expect("asset");
+        asset.sha256 = zonda_doc::sha256_bytes(alt_json.as_bytes());
+        asset.size_bytes = alt_json.len() as u64;
+    }
+    let mut switch_docs = std::collections::BTreeMap::new();
+    switch_docs.insert("tr-hard".to_string(), seeded.initial_transcript.clone());
+    let mut switch_bus = CommandBus::new_with_assets(
+        engine.project().clone(),
+        std::collections::BTreeMap::new(),
+        switch_docs,
+    )
+    .expect("switch bus");
+    let switch_tx = Transaction::single(
+        "Switch transcript backing asset",
+        Command::RestoreDocument {
+            document: Box::new(alt_project),
+            copy_docs: std::collections::BTreeMap::new(),
+        },
+    )
+    .expect("switch tx");
+    let _ = switch_bus
+        .commit(switch_tx, "2026-12-15T13:04:00Z")
+        .expect("commit switch");
+    assert!(
+        switch_bus.transcript_doc("tr-hard").is_none(),
+        "cached transcript must be invalidated when sha256 changes even with same count/duration"
+    );
+
+    // 6. Single transaction containing RegisterTranscript + TranscriptCut is cleanly reversible on
+    // Undo (restoring original on-disk file) and Redo (reapplying cut in memory and on disk).
+    let fresh_doc = TranscriptDocument {
+        schema_version: TRANSCRIPT_SCHEMA_VERSION,
+        id: "tr-combo".to_string(),
+        source_media_id: Some("media-video".to_string()),
+        language: "en".to_string(),
+        words: make_words(&[("One", 0, 200), ("two", 200, 400), ("three", 400, 600)]),
+    };
+    let fresh_asset =
+        save_transcript_asset(&seeded.project_dir, &fresh_doc, None).expect("save tr-combo");
+    let combo_tr_path = seeded.project_dir.join(&fresh_asset.asset_path);
+    let combo_orig_bytes = fs::read(&combo_tr_path).expect("orig combo bytes");
+
+    let combo_tx = Transaction::new(
+        "Register and cut in one transaction",
+        vec![
+            Command::RegisterTranscript {
+                transcript: fresh_asset,
+            },
+            Command::TranscriptCut {
+                composition_id: "comp-timed".to_string(),
+                transcript_id: "tr-combo".to_string(),
+                mode: TranscriptCutMode::DeleteSpans,
+                spans: vec![TranscriptCutSpan::Words {
+                    start_index: 1,
+                    end_index: 1,
+                }],
+                timeline_offset: None,
+            },
+        ],
+    )
+    .expect("combo tx");
+    let _ = engine
+        .commit(combo_tx, "2026-12-15T13:05:00Z")
+        .expect("commit RegisterTranscript + TranscriptCut");
+    assert_eq!(engine.transcript_doc("tr-combo").expect("cut combo").words.len(), 2);
+    let combo_cut_bytes = fs::read(&combo_tr_path).expect("cut combo bytes");
+    assert_ne!(combo_cut_bytes, combo_orig_bytes);
+
+    let _ = engine.undo().expect("undo RegisterTranscript + TranscriptCut");
+    assert!(!engine.project().transcripts.contains_key("tr-combo"));
+    assert!(engine.transcript_doc("tr-combo").is_none());
+    assert_eq!(
+        fs::read(&combo_tr_path).expect("undone combo bytes"),
+        combo_orig_bytes,
+        "undoing RegisterTranscript + TranscriptCut must restore original on-disk transcript file"
+    );
+
+    let _ = engine.redo().expect("redo RegisterTranscript + TranscriptCut");
+    assert_eq!(engine.transcript_doc("tr-combo").expect("redone combo").words.len(), 2);
+    assert_eq!(
+        fs::read(&combo_tr_path).expect("redone combo bytes"),
+        combo_cut_bytes
     );
 }

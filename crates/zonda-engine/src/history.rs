@@ -203,10 +203,7 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             new_content: _,
         }
         | DiffOp::TranscriptRegistered { transcript: _ }
-        | DiffOp::TranscriptDocUpdated {
-            transcript_id: _,
-            delta: _,
-        }
+        | DiffOp::TranscriptDocsUpdated { updates: _ }
         | DiffOp::TrackAdded {
             composition_id: _,
             index: _,
@@ -510,13 +507,15 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             transcript_id: transcript.id.clone(),
         }),
         DiffOp::TranscriptRemoved { transcript_id: _ } => None,
-        DiffOp::TranscriptDocUpdated {
-            transcript_id,
-            delta,
-        } => delta.invert().ok().map(|inv| DiffOp::TranscriptDocUpdated {
-            transcript_id: transcript_id.clone(),
-            delta: inv,
-        }),
+        DiffOp::TranscriptDocsUpdated { updates } => {
+            let mut inv_updates = std::collections::BTreeMap::new();
+            for (transcript_id, delta) in updates {
+                inv_updates.insert(transcript_id.clone(), delta.invert().ok()?);
+            }
+            Some(DiffOp::TranscriptDocsUpdated {
+                updates: inv_updates,
+            })
+        }
         DiffOp::TrackAdded {
             composition_id,
             index,

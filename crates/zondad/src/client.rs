@@ -33,7 +33,8 @@ use crate::protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TranscriptCutRequest, TranscriptCutResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -299,6 +300,20 @@ impl DaemonClient {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/media/status", &req)
+            .await
+    }
+
+    pub async fn transcript_doc(
+        &self,
+        project_dir: &Path,
+        transcript_id: &str,
+    ) -> Result<TranscriptDocResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = TranscriptDocRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            transcript_id: transcript_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/projects/transcript/doc", &req)
             .await
     }
 

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
-    AudioClip, Clip, DocError, MAX_TRANSCRIPT_BYTES, Project, TrackKind, TranscriptAsset,
-    TranscriptDocument, TranscriptWord, sha256_bytes,
+    AudioClip, Clip, CompositionKind, DocError, MAX_TRANSCRIPT_BYTES, Project, TrackKind,
+    TranscriptAsset, TranscriptDocument, TranscriptWord, sha256_bytes,
 };
 use zonda_proto::{
     AudioTrackClipsDelta, DiffOp, IndexedAudioClip, IndexedClip, MAX_TRANSCRIPT_CUT_SPANS,
@@ -80,7 +80,7 @@ pub fn compile_transcript_cut_plan(
     let (transcript_removed_ranges, timeline_removed_ranges) = match mode {
         TranscriptCutMode::DeleteSpans => {
             let mut raw_tr_ranges: Vec<TimeRange> = Vec::new();
-            let mut saw_silences_over = false;
+            let mut min_silences_over: Option<Ticks> = None;
 
             for span in spans {
                 match *span {
@@ -181,30 +181,39 @@ pub fn compile_transcript_cut_plan(
                                 reason: "silences_over min_duration must be strictly positive",
                             });
                         }
-                        saw_silences_over = true;
-                        if let Some(first_word) = transcript.words.first()
-                            && first_word.start >= min_duration
-                        {
-                            let range = TimeRange::new(Ticks::ZERO, first_word.start)
-                                .map_err(DocError::Time)?;
+                        min_silences_over = Some(match min_silences_over {
+                            Some(existing) => existing.min(min_duration),
+                            None => min_duration,
+                        });
+                    }
+                }
+            }
+
+            // Scan transcript silence gaps at most once using the smallest requested threshold
+            // (the union of `{gap >= t_i}` equals `{gap >= min(t_i)}`), preventing O(spans * words)
+            // memory amplification when many `SilencesOver` selectors are supplied.
+            if let Some(min_duration) = min_silences_over {
+                if let Some(first_word) = transcript.words.first()
+                    && first_word.start >= min_duration
+                {
+                    let range =
+                        TimeRange::new(Ticks::ZERO, first_word.start).map_err(DocError::Time)?;
+                    raw_tr_ranges.push(range);
+                }
+                for pair in transcript.words.windows(2) {
+                    if let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) {
+                        let gap = next.start.checked_sub(prev.end).map_err(DocError::Time)?;
+                        if gap >= min_duration {
+                            let range =
+                                TimeRange::new(prev.end, next.start).map_err(DocError::Time)?;
                             raw_tr_ranges.push(range);
-                        }
-                        for pair in transcript.words.windows(2) {
-                            if let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) {
-                                let gap = next.start.checked_sub(prev.end).map_err(DocError::Time)?;
-                                if gap >= min_duration {
-                                    let range = TimeRange::new(prev.end, next.start)
-                                        .map_err(DocError::Time)?;
-                                    raw_tr_ranges.push(range);
-                                }
-                            }
                         }
                     }
                 }
             }
 
             if raw_tr_ranges.is_empty() {
-                let reason = if saw_silences_over {
+                let reason = if min_silences_over.is_some() {
                     "no silence gaps met the requested minimum duration"
                 } else {
                     "transcript cut resolved to zero removable timeline ranges"
@@ -622,6 +631,30 @@ pub(crate) fn apply_transcript_cut(
             reason: "transcript document metadata diverged from registered TranscriptAsset",
         });
     }
+    let rendered_old_doc = old_transcript_doc.to_json_pretty()?;
+    if sha256_bytes(rendered_old_doc.as_bytes()) != old_transcript_asset.sha256 {
+        return Err(EngineError::InvalidTranscriptCut {
+            reason: "transcript document checksum does not match canonical TranscriptAsset sha256",
+        });
+    }
+
+    // Reject cuts on a transcript asset shared by another timed composition's caption track so we
+    // never leave another composition with out-of-bounds caption source intervals.
+    for (other_comp_id, other_comp) in &project.compositions {
+        if other_comp_id == &composition_id {
+            continue;
+        }
+        if let CompositionKind::Timed { timeline } = &other_comp.body
+            && timeline.tracks.iter().any(|track| {
+                track.kind == TrackKind::Caption
+                    && track.clips.iter().any(|clip| clip.media_id == transcript_id)
+            })
+        {
+            return Err(EngineError::InvalidTranscriptCut {
+                reason: "transcript asset is referenced by another composition; duplicate it before cutting",
+            });
+        }
+    }
 
     let media_snapshot = project.media.clone();
     let old_transcripts_snapshot = project.transcripts.clone();
@@ -916,33 +949,34 @@ pub(crate) fn replay_transcript_cut_applied(
         });
     }
 
-    let rebuilt_doc = if let Some(current_doc) = transcript_docs.get(transcript_id) {
-        let next_doc = apply_transcript_words_delta(
-            current_doc,
-            transcript_removed_ranges,
-            removed_words,
-            reverted,
-        )
-        .map_err(|_| EngineError::CorruptHistory {
-            reason: "transcript document diverged from undo history during TranscriptCutApplied replay",
-        })?;
-        let rendered = next_doc
-            .to_json_pretty()
-            .map_err(|_| EngineError::CorruptHistory {
-                reason: "rebuilt transcript document failed serialization during replay",
+    let current_doc =
+        transcript_docs
+            .get(transcript_id)
+            .ok_or(EngineError::CorruptHistory {
+                reason: "cannot replay TranscriptCutApplied: transcript document not loaded",
             })?;
-        if next_doc.words.len() != new_transcript_asset.word_count as usize
-            || next_doc.duration() != new_transcript_asset.duration
-            || sha256_bytes(rendered.as_bytes()) != new_transcript_asset.sha256
-        {
-            return Err(EngineError::CorruptHistory {
-                reason: "rebuilt transcript document checksum diverged from TranscriptAsset during replay",
-            });
-        }
-        Some(next_doc)
-    } else {
-        None
-    };
+    let rebuilt_doc = apply_transcript_words_delta(
+        current_doc,
+        transcript_removed_ranges,
+        removed_words,
+        reverted,
+    )
+    .map_err(|_| EngineError::CorruptHistory {
+        reason: "transcript document diverged from undo history during TranscriptCutApplied replay",
+    })?;
+    let rendered = rebuilt_doc
+        .to_json_pretty()
+        .map_err(|_| EngineError::CorruptHistory {
+            reason: "rebuilt transcript document failed serialization during replay",
+        })?;
+    if rebuilt_doc.words.len() != new_transcript_asset.word_count as usize
+        || rebuilt_doc.duration() != new_transcript_asset.duration
+        || sha256_bytes(rendered.as_bytes()) != new_transcript_asset.sha256
+    {
+        return Err(EngineError::CorruptHistory {
+            reason: "rebuilt transcript document checksum diverged from TranscriptAsset during replay",
+        });
+    }
 
     let mut staged_tracks: Vec<(usize, Vec<Clip>)> = Vec::with_capacity(track_deltas.len());
     {
@@ -1062,8 +1096,6 @@ pub(crate) fn replay_transcript_cut_applied(
     project
         .transcripts
         .insert(transcript_id.to_string(), new_transcript_asset.clone());
-    if let Some(next_doc) = rebuilt_doc {
-        transcript_docs.insert(transcript_id.to_string(), next_doc);
-    }
+    transcript_docs.insert(transcript_id.to_string(), rebuilt_doc);
     Ok(())
 }

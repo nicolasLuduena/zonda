@@ -64,7 +64,8 @@ use crate::protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TranscriptCutRequest, TranscriptCutResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -713,6 +714,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         post(handle_restore_time_travel_snapshot),
                     )
                     .route("/v1/projects/tx", post(handle_tx))
+                    .route("/v1/projects/transcript/doc", post(handle_get_transcript_doc))
                     .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
@@ -1091,8 +1093,26 @@ async fn build_snapshot(
         can_redo: session.engine.can_redo(),
         project,
         copy_docs: session.engine.copy_docs().clone(),
-        transcript_docs: session.engine.transcript_docs().clone(),
         missing_media,
+    }))
+}
+
+async fn handle_get_transcript_doc(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TranscriptDocResponse>, ApiError> {
+    let req: TranscriptDocRequest = read_bounded_body_json(body).await?;
+    validate_identifier(&req.transcript_id, "transcript_id").map_err(EngineError::Doc)?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let transcript = session.engine.transcript_doc(&req.transcript_id).cloned();
+    drop(session);
+
+    Ok(Json(TranscriptDocResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        transcript_id: req.transcript_id,
+        transcript,
     }))
 }
 
@@ -1227,7 +1247,9 @@ async fn handle_transcript_cut(
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let (transcript, removed_ranges) = match diff.ops.first() {
         Some(DiffOp::TranscriptCutApplied {
@@ -1806,7 +1828,9 @@ async fn handle_apply_platform_preset(
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1846,7 +1870,9 @@ async fn handle_apply_brand_kit(
     let tx =
         registry.build_apply_brand_kit_transaction(&req.brand_kit_id, session.engine.project())?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1899,7 +1925,9 @@ async fn handle_instantiate_copy_template(
         &options,
     )?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;

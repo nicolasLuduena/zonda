@@ -313,8 +313,12 @@ async fn whisper_transcribe_then_transcript_cut_syncs_ws_mirror_and_reverses_via
     assert!(client.dispatch_tx(&project_dir, bad_tx).await.is_err());
     let snap = client.snapshot(&project_dir).await.expect("snapshot");
     assert_eq!(snap.revision, 2);
+    let doc_resp = client
+        .transcript_doc(&project_dir, "tr-es")
+        .await
+        .expect("fetch bounded transcript doc");
     assert_eq!(
-        snap.transcript_docs.get("tr-es").expect("tr").words.len(),
+        doc_resp.transcript.expect("tr").words.len(),
         5
     );
 

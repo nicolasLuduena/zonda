@@ -295,8 +295,6 @@ pub struct ProjectSnapshot {
     pub project: Project,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub copy_docs: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub transcript_docs: std::collections::BTreeMap<String, zonda_doc::TranscriptDocument>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_media: Vec<zonda_doc::MissingMedia>,
 }
@@ -1465,10 +1463,7 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
             DiffOp::TranscriptRemoved { transcript_id } => {
                 let _ = project.transcripts.remove(transcript_id);
             }
-            DiffOp::TranscriptDocUpdated {
-                transcript_id: _,
-                delta: _,
-            } => {
+            DiffOp::TranscriptDocsUpdated { updates: _ } => {
                 op.validate().map_err(|err| DaemonError::MirrorApply {
                     reason: err.to_string(),
                 })?;

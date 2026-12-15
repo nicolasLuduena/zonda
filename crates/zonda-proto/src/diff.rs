@@ -12,11 +12,11 @@ use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    MAX_TRANSCRIPT_CUT_SPANS, validate_audio_clip_static, validate_canvas_dimensions,
-    validate_clip_bounds_static, validate_clip_static, validate_deliverable_static,
-    validate_document_replaced_copy_docs, validate_ext_map_proto, validate_ext_namespace,
-    validate_json_value_depth, validate_layer_static, validate_positive_nonnegative_range,
-    validate_variable_proto,
+    MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, validate_audio_clip_static,
+    validate_canvas_dimensions, validate_clip_bounds_static, validate_clip_static,
+    validate_deliverable_static, validate_document_replaced_copy_docs, validate_ext_map_proto,
+    validate_ext_namespace, validate_json_value_depth, validate_layer_static,
+    validate_positive_nonnegative_range, validate_variable_proto,
 };
 use crate::error::ProtoError;
 use crate::transcript_delta::TranscriptDocDelta;
@@ -466,9 +466,8 @@ pub enum DiffOp {
     TranscriptRemoved {
         transcript_id: String,
     },
-    TranscriptDocUpdated {
-        transcript_id: String,
-        delta: TranscriptDocDelta,
+    TranscriptDocsUpdated {
+        updates: BTreeMap<String, TranscriptDocDelta>,
     },
     TrackAdded {
         composition_id: String,
@@ -864,12 +863,17 @@ impl DiffOp {
                 validate_identifier(transcript_id, "diff.transcript_id")?;
                 Ok(())
             }
-            Self::TranscriptDocUpdated {
-                transcript_id,
-                delta,
-            } => {
-                validate_identifier(transcript_id, "diff.transcript_id")?;
-                delta.validate(transcript_id)?;
+            Self::TranscriptDocsUpdated { updates } => {
+                if updates.is_empty() || updates.len() > MAX_RESTORE_TRANSCRIPT_DOCS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.updates",
+                        reason: "transcript_docs_updated must contain between 1 and MAX_RESTORE_TRANSCRIPT_DOCS entries",
+                    });
+                }
+                for (transcript_id, delta) in updates {
+                    validate_identifier(transcript_id, "diff.updates")?;
+                    delta.validate(transcript_id)?;
+                }
                 Ok(())
             }
             Self::TrackAdded {

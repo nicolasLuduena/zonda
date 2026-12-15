@@ -52,7 +52,8 @@ pub use protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TranscriptCutRequest, TranscriptCutResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
 pub use security::{RequestAuth, SecurityState, validate_loopback_bind};

@@ -39,15 +39,19 @@ pub struct DocumentMirror {
 }
 
 impl DocumentMirror {
-    /// Initializes a mirror by fetching an authenticated full-state snapshot over HTTP.
+    /// Initializes a mirror by fetching an authenticated full-state snapshot over HTTP and
+    /// fetching each registered transcript document in its own bounded response.
     pub async fn baseline(client: &DaemonClient, project_dir: &Path) -> Result<Self, DaemonError> {
         let snapshot = client.snapshot(project_dir).await?;
+        let canonical_dir = PathBuf::from(&snapshot.project_dir);
+        let transcript_docs =
+            fetch_transcript_docs_bounded(client, &canonical_dir, &snapshot.project).await?;
         Ok(Self {
-            project_dir: PathBuf::from(snapshot.project_dir),
+            project_dir: canonical_dir,
             revision: snapshot.revision,
             project: snapshot.project,
             copy_docs: snapshot.copy_docs,
-            transcript_docs: snapshot.transcript_docs,
+            transcript_docs,
         })
     }
 
@@ -130,9 +134,11 @@ impl DocumentMirror {
         }
 
         let snapshot = client.snapshot(&self.project_dir).await?;
+        let transcript_docs =
+            fetch_transcript_docs_bounded(client, &self.project_dir, &snapshot.project).await?;
         self.project = snapshot.project;
         self.copy_docs = snapshot.copy_docs;
-        self.transcript_docs = snapshot.transcript_docs;
+        self.transcript_docs = transcript_docs;
         self.revision = snapshot.revision;
         Ok(MirrorSyncOutcome::Resynced {
             expected_base_revision: local_revision,
@@ -176,9 +182,12 @@ impl DocumentMirror {
                 }
                 let local_revision = self.revision;
                 let snapshot = client.snapshot(&self.project_dir).await?;
+                let transcript_docs =
+                    fetch_transcript_docs_bounded(client, &self.project_dir, &snapshot.project)
+                        .await?;
                 self.project = snapshot.project;
                 self.copy_docs = snapshot.copy_docs;
-                self.transcript_docs = snapshot.transcript_docs;
+                self.transcript_docs = transcript_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -188,6 +197,21 @@ impl DocumentMirror {
             }
         }
     }
+}
+
+async fn fetch_transcript_docs_bounded(
+    client: &DaemonClient,
+    project_dir: &Path,
+    project: &Project,
+) -> Result<BTreeMap<String, TranscriptDocument>, DaemonError> {
+    let mut docs = BTreeMap::new();
+    for id in project.transcripts.keys() {
+        let resp = client.transcript_doc(project_dir, id).await?;
+        if let Some(doc) = resp.transcript {
+            docs.insert(id.clone(), doc);
+        }
+    }
+    Ok(docs)
 }
 
 /// Applies validated `DocumentDiff` operations directly onto a local `Project` mirror.
@@ -222,6 +246,9 @@ fn apply_diff_ops_with_assets(
                     && doc.language == asset.language
                     && doc.words.len() == asset.word_count as usize
                     && doc.duration() == asset.duration
+                    && doc
+                        .to_json_pretty()
+                        .is_ok_and(|rendered| sha256_bytes(rendered.as_bytes()) == asset.sha256)
             }
             None => false,
         });
@@ -796,27 +823,32 @@ fn apply_single_op(
             }
             Ok(())
         }
-        DiffOp::TranscriptDocUpdated {
-            transcript_id,
-            delta,
-        } => {
+        DiffOp::TranscriptDocsUpdated { updates } => {
             op.validate().map_err(|err| DaemonError::MirrorApply {
                 reason: err.to_string(),
             })?;
             if let Some(docs) = transcript_docs {
-                let next_doc = delta
-                    .apply(docs.get(transcript_id))
-                    .map_err(|err| DaemonError::MirrorApply {
-                        reason: format!(
-                            "transcript `{transcript_id}` document diverged in mirror: {err}"
-                        ),
-                    })?;
-                match next_doc {
-                    Some(doc) => {
-                        docs.insert(transcript_id.clone(), doc);
-                    }
-                    None => {
-                        let _ = docs.remove(transcript_id);
+                let mut staged: Vec<(String, Option<TranscriptDocument>)> =
+                    Vec::with_capacity(updates.len());
+                for (transcript_id, delta) in updates {
+                    let next_doc =
+                        delta
+                            .apply(docs.get(transcript_id))
+                            .map_err(|err| DaemonError::MirrorApply {
+                                reason: format!(
+                                    "transcript `{transcript_id}` document diverged in mirror: {err}"
+                                ),
+                            })?;
+                    staged.push((transcript_id.clone(), next_doc));
+                }
+                for (transcript_id, next_doc) in staged {
+                    match next_doc {
+                        Some(doc) => {
+                            docs.insert(transcript_id, doc);
+                        }
+                        None => {
+                            let _ = docs.remove(&transcript_id);
+                        }
                     }
                 }
             }
@@ -1179,9 +1211,14 @@ fn apply_single_op(
                 });
             }
 
-            let rebuilt_doc = if let Some(docs) = transcript_docs.as_deref()
-                && let Some(existing_doc) = docs.get(transcript_id)
-            {
+            let rebuilt_doc = if let Some(docs) = transcript_docs.as_deref() {
+                let existing_doc = docs.get(transcript_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "transcript `{transcript_id}` document missing in mirror during cut"
+                        ),
+                    }
+                })?;
                 let next_doc = apply_transcript_words_delta(
                     existing_doc,
                     transcript_removed_ranges,

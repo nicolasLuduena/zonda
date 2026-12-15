@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{
-    DocError, MAX_TRANSCRIPT_BYTES, ParseLimits, Project, TranscriptAsset, TranscriptDocument,
-    load_project_dir_with_limits, load_transcript_asset_with_limits, read_bounded_file,
-    read_copy_doc, read_copy_docs, remove_copy_doc_file, resolve_copy_doc_path,
+    DocError, MAX_TRANSCRIPT_BYTES, ParseLimits, Project, TRANSCRIPTS_DIR_NAME, TranscriptAsset,
+    TranscriptDocument, load_project_dir_with_limits, load_transcript_asset_with_limits,
+    read_bounded_file, read_copy_doc, read_copy_docs, remove_copy_doc_file, resolve_copy_doc_path,
     resolve_project_asset_path, save_project_dir, save_transcript_asset, sha256_bytes,
     validate_copy_doc_sync_targets, validate_json_depth, validate_relative_transcript_asset_path,
-    write_copy_doc_atomic,
+    verify_existing_child_within_root, write_atomic, write_copy_doc_atomic,
 };
-use zonda_proto::{Command, DocumentDiff, Transaction};
+use zonda_proto::{Command, DiffOp, DocumentDiff, Transaction};
 
 use crate::bus::CommandBus;
 use crate::error::EngineError;
@@ -138,36 +138,52 @@ impl ProjectEngine {
             )?;
         }
         let pre_snap = match pre_snapshot_label {
-            Some(label) => Some(SnapshotStore::create_snapshot(
-                &self.project_dir,
-                self.bus.project(),
-                self.bus.copy_docs(),
-                self.bus.transcript_docs(),
-                self.bus.revision(),
-                label,
-                SnapshotKind::Auto,
-                &ts,
-                self.limits,
-            )?),
+            Some(label) => {
+                let snapshot_transcript_docs = collect_snapshot_transcript_docs(
+                    &self.project_dir,
+                    self.bus.project(),
+                    self.bus.transcript_docs(),
+                    self.limits,
+                )?;
+                Some(SnapshotStore::create_snapshot(
+                    &self.project_dir,
+                    self.bus.project(),
+                    self.bus.copy_docs(),
+                    &snapshot_transcript_docs,
+                    self.bus.revision(),
+                    label,
+                    SnapshotKind::Auto,
+                    &ts,
+                    self.limits,
+                )?)
+            }
             None => None,
         };
-        self.persist_and_swap(staged, 1)?;
+        self.persist_and_swap(staged, 1, &[], false)?;
         Ok((diff, pre_snap))
     }
 
     /// Atomically undoes the latest committed Transaction and persists `zonda.json` and history.
     pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
-        let diff = staged.undo()?;
-        self.persist_and_swap(staged, 0)?;
+        let (diff, extra_transcript_restores) = staged.undo_with_removed_transcript_restores()?;
+        self.persist_and_swap(staged, 0, &extra_transcript_restores, false)?;
         Ok(diff)
     }
 
     /// Atomically redoes the latest undone Transaction and persists `zonda.json` and history.
     pub fn redo(&mut self) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
+        if let Some(entry) = staged.redo_stack().last().cloned() {
+            preload_transcripts_for_redo(
+                &self.project_dir,
+                &mut staged,
+                &entry.forward_ops,
+                self.limits,
+            )?;
+        }
         let diff = staged.redo()?;
-        self.persist_and_swap(staged, 1)?;
+        self.persist_and_swap(staged, 1, &[], false)?;
         Ok(diff)
     }
 
@@ -244,23 +260,18 @@ impl ProjectEngine {
         let tx_label = format!("Restore snapshot {} ({})", meta.snapshot_id, meta.label);
 
         let current_transcripts = self.bus.transcript_docs();
-        let mut commands = Vec::with_capacity(
-            1usize
-                .saturating_add(captured_transcript_docs.len())
-                .saturating_add(current_transcripts.len()),
-        );
         let captured_transcript_assets = captured_project.transcripts.clone();
+        let mut commands = Vec::with_capacity(2);
         commands.push(Command::RestoreDocument {
             document: Box::new(captured_project),
             copy_docs: captured_copy_docs,
         });
 
+        let mut transcript_updates: BTreeMap<String, Option<Box<TranscriptDocument>>> =
+            BTreeMap::new();
         for (id, captured_doc) in &captured_transcript_docs {
             if current_transcripts.get(id) != Some(captured_doc) {
-                commands.push(Command::RestoreTranscriptDoc {
-                    transcript_id: id.clone(),
-                    transcript: Some(Box::new(captured_doc.clone())),
-                });
+                transcript_updates.insert(id.clone(), Some(Box::new(captured_doc.clone())));
             }
         }
         for (id, current_doc) in current_transcripts {
@@ -269,22 +280,36 @@ impl ProjectEngine {
                     .get(id)
                     .is_some_and(|asset| transcript_doc_matches_asset(current_doc, asset));
                 if !still_matches_restored_asset {
-                    commands.push(Command::RestoreTranscriptDoc {
-                        transcript_id: id.clone(),
-                        transcript: None,
-                    });
+                    transcript_updates.insert(id.clone(), None);
                 }
             }
         }
+        if !transcript_updates.is_empty() {
+            commands.push(Command::RestoreTranscriptDocs {
+                transcripts: transcript_updates,
+            });
+        }
 
         let tx = Transaction::new(tx_label, commands)?;
-        self.commit(tx, restored_updated_at)
+        let mut staged = self.bus.clone();
+        let diff = staged.commit(tx, restored_updated_at)?;
+        if staged.copy_docs() != self.bus.copy_docs() {
+            preflight_copy_doc_targets(
+                &self.project_dir,
+                self.bus.copy_docs(),
+                staged.copy_docs(),
+            )?;
+        }
+        self.persist_and_swap(staged, 1, &[], true)?;
+        Ok(diff)
     }
 
     fn persist_and_swap(
         &mut self,
         mut staged: CommandBus,
         min_undo_entries: usize,
+        extra_transcript_restores: &[(String, TranscriptDocument)],
+        verify_all_transcript_files: bool,
     ) -> Result<(), EngineError> {
         // Validate and serialize both payloads completely in memory before touching disk,
         // enforcing the same ParseLimits that open_with_limits enforces on reload.
@@ -366,6 +391,8 @@ impl ProjectEngine {
             self.bus.transcript_docs(),
             staged.project(),
             staged.transcript_docs(),
+            extra_transcript_restores,
+            verify_all_transcript_files,
             self.limits,
         )?;
 
@@ -380,17 +407,19 @@ impl ProjectEngine {
             written_backups.push(((*path).to_string(), prior_content));
         }
 
-        // Write changed TranscriptDocuments atomically inside `assets/transcripts/`, recording prior docs for rollback.
-        let mut written_transcript_backups: Vec<(String, TranscriptDocument)> =
+        // Write changed TranscriptDocuments atomically inside `assets/transcripts/`, recording prior raw bytes for rollback.
+        let mut written_transcript_backups: Vec<(String, Vec<u8>)> =
             Vec::with_capacity(transcript_updates.len());
-        for (file_name, next_doc, prior_doc) in &transcript_updates {
-            if let Err(err) = save_transcript_asset(&self.project_dir, next_doc, Some(file_name)) {
+        for update in &transcript_updates {
+            if let Err(err) =
+                save_transcript_asset(&self.project_dir, &update.next_doc, Some(&update.file_name))
+            {
                 rollback_transcript_writes(&self.project_dir, &written_transcript_backups);
                 rollback_copy_doc_writes(&self.project_dir, &written_backups);
                 return Err(EngineError::Doc(err));
             }
-            if let Some(prev) = prior_doc {
-                written_transcript_backups.push((file_name.clone(), prev.clone()));
+            if let Some(prev) = &update.prior_bytes {
+                written_transcript_backups.push((update.file_name.clone(), prev.clone()));
             }
         }
 
@@ -559,16 +588,62 @@ fn load_project_transcript_docs(
                     map.insert(id.clone(), doc);
                 }
             }
-            Err(DocError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                // Allow projects with metadata-only TranscriptAssets to open cleanly until a
-                // transcript-editing Command explicitly requires the backing file.
+            Err(err @ DocError::PathTraversal { .. }) => return Err(EngineError::Doc(err)),
+            Err(_) => {
+                // Keep project open and Time Travel Snapshot recovery available even if a
+                // registered transcript file is missing or damaged on disk; transcript edits will
+                // still surface the exact load/parse error when they require the file.
             }
-            Err(err) => return Err(EngineError::Doc(err)),
         }
     }
     Ok(map)
+}
+
+fn preload_transcripts_for_redo(
+    project_dir: &Path,
+    staged: &mut CommandBus,
+    forward_ops: &[DiffOp],
+    engine_limits: ParseLimits,
+) -> Result<(), EngineError> {
+    let limits = transcript_parse_limits(engine_limits);
+    let mut registered_assets: BTreeMap<String, TranscriptAsset> = BTreeMap::new();
+    let mut cut_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for op in forward_ops {
+        match op {
+            DiffOp::TranscriptRegistered { transcript } => {
+                registered_assets.insert(transcript.id.clone(), transcript.clone());
+            }
+            DiffOp::TranscriptCutApplied { transcript_id, .. } => {
+                cut_ids.insert(transcript_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    for (id, asset) in registered_assets {
+        if staged.transcript_docs().contains_key(&id) {
+            continue;
+        }
+        let required_for_cut = cut_ids.contains(&id);
+        match load_transcript_asset_with_limits(project_dir, &asset.asset_path, limits) {
+            Ok(doc) if transcript_doc_matches_asset(&doc, &asset) => {
+                staged.insert_loaded_transcript_doc(id, doc)?;
+            }
+            Ok(_) => {
+                if required_for_cut {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "on-disk transcript document diverged before redo replay",
+                    });
+                }
+            }
+            Err(DocError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound && !required_for_cut => {}
+            Err(err) => return Err(EngineError::Doc(err)),
+        }
+    }
+
+    Ok(())
 }
 
 fn preload_transcripts_for_tx(
@@ -645,21 +720,30 @@ fn transcript_file_name_from_asset_path(asset_rel_path: &str) -> Result<String, 
     Ok(name.to_string())
 }
 
+struct StagedTranscriptWrite {
+    file_name: String,
+    next_doc: TranscriptDocument,
+    prior_bytes: Option<Vec<u8>>,
+}
+
 fn collect_changed_transcript_writes(
     project_dir: &Path,
     prev_transcripts: &BTreeMap<String, TranscriptDocument>,
     next_project: &Project,
     next_transcripts: &BTreeMap<String, TranscriptDocument>,
+    extra_transcript_restores: &[(String, TranscriptDocument)],
+    verify_all_transcript_files: bool,
     engine_limits: ParseLimits,
-) -> Result<Vec<(String, TranscriptDocument, Option<TranscriptDocument>)>, EngineError> {
+) -> Result<Vec<StagedTranscriptWrite>, EngineError> {
     let limits = transcript_parse_limits(engine_limits);
     let mut updates = Vec::new();
+    let mut seen_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for (id, next_doc) in next_transcripts {
         let Some(asset) = next_project.transcripts.get(id) else {
             continue;
         };
-        if prev_transcripts.get(id) == Some(next_doc) {
+        if !verify_all_transcript_files && prev_transcripts.get(id) == Some(next_doc) {
             continue;
         }
         let file_name = transcript_file_name_from_asset_path(&asset.asset_path)?;
@@ -671,39 +755,83 @@ fn collect_changed_transcript_writes(
             }));
         }
 
-        // Check existing on-disk transcript file (if any): skip redundant writes when identical,
-        // and capture prior TranscriptDocument for atomic rollback otherwise.
-        let prior_doc = match resolve_project_asset_path(project_dir, &asset.asset_path) {
+        // Check existing on-disk transcript file (if any): skip redundant writes when bytes match,
+        // and capture prior raw bytes for atomic rollback (even if the existing file was damaged).
+        let prior_bytes = match resolve_project_asset_path(project_dir, &asset.asset_path) {
+            Ok(resolved) => match read_bounded_file(&resolved, limits) {
+                Ok(existing_bytes) => {
+                    if existing_bytes == next_json.as_bytes() {
+                        continue;
+                    }
+                    Some(existing_bytes)
+                }
+                Err(DocError::FileTooLarge { .. }) if verify_all_transcript_files => None,
+                Err(err) => return Err(EngineError::Doc(err)),
+            },
+            Err(DocError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(err) => return Err(EngineError::Doc(err)),
+        };
+
+        seen_files.insert(file_name.clone());
+        updates.push(StagedTranscriptWrite {
+            file_name,
+            next_doc: next_doc.clone(),
+            prior_bytes,
+        });
+    }
+
+    for (asset_path, restored_doc) in extra_transcript_restores {
+        let file_name = transcript_file_name_from_asset_path(asset_path)?;
+        if seen_files.contains(&file_name) {
+            continue;
+        }
+        let next_json = restored_doc.to_json_pretty()?;
+        if next_json.len() > limits.max_bytes {
+            return Err(EngineError::Doc(DocError::FileTooLarge {
+                actual: next_json.len() as u64,
+                max: limits.max_bytes,
+            }));
+        }
+        let prior_bytes = match resolve_project_asset_path(project_dir, asset_path) {
             Ok(resolved) => {
                 let existing_bytes = read_bounded_file(&resolved, limits)?;
                 if existing_bytes == next_json.as_bytes() {
                     continue;
                 }
-                if let Some(prev) = prev_transcripts.get(id) {
-                    Some(prev.clone())
-                } else {
-                    Some(TranscriptDocument::from_json_bytes_with_limits(
-                        &existing_bytes,
-                        limits,
-                    )?)
-                }
+                Some(existing_bytes)
             }
             Err(DocError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                prev_transcripts.get(id).cloned()
+                None
             }
             Err(err) => return Err(EngineError::Doc(err)),
         };
-
-        updates.push((file_name, next_doc.clone(), prior_doc));
+        seen_files.insert(file_name.clone());
+        updates.push(StagedTranscriptWrite {
+            file_name,
+            next_doc: restored_doc.clone(),
+            prior_bytes,
+        });
     }
 
     Ok(updates)
 }
 
-fn rollback_transcript_writes(project_dir: &Path, backups: &[(String, TranscriptDocument)]) {
-    for (file_name, prior_doc) in backups.iter().rev() {
-        let _ = save_transcript_asset(project_dir, prior_doc, Some(file_name));
+fn rollback_transcript_writes(project_dir: &Path, backups: &[(String, Vec<u8>)]) {
+    let Ok(Some(assets_dir)) = verify_existing_child_within_root(project_dir, "assets") else {
+        return;
+    };
+    let Ok(Some(transcripts_dir)) =
+        verify_existing_child_within_root(&assets_dir, TRANSCRIPTS_DIR_NAME)
+    else {
+        return;
+    };
+    for (file_name, prior_bytes) in backups.iter().rev() {
+        let _ = write_atomic(&transcripts_dir, file_name, prior_bytes);
     }
 }

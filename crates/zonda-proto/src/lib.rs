@@ -19,8 +19,8 @@ pub use bounds::{
     ProtoParseLimits,
 };
 pub use command::{
-    Command, MAX_TRANSCRIPT_CUT_SPANS, RippleDeleteTarget, Transaction, TranscriptCutMode,
-    TranscriptCutSpan,
+    Command, MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, RippleDeleteTarget,
+    Transaction, TranscriptCutMode, TranscriptCutSpan,
 };
 pub use diff::{
     AudioTrackClipsDelta, AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp,

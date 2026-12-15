@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
     Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
     MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
     MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline, TranscriptDocument,
-    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map, validate_label,
+    sha256_bytes, validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
+    validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
@@ -253,7 +254,37 @@ impl CommandBus {
             .iter()
             .any(|op| matches!(op, DiffOp::DocumentReplaced { .. }))
         {
-            reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+            let dropped =
+                reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+            if !dropped.is_empty() {
+                let mut fwd_updates = BTreeMap::new();
+                let mut inv_updates = BTreeMap::new();
+                for (id, old_doc) in dropped {
+                    fwd_updates.insert(
+                        id.clone(),
+                        TranscriptDocDelta::Replaced {
+                            old_transcript_doc: Some(Box::new(old_doc.clone())),
+                            new_transcript_doc: None,
+                        },
+                    );
+                    inv_updates.insert(
+                        id,
+                        TranscriptDocDelta::Replaced {
+                            old_transcript_doc: None,
+                            new_transcript_doc: Some(Box::new(old_doc)),
+                        },
+                    );
+                }
+                forward_ops.push(DiffOp::TranscriptDocsUpdated {
+                    updates: fwd_updates,
+                });
+                inverse_ops.insert(
+                    0,
+                    DiffOp::TranscriptDocsUpdated {
+                        updates: inv_updates,
+                    },
+                );
+            }
         }
         validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
@@ -296,6 +327,13 @@ impl CommandBus {
 
     /// Deterministically reverts the most recent committed [`Transaction`] atomically.
     pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
+        let (diff, _) = self.undo_with_removed_transcript_restores()?;
+        Ok(diff)
+    }
+
+    pub(crate) fn undo_with_removed_transcript_restores(
+        &mut self,
+    ) -> Result<(DocumentDiff, Vec<(String, TranscriptDocument)>), EngineError> {
         let entry = self
             .undo_stack
             .last()
@@ -310,7 +348,30 @@ impl CommandBus {
         let mut candidate = self.project.clone();
         let mut candidate_copy_docs = self.copy_docs.clone();
         let mut candidate_transcript_docs = self.transcript_docs.clone();
+        let mut modified_transcript_ids: BTreeSet<String> = BTreeSet::new();
+        let mut removed_transcript_restores: Vec<(String, TranscriptDocument)> = Vec::new();
         for op in &inverse_ops {
+            match op {
+                DiffOp::TranscriptCutApplied { transcript_id, .. } => {
+                    modified_transcript_ids.insert(transcript_id.clone());
+                }
+                DiffOp::TranscriptDocsUpdated { updates } => {
+                    for id in updates.keys() {
+                        modified_transcript_ids.insert(id.clone());
+                    }
+                }
+                DiffOp::TranscriptRemoved { transcript_id } => {
+                    if modified_transcript_ids.contains(transcript_id)
+                        && let (Some(asset), Some(doc)) = (
+                            candidate.transcripts.get(transcript_id),
+                            candidate_transcript_docs.get(transcript_id),
+                        )
+                    {
+                        removed_transcript_restores.push((asset.asset_path.clone(), doc.clone()));
+                    }
+                }
+                _ => {}
+            }
             apply_diff_op(
                 &mut candidate,
                 &mut candidate_copy_docs,
@@ -325,7 +386,8 @@ impl CommandBus {
             .iter()
             .any(|op| matches!(op, DiffOp::DocumentReplaced { .. }))
         {
-            reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+            let _ =
+                reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
         }
         validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
@@ -348,7 +410,7 @@ impl CommandBus {
         self.transcript_docs = candidate_transcript_docs;
         self.revision = next_revision;
 
-        Ok(diff)
+        Ok((diff, removed_transcript_restores))
     }
 
     /// Deterministically reapplies the most recently undone [`Transaction`] atomically.
@@ -382,7 +444,8 @@ impl CommandBus {
             .iter()
             .any(|op| matches!(op, DiffOp::DocumentReplaced { .. }))
         {
-            reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+            let _ =
+                reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
         }
         validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
@@ -908,35 +971,36 @@ fn apply_command(
                 },
             ))
         }
-        Command::RestoreTranscriptDoc {
-            transcript_id,
-            transcript,
-        } => {
-            if let Some(ref doc) = transcript {
-                doc.validate()?;
-                if doc.id != transcript_id {
-                    return Err(EngineError::InvalidTranscriptCut {
-                        reason: "transcript document id must match transcript_id",
-                    });
+        Command::RestoreTranscriptDocs { transcripts } => {
+            let mut forward_updates = BTreeMap::new();
+            let mut inverse_updates = BTreeMap::new();
+            for (transcript_id, transcript) in transcripts {
+                if let Some(ref doc) = transcript {
+                    doc.validate()?;
+                    if doc.id != transcript_id {
+                        return Err(EngineError::InvalidTranscriptCut {
+                            reason: "transcript document id must match transcript_id",
+                        });
+                    }
                 }
+                let old_doc = match &transcript {
+                    Some(new_doc) => transcript_docs
+                        .insert(transcript_id.clone(), (**new_doc).clone())
+                        .map(Box::new),
+                    None => transcript_docs.remove(&transcript_id).map(Box::new),
+                };
+                let forward_delta =
+                    TranscriptDocDelta::from_docs(old_doc.as_deref(), transcript.as_deref())?;
+                let inverse_delta = forward_delta.invert()?;
+                forward_updates.insert(transcript_id.clone(), forward_delta);
+                inverse_updates.insert(transcript_id, inverse_delta);
             }
-            let old_doc = match &transcript {
-                Some(new_doc) => transcript_docs
-                    .insert(transcript_id.clone(), (**new_doc).clone())
-                    .map(Box::new),
-                None => transcript_docs.remove(&transcript_id).map(Box::new),
-            };
-            let forward_delta =
-                TranscriptDocDelta::from_docs(old_doc.as_deref(), transcript.as_deref())?;
-            let inverse_delta = forward_delta.invert()?;
             Ok((
-                DiffOp::TranscriptDocUpdated {
-                    transcript_id: transcript_id.clone(),
-                    delta: forward_delta,
+                DiffOp::TranscriptDocsUpdated {
+                    updates: forward_updates,
                 },
-                DiffOp::TranscriptDocUpdated {
-                    transcript_id,
-                    delta: inverse_delta,
+                DiffOp::TranscriptDocsUpdated {
+                    updates: inverse_updates,
                 },
             ))
         }
@@ -2155,22 +2219,28 @@ fn apply_diff_op(
             let _ = transcript_docs.remove(transcript_id);
             Ok(())
         }
-        DiffOp::TranscriptDocUpdated {
-            transcript_id,
-            delta,
-        } => {
-            let next_doc = delta
-                .apply(transcript_docs.get(transcript_id))
-                .map_err(|_| EngineError::CorruptHistory {
-                    reason: "transcript document state diverged from undo history",
-                })?;
-            match next_doc {
-                Some(doc) => {
+        DiffOp::TranscriptDocsUpdated { updates } => {
+            let mut staged: Vec<(String, Option<TranscriptDocument>)> =
+                Vec::with_capacity(updates.len());
+            for (transcript_id, delta) in updates {
+                let next_doc = delta
+                    .apply(transcript_docs.get(transcript_id))
+                    .map_err(|_| EngineError::CorruptHistory {
+                        reason: "transcript document state diverged from undo history",
+                    })?;
+                if let Some(ref doc) = next_doc {
                     doc.validate()?;
-                    transcript_docs.insert(transcript_id.clone(), doc);
                 }
-                None => {
-                    let _ = transcript_docs.remove(transcript_id);
+                staged.push((transcript_id.clone(), next_doc));
+            }
+            for (transcript_id, next_doc) in staged {
+                match next_doc {
+                    Some(doc) => {
+                        transcript_docs.insert(transcript_id, doc);
+                    }
+                    None => {
+                        let _ = transcript_docs.remove(&transcript_id);
+                    }
                 }
             }
             Ok(())
@@ -2485,20 +2555,33 @@ pub(crate) fn validate_transcript_docs_consistency(
     Ok(())
 }
 
-/// Drops any loaded in-memory transcript document that no longer matches `project.transcripts`
-/// after a full `RestoreDocument` / `DocumentReplaced` replacement (e.g., legacy snapshots or
-/// standalone `RestoreDocument` transactions that did not supply `RestoreTranscriptDoc`).
+/// Drops any loaded in-memory transcript document whose content identity no longer matches
+/// `project.transcripts` after a `RestoreDocument` / `DocumentReplaced` replacement, returning
+/// the dropped documents so the commit can record an invertible `TranscriptDocsUpdated` op.
 fn reconcile_transcript_docs_after_replace(
     project: &Project,
     transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
-) {
-    transcript_docs.retain(|id, doc| match project.transcripts.get(id) {
-        Some(asset) => {
-            doc.id == *id
-                && doc.language == asset.language
-                && doc.words.len() == asset.word_count as usize
-                && doc.duration() == asset.duration
+) -> BTreeMap<String, TranscriptDocument> {
+    let mut dropped = BTreeMap::new();
+    let mismatch_ids: Vec<String> = transcript_docs
+        .iter()
+        .filter_map(|(id, doc)| {
+            let matches = project.transcripts.get(id).is_some_and(|asset| {
+                doc.id == *id
+                    && doc.language == asset.language
+                    && doc.words.len() == asset.word_count as usize
+                    && doc.duration() == asset.duration
+                    && doc
+                        .to_json_pretty()
+                        .is_ok_and(|rendered| sha256_bytes(rendered.as_bytes()) == asset.sha256)
+            });
+            if matches { None } else { Some(id.clone()) }
+        })
+        .collect();
+    for id in mismatch_ids {
+        if let Some(doc) = transcript_docs.remove(&id) {
+            dropped.insert(id, doc);
         }
-        None => false,
-    });
+    }
+    dropped
 }
