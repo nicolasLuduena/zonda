@@ -182,3 +182,153 @@ fn ael_check_rejects_simulated_git_crate_import_in_engine() {
         "expected arch/forbidden-dep:\n{combined}"
     );
 }
+
+#[test]
+fn cli_tx_copy_doc_snapshot_create_restore_and_undo_redo_end_to_end() {
+    use zonda_doc::{
+        ColorRgba, Composition, CompositionKind, CopyDoc, DOCS_DIR_NAME, Deliverable, ExportFormat,
+        Page, init_project_in_dir, save_project_dir,
+    };
+    use zonda_proto::{Command as ProtoCommand, Transaction};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+    let runtime_dir = tmp.path().join("runtime");
+    let (canonical_dir, mut project) = init_project_in_dir(
+        &tmp.path().join("copy-cli-e2e"),
+        "Copy CLI E2E",
+        "2026-12-15T20:00:00Z",
+    )
+    .expect("init");
+    project.compositions.insert(
+        "c1".to_string(),
+        Composition {
+            id: "c1".to_string(),
+            name: "Main".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![Page {
+                    id: "p1".to_string(),
+                    name: "Page 1".to_string(),
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    layers: Vec::new(),
+                }],
+            },
+        },
+    );
+    project.deliverables.insert(
+        "d1".to_string(),
+        Deliverable {
+            id: "d1".to_string(),
+            name: "Poster".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: 64,
+            height: 64,
+            copy_docs: Vec::new(),
+        },
+    );
+    save_project_dir(&canonical_dir, &project).expect("save");
+    let proj_str = canonical_dir.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| -> Output {
+        Command::new(zonda_bin())
+            .args(args)
+            .env("ZONDA_CONFIG_DIR", &config_dir)
+            .env("ZONDA_PROJECTS_DIR", &projects_dir)
+            .env("ZONDA_RUNTIME_DIR", &runtime_dir)
+            .output()
+            .expect("run zonda")
+    };
+
+    // 1. Create Copy Doc via `zonda tx apply --inline`.
+    let v1 = "# Lanzamiento\n\n¡Hola! áéíóúñ¿¡\n";
+    let tx_create = Transaction::single(
+        "Create copy doc",
+        ProtoCommand::CreateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc: CopyDoc {
+                id: "cd-es".to_string(),
+                title: "Caption ES".to_string(),
+                path: "docs/caption.md".to_string(),
+                language: Some("es".to_string()),
+            },
+            content: v1.to_string(),
+        },
+    )
+    .expect("tx_create");
+    let create_json = tx_create.to_json_pretty().expect("json");
+    let out1 = run(&["tx", "apply", "--project", &proj_str, "--inline", &create_json]);
+    assert!(
+        out1.status.success(),
+        "tx apply create failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let md_path = canonical_dir.join(DOCS_DIR_NAME).join("caption.md");
+    assert_eq!(fs::read_to_string(&md_path).expect("read v1"), v1);
+
+    // 2. Capture Time Travel Snapshot via `zonda snapshot create --json`.
+    let snap_out = run(&["snapshot", "create", "Copy V1", "--project", &proj_str, "--json"]);
+    assert!(
+        snap_out.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+    let snap_meta: SnapshotMetadata =
+        serde_json::from_slice(&snap_out.stdout).expect("parse snapshot metadata");
+
+    // 3. Update Copy Doc via `zonda tx apply --inline`.
+    let v2 = "# Edición V2\n\nContenido modificado.\n";
+    let tx_update = Transaction::single(
+        "Update copy doc",
+        ProtoCommand::UpdateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc_id: "cd-es".to_string(),
+            content: v2.to_string(),
+        },
+    )
+    .expect("tx_update");
+    let update_json = tx_update.to_json_pretty().expect("json");
+    let out2 = run(&["tx", "apply", "--project", &proj_str, "--inline", &update_json]);
+    assert!(
+        out2.status.success(),
+        "tx apply update failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(fs::read_to_string(&md_path).expect("read v2"), v2);
+
+    // 4. Restore snapshot via `zonda snapshot restore`, then undo and redo via CLI.
+    let restore_out = run(&[
+        "snapshot",
+        "restore",
+        &snap_meta.snapshot_id,
+        "--project",
+        &proj_str,
+    ]);
+    assert!(
+        restore_out.status.success(),
+        "snapshot restore failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&md_path).expect("read restored v1"), v1);
+
+    let undo_out = run(&["undo", "--project", &proj_str]);
+    assert!(
+        undo_out.status.success(),
+        "undo failed: {}",
+        String::from_utf8_lossy(&undo_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&md_path).expect("read undone v2"), v2);
+
+    let redo_out = run(&["redo", "--project", &proj_str]);
+    assert!(
+        redo_out.status.success(),
+        "redo failed: {}",
+        String::from_utf8_lossy(&redo_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&md_path).expect("read redone v1"), v1);
+
+    let _ = run(&["daemon", "stop"]);
+}

@@ -105,6 +105,7 @@ fn build_en_text_project(tmp: &TempDir) -> (PathBuf, EvaluatedScene) {
             format: ExportFormat::Png,
             width: 320,
             height: 140,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");
@@ -169,6 +170,7 @@ fn build_es_text_project(tmp: &TempDir) -> (PathBuf, EvaluatedScene) {
             format: ExportFormat::Png,
             width: 360,
             height: 160,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");

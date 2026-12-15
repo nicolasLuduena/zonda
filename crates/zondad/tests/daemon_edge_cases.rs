@@ -126,6 +126,7 @@ async fn mirror_applies_all_diff_op_variants_identically_to_server_snapshot() {
                     format: ExportFormat::Png,
                     width: 100,
                     height: 100,
+                    copy_docs: Vec::new(),
                 },
             },
             ProtoCommand::RenameDeliverable {
@@ -336,6 +337,7 @@ async fn concurrent_transactions_serialize_monotonically_and_watchdog_exits_on_d
                         format: ExportFormat::Png,
                         width: 64,
                         height: 64,
+                        copy_docs: Vec::new(),
                     },
                 },
             )
@@ -470,6 +472,7 @@ async fn external_disk_edit_broadcasts_resync_required_before_tx_and_mirror_resy
             format: ExportFormat::Png,
             width: 64,
             height: 64,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical, &doc).expect("save seeded doc");
@@ -672,6 +675,7 @@ async fn unfiltered_ws_stream_ignores_other_project_events_and_handles_lagged_em
                 format: ExportFormat::Png,
                 width: 64,
                 height: 64,
+                copy_docs: Vec::new(),
             },
         },
     )
@@ -722,6 +726,7 @@ async fn unfiltered_ws_stream_ignores_other_project_events_and_handles_lagged_em
                 format: ExportFormat::Png,
                 width: 64,
                 height: 64,
+                copy_docs: Vec::new(),
             },
         },
     )
@@ -947,6 +952,164 @@ async fn timed_composition_preset_apply_empty_body_reload_and_global_cache_inval
         }
         zonda_doc::CompositionKind::Static { .. } => panic!("expected timed"),
     }
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn external_snapshot_restore_of_copy_docs_triggers_resync_and_mirror_parity() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::time::timeout;
+    use zonda_doc::{CopyDoc, init_project_in_dir};
+    use zonda_engine::ProjectEngine;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("runtime");
+    let config_dir = tmp.path().join("config");
+    let projects_dir = tmp.path().join("projects");
+    let proj_dir = tmp.path().join("proj-ext-copy-restore");
+    let (canonical, mut doc) =
+        init_project_in_dir(&proj_dir, "Ext Copy Restore", "2026-12-15T19:30:00Z")
+            .expect("init");
+    doc.compositions.insert(
+        "c1".to_string(),
+        Composition {
+            id: "c1".to_string(),
+            name: "Comp 1".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![Page {
+                    id: "p1".to_string(),
+                    name: "Page 1".to_string(),
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    layers: Vec::new(),
+                }],
+            },
+        },
+    );
+    doc.deliverables.insert(
+        "d1".to_string(),
+        Deliverable {
+            id: "d1".to_string(),
+            name: "D1".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: 64,
+            height: 64,
+            copy_docs: Vec::new(),
+        },
+    );
+    save_project_dir(&canonical, &doc).expect("save");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        runtime_dir,
+        config_dir: Some(config_dir),
+        projects_dir: Some(projects_dir),
+    })
+    .await
+    .expect("start zondad");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let mut ws = client
+        .connect_ws(Some(&canonical))
+        .await
+        .expect("connect ws");
+    let _ = timeout(Duration::from_secs(5), ws.next_message())
+        .await
+        .expect("hello timeout");
+
+    let mut mirror = DocumentMirror::baseline(&client, &canonical)
+        .await
+        .expect("baseline");
+
+    // Create Copy Doc v1 through zondad.
+    let v1_md = "# Checkpoint V1\n\n¡Texto original!\n";
+    let tx1 = Transaction::single(
+        "Create copy v1",
+        ProtoCommand::CreateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc: CopyDoc {
+                id: "cd1".to_string(),
+                title: "Notes".to_string(),
+                path: "docs/notes.md".to_string(),
+                language: Some("es".to_string()),
+            },
+            content: v1_md.to_string(),
+        },
+    )
+    .expect("tx1");
+    let _ = client.dispatch_tx(&canonical, tx1).await.expect("tx1");
+    let msg1 = timeout(Duration::from_secs(5), ws.next_message())
+        .await
+        .expect("msg1 timeout")
+        .expect("ws open")
+        .expect("parse msg1");
+    let _ = mirror
+        .apply_ws_message(&client, &msg1)
+        .await
+        .expect("apply msg1");
+    assert_eq!(mirror.copy_doc_content("docs/notes.md"), Some(v1_md));
+
+    // Take an external snapshot at v1 (simulating `zonda snapshot create`).
+    let snap_id = {
+        let mut ext_eng = ProjectEngine::open(&canonical).expect("open ext");
+        ext_eng
+            .create_named_snapshot("V1 Copy", "2026-12-15T19:31:00Z")
+            .expect("create snap")
+            .snapshot_id
+    };
+
+    // Update Copy Doc to v2 through zondad.
+    let v2_md = "# Mutated V2\n\nDifferent content.\n";
+    let tx2 = Transaction::single(
+        "Update copy v2",
+        ProtoCommand::UpdateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc_id: "cd1".to_string(),
+            content: v2_md.to_string(),
+        },
+    )
+    .expect("tx2");
+    let _ = client.dispatch_tx(&canonical, tx2).await.expect("tx2");
+    let msg2 = timeout(Duration::from_secs(5), ws.next_message())
+        .await
+        .expect("msg2 timeout")
+        .expect("ws open")
+        .expect("parse msg2");
+    let _ = mirror
+        .apply_ws_message(&client, &msg2)
+        .await
+        .expect("apply msg2");
+    assert_eq!(mirror.copy_doc_content("docs/notes.md"), Some(v2_md));
+
+    // Restore snapshot externally (simulating `zonda snapshot restore`).
+    {
+        let mut ext_eng = ProjectEngine::open(&canonical).expect("open ext restore");
+        let _ = ext_eng.restore_snapshot(&snap_id).expect("restore snap");
+    }
+
+    // Trigger zondad snapshot fetch -> detects disk change, emits ResyncRequired, returns V1!
+    let snap_resp = client.snapshot(&canonical).await.expect("snapshot resync");
+    assert_eq!(
+        snap_resp.copy_docs.get("docs/notes.md").map(String::as_str),
+        Some(v1_md)
+    );
+
+    let resync_msg = timeout(Duration::from_secs(5), ws.next_message())
+        .await
+        .expect("resync timeout")
+        .expect("ws open")
+        .expect("parse resync");
+    assert!(matches!(resync_msg, WsServerMessage::ResyncRequired { .. }));
+    let outcome = mirror
+        .apply_ws_message(&client, &resync_msg)
+        .await
+        .expect("apply resync");
+    assert!(matches!(outcome, Some(MirrorSyncOutcome::Resynced { .. })));
+    assert_eq!(mirror.copy_doc_content("docs/notes.md"), Some(v1_md));
 
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown");

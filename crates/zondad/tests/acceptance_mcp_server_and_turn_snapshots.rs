@@ -111,6 +111,7 @@ fn seed_project_with_copy_doc_and_transcript(tmp: &TempDir, name: &str) -> (Path
             format: ExportFormat::Png,
             width: 1080,
             height: 1080,
+            copy_docs: Vec::new(),
         },
     );
 

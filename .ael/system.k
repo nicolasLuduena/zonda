@@ -86,7 +86,7 @@ ael.Invariant("bounded_untrusted_parsing") {
 ael.Invariant("canonical_path_boundaries") {
     category = "security"
     title = "Canonical path-traversal and symlink-escape guards"
-    statement = "Project creation, opening, saving, plugin discovery/reload, undo history persistence, .zonda/chats/ thread persistence, daemon routes, Smart Media Import, export, locale catalog loading, and registry I/O reject parent-directory traversal (..) and symlink escapes outside canonical roots."
+    statement = "Project creation, opening, saving, attached Copy Doc (docs/*.md) access, plugin discovery/reload, undo history persistence, .zonda/chats/ thread persistence, daemon routes, Smart Media Import, export, locale catalog loading, and registry I/O reject parent-directory traversal (..) and symlink escapes outside canonical roots."
     scope = [
         ref.component("zonda_doc")
         ref.component("zonda_plugin")
@@ -154,7 +154,7 @@ ael.Invariant("localhost_daemon_security") {
 ael.Invariant("sqlite_time_travel_snapshots") {
     category = "consistency"
     title = "Bounded SQLite Time Travel Snapshots with atomic undoable restore and zero Git internals"
-    statement = "Compressed Time Travel Snapshots persist in .zonda/history.db strictly inside zonda-engine with zero Git dependencies, bounded decompression and row sizes, and atomic undoable restore without mutating assets/ or source media."
+    statement = "Compressed Time Travel Snapshots persist zonda.json and attached docs/*.md Copy Docs in .zonda/history.db strictly inside zonda-engine with zero Git dependencies, bounded decompression and row sizes, and atomic undoable restore without mutating assets/ or source media."
     scope = [
         ref.component("zonda_engine")
         ref.component("zonda_cli")
@@ -908,7 +908,11 @@ impl.Bind(ref.component("zonda_doc")) {
     owns = [impl.glob("crates/zonda-doc/src/**")]
     code = [
         impl.symbol("project::Project")
+        impl.symbol("copy_doc::CopyDoc")
         impl.symbol("copy_doc::validate_copy_doc_path")
+        impl.symbol("copy_doc::validate_copy_doc_rel_path")
+        impl.symbol("copy_doc::resolve_copy_doc_path")
+        impl.symbol("copy_doc::write_copy_doc_atomic")
         impl.symbol("copy_doc::sync_copy_docs_to_disk")
         impl.symbol("eval::eval")
         impl.symbol("eval::eval_audio_plan")
@@ -1085,10 +1089,12 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_copy_docs.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs")
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
@@ -1096,6 +1102,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
@@ -1115,6 +1122,7 @@ impl.Bind(ref.invariant("deterministic_project_persistence")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_copy_docs.rs")
     ]
 }
 
@@ -1143,9 +1151,11 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_variables_mirror_sync.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
@@ -1159,6 +1169,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
@@ -1175,6 +1186,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
 impl.Bind(ref.invariant("sqlite_time_travel_snapshots")) {
     verified_by = [
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
     ]

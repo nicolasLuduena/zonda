@@ -122,6 +122,7 @@ fn multipage_static_composition_roundtrip_and_eval_at_zero_preserves_page_order_
                 format,
                 width: 128,
                 height: 96,
+                copy_docs: Vec::new(),
             },
         );
     }

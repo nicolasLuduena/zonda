@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline,
-    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map, validate_label,
+    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_VARIABLE_BINDINGS, MAX_VARIABLES,
+    Page, Project, Timeline, validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
+    validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
@@ -12,8 +13,8 @@ use zonda_proto::{
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
 
-/// In-memory typed Command Bus owning a [`Project`], monotonic `revision: u64`,
-/// and deterministic Undo/Redo stacks.
+/// In-memory typed Command Bus owning a [`Project`], attached Copy Doc contents, monotonic
+/// `revision: u64`, and deterministic Undo/Redo stacks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandBus {
     project: Project,
@@ -24,12 +25,21 @@ pub struct CommandBus {
 }
 
 impl CommandBus {
-    /// Creates a new [`CommandBus`] at `revision = 0` with empty Undo/Redo stacks.
+    /// Creates a new [`CommandBus`] at `revision = 0` with empty Copy Docs and Undo/Redo stacks.
     pub fn new(project: Project) -> Result<Self, EngineError> {
+        Self::new_with_copy_docs(project, BTreeMap::new())
+    }
+
+    /// Creates a new [`CommandBus`] at `revision = 0` with validated attached Copy Doc contents.
+    pub fn new_with_copy_docs(
+        project: Project,
+        copy_docs: BTreeMap<String, String>,
+    ) -> Result<Self, EngineError> {
         project.validate()?;
+        validate_copy_docs_consistency(&project, &copy_docs)?;
         Ok(Self {
             project,
-            copy_docs: BTreeMap::new(),
+            copy_docs,
             revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -55,22 +65,7 @@ impl CommandBus {
         redo_stack: Vec<HistoryEntry>,
     ) -> Result<Self, EngineError> {
         project.validate()?;
-        if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
-            return Err(EngineError::Doc(DocError::InvalidField {
-                field: "copy_docs",
-                reason: "project exceeds maximum allowed Copy Docs (256)",
-            }));
-        }
-        for (path, content) in &copy_docs {
-            let normalized = validate_copy_doc_path(path)?;
-            if normalized != *path {
-                return Err(EngineError::Doc(DocError::InvalidField {
-                    field: "copy_docs",
-                    reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
-                }));
-            }
-            validate_copy_doc_content(content)?;
-        }
+        validate_copy_docs_consistency(&project, &copy_docs)?;
         if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
             return Err(EngineError::CorruptHistory {
                 reason: "non-empty undo/redo history cannot have revision 0",
@@ -104,6 +99,9 @@ impl CommandBus {
         &self.copy_docs
     }
 
+    pub fn copy_doc_content(&self, path: &str) -> Option<&str> {
+        self.copy_docs.get(path).map(String::as_str)
+    }
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -169,12 +167,12 @@ impl CommandBus {
         let previous_updated_at = self.project.updated_at.clone();
 
         let mut candidate = self.project.clone();
-        let mut candidate_docs = self.copy_docs.clone();
+        let mut candidate_copy_docs = self.copy_docs.clone();
         let mut forward_ops = Vec::with_capacity(commands.len());
         let mut inverse_ops = Vec::with_capacity(commands.len());
 
         for cmd in commands {
-            let (fwd, inv) = apply_command(&mut candidate, &mut candidate_docs, cmd)?;
+            let (fwd, inv) = apply_command(&mut candidate, &mut candidate_copy_docs, cmd)?;
             forward_ops.push(fwd);
             inverse_ops.push(inv);
         }
@@ -182,6 +180,7 @@ impl CommandBus {
 
         candidate.updated_at = next_updated_at.clone();
         candidate.validate()?;
+        validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
 
         let diff = DocumentDiff {
             base_revision: self.revision,
@@ -207,7 +206,7 @@ impl CommandBus {
         entry.validate()?;
 
         self.project = candidate;
-        self.copy_docs = candidate_docs;
+        self.copy_docs = candidate_copy_docs;
         self.revision = next_revision;
         self.undo_stack.push(entry);
         self.redo_stack.clear();
@@ -233,12 +232,13 @@ impl CommandBus {
 
         let inverse_ops = entry.resolved_inverse_ops()?;
         let mut candidate = self.project.clone();
-        let mut candidate_docs = self.copy_docs.clone();
+        let mut candidate_copy_docs = self.copy_docs.clone();
         for op in &inverse_ops {
-            apply_diff_op(&mut candidate, &mut candidate_docs, op)?;
+            apply_diff_op(&mut candidate, &mut candidate_copy_docs, op)?;
         }
         candidate.updated_at = entry.previous_updated_at.clone();
         candidate.validate()?;
+        validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
 
         let diff = DocumentDiff {
             base_revision: self.revision,
@@ -255,7 +255,7 @@ impl CommandBus {
             .ok_or(EngineError::NothingToUndo)?;
         self.redo_stack.push(popped);
         self.project = candidate;
-        self.copy_docs = candidate_docs;
+        self.copy_docs = candidate_copy_docs;
         self.revision = next_revision;
 
         Ok(diff)
@@ -274,12 +274,13 @@ impl CommandBus {
             .ok_or(EngineError::RevisionOverflow)?;
 
         let mut candidate = self.project.clone();
-        let mut candidate_docs = self.copy_docs.clone();
+        let mut candidate_copy_docs = self.copy_docs.clone();
         for op in &entry.forward_ops {
-            apply_diff_op(&mut candidate, &mut candidate_docs, op)?;
+            apply_diff_op(&mut candidate, &mut candidate_copy_docs, op)?;
         }
         candidate.updated_at = entry.next_updated_at.clone();
         candidate.validate()?;
+        validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
 
         let diff = DocumentDiff {
             base_revision: self.revision,
@@ -296,7 +297,7 @@ impl CommandBus {
             .ok_or(EngineError::NothingToRedo)?;
         self.undo_stack.push(popped);
         self.project = candidate;
-        self.copy_docs = candidate_docs;
+        self.copy_docs = candidate_copy_docs;
         self.revision = next_revision;
 
         Ok(diff)
@@ -435,6 +436,12 @@ fn apply_command(
                     kind: "deliverable",
                     id: deliverable.id,
                 });
+            }
+            if !deliverable.copy_docs.is_empty() {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "deliverable.copy_docs",
+                    reason: "create_deliverable cannot attach copy_docs without file content; use CreateCopyDoc",
+                }));
             }
             deliverable.validate(&project.compositions)?;
             let deliverable_id = deliverable.id.clone();
@@ -666,18 +673,156 @@ fn apply_command(
                 },
             ))
         }
-        Command::RestoreDocument { document } => {
+        Command::RestoreDocument {
+            document,
+            copy_docs: next_copy_docs,
+        } => {
             document.validate()?;
+            validate_copy_docs_consistency(&document, &next_copy_docs)?;
             let previous = Box::new(project.clone());
+
+            // Store only changed, added, or removed Copy Docs in DocumentReplaced so undo history
+            // stays proportional to the change instead of duplicating unchanged Markdown files.
+            let mut diff_prev_copy_docs = BTreeMap::new();
+            for (path, old_val) in copy_docs.iter() {
+                if next_copy_docs.get(path) != Some(old_val) {
+                    diff_prev_copy_docs.insert(path.clone(), old_val.clone());
+                }
+            }
+            let mut diff_next_copy_docs = BTreeMap::new();
+            for (path, new_val) in &next_copy_docs {
+                if copy_docs.get(path) != Some(new_val) {
+                    diff_next_copy_docs.insert(path.clone(), new_val.clone());
+                }
+            }
+
             *project = (*document).clone();
+            *copy_docs = next_copy_docs;
             Ok((
                 DiffOp::DocumentReplaced {
                     previous: previous.clone(),
                     next: document.clone(),
+                    previous_copy_docs: diff_prev_copy_docs.clone(),
+                    next_copy_docs: diff_next_copy_docs.clone(),
                 },
                 DiffOp::DocumentReplaced {
                     previous: document,
                     next: previous,
+                    previous_copy_docs: diff_next_copy_docs,
+                    next_copy_docs: diff_prev_copy_docs,
+                },
+            ))
+        }
+        Command::CreateCopyDoc {
+            deliverable_id,
+            copy_doc,
+            content,
+        } => {
+            copy_doc.validate()?;
+            validate_copy_doc_content(&content)?;
+
+            if copy_docs.len() >= MAX_COPY_DOCS_PER_PROJECT {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "copy_docs",
+                    reason: "project exceeds maximum allowed Copy Docs (256)",
+                }));
+            }
+
+            // Reject duplicate path across all Deliverables or active copy_docs map.
+            let path_in_use = copy_docs.contains_key(&copy_doc.path)
+                || project.deliverables.values().any(|deliv| {
+                    deliv
+                        .copy_docs
+                        .iter()
+                        .any(|existing| existing.path == copy_doc.path)
+                });
+            if path_in_use {
+                return Err(EngineError::DuplicateId {
+                    kind: "copy_doc_path",
+                    id: copy_doc.path,
+                });
+            }
+
+            let deliverable = project
+                .deliverables
+                .get_mut(&deliverable_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "deliverable",
+                    id: deliverable_id.clone(),
+                })?;
+            if deliverable.copy_docs.len() >= MAX_COPY_DOCS_PER_DELIVERABLE {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "deliverable.copy_docs",
+                    reason: "deliverable exceeds maximum attached copy docs",
+                }));
+            }
+            if deliverable
+                .copy_docs
+                .iter()
+                .any(|existing| existing.id == copy_doc.id)
+            {
+                return Err(EngineError::DuplicateId {
+                    kind: "copy_doc",
+                    id: copy_doc.id,
+                });
+            }
+
+            let copy_doc_id = copy_doc.id.clone();
+            let path = copy_doc.path.clone();
+            deliverable.copy_docs.push(copy_doc.clone());
+            copy_docs.insert(path.clone(), content.clone());
+            Ok((
+                DiffOp::CopyDocCreated {
+                    deliverable_id: deliverable_id.clone(),
+                    copy_doc,
+                    content,
+                },
+                DiffOp::CopyDocRemoved {
+                    deliverable_id,
+                    copy_doc_id,
+                    path,
+                },
+            ))
+        }
+        Command::UpdateCopyDoc {
+            deliverable_id,
+            copy_doc_id,
+            content,
+        } => {
+            validate_copy_doc_content(&content)?;
+            let deliverable = project
+                .deliverables
+                .get(&deliverable_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "deliverable",
+                    id: deliverable_id.clone(),
+                })?;
+            let copy_doc = deliverable
+                .copy_docs
+                .iter()
+                .find(|existing| existing.id == copy_doc_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "copy_doc",
+                    id: copy_doc_id.clone(),
+                })?;
+            let path = copy_doc.path.clone();
+            let old_content = copy_docs
+                .get(&path)
+                .cloned()
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "attached copy doc content missing from command bus state",
+                })?;
+            copy_docs.insert(path.clone(), content.clone());
+            Ok((
+                DiffOp::CopyDocUpdated {
+                    path: path.clone(),
+                    old_content: Some(old_content.clone()),
+                    new_content: Some(content.clone()),
+                },
+                DiffOp::CopyDocUpdated {
+                    path,
+                    old_content: Some(content),
+                    new_content: Some(old_content),
                 },
             ))
         }
@@ -940,6 +1085,17 @@ fn apply_command(
             ))
         }
         Command::DeleteCopyDoc { path } => {
+            if project.deliverables.values().any(|deliv| {
+                deliv
+                    .copy_docs
+                    .iter()
+                    .any(|existing| existing.path == path)
+            }) {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "copy_docs",
+                    reason: "cannot delete Copy Doc that is still attached to a Deliverable",
+                }));
+            }
             let old_content = copy_docs.remove(&path).ok_or_else(|| EngineError::NotFound {
                 kind: "copy_doc",
                 id: path.clone(),
@@ -1263,7 +1419,12 @@ fn apply_diff_op(
             layer.locked = *new_locked;
             Ok(())
         }
-        DiffOp::DocumentReplaced { previous, next } => {
+        DiffOp::DocumentReplaced {
+            previous,
+            next,
+            previous_copy_docs,
+            next_copy_docs,
+        } => {
             previous.validate()?;
             next.validate()?;
             if !projects_match_ignoring_updated_at(project, previous) {
@@ -1271,7 +1432,112 @@ fn apply_diff_op(
                     reason: "document state diverged from undo history",
                 });
             }
+            for (path, expected_old) in previous_copy_docs {
+                if copy_docs.get(path) != Some(expected_old) {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "copy doc state diverged from undo history",
+                    });
+                }
+            }
+            for path in next_copy_docs.keys() {
+                if !previous_copy_docs.contains_key(path) && copy_docs.contains_key(path) {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "copy doc state diverged from undo history",
+                    });
+                }
+            }
+
+            let mut updated_copy_docs = copy_docs.clone();
+            for path in previous_copy_docs.keys() {
+                if !next_copy_docs.contains_key(path) {
+                    let _ = updated_copy_docs.remove(path);
+                }
+            }
+            for (path, new_content) in next_copy_docs {
+                updated_copy_docs.insert(path.clone(), new_content.clone());
+            }
+            validate_copy_docs_consistency(next, &updated_copy_docs)?;
+
             *project = (**next).clone();
+            *copy_docs = updated_copy_docs;
+            Ok(())
+        }
+        DiffOp::CopyDocCreated {
+            deliverable_id,
+            copy_doc,
+            content,
+        } => {
+            copy_doc.validate()?;
+            validate_copy_doc_content(content)?;
+            if copy_docs.len() >= MAX_COPY_DOCS_PER_PROJECT {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocCreated: project copy doc limit exceeded",
+                });
+            }
+            if copy_docs.contains_key(&copy_doc.path) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocCreated: copy doc path already exists",
+                });
+            }
+            let deliverable = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocCreated: deliverable not found",
+                })?;
+            if deliverable.copy_docs.len() >= MAX_COPY_DOCS_PER_DELIVERABLE {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocCreated: deliverable copy doc limit exceeded",
+                });
+            }
+            if deliverable
+                .copy_docs
+                .iter()
+                .any(|existing| existing.id == copy_doc.id || existing.path == copy_doc.path)
+            {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocCreated: copy doc already exists",
+                });
+            }
+            deliverable.copy_docs.push(copy_doc.clone());
+            copy_docs.insert(copy_doc.path.clone(), content.clone());
+            Ok(())
+        }
+        DiffOp::CopyDocRemoved {
+            deliverable_id,
+            copy_doc_id,
+            path,
+        } => {
+            let deliverable = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocRemoved: deliverable not found",
+                })?;
+            let Some(pos) = deliverable
+                .copy_docs
+                .iter()
+                .position(|existing| existing.id == *copy_doc_id)
+            else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocRemoved: copy doc not found",
+                });
+            };
+            let matches_path = deliverable
+                .copy_docs
+                .get(pos)
+                .is_some_and(|existing| existing.path == *path);
+            if !matches_path {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocRemoved: copy doc path diverged",
+                });
+            }
+            let _ = deliverable.copy_docs.remove(pos);
+            if copy_docs.remove(path).is_none() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CopyDocRemoved: copy doc content missing",
+                });
+            }
             Ok(())
         }
         DiffOp::CompositionResized {
@@ -1584,4 +1850,38 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         && a_audio_tracks == b_audio_tracks
         && a_deliverables == b_deliverables
         && a_ext == b_ext
+}
+
+pub(crate) fn validate_copy_docs_consistency(
+    project: &Project,
+    copy_docs: &BTreeMap<String, String>,
+) -> Result<(), EngineError> {
+    if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
+        return Err(EngineError::Doc(DocError::InvalidField {
+            field: "copy_docs",
+            reason: "project exceeds maximum allowed Copy Docs (256)",
+        }));
+    }
+    for (path, content) in copy_docs {
+        let normalized = validate_copy_doc_path(path)?;
+        if normalized != *path {
+            return Err(EngineError::Doc(DocError::InvalidField {
+                field: "copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            }));
+        }
+        validate_copy_doc_content(content)?;
+    }
+
+    for deliverable in project.deliverables.values() {
+        for doc in &deliverable.copy_docs {
+            if !copy_docs.contains_key(doc.path.as_str()) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "copy_docs state is missing an attached CopyDoc path from project",
+                });
+            }
+        }
+    }
+
+    Ok(())
 }

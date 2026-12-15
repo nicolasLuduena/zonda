@@ -87,6 +87,7 @@ fn static_validation_rejects_non_finite_transforms_bad_opacity_and_bad_dimension
             format: ExportFormat::Png,
             width: 0,
             height: 64,
+            copy_docs: Vec::new(),
         },
     };
     assert!(bad_deliv_zero.validate().is_err());
@@ -99,6 +100,7 @@ fn static_validation_rejects_non_finite_transforms_bad_opacity_and_bad_dimension
             format: ExportFormat::Png,
             width: MAX_CANVAS_DIMENSION + 1,
             height: 64,
+            copy_docs: Vec::new(),
         },
     };
     assert!(bad_deliv_huge.validate().is_err());
@@ -203,4 +205,142 @@ fn custom_max_commands_limit_is_enforced_during_json_decode() {
         diff_err,
         ProtoError::TooManyCommands { actual: 3, max: 2 }
     ));
+}
+
+#[test]
+fn copy_doc_commands_and_diffs_roundtrip_json_and_enforce_bounds() {
+    use zonda_doc::{CopyDoc, MAX_COPY_DOC_BYTES};
+
+    let create_cmd = Command::CreateCopyDoc {
+        deliverable_id: "deliv-1".to_string(),
+        copy_doc: CopyDoc {
+            id: "doc-es".to_string(),
+            title: "Guion ES".to_string(),
+            path: "docs/es/guion.md".to_string(),
+            language: Some("es-419".to_string()),
+        },
+        content: "# ¡Hola!\n\nTexto con áéíóúñ¿¡.\n".to_string(),
+    };
+    let rendered = create_cmd.to_json_pretty().expect("serialize create");
+    let decoded = Command::from_json_str(&rendered).expect("decode create");
+    assert_eq!(decoded, create_cmd);
+
+    let update_cmd = Command::UpdateCopyDoc {
+        deliverable_id: "deliv-1".to_string(),
+        copy_doc_id: "doc-es".to_string(),
+        content: "# Actualizado\n".to_string(),
+    };
+    let rendered_upd = update_cmd.to_json_pretty().expect("serialize update");
+    assert_eq!(
+        Command::from_json_str(&rendered_upd).expect("decode update"),
+        update_cmd
+    );
+
+    let oversized = Command::UpdateCopyDoc {
+        deliverable_id: "deliv-1".to_string(),
+        copy_doc_id: "doc-es".to_string(),
+        content: "x".repeat(MAX_COPY_DOC_BYTES + 1),
+    };
+    assert!(oversized.validate().is_err());
+
+    let bad_diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: DiffKind::Commit,
+        label: "Bad path diff".to_string(),
+        ops: vec![DiffOp::CopyDocRemoved {
+            deliverable_id: "deliv-1".to_string(),
+            copy_doc_id: "doc-es".to_string(),
+            path: "../escape.md".to_string(),
+        }],
+    };
+    assert!(bad_diff.validate().is_err());
+}
+
+#[test]
+fn document_replaced_delta_copy_docs_validation_enforces_symmetry_and_attached_membership() {
+    use std::collections::BTreeMap;
+    use zonda_doc::{
+        ColorRgba, Composition, CompositionKind, CopyDoc, Deliverable, ExportFormat, Page, Project,
+    };
+
+    let make_project = |docs: Vec<CopyDoc>| -> Project {
+        let mut p = Project::new("Delta Test", "2026-12-15T21:00:00Z").expect("proj");
+        p.compositions.insert(
+            "c1".to_string(),
+            Composition {
+                id: "c1".to_string(),
+                name: "C1".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "p1".to_string(),
+                        name: "P1".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        p.deliverables.insert(
+            "d1".to_string(),
+            Deliverable {
+                id: "d1".to_string(),
+                name: "D1".to_string(),
+                composition_id: "c1".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 64,
+                copy_docs: docs,
+            },
+        );
+        p
+    };
+
+    let doc_a = CopyDoc {
+        id: "a".to_string(),
+        title: "A".to_string(),
+        path: "docs/a.md".to_string(),
+        language: None,
+    };
+    let doc_b = CopyDoc {
+        id: "b".to_string(),
+        title: "B".to_string(),
+        path: "docs/b.md".to_string(),
+        language: None,
+    };
+
+    let prev = make_project(vec![doc_a.clone(), doc_b.clone()]);
+    let next = make_project(vec![doc_a.clone(), doc_b.clone()]);
+
+    // Valid delta omitting unchanged doc_a and doc_b completely.
+    let ok_empty_delta = DiffOp::DocumentReplaced {
+        previous: Box::new(prev.clone()),
+        next: Box::new(next.clone()),
+        previous_copy_docs: BTreeMap::new(),
+        next_copy_docs: BTreeMap::new(),
+    };
+    assert!(ok_empty_delta.validate().is_ok());
+
+    // Invalid asymmetric delta: shared doc_a listed in previous_copy_docs but missing from next_copy_docs.
+    let mut only_prev = BTreeMap::new();
+    only_prev.insert("docs/a.md".to_string(), "old".to_string());
+    let bad_asymmetric = DiffOp::DocumentReplaced {
+        previous: Box::new(prev.clone()),
+        next: Box::new(next),
+        previous_copy_docs: only_prev,
+        next_copy_docs: BTreeMap::new(),
+    };
+    assert!(bad_asymmetric.validate().is_err());
+
+    // Invalid delta: doc_b removed in next, so previous_copy_docs MUST include docs/b.md.
+    let next_without_b = make_project(vec![doc_a]);
+    let bad_missing_removed = DiffOp::DocumentReplaced {
+        previous: Box::new(prev),
+        next: Box::new(next_without_b),
+        previous_copy_docs: BTreeMap::new(),
+        next_copy_docs: BTreeMap::new(),
+    };
+    assert!(bad_missing_removed.validate().is_err());
 }

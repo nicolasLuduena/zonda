@@ -844,6 +844,7 @@ async fn build_snapshot(
         can_undo: session.engine.can_undo(),
         can_redo: session.engine.can_redo(),
         project: session.engine.project().clone(),
+        copy_docs: session.engine.copy_docs().clone(),
     }))
 }
 

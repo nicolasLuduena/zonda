@@ -438,6 +438,7 @@ impl Project {
                 .validate_for_layer(layer, &variable.value, &binding.variable_id)?;
         }
 
+        let mut seen_copy_doc_paths = BTreeSet::new();
         for (key, deliv) in deliverables {
             if key != &deliv.id {
                 return Err(DocError::InvalidField {
@@ -446,6 +447,14 @@ impl Project {
                 });
             }
             deliv.validate(compositions)?;
+            for doc in &deliv.copy_docs {
+                if !seen_copy_doc_paths.insert(doc.path.as_str()) {
+                    return Err(DocError::InvalidField {
+                        field: "deliverables.copy_docs",
+                        reason: "duplicate copy doc path across deliverables",
+                    });
+                }
+            }
         }
 
         for (key, value) in ext {

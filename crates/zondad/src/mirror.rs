@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{CompositionKind, Page, Project, Timeline};
@@ -27,6 +28,7 @@ pub struct DocumentMirror {
     project_dir: PathBuf,
     revision: u64,
     project: Project,
+    copy_docs: BTreeMap<String, String>,
 }
 
 impl DocumentMirror {
@@ -37,6 +39,7 @@ impl DocumentMirror {
             project_dir: PathBuf::from(snapshot.project_dir),
             revision: snapshot.revision,
             project: snapshot.project,
+            copy_docs: snapshot.copy_docs,
         })
     }
 
@@ -46,6 +49,7 @@ impl DocumentMirror {
             project_dir,
             revision,
             project,
+            copy_docs: BTreeMap::new(),
         }
     }
 
@@ -59,6 +63,14 @@ impl DocumentMirror {
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    pub fn copy_docs(&self) -> &BTreeMap<String, String> {
+        &self.copy_docs
+    }
+
+    pub fn copy_doc_content(&self, path: &str) -> Option<&str> {
+        self.copy_docs.get(path).map(String::as_str)
     }
 
     /// Reconciles an incoming `(base_revision, revision, diff)` event.
@@ -81,8 +93,13 @@ impl DocumentMirror {
 
         if contiguous {
             let mut staged = self.project.clone();
-            if apply_diff_ops(&mut staged, &diff.ops).is_ok() && staged.validate().is_ok() {
+            let mut staged_copy_docs = self.copy_docs.clone();
+            if apply_diff_ops_with_copy_docs(&mut staged, Some(&mut staged_copy_docs), &diff.ops)
+                .is_ok()
+                && staged.validate().is_ok()
+            {
                 self.project = staged;
+                self.copy_docs = staged_copy_docs;
                 self.revision = revision;
                 return Ok(MirrorSyncOutcome::Applied { revision });
             }
@@ -90,6 +107,7 @@ impl DocumentMirror {
 
         let snapshot = client.snapshot(&self.project_dir).await?;
         self.project = snapshot.project;
+        self.copy_docs = snapshot.copy_docs;
         self.revision = snapshot.revision;
         Ok(MirrorSyncOutcome::Resynced {
             expected_base_revision: local_revision,
@@ -134,6 +152,7 @@ impl DocumentMirror {
                 let local_revision = self.revision;
                 let snapshot = client.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
+                self.copy_docs = snapshot.copy_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -147,8 +166,16 @@ impl DocumentMirror {
 
 /// Applies validated `DocumentDiff` operations directly onto a local `Project` mirror.
 pub fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
+    apply_diff_ops_with_copy_docs(project, None, ops)
+}
+
+fn apply_diff_ops_with_copy_docs(
+    project: &mut Project,
+    mut copy_docs: Option<&mut BTreeMap<String, String>>,
+    ops: &[DiffOp],
+) -> Result<(), DaemonError> {
     for op in ops {
-        apply_single_op(project, op)?;
+        apply_single_op(project, copy_docs.as_deref_mut(), op)?;
     }
     Ok(())
 }
@@ -201,7 +228,11 @@ fn find_page_mut<'a>(
     }
 }
 
-fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError> {
+fn apply_single_op(
+    project: &mut Project,
+    copy_docs: Option<&mut BTreeMap<String, String>>,
+    op: &DiffOp,
+) -> Result<(), DaemonError> {
     match op {
         DiffOp::DeliverableCreated { deliverable } => {
             project
@@ -352,8 +383,119 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
             layer.locked = *new_locked;
             Ok(())
         }
-        DiffOp::DocumentReplaced { previous: _, next } => {
+        DiffOp::DocumentReplaced {
+            previous: _,
+            next,
+            previous_copy_docs,
+            next_copy_docs,
+        } => {
+            if let Some(docs) = copy_docs {
+                for (path, expected_old) in previous_copy_docs {
+                    if docs.get(path) != Some(expected_old) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "copy doc `{path}` diverged before DocumentReplaced"
+                            ),
+                        });
+                    }
+                }
+                for path in next_copy_docs.keys() {
+                    if !previous_copy_docs.contains_key(path) && docs.contains_key(path) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "copy doc `{path}` unexpectedly exists before DocumentReplaced"
+                            ),
+                        });
+                    }
+                }
+                for path in previous_copy_docs.keys() {
+                    if !next_copy_docs.contains_key(path) {
+                        let _ = docs.remove(path);
+                    }
+                }
+                for (path, new_content) in next_copy_docs {
+                    docs.insert(path.clone(), new_content.clone());
+                }
+            }
             *project = (**next).clone();
+            Ok(())
+        }
+        DiffOp::CopyDocCreated {
+            deliverable_id,
+            copy_doc,
+            content,
+        } => {
+            let path_in_use = project.deliverables.values().any(|d| {
+                d.copy_docs
+                    .iter()
+                    .any(|existing| existing.path == copy_doc.path)
+            });
+            if path_in_use {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc path `{}` already exists", copy_doc.path),
+                });
+            }
+            let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!("deliverable `{deliverable_id}` not found"),
+                }
+            })?;
+            if deliv
+                .copy_docs
+                .iter()
+                .any(|existing| existing.id == copy_doc.id)
+            {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc `{}` already exists", copy_doc.id),
+                });
+            }
+            deliv.copy_docs.push(copy_doc.clone());
+            if let Some(docs) = copy_docs {
+                if docs.contains_key(&copy_doc.path) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc content for `{}` already exists", copy_doc.path),
+                    });
+                }
+                docs.insert(copy_doc.path.clone(), content.clone());
+            }
+            Ok(())
+        }
+        DiffOp::CopyDocRemoved {
+            deliverable_id,
+            copy_doc_id,
+            path,
+        } => {
+            let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!("deliverable `{deliverable_id}` not found"),
+                }
+            })?;
+            let Some(pos) = deliv
+                .copy_docs
+                .iter()
+                .position(|existing| existing.id == *copy_doc_id)
+            else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc `{copy_doc_id}` not found"),
+                });
+            };
+            let matches_path = deliv
+                .copy_docs
+                .get(pos)
+                .is_some_and(|existing| existing.path == *path);
+            if !matches_path {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc `{copy_doc_id}` path mismatch during removal"),
+                });
+            }
+            let _ = deliv.copy_docs.remove(pos);
+            if let Some(docs) = copy_docs
+                && docs.remove(path).is_none()
+            {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc content for `{path}` missing during removal"),
+                });
+            }
             Ok(())
         }
         DiffOp::CompositionResized {
@@ -493,10 +635,27 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
             Ok(())
         }
         DiffOp::CopyDocUpdated {
-            path: _,
-            old_content: _,
-            new_content: _,
-        } => Ok(()),
+            path,
+            old_content,
+            new_content,
+        } => {
+            if let Some(docs) = copy_docs {
+                if docs.get(path) != old_content.as_ref() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc `{path}` content diverged from mirror"),
+                    });
+                }
+                match new_content {
+                    Some(content) => {
+                        docs.insert(path.clone(), content.clone());
+                    }
+                    None => {
+                        let _ = docs.remove(path);
+                    }
+                }
+            }
+            Ok(())
+        }
         DiffOp::TranscriptRegistered { transcript } => {
             project
                 .transcripts

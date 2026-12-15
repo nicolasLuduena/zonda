@@ -78,6 +78,7 @@ fn seed_project_dir(tmp: &TempDir, name: &str) -> (PathBuf, Project) {
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
 
@@ -126,6 +127,7 @@ fn typed_commands_cover_deliverable_page_and_layer_operations_with_monotonic_rev
                     format: ExportFormat::Png,
                     width: 64,
                     height: 64,
+                    copy_docs: Vec::new(),
                 },
             },
             Command::RenameDeliverable {
@@ -369,6 +371,7 @@ fn invalid_command_in_multi_command_transaction_rolls_back_atomically_in_memory_
                         format: ExportFormat::Png,
                         width: 64,
                         height: 64,
+                        copy_docs: Vec::new(),
                     },
                 },
             ],
@@ -529,6 +532,7 @@ fn deterministic_undo_and_redo_replay_across_single_and_multi_command_transactio
                     format: ExportFormat::Png,
                     width: 64,
                     height: 64,
+                    copy_docs: Vec::new(),
                 },
             },
         ],

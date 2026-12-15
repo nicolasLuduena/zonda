@@ -105,6 +105,7 @@ fn seed_project_dir(tmp: &TempDir, name: &str, layer_count: usize) -> (PathBuf, 
             format: ExportFormat::Png,
             width: 1920,
             height: 1080,
+            copy_docs: Vec::new(),
         },
     );
 

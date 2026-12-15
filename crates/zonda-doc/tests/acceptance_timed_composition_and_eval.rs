@@ -134,6 +134,7 @@ fn timed_composition_roundtrip_and_pure_eval_across_timestamps_and_playback_rate
             format: ExportFormat::Png,
             width: 256,
             height: 192,
+            copy_docs: Vec::new(),
         },
     );
 

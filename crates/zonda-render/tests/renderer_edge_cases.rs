@@ -76,6 +76,7 @@ fn make_single_image_project(
             format: ExportFormat::Png,
             width: 64,
             height: 64,
+            copy_docs: Vec::new(),
         },
     );
     let scene = eval_deliverable(&project, "d1").expect("eval");

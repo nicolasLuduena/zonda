@@ -148,6 +148,7 @@ fn cli_tx_undo_redo_and_export_png_roundtrip_matches_exact_pixels() {
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save seeded project");

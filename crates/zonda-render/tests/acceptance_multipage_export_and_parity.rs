@@ -146,6 +146,7 @@ fn build_three_page_project(tmp: &TempDir) -> (PathBuf, Vec<zonda_doc::Evaluated
             format: ExportFormat::Pdf,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
 

@@ -156,6 +156,7 @@ fn cli_export_mp4_supports_direct_composition_gaps_time_bounded_overlay_and_out_
             format: ExportFormat::Mp4,
             width: 127,
             height: 95,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &doc).expect("save");

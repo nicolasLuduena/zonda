@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -239,6 +240,7 @@ fn restore_document_in_multi_command_tx_with_new_timestamp_undoes_and_redoes_cle
             format: ExportFormat::Png,
             width: 64,
             height: 64,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save");
@@ -253,6 +255,7 @@ fn restore_document_in_multi_command_tx_with_new_timestamp_undoes_and_redoes_cle
         vec![
             Command::RestoreDocument {
                 document: Box::new(target),
+                copy_docs: BTreeMap::new(),
             },
             Command::RenameDeliverable {
                 deliverable_id: "deliv-1".to_string(),
@@ -350,6 +353,7 @@ fn timed_composition_with_exact_ticks_roundtrips_through_snapshot_and_restore() 
             format: ExportFormat::Png,
             width: 320,
             height: 240,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save timed project");
@@ -386,6 +390,7 @@ fn restore_document_and_document_replaced_roundtrip_json_and_reject_invalid_doc(
         "Restore full document",
         Command::RestoreDocument {
             document: Box::new(project.clone()),
+            copy_docs: BTreeMap::new(),
         },
     )
     .expect("build tx");
@@ -409,6 +414,7 @@ fn restore_document_and_document_replaced_roundtrip_json_and_reject_invalid_doc(
         label: "Bad restore".to_string(),
         commands: vec![Command::RestoreDocument {
             document: Box::new(bad_project),
+            copy_docs: BTreeMap::new(),
         }],
     };
     assert!(bad_tx.validate().is_err());
@@ -539,6 +545,7 @@ fn restore_refuses_file_too_large_without_mutating_doc_or_wiping_undo_history_an
             format: ExportFormat::Png,
             width: 64,
             height: 64,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save seeded");

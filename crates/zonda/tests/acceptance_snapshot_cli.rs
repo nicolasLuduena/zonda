@@ -153,6 +153,7 @@ fn cli_snapshot_create_ls_restore_and_undo_redo_roundtrip_across_processes() {
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save seeded project");

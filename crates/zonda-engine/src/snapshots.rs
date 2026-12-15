@@ -11,10 +11,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     DocError, MAX_COPY_DOC_BYTES, MAX_COPY_DOCS_PER_PROJECT, ParseLimits, Project, sha256_bytes,
-    validate_copy_doc_content, validate_copy_doc_path, validate_identifier, validate_json_depth,
-    validate_label, verify_existing_child_within_root,
+    validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
+    validate_identifier, validate_json_depth, validate_label, verify_existing_child_within_root,
 };
 
+use crate::bus::validate_copy_docs_consistency;
 use crate::error::EngineError;
 use crate::history::verified_internals_dir;
 
@@ -31,6 +32,7 @@ pub const MAX_SNAPSHOT_LABEL_BYTES: usize = 256;
 pub const MAX_SNAPSHOTS: usize = 1024;
 
 const SNAPSHOT_COMPRESSION_GZIP: &str = "gzip";
+const SNAPSHOT_BUNDLE_VERSION: u32 = 1;
 const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 const META_KEY_LAST_SEQ: &str = "last_snapshot_seq";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,11 +86,21 @@ pub struct SnapshotMetadata {
     pub payload_sha256: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotBundle {
+    bundle_version: u32,
+    project: Project,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    copy_docs: BTreeMap<String, String>,
+}
+
 /// SQLite-backed Time Travel Snapshot store operating strictly within `<project>/.zonda/history.db`.
 pub struct SnapshotStore;
 
 impl SnapshotStore {
-    /// Captures and stores a compressed snapshot of `project` and attached `copy_docs` in `<project>/.zonda/history.db`.
+    /// Captures and stores a compressed snapshot of `project` and its `copy_docs` in
+    /// `<project>/.zonda/history.db`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_snapshot(
         canonical_project_dir: &Path,
@@ -102,24 +114,12 @@ impl SnapshotStore {
     ) -> Result<SnapshotMetadata, EngineError> {
         validate_snapshot_label(label)?;
         validate_snapshot_timestamp(created_at)?;
-        if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
-            return Err(EngineError::Doc(DocError::InvalidField {
-                field: "copy_docs",
-                reason: "project exceeds maximum allowed Copy Docs (256)",
-            }));
-        }
+        project.validate()?;
+        validate_copy_docs_consistency(project, copy_docs)?;
 
         let mut encoded_docs: Vec<(&str, i64, i64, String, Vec<u8>)> =
             Vec::with_capacity(copy_docs.len());
         for (rel_path, content) in copy_docs {
-            let normalized = validate_copy_doc_path(rel_path)?;
-            if normalized != *rel_path {
-                return Err(EngineError::Doc(DocError::InvalidField {
-                    field: "copy_docs",
-                    reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
-                }));
-            }
-            validate_copy_doc_content(content)?;
             let doc_bytes = content.as_bytes();
             let doc_sha = sha256_bytes(doc_bytes);
             let doc_compressed = compress_gzip(doc_bytes)?;
@@ -399,9 +399,13 @@ impl SnapshotStore {
     ) -> Result<(SnapshotMetadata, Project, BTreeMap<String, String>), EngineError> {
         validate_identifier(snapshot_id, "snapshot_id")?;
 
-        let sqlite_len_limit = i32::try_from(limits.max_bytes)
-            .unwrap_or(i32::MAX)
-            .max(MAX_METADATA_SQLITE_LENGTH_BYTES);
+        let sqlite_len_limit = i32::try_from(
+            limits
+                .max_bytes
+                .max(MAX_COPY_DOC_BYTES.saturating_add(1024)),
+        )
+        .unwrap_or(i32::MAX)
+        .max(MAX_METADATA_SQLITE_LENGTH_BYTES);
         let Some(conn) = open_readonly_if_exists(canonical_project_dir, sqlite_len_limit)? else {
             return Err(EngineError::SnapshotNotFound {
                 snapshot_id: snapshot_id.to_string(),
@@ -515,21 +519,75 @@ impl SnapshotStore {
             });
         }
 
-        let project = Project::from_json_bytes_with_limits(&decompressed, limits)?;
-        let copy_docs = load_snapshot_copy_docs(&conn, snapshot_id, limits)?;
+        let (project, copy_docs) =
+            decode_snapshot_payload(&conn, snapshot_id, &decompressed, limits)?;
         Ok((meta, project, copy_docs))
     }
+}
+
+fn decode_snapshot_payload(
+    conn: &Connection,
+    snapshot_id: &str,
+    decompressed: &[u8],
+    limits: ParseLimits,
+) -> Result<(Project, BTreeMap<String, String>), EngineError> {
+    if decompressed.len() > limits.max_bytes {
+        return Err(EngineError::Doc(DocError::FileTooLarge {
+            actual: decompressed.len() as u64,
+            max: limits.max_bytes,
+        }));
+    }
+    validate_json_depth(decompressed, limits.max_depth.saturating_add(1))?;
+
+    let text = std::str::from_utf8(decompressed)
+        .map_err(|source| EngineError::Doc(DocError::InvalidUtf8 { source }))?;
+
+    if let Ok(bundle) = serde_json::from_str::<SnapshotBundle>(text) {
+        let SnapshotBundle {
+            bundle_version,
+            project,
+            copy_docs,
+        } = bundle;
+        if bundle_version != SNAPSHOT_BUNDLE_VERSION {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "unsupported snapshot bundle version in history.db",
+            });
+        }
+        project.validate()?;
+        for (path, content) in &copy_docs {
+            let _ = validate_copy_doc_rel_path(path)?;
+            validate_copy_doc_content(content)?;
+        }
+        validate_copy_docs_consistency(&project, &copy_docs).map_err(|err| match err {
+            EngineError::Doc(doc_err) => EngineError::Doc(doc_err),
+            _ => EngineError::CorruptSnapshot {
+                reason: "snapshot bundle copy_docs do not match attached project copy_docs",
+            },
+        })?;
+        return Ok((project, copy_docs));
+    }
+
+    // Legacy A4 / AI2 snapshot row containing a raw `Project` JSON payload plus optional
+    // `snapshot_copy_docs` rows.
+    let project = Project::from_json_bytes_with_limits(decompressed, limits)?;
+    let copy_docs = load_snapshot_copy_docs(conn, snapshot_id)?;
+    validate_copy_docs_consistency(&project, &copy_docs).map_err(|err| match err {
+        EngineError::Doc(doc_err) => EngineError::Doc(doc_err),
+        _ => EngineError::CorruptSnapshot {
+            reason: "legacy snapshot references attached copy docs without captured content",
+        },
+    })?;
+    Ok((project, copy_docs))
 }
 
 fn load_snapshot_copy_docs(
     conn: &Connection,
     snapshot_id: &str,
-    limits: ParseLimits,
 ) -> Result<BTreeMap<String, String>, EngineError> {
     if !table_exists(conn, "snapshot_copy_docs")? {
         return Ok(BTreeMap::new());
     }
-    let max_doc_bytes = MAX_COPY_DOC_BYTES.min(limits.max_bytes);
+    let max_doc_bytes = MAX_COPY_DOC_BYTES;
 
     let doc_count: i64 = conn
         .query_row(

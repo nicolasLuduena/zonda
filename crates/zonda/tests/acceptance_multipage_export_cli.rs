@@ -182,6 +182,7 @@ fn setup_three_page_cli_project(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
             format: ExportFormat::Pdf,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");

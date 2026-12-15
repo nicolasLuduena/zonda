@@ -138,6 +138,7 @@ fn timed_composition_with_video_and_overlay_image_evaluates_in_painter_order_wit
             format: ExportFormat::Mp4,
             width: 256,
             height: 192,
+            copy_docs: Vec::new(),
         },
     );
 

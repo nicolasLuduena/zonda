@@ -72,6 +72,7 @@ fn cli_tx_undo_redo_json_output_parses_as_monotonic_document_diffs() {
                 format: ExportFormat::Png,
                 width: 64,
                 height: 64,
+                copy_docs: Vec::new(),
             },
         },
     )

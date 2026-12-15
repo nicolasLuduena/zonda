@@ -13,6 +13,7 @@ fn sample_deliverable() -> Deliverable {
         format: ExportFormat::Png,
         width: 128,
         height: 96,
+        copy_docs: Vec::new(),
     }
 }
 

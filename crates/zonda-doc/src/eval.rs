@@ -201,6 +201,7 @@ pub fn eval_deliverable_at(
         format: _,
         width,
         height,
+        copy_docs: _,
     } = deliverable;
 
     let composition =
@@ -441,6 +442,7 @@ pub fn eval_deliverable_pages(
         format: _,
         width,
         height,
+        copy_docs: _,
     } = deliverable;
 
     let composition =

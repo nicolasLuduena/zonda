@@ -183,6 +183,7 @@ fn cli_export_png_renders_en_and_es_text_layers_matching_golden_pixel_for_pixel(
             format: ExportFormat::Png,
             width: 400,
             height: 200,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");
