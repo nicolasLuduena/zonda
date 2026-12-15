@@ -847,5 +847,54 @@ async fn mcp_tools_call_accepts_meta_and_daemon_opens_project_with_skipped_docs_
     let parsed: Value = serde_json::from_str(&body).expect("json");
     assert_eq!(parsed["result"]["isError"], true);
 
+    // UpsertCopyDoc targeting an existing skipped/untracked file on disk must be refused cleanly
+    // without overwriting or deleting the user's original file.
+    let (_, body) = post_mcp(
+        port,
+        &token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 79,
+            "method": "tools/call",
+            "params": {
+                "name": MCP_TOOL_DISPATCH_TRANSACTION,
+                "arguments": {
+                    "project_dir": proj_str,
+                    "transaction": {
+                        "label": "Overwrite skipped oversized doc",
+                        "commands": [
+                            {
+                                "type": "upsert_copy_doc",
+                                "path": "docs/transcript.md",
+                                "content": "overwritten"
+                            }
+                        ]
+                    }
+                }
+            }
+        }),
+    );
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        parsed["result"]["isError"], true,
+        "UpsertCopyDoc must refuse overwriting an existing skipped/untracked file on disk"
+    );
+    assert_eq!(
+        fs::metadata(proj.join(DOCS_DIR_NAME).join("transcript.md"))
+            .expect("transcript.md still exists")
+            .len(),
+        600 * 1024,
+        "skipped oversized file must remain untouched byte-for-byte"
+    );
+    assert_eq!(
+        fs::read(proj.join(DOCS_DIR_NAME).join("corrupt.md")).expect("corrupt.md intact"),
+        vec![0xff, 0xfe, 0xfd]
+    );
+    assert_eq!(
+        client.snapshot(&proj).await.expect("snap").revision,
+        0,
+        "rejected overwrite must not advance revision"
+    );
+
     daemon.shutdown().await.expect("shutdown");
 }

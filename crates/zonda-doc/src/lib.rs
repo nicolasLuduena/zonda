@@ -25,7 +25,7 @@ pub use bounds::{
 pub use copy_doc::{
     DOCS_DIR_NAME, MAX_COPY_DOC_BYTES, MAX_COPY_DOCS_PER_PROJECT, read_copy_doc, read_copy_docs,
     remove_copy_doc, sync_copy_docs_to_disk, validate_copy_doc_content, validate_copy_doc_path,
-    write_copy_doc_atomic,
+    validate_copy_doc_sync_targets, write_copy_doc_atomic,
 };
 pub use document::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind,

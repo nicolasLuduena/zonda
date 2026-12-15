@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use zonda_doc::{
     DocError, ParseLimits, Project, load_project_dir_with_limits, read_copy_docs, save_project_dir,
-    sync_copy_docs_to_disk, validate_json_depth,
+    sync_copy_docs_to_disk, validate_copy_doc_sync_targets, validate_json_depth,
 };
 use zonda_proto::{Command, DocumentDiff, Transaction};
 
@@ -107,6 +107,13 @@ impl ProjectEngine {
         let ts = timestamp.into();
         let mut staged = self.bus.clone();
         let diff = staged.commit(tx, ts.clone())?;
+        if staged.copy_docs() != self.bus.copy_docs() {
+            validate_copy_doc_sync_targets(
+                &self.project_dir,
+                self.bus.copy_docs(),
+                staged.copy_docs(),
+            )?;
+        }
         let pre_snap = match pre_snapshot_label {
             Some(label) => Some(SnapshotStore::create_snapshot(
                 &self.project_dir,
@@ -279,9 +286,16 @@ impl ProjectEngine {
             }
         };
 
-        // Pre-verify .zonda/ and undo_history.json boundaries before mutating disk.
+        // Pre-verify .zonda/, undo_history.json, and untracked Copy Doc collisions before mutating disk.
         let _ = verify_history_write_target(&self.project_dir)?;
         let docs_changed = staged.copy_docs() != self.bus.copy_docs();
+        if docs_changed {
+            validate_copy_doc_sync_targets(
+                &self.project_dir,
+                self.bus.copy_docs(),
+                staged.copy_docs(),
+            )?;
+        }
 
         let _ = save_project_dir(&self.project_dir, staged.project())?;
         if docs_changed && let Err(err) = sync_copy_docs_to_disk(&self.project_dir, staged.copy_docs()) {

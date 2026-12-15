@@ -379,10 +379,11 @@ pub fn remove_copy_doc(project_dir: &Path, rel_path: &str) -> Result<(), DocErro
     }
 }
 
-/// Synchronizes `<project>/docs/**/*.md` on disk to match `desired` atomically per file,
-/// pre-validating every path and content before mutating disk.
-pub fn sync_copy_docs_to_disk(
+/// Pre-validates that synchronizing `desired` against tracked `current` Copy Docs will not
+/// overwrite any untracked or skipped file/symlink already present on disk under `<project>/docs/`.
+pub fn validate_copy_doc_sync_targets(
     project_dir: &Path,
+    current: &BTreeMap<String, String>,
     desired: &BTreeMap<String, String>,
 ) -> Result<(), DocError> {
     if desired.len() > MAX_COPY_DOCS_PER_PROJECT {
@@ -401,7 +402,48 @@ pub fn sync_copy_docs_to_disk(
         validate_copy_doc_content(content)?;
     }
 
+    for rel_path in desired.keys() {
+        if current.contains_key(rel_path) {
+            continue;
+        }
+        match resolve_copy_doc_target(project_dir, rel_path, false) {
+            Ok((_canonical_docs, parent_dir, file_name)) => {
+                let target = parent_dir.join(&file_name);
+                match fs::symlink_metadata(&target) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(DocError::PathTraversal { path: target });
+                        }
+                        return Err(DocError::InvalidField {
+                            field: "copy_doc.path",
+                            reason: "refusing to overwrite untracked or skipped file on disk",
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(DocError::Io {
+                            path: target,
+                            source,
+                        });
+                    }
+                }
+            }
+            Err(DocError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
+/// Synchronizes `<project>/docs/**/*.md` on disk to match `desired` atomically per file,
+/// pre-validating every path, content, and untracked on-disk collision before mutating disk.
+pub fn sync_copy_docs_to_disk(
+    project_dir: &Path,
+    desired: &BTreeMap<String, String>,
+) -> Result<(), DocError> {
     let current = read_copy_docs(project_dir)?;
+    validate_copy_doc_sync_targets(project_dir, &current, desired)?;
     if current == *desired {
         return Ok(());
     }
@@ -644,5 +686,25 @@ mod tests {
 
         let scanned = read_copy_docs(&canonical_dir).expect("scan skips invalid entries");
         assert_eq!(scanned, desired);
+
+        // Attempting to sync a new Copy Doc onto a skipped/untracked path on disk must fail
+        // without overwriting or deleting the user's original file.
+        let mut colliding = desired.clone();
+        colliding.insert("docs/oversized.md".to_string(), "replacement".to_string());
+        assert!(sync_copy_docs_to_disk(&canonical_dir, &colliding).is_err());
+        assert_eq!(
+            fs::metadata(canonical_dir.join("docs/oversized.md"))
+                .expect("oversized still exists")
+                .len(),
+            (MAX_COPY_DOC_BYTES + 1024) as u64
+        );
+
+        let mut colliding_bin = desired.clone();
+        colliding_bin.insert("docs/non_utf8.md".to_string(), "replacement".to_string());
+        assert!(sync_copy_docs_to_disk(&canonical_dir, &colliding_bin).is_err());
+        assert_eq!(
+            fs::read(canonical_dir.join("docs/non_utf8.md")).expect("binary still intact"),
+            vec![0xff, 0xfe, 0x00]
+        );
     }
 }
