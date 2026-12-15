@@ -673,14 +673,14 @@ fn headless_rune_workspace_toggle_splitter_resize_i18n_and_goldens_e2e() {
     fs::write(
         &resize_script,
         r#"[
-            {"t": 0.04, "type": "tap", "key": "resource-slot-layers"},
-            {"t": 0.08, "type": "tap", "key": "chat-tab-copy"},
-            {"t": 0.12, "type": "tap", "key": "mode-btn-editor-first"},
-            {"t": 0.18, "type": "drag", "key": "splitter-left-center", "dx": 70, "dur": 0.06},
-            {"t": 0.30, "type": "drag", "key": "splitter-center-right", "dx": -60, "dur": 0.06},
-            {"t": 0.42, "type": "drag", "key": "splitter-left-center", "dx": 800, "dur": 0.06},
-            {"t": 0.54, "type": "drag", "key": "splitter-left-center", "dx": -800, "dur": 0.06},
-            {"t": 0.66, "type": "tap", "key": "mode-btn-chat-first"}
+            {"t": 0.04, "type": "tap", "key": "resource-slot-layers", "hold": 0.02},
+            {"t": 0.10, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+            {"t": 0.16, "type": "tap", "key": "mode-btn-editor-first", "hold": 0.02},
+            {"t": 0.22, "type": "drag", "key": "splitter-left-center", "dx": 70, "dur": 0.06},
+            {"t": 0.34, "type": "drag", "key": "splitter-center-right", "dx": -60, "dur": 0.06},
+            {"t": 0.46, "type": "drag", "key": "splitter-left-center", "dx": 800, "dur": 0.06},
+            {"t": 0.58, "type": "drag", "key": "splitter-left-center", "dx": -800, "dur": 0.06},
+            {"t": 0.70, "type": "tap", "key": "mode-btn-chat-first", "hold": 0.02}
         ]"#,
     )
     .expect("write resize_and_preserve script");
@@ -694,11 +694,11 @@ fn headless_rune_workspace_toggle_splitter_resize_i18n_and_goldens_e2e() {
             "--tree",
             resize_tree_base.to_str().expect("resize tree str"),
             "--tree-at",
-            "0.28,0.40,0.52,0.64,0.74",
+            "0.32,0.44,0.56,0.68,0.78",
             "--fps",
             "120",
             "--at",
-            "0.76",
+            "0.80",
             "--scale",
             "2",
             "--",
@@ -811,8 +811,8 @@ fn headless_rune_workspace_toggle_splitter_resize_i18n_and_goldens_e2e() {
     fs::write(
         &es_editor_script,
         r#"[
-            {"t": 0.05, "type": "tap", "key": "locale-btn-es"},
-            {"t": 0.11, "type": "tap", "key": "mode-btn-editor-first"}
+            {"t": 0.04, "type": "tap", "key": "locale-btn-es", "hold": 0.02},
+            {"t": 0.12, "type": "tap", "key": "mode-btn-editor-first", "hold": 0.02}
         ]"#,
     )
     .expect("write es_editor script");
