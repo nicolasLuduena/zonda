@@ -187,30 +187,32 @@ fn composition_page_add_reorder_and_remove_operations_preserve_invariants() {
     )
     .expect("insert p3 at 1");
 
-    let ids = |c: &Composition| -> Vec<&str> { c.pages().iter().map(|p| p.id.as_str()).collect() };
-    assert_eq!(ids(&comp), vec!["p1", "p3", "p2"]);
+    fn page_ids(c: &Composition) -> Vec<&str> {
+        c.pages().iter().map(|p| p.id.as_str()).collect()
+    }
+    assert_eq!(page_ids(&comp), vec!["p1", "p3", "p2"]);
 
     // Reorder p2 to front (index 0).
     comp.reorder_page("p2", 0).expect("move p2 to 0");
-    assert_eq!(ids(&comp), vec!["p2", "p1", "p3"]);
+    assert_eq!(page_ids(&comp), vec!["p2", "p1", "p3"]);
 
     // Reorder p2 to back (index 2).
     comp.reorder_page("p2", 2).expect("move p2 to 2");
-    assert_eq!(ids(&comp), vec!["p1", "p3", "p2"]);
+    assert_eq!(page_ids(&comp), vec!["p1", "p3", "p2"]);
 
     // No-op reorder to same index succeeds.
     comp.reorder_page("p3", 1).expect("no-op reorder");
-    assert_eq!(ids(&comp), vec!["p1", "p3", "p2"]);
+    assert_eq!(page_ids(&comp), vec!["p1", "p3", "p2"]);
 
     // Remove middle page p3.
     let removed = comp.remove_page("p3").expect("remove p3");
     assert_eq!(removed.id, "p3");
-    assert_eq!(ids(&comp), vec!["p1", "p2"]);
+    assert_eq!(page_ids(&comp), vec!["p1", "p2"]);
 
     // Remove p1, leaving 1 page.
     let removed_p1 = comp.remove_page("p1").expect("remove p1");
     assert_eq!(removed_p1.id, "p1");
-    assert_eq!(ids(&comp), vec!["p2"]);
+    assert_eq!(page_ids(&comp), vec!["p2"]);
 
     // Removing the last remaining page must be rejected without mutating the composition.
     let err = comp
@@ -220,7 +222,7 @@ fn composition_page_add_reorder_and_remove_operations_preserve_invariants() {
         matches!(err, DocError::InvalidField { field: "composition.pages", .. }),
         "expected InvalidField on last page removal, got: {err:?}"
     );
-    assert_eq!(ids(&comp), vec!["p2"]);
+    assert_eq!(page_ids(&comp), vec!["p2"]);
 }
 
 #[test]
