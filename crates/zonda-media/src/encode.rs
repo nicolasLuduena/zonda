@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -317,9 +318,7 @@ impl FfmpegH264Mp4Encoder {
         let codec = select_h264_encoder()?;
         let encoder_name = codec.name().to_string();
 
-        let temp_id = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_name = format!(".zonda-export-{}-{temp_id}.tmp.mp4", std::process::id());
-        let temp_path = parent_dir.join(temp_name);
+        let temp_path = reserve_staged_temp_mp4(&parent_dir)?;
 
         let result = Self::init_ffmpeg_mux(&temp_path, codec, &encoder_name, config);
         let mux = match result {
@@ -677,6 +676,67 @@ impl Drop for FfmpegH264Mp4Encoder {
     }
 }
 
+fn reserve_staged_temp_mp4(parent_dir: &Path) -> Result<PathBuf, MediaError> {
+    const MAX_ATTEMPTS: usize = 16;
+    let pid = std::process::id();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = random_temp_nonce_hex()?;
+        let temp_path = parent_dir.join(format!(".zonda-export-{pid}-{seq}-{nonce}.tmp.mp4"));
+        match create_staged_temp_file_at(&temp_path) {
+            Ok(()) => return Ok(temp_path),
+            Err(MediaError::Io { source, .. }) if source.kind() == ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(MediaError::EncodeFailed {
+        message: "failed to reserve unique staged MP4 temp file after retries".to_string(),
+    })
+}
+
+/// Atomically creates a brand-new regular file at `temp_path` using `O_CREAT | O_EXCL`
+/// (`create_new(true)`), failing with `AlreadyExists` on any existing file, symlink, or dangling
+/// symlink so FFmpeg's `avio` never follows a pre-planted symlink.
+fn create_staged_temp_file_at(temp_path: &Path) -> Result<(), MediaError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp_path)
+        .map_err(|source| MediaError::Io {
+            path: temp_path.to_path_buf(),
+            source,
+        })?;
+    drop(file);
+
+    let meta = fs::symlink_metadata(temp_path).map_err(|source| MediaError::Io {
+        path: temp_path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(MediaError::Doc(DocError::PathTraversal {
+            path: temp_path.to_path_buf(),
+        }));
+    }
+    Ok(())
+}
+
+fn random_temp_nonce_hex() -> Result<String, MediaError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| MediaError::EncodeFailed {
+        message: format!("failed to generate random export staging nonce: {err}"),
+    })?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 fn select_h264_encoder() -> Result<ffmpeg::Codec, MediaError> {
     for name in ["libx264", "libopenh264"] {
         if let Some(codec) = ffmpeg::encoder::find_by_name(name) {
@@ -990,5 +1050,42 @@ mod tests {
         let mut bad_crf = Mp4EncodeConfig::new(128, 96, FrameRate::FPS_30, 30);
         bad_crf.crf = 52;
         assert!(bad_crf.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_staged_temp_file_rejects_existing_and_dangling_symlinks_without_mutating_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let victim = tmp.path().join("victim.mp4");
+        fs::write(&victim, b"precious source bytes").expect("write victim");
+
+        let link_to_victim = tmp.path().join("staged-link.tmp.mp4");
+        symlink(&victim, &link_to_victim).expect("symlink to victim");
+        let err = create_staged_temp_file_at(&link_to_victim)
+            .expect_err("create_new must reject symlink to existing file");
+        assert!(matches!(
+            err,
+            MediaError::Io { source, .. } if source.kind() == ErrorKind::AlreadyExists
+        ));
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"precious source bytes"
+        );
+
+        let dangling_target = tmp.path().join("does-not-exist-yet.mp4");
+        let dangling_link = tmp.path().join("dangling.tmp.mp4");
+        symlink(&dangling_target, &dangling_link).expect("dangling symlink");
+        let err = create_staged_temp_file_at(&dangling_link)
+            .expect_err("create_new must reject dangling symlink");
+        assert!(matches!(
+            err,
+            MediaError::Io { source, .. } if source.kind() == ErrorKind::AlreadyExists
+        ));
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must never be created"
+        );
     }
 }

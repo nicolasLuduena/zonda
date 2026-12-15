@@ -327,4 +327,33 @@ fn mp4_encoder_enforces_frame_limit_bounds_overflow_and_directory_target_rejecti
         open_project_h264_mp4_encoder(&project_dir, "dir-target.mp4", two_frame_cfg, None),
         Err(MediaError::EncodeFailed { .. })
     ));
+
+    // 4. Pre-planted predictable temp symlinks in `<project>/exports/` must never be followed
+    //    or clobber their targets during MP4 export.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = tmp.path().join("immutable-source.mp4");
+        fs::write(&victim, b"immutable-victim-payload").expect("write victim");
+        let pid = std::process::id();
+        for seq in 0..8_u64 {
+            let trap = project_dir
+                .join("exports")
+                .join(format!(".zonda-export-{pid}-{seq}.tmp.mp4"));
+            symlink(&victim, &trap).expect("plant predictable symlink trap");
+        }
+
+        let mut safe_enc =
+            open_project_h264_mp4_encoder(&project_dir, "safe-output.mp4", two_frame_cfg, None)
+                .expect("open encoder with traps present");
+        safe_enc.encode_rgba_frame(&frame, 0).expect("f0");
+        safe_enc.encode_rgba_frame(&frame, 1).expect("f1");
+        let report = safe_enc.finish().expect("finish safe export");
+        assert!(report.output_path.is_file());
+        assert_eq!(
+            fs::read(&victim).expect("read victim after export"),
+            b"immutable-victim-payload",
+            "pre-planted symlink trap target must remain completely untouched"
+        );
+    }
 }
