@@ -9,7 +9,8 @@ use zonda_proto::{DocumentDiff, Transaction};
 use crate::bus::CommandBus;
 use crate::error::EngineError;
 use crate::history::{
-    PersistedHistory, load_history_file, save_history_file, verify_history_write_target,
+    PersistedHistory, PersistedHistoryRef, estimated_undo_entry_json_bytes, load_history_file,
+    save_history_file, verify_history_write_target,
 };
 
 /// Disk-backed transactional engine over a local Zonda Project folder.
@@ -116,17 +117,35 @@ impl ProjectEngine {
         validate_json_depth(project_json.as_bytes(), self.limits.max_depth)?;
 
         let history_json = loop {
-            let history = PersistedHistory::new(
+            let rendered = PersistedHistoryRef::new(
                 staged.revision(),
-                staged.undo_stack().to_vec(),
-                staged.redo_stack().to_vec(),
-            )?;
-            let rendered = history.to_json_pretty()?;
+                staged.undo_stack(),
+                staged.redo_stack(),
+            )?
+            .to_json_pretty()?;
             if rendered.len() <= self.limits.max_bytes {
                 validate_json_depth(rendered.as_bytes(), self.limits.max_depth)?;
                 break rendered;
             }
-            if !staged.drop_oldest_undo() {
+            if staged.undo_stack().is_empty() {
+                return Err(EngineError::Doc(DocError::FileTooLarge {
+                    actual: rendered.len() as u64,
+                    max: self.limits.max_bytes,
+                }));
+            }
+
+            let overflow = rendered.len().saturating_sub(self.limits.max_bytes);
+            let mut reclaimed: usize = 0;
+            let mut drop_count: usize = 0;
+            for entry in staged.undo_stack() {
+                reclaimed = reclaimed.saturating_add(estimated_undo_entry_json_bytes(entry)?);
+                drop_count = drop_count.saturating_add(1);
+                if reclaimed >= overflow {
+                    break;
+                }
+            }
+            let dropped = staged.drop_oldest_undo_entries(drop_count.max(1));
+            if dropped == 0 {
                 return Err(EngineError::Doc(DocError::FileTooLarge {
                     actual: rendered.len() as u64,
                     max: self.limits.max_bytes,

@@ -76,6 +76,61 @@ impl HistoryEntry {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct PersistedHistoryRef<'a> {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub undo_stack: &'a [HistoryEntry],
+    pub redo_stack: &'a [HistoryEntry],
+}
+
+impl<'a> PersistedHistoryRef<'a> {
+    pub(crate) fn new(
+        revision: u64,
+        undo_stack: &'a [HistoryEntry],
+        redo_stack: &'a [HistoryEntry],
+    ) -> Result<Self, EngineError> {
+        if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
+            return Err(EngineError::CorruptHistory {
+                reason: "non-empty undo/redo history cannot have revision 0",
+            });
+        }
+        if undo_stack.len().saturating_add(redo_stack.len()) > MAX_HISTORY_ENTRIES {
+            return Err(EngineError::CorruptHistory {
+                reason: "persisted undo/redo history exceeds maximum allowed entries",
+            });
+        }
+        Ok(Self {
+            schema_version: HISTORY_SCHEMA_VERSION,
+            revision,
+            undo_stack,
+            redo_stack,
+        })
+    }
+
+    pub(crate) fn to_json_pretty(&self) -> Result<String, EngineError> {
+        let mut rendered = serde_json::to_string_pretty(self)
+            .map_err(|source| EngineError::MalformedHistoryJson { source })?;
+        rendered.push('\n');
+        Ok(rendered)
+    }
+}
+
+pub(crate) fn estimated_undo_entry_json_bytes(entry: &HistoryEntry) -> Result<usize, EngineError> {
+    let rendered = serde_json::to_string_pretty(entry)
+        .map_err(|source| EngineError::MalformedHistoryJson { source })?;
+    let line_count = rendered
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    // Inside `"undo_stack": [...]`, each line is indented by 4 spaces plus a `,\n` separator.
+    Ok(rendered
+        .len()
+        .saturating_add(line_count.saturating_mul(4))
+        .saturating_add(2))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedHistory {
@@ -93,21 +148,6 @@ impl PersistedHistory {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
-    }
-
-    pub(crate) fn new(
-        revision: u64,
-        undo_stack: Vec<HistoryEntry>,
-        redo_stack: Vec<HistoryEntry>,
-    ) -> Result<Self, EngineError> {
-        let history = Self {
-            schema_version: HISTORY_SCHEMA_VERSION,
-            revision,
-            undo_stack,
-            redo_stack,
-        };
-        history.validate()?;
-        Ok(history)
     }
 
     pub(crate) fn validate(&self) -> Result<(), EngineError> {
@@ -141,14 +181,6 @@ impl PersistedHistory {
             entry.validate()?;
         }
         Ok(())
-    }
-
-    pub(crate) fn to_json_pretty(&self) -> Result<String, EngineError> {
-        self.validate()?;
-        let mut rendered = serde_json::to_string_pretty(self)
-            .map_err(|source| EngineError::MalformedHistoryJson { source })?;
-        rendered.push('\n');
-        Ok(rendered)
     }
 
     pub(crate) fn from_json_bytes_with_limits(

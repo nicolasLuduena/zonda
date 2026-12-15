@@ -90,13 +90,12 @@ impl CommandBus {
         &self.redo_stack
     }
 
-    pub(crate) fn drop_oldest_undo(&mut self) -> bool {
-        if self.undo_stack.is_empty() {
-            false
-        } else {
-            let _ = self.undo_stack.remove(0);
-            true
+    pub(crate) fn drop_oldest_undo_entries(&mut self, count: usize) -> usize {
+        let to_drop = count.min(self.undo_stack.len());
+        if to_drop > 0 {
+            let _ = self.undo_stack.drain(..to_drop);
         }
+        to_drop
     }
 
     /// Validates and executes every [`Command`] in `tx` atomically.

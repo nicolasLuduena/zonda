@@ -495,3 +495,83 @@ fn persisting_history_past_byte_limit_evicts_oldest_entries_so_project_reopens_c
             .starts_with("Deliverable 12 ")
     );
 }
+
+#[test]
+fn bulk_byte_trim_drops_hundreds_of_small_entries_in_one_pass_for_large_commit() {
+    // Seed 600 small undo entries in memory, persist near a 400 KiB budget, then commit a single
+    // large 128-command transaction that forces hundreds of oldest entries to be evicted at once.
+    let mut bus = CommandBus::new(sample_project()).expect("bus");
+    for i in 1..=600 {
+        let tx = Transaction::single(
+            format!("Step {i}"),
+            Command::RenameDeliverable {
+                deliverable_id: "d1".to_string(),
+                name: format!("Step {i}"),
+            },
+        )
+        .expect("tx");
+        let _ = bus
+            .commit(tx, "2026-12-15T10:00:00Z")
+            .expect("seed commit");
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("bulk-trim");
+    let (canonical_dir, _) =
+        init_project_in_dir(&project_dir, "Edge Cases", "2026-12-15T10:00:00Z").expect("init");
+    save_project_dir(&canonical_dir, bus.project()).expect("save seeded");
+
+    let history_path = canonical_dir
+        .join(INTERNALS_DIR_NAME)
+        .join(UNDO_HISTORY_FILE_NAME);
+    let seeded_history = serde_json::json!({
+        "schema_version": HISTORY_SCHEMA_VERSION,
+        "revision": bus.revision(),
+        "undo_stack": bus.undo_stack(),
+        "redo_stack": bus.redo_stack(),
+    });
+    let seeded_raw = serde_json::to_string_pretty(&seeded_history).expect("serialize");
+    fs::write(&history_path, &seeded_raw).expect("write seeded history");
+
+    // Set max_bytes right above the seeded history so adding a large 128-command batch must evict
+    // hundreds of older entries in a single commit.
+    let limits = ParseLimits {
+        max_bytes: seeded_raw.len() + 256,
+        max_depth: 64,
+    };
+    let mut engine = ProjectEngine::open_with_limits(&canonical_dir, limits).expect("open");
+    assert_eq!(engine.undo_len(), 600);
+
+    let mut big_commands = Vec::with_capacity(128);
+    for idx in 0..128 {
+        big_commands.push(Command::RenameDeliverable {
+            deliverable_id: "d1".to_string(),
+            name: format!("Bulk {idx} {}", "z".repeat(120)),
+        });
+    }
+    let big_tx = Transaction::new("Large 128-op batch", big_commands).expect("big tx");
+    let diff = engine
+        .commit(big_tx, "2026-12-15T11:00:00Z")
+        .expect("large commit must succeed via bulk eviction");
+    assert_eq!(diff.revision, 601);
+
+    let after_size = fs::metadata(&history_path).expect("meta").len() as usize;
+    assert!(after_size <= limits.max_bytes);
+    assert!(
+        engine.undo_len() < 500 && engine.undo_len() >= 1,
+        "expected bulk eviction of oldest entries, got undo_len={}",
+        engine.undo_len()
+    );
+
+    let mut reopened =
+        ProjectEngine::open_with_limits(&canonical_dir, limits).expect("reopen after bulk trim");
+    assert_eq!(reopened.revision(), 601);
+    let _ = reopened.undo().expect("undo large batch");
+    assert_eq!(reopened.project().deliverables["d1"].name, "Step 600");
+    let _ = reopened.redo().expect("redo large batch");
+    assert!(
+        reopened.project().deliverables["d1"]
+            .name
+            .starts_with("Bulk 127 ")
+    );
+}
