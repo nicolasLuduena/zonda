@@ -125,6 +125,7 @@ fn timeline_edit_commands_and_diffs_roundtrip_with_exact_ticks_and_ranges() {
                     old_clips: vec![sample_clip("clip-main", Ticks::ZERO, f10, Ticks::ZERO)],
                     new_clips: Vec::new(),
                 }],
+                audio_track_transitions: Vec::new(),
             },
         ],
     };
