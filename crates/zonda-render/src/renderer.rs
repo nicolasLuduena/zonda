@@ -1,0 +1,765 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use bytemuck::{Pod, Zeroable};
+use zonda_doc::{
+    ColorRgba, EvaluatedImageLayer, EvaluatedScene, MAX_CANVAS_DIMENSION, Transform2D,
+    resolve_project_asset_path,
+};
+
+use crate::error::RenderError;
+use crate::image_io::decode_image_file_bounded;
+
+const SHADER_SOURCE: &str = include_str!("shader.wgsl");
+const INITIAL_UNIFORM_SLOTS: u32 = 256;
+
+/// Opaque device identity key enabling Rune-free device-change detection and GPU resource rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceKey(pub u64);
+
+/// Plain-data viewport draw descriptor bridging `zonda-ui` (`EffectSite`) or offscreen targets into `zonda-render`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportDrawParams {
+    /// Slot rectangle in target device pixels: `[x, y, width, height]`.
+    pub rect: [f32; 4],
+    /// Render-pass target origin offset in device pixels (non-zero inside isolated layers).
+    pub origin: [f32; 2],
+    /// Render-pass target dimensions in device pixels (`[width, height]`).
+    pub size: [u32; 2],
+    /// Clip scissor in target device pixels: `[x, y, width, height]`.
+    pub scissor: [u32; 4],
+    /// Render-pass color attachment format.
+    pub format: wgpu::TextureFormat,
+    /// True when host blends premultiplied sRGB directly (Rune default);
+    /// false when rendering linear premultiplied RGB (e.g. `*Srgb` or linear targets).
+    pub srgb_blend: bool,
+    /// Overall slot opacity in `[0.0, 1.0]`.
+    pub opacity: f32,
+}
+
+impl ViewportDrawParams {
+    /// Constructs parameters covering the full `[0, 0, width, height]` offscreen target.
+    pub fn full_target(
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        srgb_blend: bool,
+    ) -> Self {
+        Self {
+            rect: [0.0, 0.0, width as f32, height as f32],
+            origin: [0.0, 0.0],
+            size: [width, height],
+            scissor: [0, 0, width, height],
+            format,
+            srgb_blend,
+            opacity: 1.0,
+        }
+    }
+}
+
+/// Clamps a scissor rectangle `[x, y, w, h]` against `target_size = [target_w, target_h]`.
+/// Returns `None` when the clamped scissor area is empty.
+pub fn clamp_scissor(scissor: [u32; 4], target_size: [u32; 2]) -> Option<[u32; 4]> {
+    let sx = scissor[0].min(target_size[0]);
+    let sy = scissor[1].min(target_size[1]);
+    let sw = scissor[2].min(target_size[0].saturating_sub(sx));
+    let sh = scissor[3].min(target_size[1].saturating_sub(sy));
+    if sw == 0 || sh == 0 {
+        None
+    } else {
+        Some([sx, sy, sw, sh])
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct LayerUniforms {
+    corners: [[f32; 4]; 4],
+    tint: [f32; 4],
+    flags: [f32; 4],
+}
+
+struct CachedTexture {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+struct GpuState {
+    shader: wgpu::ShaderModule,
+    uniform_bgl: wgpu::BindGroupLayout,
+    texture_bgl: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    uniform_stride: u32,
+    uniform_capacity: u32,
+    next_uniform_slot: u32,
+    _white_texture: wgpu::Texture,
+    white_bind_group: wgpu::BindGroup,
+    textures: HashMap<String, CachedTexture>,
+}
+
+/// Rune-free pure-`wgpu` scene renderer supporting per-format pipeline caching, dynamic uniform
+/// offsets, isolated layer `origin`/`scissor`/`srgb_blend`, `DeviceKey` recreation, and `release_gpu()`.
+pub struct SceneRenderer {
+    device_key: Option<DeviceKey>,
+    gpu: Option<GpuState>,
+}
+
+impl Default for SceneRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneRenderer {
+    /// Creates an uninitialized renderer with zero GPU handles allocated.
+    pub fn new() -> Self {
+        Self {
+            device_key: None,
+            gpu: None,
+        }
+    }
+
+    /// Returns the currently bound [`DeviceKey`], if GPU resources are initialized.
+    pub fn device_key(&self) -> Option<DeviceKey> {
+        self.device_key
+    }
+
+    /// Returns `true` if GPU pipelines/buffers/textures are currently allocated.
+    pub fn has_gpu_resources(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Returns the number of cached per-format `wgpu::RenderPipeline` instances.
+    pub fn cached_pipeline_count(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |gpu| gpu.pipelines.len())
+    }
+
+    /// Returns `true` if a `wgpu::RenderPipeline` is currently cached for `format`.
+    pub fn pipeline_cached_for(&self, format: wgpu::TextureFormat) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.pipelines.contains_key(&format))
+    }
+
+    /// Ensures GPU resources are initialized for `device_key`, rebuilding all GPU resources if
+    /// `device_key` changed or resources were previously released. Returns `true` when (re)built.
+    pub fn ensure_device(&mut self, device_key: DeviceKey, device: &wgpu::Device) -> bool {
+        if self.device_key == Some(device_key) && self.gpu.is_some() {
+            return false;
+        }
+        self.gpu = Some(GpuState::new(device));
+        self.device_key = Some(device_key);
+        true
+    }
+
+    /// Drops every GPU handle (pipelines, buffers, textures, sampler) and clears `device_key`.
+    pub fn release_gpu(&mut self) {
+        self.gpu = None;
+        self.device_key = None;
+    }
+
+    /// Resets the dynamic uniform buffer slot cursor at the start of a new frame/command submission.
+    pub fn begin_frame(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.next_uniform_slot = 0;
+        }
+    }
+
+    /// Uploads (or updates) an RGBA8 sRGB image texture keyed by `media_id`.
+    pub fn upload_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        media_id: &str,
+        width: u32,
+        height: u32,
+        rgba8_srgb: &[u8],
+    ) -> Result<(), RenderError> {
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION
+        {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        if rgba8_srgb.len() != expected {
+            return Err(RenderError::InvalidBufferLength {
+                expected,
+                actual: rgba8_srgb.len(),
+            });
+        }
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zonda-render image layer texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba8_srgb,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width.saturating_mul(4)),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zonda-render image bind group"),
+            layout: &gpu.texture_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                },
+            ],
+        });
+
+        gpu.textures.insert(
+            media_id.to_string(),
+            CachedTexture {
+                width,
+                height,
+                _texture: texture,
+                bind_group,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Loads, decodes (bounded), and uploads all image textures required by `scene` from `<project>/assets/`.
+    pub fn prepare_scene_from_project(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project_dir: &Path,
+        scene: &EvaluatedScene,
+    ) -> Result<(), RenderError> {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Err(RenderError::DeviceNotInitialized);
+        };
+
+        // Ensure white texture is uploaded (always lazily written once on first prepare/render).
+        let _ = gpu;
+
+        for layer in &scene.layers {
+            let already_loaded = self.gpu.as_ref().is_some_and(|state| {
+                state
+                    .textures
+                    .get(&layer.media_id)
+                    .is_some_and(|tex| {
+                        tex.width == layer.source_width && tex.height == layer.source_height
+                    })
+            });
+            if already_loaded {
+                continue;
+            }
+
+            let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
+            let decoded = decode_image_file_bounded(&resolved)?;
+            self.upload_image(
+                device,
+                queue,
+                &layer.media_id,
+                decoded.width,
+                decoded.height,
+                &decoded.pixels,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Renders `scene` into an existing `&mut wgpu::RenderPass<'_>` obeying `params.{rect, origin, size, scissor, format, srgb_blend, opacity}`.
+    pub fn render_into_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &EvaluatedScene,
+        params: &ViewportDrawParams,
+    ) -> Result<(), RenderError> {
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+
+        if scene.canvas_width == 0 || scene.canvas_height == 0 {
+            return Err(RenderError::InvalidDimensions {
+                width: scene.canvas_width,
+                height: scene.canvas_height,
+            });
+        }
+        if params.size[0] == 0 || params.size[1] == 0 {
+            return Ok(());
+        }
+
+        let Some([sx, sy, sw, sh]) = clamp_scissor(params.scissor, params.size) else {
+            return Ok(());
+        };
+
+        // Upload 1x1 white texel for solid background quad.
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu._white_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let draws_needed = (scene.layers.len() as u32).saturating_add(1);
+        gpu.ensure_uniform_slots(device, gpu.next_uniform_slot.saturating_add(draws_needed));
+        let pipeline = gpu.pipeline_for_format(device, params.format);
+
+        pass.set_scissor_rect(sx, sy, sw, sh);
+        pass.set_pipeline(pipeline);
+
+        let srgb_flag = if params.srgb_blend { 1.0 } else { 0.0 };
+        let slot_opacity = params.opacity.clamp(0.0, 1.0);
+
+        // 1. Background quad covering the viewport slot.
+        let bg_corners = compute_canvas_quad_ndc(
+            scene.canvas_width,
+            scene.canvas_height,
+            params,
+        );
+        let bg_uniform = LayerUniforms {
+            corners: bg_corners,
+            tint: color_to_array(scene.background),
+            flags: [slot_opacity, srgb_flag, 0.0, 0.0],
+        };
+        let bg_offset = gpu.write_uniform_slot(queue, &bg_uniform);
+        pass.set_bind_group(0, &gpu.uniform_bind_group, &[bg_offset]);
+        pass.set_bind_group(1, &gpu.white_bind_group, &[]);
+        pass.draw(0..6, 0..1);
+
+        // 2. Visible image layers in back-to-front painter's order.
+        for layer in &scene.layers {
+            if !gpu.textures.contains_key(&layer.media_id) {
+                return Err(RenderError::MissingUploadedTexture {
+                    media_id: layer.media_id.clone(),
+                });
+            }
+            let corners = compute_layer_quad_ndc(
+                layer,
+                scene.canvas_width,
+                scene.canvas_height,
+                params,
+            );
+            let layer_uniform = LayerUniforms {
+                corners,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                flags: [
+                    (layer.opacity * slot_opacity).clamp(0.0, 1.0),
+                    srgb_flag,
+                    0.0,
+                    0.0,
+                ],
+            };
+            let offset = gpu.write_uniform_slot(queue, &layer_uniform);
+            let cached = gpu
+                .textures
+                .get(&layer.media_id)
+                .ok_or_else(|| RenderError::MissingUploadedTexture {
+                    media_id: layer.media_id.clone(),
+                })?;
+            pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+            pass.set_bind_group(1, &cached.bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+
+        Ok(())
+    }
+}
+
+impl GpuState {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zonda-render layer shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
+        });
+
+        let uniform_min_size = wgpu::BufferSize::new(std::mem::size_of::<LayerUniforms>() as u64);
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zonda-render dynamic uniform bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: uniform_min_size,
+                },
+                count: None,
+            }],
+        });
+
+        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zonda-render layer texture bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zonda-render pipeline layout"),
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
+            immediate_size: 0,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("zonda-render linear clamp sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let alignment = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let uniform_stride = align_up_u32(std::mem::size_of::<LayerUniforms>() as u32, alignment);
+        let (uniform_buffer, uniform_bind_group) =
+            create_uniform_buffer(device, &uniform_bgl, uniform_stride, INITIAL_UNIFORM_SLOTS);
+
+        let white_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zonda-render 1x1 white texture"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let white_view = white_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let white_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zonda-render 1x1 white bind group"),
+            layout: &texture_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        Self {
+            shader,
+            uniform_bgl,
+            texture_bgl,
+            pipeline_layout,
+            pipelines: HashMap::new(),
+            sampler,
+            uniform_buffer,
+            uniform_bind_group,
+            uniform_stride,
+            uniform_capacity: INITIAL_UNIFORM_SLOTS,
+            next_uniform_slot: 0,
+            _white_texture: white_texture,
+            white_bind_group,
+            textures: HashMap::new(),
+        }
+    }
+
+    fn ensure_uniform_slots(&mut self, device: &wgpu::Device, required_slots: u32) {
+        if required_slots <= self.uniform_capacity {
+            return;
+        }
+        let mut new_cap = self.uniform_capacity.max(1);
+        while new_cap < required_slots {
+            new_cap = new_cap.saturating_mul(2);
+        }
+        let (buffer, bind_group) =
+            create_uniform_buffer(device, &self.uniform_bgl, self.uniform_stride, new_cap);
+        self.uniform_buffer = buffer;
+        self.uniform_bind_group = bind_group;
+        self.uniform_capacity = new_cap;
+        self.next_uniform_slot = 0;
+    }
+
+    fn write_uniform_slot(&mut self, queue: &wgpu::Queue, uniforms: &LayerUniforms) -> u32 {
+        let slot = self.next_uniform_slot;
+        self.next_uniform_slot = self.next_uniform_slot.saturating_add(1);
+        let offset = slot.saturating_mul(self.uniform_stride);
+        queue.write_buffer(
+            &self.uniform_buffer,
+            u64::from(offset),
+            bytemuck::bytes_of(uniforms),
+        );
+        offset
+    }
+
+    fn pipeline_for_format(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
+        let shader = &self.shader;
+        let layout = &self.pipeline_layout;
+        self.pipelines.entry(format).or_insert_with(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("zonda-render layer pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+}
+
+fn create_uniform_buffer(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    stride: u32,
+    slots: u32,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let total_size = u64::from(stride).saturating_mul(u64::from(slots));
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("zonda-render dynamic uniform buffer"),
+        size: total_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zonda-render dynamic uniform bind group"),
+        layout: bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<LayerUniforms>() as u64),
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+fn align_up_u32(value: u32, alignment: u32) -> u32 {
+    if alignment == 0 {
+        return value;
+    }
+    let rem = value % alignment;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(alignment - rem)
+    }
+}
+
+fn color_to_array(c: ColorRgba) -> [f32; 4] {
+    [c.r, c.g, c.b, c.a]
+}
+
+fn canvas_point_to_ndc(
+    cx: f64,
+    cy: f64,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+) -> [f32; 2] {
+    let local_x = f64::from(params.rect[0]) - f64::from(params.origin[0]);
+    let local_y = f64::from(params.rect[1]) - f64::from(params.origin[1]);
+    let local_w = f64::from(params.rect[2]);
+    let local_h = f64::from(params.rect[3]);
+
+    let px = local_x + (cx / f64::from(canvas_width)) * local_w;
+    let py = local_y + (cy / f64::from(canvas_height)) * local_h;
+
+    let target_w = f64::from(params.size[0]);
+    let target_h = f64::from(params.size[1]);
+
+    let ndc_x = (px / target_w) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (py / target_h) * 2.0;
+    [ndc_x as f32, ndc_y as f32]
+}
+
+fn compute_canvas_quad_ndc(
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let cw = f64::from(canvas_width);
+    let ch = f64::from(canvas_height);
+    let tl = canvas_point_to_ndc(0.0, 0.0, canvas_width, canvas_height, params);
+    let tr = canvas_point_to_ndc(cw, 0.0, canvas_width, canvas_height, params);
+    let bl = canvas_point_to_ndc(0.0, ch, canvas_width, canvas_height, params);
+    let br = canvas_point_to_ndc(cw, ch, canvas_width, canvas_height, params);
+    [
+        [tl[0], tl[1], 0.0, 0.0],
+        [tr[0], tr[1], 1.0, 0.0],
+        [bl[0], bl[1], 0.0, 1.0],
+        [br[0], br[1], 1.0, 1.0],
+    ]
+}
+
+fn compute_layer_quad_ndc(
+    layer: &EvaluatedImageLayer,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let Transform2D {
+        x,
+        y,
+        scale_x,
+        scale_y,
+        rotation_deg,
+    } = layer.transform;
+
+    let half_w = 0.5 * f64::from(layer.source_width) * f64::from(scale_x);
+    let half_h = 0.5 * f64::from(layer.source_height) * f64::from(scale_y);
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
+    let cx = f64::from(x);
+    let cy = f64::from(y);
+
+    let corner_specs = [
+        (-half_w, -half_h, 0.0_f32, 0.0_f32),
+        (half_w, -half_h, 1.0_f32, 0.0_f32),
+        (-half_w, half_h, 0.0_f32, 1.0_f32),
+        (half_w, half_h, 1.0_f32, 1.0_f32),
+    ];
+
+    let mut out = [[0.0_f32; 4]; 4];
+    for (dst, (lx, ly, u, v)) in out.iter_mut().zip(corner_specs) {
+        let rx = lx * cos_t - ly * sin_t;
+        let ry = lx * sin_t + ly * cos_t;
+        let ndc = canvas_point_to_ndc(cx + rx, cy + ry, canvas_width, canvas_height, params);
+        *dst = [ndc[0], ndc[1], u, v];
+    }
+    out
+}
+
+/// Computes `(sin(deg), cos(deg))` with exact values on cardinal multiples of 90 degrees so
+/// axis-aligned rotated renders have zero floating-point drift.
+fn exact_sin_cos_deg(deg: f64) -> (f64, f64) {
+    let normalized = deg.rem_euclid(360.0);
+    if (normalized - 0.0).abs() < 1e-12 || (normalized - 360.0).abs() < 1e-12 {
+        (0.0, 1.0)
+    } else if (normalized - 90.0).abs() < 1e-12 {
+        (1.0, 0.0)
+    } else if (normalized - 180.0).abs() < 1e-12 {
+        (0.0, -1.0)
+    } else if (normalized - 270.0).abs() < 1e-12 {
+        (-1.0, 0.0)
+    } else {
+        deg.to_radians().sin_cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_up_handles_alignment_boundaries() {
+        assert_eq!(align_up_u32(96, 256), 256);
+        assert_eq!(align_up_u32(256, 256), 256);
+        assert_eq!(align_up_u32(257, 256), 512);
+    }
+
+    #[test]
+    fn exact_sin_cos_deg_is_exact_on_cardinal_angles() {
+        assert_eq!(exact_sin_cos_deg(0.0), (0.0, 1.0));
+        assert_eq!(exact_sin_cos_deg(90.0), (1.0, 0.0));
+        assert_eq!(exact_sin_cos_deg(180.0), (0.0, -1.0));
+        assert_eq!(exact_sin_cos_deg(270.0), (-1.0, 0.0));
+        assert_eq!(exact_sin_cos_deg(-90.0), (-1.0, 0.0));
+    }
+}

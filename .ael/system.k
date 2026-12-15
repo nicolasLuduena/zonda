@@ -11,6 +11,7 @@ ael.Decision("downward_crate_dag") {
     governs = [
         ref.component("zonda_non_ui")
         ref.component("zonda_doc")
+        ref.component("zonda_render")
         ref.component("zonda_cli")
     ]
     rejected_alternatives = {
@@ -28,6 +29,7 @@ ael.Invariant("strict_layer_firewall") {
     scope = [
         ref.component("zonda_non_ui")
         ref.component("zonda_doc")
+        ref.component("zonda_render")
         ref.component("zonda_cli")
     ]
 }
@@ -79,6 +81,12 @@ ael.Component("marketing_brand_kit") {
     statement = "Higher-level marketing, Brand Kit, and campaign-pack modules forbidden inside general-purpose zonda-doc Core."
 }
 
+ael.Component("zonda_render_forbidden") {
+    external = True
+    title = "Substrates and upward layers forbidden inside L3 zonda-render"
+    statement = "zonda-engine, SQLite, zondad, zonda-acp, zonda-ui, and FFmpeg are forbidden inside pure-wgpu zonda-render (ADR-0001)."
+}
+
 # --- Internal workspace components ---
 
 ael.Component("zonda_non_ui") {
@@ -103,6 +111,10 @@ ael.Component("zonda_doc") {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L1 zonda-doc must not depend upward on the zonda CLI crate."
         }
+        ael.Forbid(ref.component("zonda_render")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L1 zonda-doc must not depend upward on L3 zonda-render."
+        }
         ael.Forbid(ref.component("zonda_upward_layers")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L1 zonda-doc must contain zero UI, Engine/SQLite, Render, Media, Proto, Plugin, ACP, or daemon imports."
@@ -120,14 +132,43 @@ ael.Component("zonda_doc") {
     ]
 }
 
+ael.Component("zonda_render") {
+    parent = ref.component("zonda_non_ui")
+    runtime = "in_process_rust_crate"
+    title = "zonda-render (L3 pure-wgpu renderer)"
+    statement = "Rune-free wgpu scene renderer and offscreen PNG exporter consuming evaluated scenes from zonda-doc."
+    uses = [
+        ael.Use(ref.component("zonda_doc")) {
+            purpose = "Consume EvaluatedScene and resolve validated project asset/export paths."
+        }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("zonda_cli")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-render must not depend upward on the zonda CLI crate."
+        }
+        ael.Forbid(ref.component("zonda_render_forbidden")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-render must contain zero zonda-engine/SQLite, zondad, ACP, UI, or FFmpeg imports."
+        }
+    ]
+    preserves = [
+        ref.invariant("strict_layer_firewall")
+        ref.invariant("canonical_path_boundaries")
+    ]
+}
+
 ael.Component("zonda_cli") {
     parent = ref.component("zonda_non_ui")
     runtime = "cli_binary"
     title = "zonda CLI"
-    statement = "Provides zonda project new/open/ls commands and manages the configurable Hybrid Project registry (projects.json)."
+    statement = "Provides zonda project new/open/ls, zonda import, and zonda export --png commands plus the Hybrid Project registry."
     uses = [
         ael.Use(ref.component("zonda_doc")) {
-            purpose = "Initialize, validate, load, and atomically persist Project folders and bounded files."
+            purpose = "Initialize, validate, load, import Smart Media, evaluate scenes, and atomically persist Project folders."
+        }
+        ael.Use(ref.component("zonda_render")) {
+            purpose = "Render evaluated static Compositions offscreen via wgpu and export deterministic PNGs."
         }
     ]
     preserves = [
@@ -146,7 +187,6 @@ impl.Bind(ref.component("rune")) {
 impl.Bind(ref.component("zonda_upward_layers")) {
     packages = [
         "zonda_engine"
-        "zonda_render"
         "zonda_media"
         "zonda_proto"
         "zonda_plugin"
@@ -168,12 +208,35 @@ impl.Bind(ref.component("marketing_brand_kit")) {
     ]
 }
 
+impl.Bind(ref.component("zonda_render_forbidden")) {
+    packages = [
+        "zonda_engine"
+        "rusqlite"
+        "zondad"
+        "zonda_acp"
+        "zonda_ui"
+        "ffmpeg_next"
+    ]
+}
+
 impl.Bind(ref.component("zonda_doc")) {
     owns = [impl.glob("crates/zonda-doc/src/**")]
     code = [
         impl.symbol("project::Project")
+        impl.symbol("eval::eval_deliverable")
+        impl.symbol("media::import_image_copy")
         impl.symbol("bounds::validate_json_depth")
         impl.symbol("paths::validate_no_traversal")
+    ]
+}
+
+impl.Bind(ref.component("zonda_render")) {
+    owns = [impl.glob("crates/zonda-render/src/**")]
+    code = [
+        impl.symbol("renderer::SceneRenderer")
+        impl.symbol("renderer::ViewportDrawParams")
+        impl.symbol("renderer::DeviceKey")
+        impl.symbol("offscreen::OffscreenGpu")
     ]
 }
 
@@ -193,6 +256,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
 impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
     ]
 }
@@ -200,12 +264,15 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
 impl.Bind(ref.invariant("canonical_path_boundaries")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
+        impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
     ]
 }
 
 impl.Bind(ref.invariant("deterministic_project_persistence")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
     ]
 }

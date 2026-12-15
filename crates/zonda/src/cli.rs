@@ -22,6 +22,49 @@ pub struct Cli {
 pub enum TopCommand {
     /// Create, open, and list local Zonda Projects.
     Project(ProjectArgs),
+
+    /// Import a small image asset (<= 25 MiB) non-destructively into `<project>/assets/`.
+    Import(ImportArgs),
+
+    /// Render and export a Deliverable into `<project>/exports/`.
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Source image file path on disk (never mutated).
+    pub source: PathBuf,
+
+    /// Path to the target Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Smart Media identifier stored in `zonda.json` (defaults to a sanitized stem).
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Optional destination filename strictly inside `<project>/assets/`.
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Export the evaluated static Composition as a PNG file.
+    #[arg(long)]
+    pub png: bool,
+
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Deliverable ID to export (optional when the Project defines exactly one Deliverable).
+    #[arg(long)]
+    pub deliverable: Option<String>,
+
+    /// Relative output filename strictly inside `<project>/exports/` (defaults to `<deliverable>.png`).
+    #[arg(long)]
+    pub out: Option<String>,
 }
 
 #[derive(Debug, Args)]

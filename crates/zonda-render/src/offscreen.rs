@@ -1,0 +1,424 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zonda_doc::{
+    DocError, EXPORTS_DIR_NAME, EvaluatedScene, MAX_CANVAS_DIMENSION, resolve_project_export_path,
+    validate_no_traversal, write_atomic,
+};
+
+use crate::error::RenderError;
+use crate::image_io::{RgbaImageBuffer, encode_png_bytes, f16_to_f32, linear_to_srgb_channel};
+use crate::renderer::{DeviceKey, SceneRenderer, ViewportDrawParams};
+
+static NEXT_DEVICE_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Headless offscreen `wgpu` context for static rendering and PNG export without Rune or a window.
+pub struct OffscreenGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    device_key: DeviceKey,
+}
+
+impl OffscreenGpu {
+    /// Initializes an offscreen `wgpu` device without requiring `wgpu::Features::IMMEDIATES`.
+    /// Falls back cleanly to a software Vulkan/adapter when no hardware GPU is present.
+    pub fn new() -> Result<Self, RenderError> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(request_adapter_with_fallback(&instance))
+            .ok_or(RenderError::NoAdapter)?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("zonda-render offscreen device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|err| RenderError::RequestDevice {
+            message: err.to_string(),
+        })?;
+
+        let device_key = DeviceKey(NEXT_DEVICE_KEY.fetch_add(1, Ordering::Relaxed));
+        Ok(Self {
+            device,
+            queue,
+            device_key,
+        })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn device_key(&self) -> DeviceKey {
+        self.device_key
+    }
+
+    /// Renders `scene` into an offscreen `wgpu::Texture` matching `params.{size, format}` and reads
+    /// back straight RGBA8 pixels.
+    pub fn render_scene_offscreen(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        scene: &EvaluatedScene,
+        params: &ViewportDrawParams,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        let width = params.size[0];
+        let height = params.size[1];
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION
+        {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+
+        let bpp = bytes_per_pixel(params.format)?;
+        renderer.ensure_device(self.device_key, &self.device);
+        renderer.begin_frame();
+        renderer.prepare_scene_from_project(&self.device, &self.queue, project_dir, scene)?;
+
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zonda-render offscreen target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: params.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded_bytes_per_row = width
+            .checked_mul(bpp)
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = align_up_u32(unpadded_bytes_per_row, align);
+        let readback_size = u64::from(padded_bytes_per_row)
+            .checked_mul(u64::from(height))
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+
+        let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("zonda-render offscreen readback buffer"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("zonda-render offscreen encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zonda-render offscreen pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render_into_pass(&self.device, &self.queue, &mut pass, scene, params)?;
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let map_result = rx.recv().map_err(|_| RenderError::BufferMapFailed)?;
+        map_result.map_err(|_| RenderError::BufferMapFailed)?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|_| RenderError::BufferMapFailed)?;
+        let pixels = decode_readback_to_rgba8(
+            &mapped,
+            width,
+            height,
+            padded_bytes_per_row as usize,
+            params.format,
+            params.srgb_blend,
+        )?;
+        drop(mapped);
+        readback_buffer.unmap();
+
+        RgbaImageBuffer::new(width, height, pixels)
+    }
+
+    /// Renders `scene` offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes deterministic PNG
+    /// bytes, and atomically writes the file strictly inside `<project>/exports/`.
+    pub fn export_scene_png(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        scene: &EvaluatedScene,
+        output_path: &Path,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        let validated_path = validate_export_target_path(project_dir, output_path)?;
+        let parent_dir = validated_path.parent().ok_or_else(|| {
+            RenderError::Doc(DocError::PathTraversal {
+                path: output_path.to_path_buf(),
+            })
+        })?;
+        let file_name = validated_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                RenderError::Doc(DocError::PathTraversal {
+                    path: output_path.to_path_buf(),
+                })
+            })?;
+
+        let params = ViewportDrawParams::full_target(
+            scene.output_width,
+            scene.output_height,
+            wgpu::TextureFormat::Bgra8Unorm,
+            true,
+        );
+        let rendered = self.render_scene_offscreen(renderer, project_dir, scene, &params)?;
+        let png_bytes = encode_png_bytes(&rendered)?;
+        let _ = write_atomic(parent_dir, file_name, &png_bytes)?;
+        Ok(rendered)
+    }
+}
+
+async fn request_adapter_with_fallback(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    if let Ok(adapter) = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+    {
+        return Some(adapter);
+    }
+
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            apply_limit_buckets: false,
+        })
+        .await
+        .ok()
+}
+
+/// Accepts either a relative path inside `<project>/exports/` or a path already rooted inside
+/// `<project>/exports/`, rejecting traversal and symlink escapes outside `<project>/exports/`.
+fn validate_export_target_path(
+    project_dir: &Path,
+    output_path: &Path,
+) -> Result<PathBuf, RenderError> {
+    validate_no_traversal(project_dir)?;
+    validate_no_traversal(output_path)?;
+
+    let canonical_project = std::fs::canonicalize(project_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: project_dir.to_path_buf(),
+            source,
+        })
+    })?;
+
+    let rel_str = if output_path.is_absolute() {
+        let exports_root = canonical_project.join(EXPORTS_DIR_NAME);
+        let stripped = output_path.strip_prefix(&exports_root).map_err(|_| {
+            RenderError::Doc(DocError::PathTraversal {
+                path: output_path.to_path_buf(),
+            })
+        })?;
+        stripped
+            .to_str()
+            .ok_or_else(|| {
+                RenderError::Doc(DocError::PathTraversal {
+                    path: output_path.to_path_buf(),
+                })
+            })?
+            .to_string()
+    } else {
+        output_path
+            .to_str()
+            .ok_or_else(|| {
+                RenderError::Doc(DocError::PathTraversal {
+                    path: output_path.to_path_buf(),
+                })
+            })?
+            .to_string()
+    };
+
+    let resolved = resolve_project_export_path(&canonical_project, &rel_str)?;
+    Ok(resolved)
+}
+
+fn bytes_per_pixel(format: wgpu::TextureFormat) -> Result<u32, RenderError> {
+    match format {
+        wgpu::TextureFormat::Bgra8Unorm
+        | wgpu::TextureFormat::Bgra8UnormSrgb
+        | wgpu::TextureFormat::Rgba8Unorm
+        | wgpu::TextureFormat::Rgba8UnormSrgb => Ok(4),
+        wgpu::TextureFormat::Rgba16Float => Ok(8),
+        other => Err(RenderError::UnsupportedTargetFormat { format: other }),
+    }
+}
+
+fn align_up_u32(value: u32, alignment: u32) -> u32 {
+    if alignment == 0 {
+        return value;
+    }
+    let rem = value % alignment;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(alignment - rem)
+    }
+}
+
+fn decode_readback_to_rgba8(
+    mapped: &[u8],
+    width: u32,
+    height: u32,
+    padded_row_bytes: usize,
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
+) -> Result<Vec<u8>, RenderError> {
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(RenderError::InvalidDimensions { width, height })?;
+    let mut out = Vec::with_capacity(pixel_count.saturating_mul(4));
+
+    for row in 0..(height as usize) {
+        let row_start = row
+            .checked_mul(padded_row_bytes)
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        match format {
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+                let row_len = (width as usize).saturating_mul(4);
+                let row_bytes = mapped
+                    .get(row_start..row_start.saturating_add(row_len))
+                    .ok_or(RenderError::BufferMapFailed)?;
+                for &[b, g, r, a] in row_bytes.as_chunks::<4>().0 {
+                    let (sr, sg, sb) = unpremultiply_u8(r, g, b, a);
+                    out.extend_from_slice(&[sr, sg, sb, a]);
+                }
+            }
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+                let row_len = (width as usize).saturating_mul(4);
+                let row_bytes = mapped
+                    .get(row_start..row_start.saturating_add(row_len))
+                    .ok_or(RenderError::BufferMapFailed)?;
+                for &[r, g, b, a] in row_bytes.as_chunks::<4>().0 {
+                    let (sr, sg, sb) = unpremultiply_u8(r, g, b, a);
+                    out.extend_from_slice(&[sr, sg, sb, a]);
+                }
+            }
+            wgpu::TextureFormat::Rgba16Float => {
+                let row_len = (width as usize).saturating_mul(8);
+                let row_bytes = mapped
+                    .get(row_start..row_start.saturating_add(row_len))
+                    .ok_or(RenderError::BufferMapFailed)?;
+                for &[r0, r1, g0, g1, b0, b1, a0, a1] in row_bytes.as_chunks::<8>().0 {
+                    let r_bits = u16::from_le_bytes([r0, r1]);
+                    let g_bits = u16::from_le_bytes([g0, g1]);
+                    let b_bits = u16::from_le_bytes([b0, b1]);
+                    let a_bits = u16::from_le_bytes([a0, a1]);
+
+                    let mut r = f16_to_f32(r_bits);
+                    let mut g = f16_to_f32(g_bits);
+                    let mut b = f16_to_f32(b_bits);
+                    let a = f16_to_f32(a_bits).clamp(0.0, 1.0);
+
+                    if a > 1e-6 {
+                        r = (r / a).clamp(0.0, 1.0);
+                        g = (g / a).clamp(0.0, 1.0);
+                        b = (b / a).clamp(0.0, 1.0);
+                    } else {
+                        r = 0.0;
+                        g = 0.0;
+                        b = 0.0;
+                    }
+
+                    if !srgb_blend {
+                        r = linear_to_srgb_channel(r);
+                        g = linear_to_srgb_channel(g);
+                        b = linear_to_srgb_channel(b);
+                    }
+
+                    out.extend_from_slice(&[
+                        float_to_u8(r),
+                        float_to_u8(g),
+                        float_to_u8(b),
+                        float_to_u8(a),
+                    ]);
+                }
+            }
+            other => return Err(RenderError::UnsupportedTargetFormat { format: other }),
+        }
+    }
+
+    Ok(out)
+}
+
+fn unpremultiply_u8(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8) {
+    if a == 255 {
+        return (r, g, b);
+    }
+    if a == 0 {
+        return (0, 0, 0);
+    }
+    let af = f32::from(a) / 255.0;
+    (
+        float_to_u8((f32::from(r) / 255.0 / af).clamp(0.0, 1.0)),
+        float_to_u8((f32::from(g) / 255.0 / af).clamp(0.0, 1.0)),
+        float_to_u8((f32::from(b) / 255.0 / af).clamp(0.0, 1.0)),
+    )
+}
+
+fn float_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
