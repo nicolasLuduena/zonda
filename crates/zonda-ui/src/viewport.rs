@@ -467,7 +467,7 @@ impl ViewportCompositor {
         video: &ActiveVideoViewportSnapshot,
         params: &ViewportDrawParams,
     ) -> Result<bool, zonda_render::RenderError> {
-        self.is_playing = video.is_playing;
+        self.is_playing = video.is_playing || video.is_scrubbing;
         self.ensure_device(device_key, device);
         self.renderer.begin_frame();
 
@@ -547,7 +547,7 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
         let has_slot = f.effect_slot(CANVAS_VIEWPORT_SLOT).is_some();
 
         if has_slot && let Some(video) = f.rt.state.active_video_viewport() {
-            self.is_playing = video.is_playing;
+            self.is_playing = video.is_playing || video.is_scrubbing;
             self.last_drew_own = true;
             let render_key = RenderDeviceKey(f.device_key().as_u64());
             self.ensure_device(render_key, f.device);

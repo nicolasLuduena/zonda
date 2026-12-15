@@ -1,13 +1,14 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rune::tok::motion;
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, ScrollSpec,
-    Spring, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
+    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
+    ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
-use zonda_doc::{ColorRgba, Page};
+use zonda_doc::{ColorRgba, CompositionKind, Page};
 use zonda_time::Ticks;
 
 use crate::daemon::{
@@ -25,6 +26,14 @@ use crate::playback::{
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
 use crate::theme::DirectionCTheme;
+use crate::timeline::{
+    SelectedTimelineClip, TimelineLaneKind, build_move_clip_transaction,
+    build_ripple_delete_clip_transaction, build_split_clip_transaction, build_timeline_snapshot,
+    build_trim_clip_in_transaction, build_trim_clip_out_transaction, compute_edit_availability,
+    resolve_nudge_move_target, resolve_selected_clip, resolve_trim_in_target,
+    resolve_trim_out_target,
+};
+use crate::timeline_cache::{render_waveform_rgba, warm_timeline_media_cache};
 use crate::viewport::{
     ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
     build_add_page_transaction, build_reorder_page_transaction, evaluate_active_static_canvas,
@@ -39,7 +48,10 @@ const TOP_BAR_H: f32 = 52.0;
 const COMPACT_TIMELINE_H: f32 = 132.0;
 const MULTITRACK_TIMELINE_H: f32 = 200.0;
 const SLIDE_STRIP_H: f32 = 116.0;
-const VIDEO_TRANSPORT_H: f32 = 122.0;
+const VIDEO_TIMELINE_DOCK_H: f32 = 264.0;
+const TIMELINE_LABEL_W: f32 = 88.0;
+const TIMELINE_LANE_GAP: f32 = 8.0;
+const TIMELINE_LANE_H: f32 = 26.0;
 const PLAYHEAD_NEEDLE_W: f32 = 3.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const PALETTE_INPUT_KEY: &str = "command-palette-input";
@@ -59,6 +71,7 @@ pub struct LaunchConfig {
     pub new_project_name: Option<String>,
     pub open_folder_path: Option<PathBuf>,
     pub layout: Option<WorkspaceMode>,
+    pub deliverable: Option<String>,
     pub composition: Option<String>,
     pub page: Option<String>,
     pub autoplay: bool,
@@ -127,6 +140,13 @@ impl LaunchConfig {
                 "--layout" => {
                     if let Some(val) = args.get(i + 1) {
                         cfg.layout = WorkspaceMode::from_cli_arg(val);
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--deliverable" => {
+                    if let Some(val) = args.get(i + 1) {
+                        cfg.deliverable = Some(val.clone());
                         i += 2;
                         continue;
                     }
@@ -214,6 +234,10 @@ struct ShellState {
     live_video_telemetry: LiveText,
     live_playhead_progress: Live<f32>,
     live_playhead_offset: Live<[f32; 2]>,
+    selected_timeline_clip: Option<SelectedTimelineClip>,
+    pending_select_clip: Option<(String, String)>,
+    timeline_cache_key: Option<(PathBuf, String, u64)>,
+    timeline_clip_pixels: HashMap<String, Pixels>,
 }
 
 impl ViewportHost for ShellState {
@@ -280,6 +304,9 @@ impl ShellState {
         if let Some(initial_mode) = config.layout {
             layout.set_mode(initial_mode);
         }
+        if let Some(deliv) = config.deliverable {
+            layout.selection_mut().selected_deliverable_id = Some(deliv);
+        }
 
         let mut state = Self {
             catalog,
@@ -318,6 +345,10 @@ impl ShellState {
             live_video_telemetry: LiveText::new(String::new()),
             live_playhead_progress: Live::new(0.0),
             live_playhead_offset: Live::new([0.0, 0.0]),
+            selected_timeline_clip: None,
+            pending_select_clip: None,
+            timeline_cache_key: None,
+            timeline_clip_pixels: HashMap::new(),
         };
 
         if let Some(ev) = initial_event {
@@ -401,6 +432,9 @@ impl ShellState {
         let Some(mirror) = self.active_mirror.as_ref() else {
             self.active_static_canvas = None;
             self.video_playback = None;
+            self.selected_timeline_clip = None;
+            self.timeline_cache_key = None;
+            self.timeline_clip_pixels.clear();
             return;
         };
         let proj = mirror.project();
@@ -429,6 +463,9 @@ impl ShellState {
             self.selected_composition_id = Some(canvas.composition_id.clone());
             self.selected_page_id = Some(canvas.page_id.clone());
             self.video_playback = None;
+            self.selected_timeline_clip = None;
+            self.timeline_cache_key = None;
+            self.timeline_clip_pixels.clear();
             self.active_static_canvas = evaluated;
             return;
         }
@@ -473,6 +510,57 @@ impl ShellState {
                 self.selected_composition_id = Some(vp.meta().composition_id.clone());
             }
             self.video_playback = controller;
+        }
+
+        if let Some(vp) = &self.video_playback {
+            let comp_id = vp.meta().composition_id.clone();
+            if let Some((pending_track, pending_clip)) = self.pending_select_clip.take() {
+                let candidate = SelectedTimelineClip {
+                    track_id: pending_track,
+                    clip_id: pending_clip,
+                    is_audio: false,
+                };
+                self.selected_timeline_clip =
+                    resolve_selected_clip(proj, &comp_id, Some(&candidate));
+            } else {
+                self.selected_timeline_clip =
+                    resolve_selected_clip(proj, &comp_id, self.selected_timeline_clip.as_ref());
+            }
+
+            let cache_key = (
+                mirror.project_dir().to_path_buf(),
+                comp_id.clone(),
+                mirror.revision(),
+            );
+            if self.timeline_cache_key.as_ref() != Some(&cache_key) {
+                let warmed = warm_timeline_media_cache(mirror.project_dir(), proj, &comp_id);
+                let mut pixel_map = HashMap::new();
+                for (clip_id, strip) in warmed.filmstrips {
+                    pixel_map.insert(
+                        clip_id,
+                        Pixels::from_shared(strip.width, strip.height, strip.rgba),
+                    );
+                }
+                for (clip_id, wf) in warmed.waveforms {
+                    let rgba = render_waveform_rgba(
+                        &wf.peaks,
+                        192,
+                        24,
+                        [16, 185, 129],
+                        [113, 113, 122],
+                    );
+                    pixel_map.insert(
+                        clip_id,
+                        Pixels::from_shared(192, 24, Arc::from(rgba.into_boxed_slice())),
+                    );
+                }
+                self.timeline_clip_pixels = pixel_map;
+                self.timeline_cache_key = Some(cache_key);
+            }
+        } else {
+            self.selected_timeline_clip = None;
+            self.timeline_cache_key = None;
+            self.timeline_clip_pixels.clear();
         }
 
         self.refresh_video_live_hud();
@@ -544,6 +632,186 @@ impl ShellState {
         if let (Some(mirror), Some(video)) = (&self.active_mirror, self.video_playback.as_mut()) {
             video.seek_to(mirror.project(), Ticks::ZERO);
             self.refresh_video_live_hud();
+        }
+    }
+
+    fn scrub_video_playhead(&mut self, fraction: f32, settle_headless: bool) {
+        if let (Some(mirror), Some(video)) = (&self.active_mirror, self.video_playback.as_mut()) {
+            let _ = video.scrub_normalized(mirror.project(), fraction, settle_headless);
+            self.refresh_video_live_hud();
+        }
+    }
+
+    fn select_deliverable(&mut self, deliverable_id: String) {
+        self.layout.selection_mut().selected_deliverable_id = Some(deliverable_id);
+        self.selected_composition_id = None;
+        self.selected_page_id = None;
+        self.selected_timeline_clip = None;
+        self.refresh_active_canvas();
+    }
+
+    fn select_timeline_clip(&mut self, track_id: String, clip_id: String, is_audio: bool) {
+        self.selected_timeline_clip = Some(SelectedTimelineClip {
+            track_id,
+            clip_id,
+            is_audio,
+        });
+    }
+
+    fn trigger_timeline_split(&mut self) {
+        let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
+            return;
+        };
+        let comp_id = video.meta().composition_id.clone();
+        let playhead = video.playhead();
+        let Some(sel) =
+            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
+        else {
+            return;
+        };
+        if sel.is_audio {
+            return;
+        }
+        let tx_label = self.catalog.lookup("timeline-tx-split");
+        if let Some((new_clip_id, tx)) = build_split_clip_transaction(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            playhead,
+            tx_label,
+        ) {
+            self.pending_select_clip = Some((sel.track_id, new_clip_id));
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    fn trigger_timeline_trim_in(&mut self) {
+        let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
+            return;
+        };
+        let comp_id = video.meta().composition_id.clone();
+        let playhead = video.playhead();
+        let Some(sel) =
+            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
+        else {
+            return;
+        };
+        if sel.is_audio {
+            return;
+        }
+        let Some(target_in) =
+            resolve_trim_in_target(mirror.project(), &comp_id, &sel.track_id, &sel.clip_id, playhead)
+        else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("timeline-tx-trim-in");
+        if let Some(tx) = build_trim_clip_in_transaction(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            target_in,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    fn trigger_timeline_trim_out(&mut self) {
+        let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
+            return;
+        };
+        let comp_id = video.meta().composition_id.clone();
+        let playhead = video.playhead();
+        let Some(sel) =
+            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
+        else {
+            return;
+        };
+        if sel.is_audio {
+            return;
+        }
+        let Some(target_dur) = resolve_trim_out_target(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            playhead,
+        ) else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("timeline-tx-trim-out");
+        if let Some(tx) = build_trim_clip_out_transaction(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            target_dur,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    fn trigger_timeline_move(&mut self, direction: i64) {
+        let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
+            return;
+        };
+        let comp_id = video.meta().composition_id.clone();
+        let Some(sel) =
+            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
+        else {
+            return;
+        };
+        if sel.is_audio {
+            return;
+        }
+        let Some(target_in) = resolve_nudge_move_target(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            direction,
+        ) else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("timeline-tx-move");
+        if let Some(tx) = build_move_clip_transaction(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            None,
+            target_in,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    fn trigger_timeline_ripple_delete(&mut self) {
+        let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
+            return;
+        };
+        let comp_id = video.meta().composition_id.clone();
+        let Some(sel) =
+            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
+        else {
+            return;
+        };
+        if sel.is_audio {
+            return;
+        }
+        let tx_label = self.catalog.lookup("timeline-tx-ripple-delete");
+        if let Some(tx) = build_ripple_delete_clip_transaction(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
         }
     }
 
@@ -1645,6 +1913,130 @@ fn view_resource_sections(s: &ShellState) -> El {
         }
 
         sections = sections.child(row_el);
+
+        if section == ResourceSection::Deliverables
+            && is_selected
+            && let Some(mirror) = &s.active_mirror
+            && mirror.project().deliverables.len() > 1
+        {
+            let proj = mirror.project();
+            let active_deliv_id = s
+                .layout
+                .selection()
+                .selected_deliverable_id
+                .as_deref()
+                .or_else(|| {
+                    s.selected_composition_id.as_deref().and_then(|cid| {
+                        proj.deliverables
+                            .values()
+                            .find(|d| d.composition_id == cid)
+                            .map(|d| d.id.as_str())
+                    })
+                })
+                .or_else(|| proj.deliverables.keys().next().map(String::as_str));
+
+            let timed_badge = s.catalog.lookup("deliverable-kind-timed");
+            let static_badge = s.catalog.lookup("deliverable-kind-static");
+
+            let mut deliv_list = col()
+                .key("deliverables-list")
+                .w_full()
+                .min_w(0.0)
+                .pl(8.0)
+                .gap(4.0);
+
+            for (deliv_id, deliv) in &proj.deliverables {
+                let is_active = active_deliv_id == Some(deliv_id.as_str());
+                let is_timed = proj.compositions.get(&deliv.composition_id).is_some_and(|c| {
+                    matches!(c.body, CompositionKind::Timed { .. })
+                });
+                let badge = if is_timed {
+                    timed_badge.clone()
+                } else {
+                    static_badge.clone()
+                };
+                let mut tip_args = FluentArgs::new();
+                tip_args.set("name", deliv.name.clone());
+                let tip = s
+                    .catalog
+                    .lookup_args("deliverable-switch-tooltip", &tip_args);
+                let click_id = deliv_id.clone();
+
+                deliv_list = deliv_list.child(
+                    row()
+                        .key(format!("deliverable-item-{deliv_id}"))
+                        .role("button")
+                        .label(deliv.name.clone())
+                        .help(tip)
+                        .focusable(true)
+                        .focus_selected(is_active)
+                        .w_full()
+                        .min_w(0.0)
+                        .h(26.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(if is_active {
+                            t.bg_surface_raised
+                        } else {
+                            t.bg_canvas
+                        })
+                        .hover_fill(t.bg_surface_hover)
+                        .border(
+                            1.0,
+                            if is_active {
+                                t.accent_amber.alpha(0.6)
+                            } else {
+                                t.border_subtle
+                            },
+                        )
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .motion(Spring::NONE)
+                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                            s.select_deliverable(click_id.clone());
+                            tx.instant();
+                        })
+                        .child(
+                            text(deliv.name.clone())
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::sans(
+                                    11.0,
+                                    if is_active { 600.0 } else { 500.0 },
+                                ))
+                                .color(if is_active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                }),
+                        )
+                        .child(
+                            el().key(format!("deliverable-kind-badge-{deliv_id}"))
+                                .px(5.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(if is_timed {
+                                    t.accent_amber_soft
+                                } else {
+                                    t.status_emerald_soft
+                                })
+                                .child(
+                                    text(badge)
+                                        .font(DirectionCTheme::mono_tabular(9.0, 600.0))
+                                        .color(if is_timed {
+                                            t.accent_amber
+                                        } else {
+                                            t.status_emerald
+                                        }),
+                                ),
+                        ),
+                );
+            }
+
+            sections = sections.child(deliv_list);
+        }
     }
 
     let hint = s.catalog.lookup("resource-slot-ready-hint");
@@ -2817,9 +3209,9 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
         .w_full()
         .grow(1.0)
         .min_w(0.0)
-        .min_h(160.0)
+        .min_h(120.0)
         .px(12.0)
-        .py(12.0)
+        .py(10.0)
         .radius(10.0)
         .clip_rounded(10.0)
         .fill(t.bg_surface)
@@ -2831,7 +3223,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
-                .min_h(136.0),
+                .min_h(100.0),
         )
         .child(hud_overlay);
 
@@ -2839,16 +3231,29 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
         .key("slot-canvas-viewport")
         .w_full()
         .grow(1.0)
-        .min_h(200.0)
+        .min_h(160.0)
         .px(14.0)
-        .py(12.0)
+        .py(10.0)
         .fill(t.bg_canvas)
         .gap(8.0)
         .child(info_bar)
         .child(gpu_stage)
 }
 
-fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) -> El {
+fn timeline_lane_accent(t: DirectionCTheme, kind: TimelineLaneKind) -> (Color, Color) {
+    match kind {
+        TimelineLaneKind::Video => (t.accent_amber, t.accent_amber.alpha(0.24)),
+        TimelineLaneKind::Overlay => (Color::srgb(0x38BDF8), Color::srgb(0x38BDF8).alpha(0.20)),
+        TimelineLaneKind::Audio => (t.status_emerald, t.status_emerald.alpha(0.20)),
+        TimelineLaneKind::Captions => (Color::srgb(0xA78BFA), Color::srgb(0xA78BFA).alpha(0.22)),
+    }
+}
+
+fn view_video_transport_dock(
+    s: &ShellState,
+    video: &VideoPlaybackController,
+    pane_width: f32,
+) -> El {
     let t = s.theme;
     let playing = video.is_playing();
     let heading = s.catalog.lookup("video-transport-heading");
@@ -2865,9 +3270,25 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
     let reset_label = s.catalog.lookup("transport-reset");
     let reset_tip = s.catalog.lookup("transport-reset-tooltip");
     let track_label = s.catalog.lookup("video-playhead-track-label");
+    let scrub_tip = s.catalog.lookup("timeline-scrub-tooltip");
 
     let tc_initial = format_timecode(video.playhead());
     let dur_label = format_timecode(video.duration());
+    let rail_w = (pane_width - 28.0 - TIMELINE_LABEL_W - TIMELINE_LANE_GAP).max(120.0);
+
+    let comp_id = video.meta().composition_id.as_str();
+    let snapshot = s
+        .active_mirror
+        .as_ref()
+        .and_then(|m| build_timeline_snapshot(m.project(), comp_id));
+    let active_sel = s.active_mirror.as_ref().and_then(|m| {
+        resolve_selected_clip(m.project(), comp_id, s.selected_timeline_clip.as_ref())
+    });
+    let avail = s
+        .active_mirror
+        .as_ref()
+        .map(|m| compute_edit_availability(m.project(), comp_id, active_sel.as_ref(), video.playhead()))
+        .unwrap_or_default();
 
     let btn_play_pause = el()
         .key("btn-transport-play-pause")
@@ -2876,8 +3297,8 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         .help(play_pause_tip)
         .focusable(true)
         .focus_selected(playing)
-        .h(28.0)
-        .px(13.0)
+        .h(26.0)
+        .px(12.0)
         .radius(6.0)
         .fill(if playing {
             t.bg_surface_raised
@@ -2905,7 +3326,7 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         })
         .child(
             text(play_pause_label)
-                .font(DirectionCTheme::sans(11.5, 600.0))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(if playing {
                     t.status_emerald
                 } else {
@@ -2919,8 +3340,8 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         .label(reset_label.clone())
         .help(reset_tip)
         .focusable(true)
-        .h(28.0)
-        .px(10.0)
+        .h(26.0)
+        .px(9.0)
         .radius(6.0)
         .fill(t.bg_surface_raised)
         .hover_fill(t.bg_surface_hover)
@@ -2933,7 +3354,7 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         })
         .child(
             text(reset_label)
-                .font(DirectionCTheme::sans(11.0, 500.0))
+                .font(DirectionCTheme::sans(10.5, 500.0))
                 .color(t.text_primary),
         );
 
@@ -2941,7 +3362,7 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         .key("video-transport-controls")
         .w_full()
         .min_w(0.0)
-        .h(30.0)
+        .h(26.0)
         .items_center()
         .justify_between()
         .gap(8.0)
@@ -2956,50 +3377,181 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         .child(
             row()
                 .key("video-transport-clock")
-                .px(9.0)
-                .py(4.0)
+                .px(8.0)
+                .py(3.0)
                 .radius(6.0)
                 .fill(t.bg_canvas)
                 .border(1.0, t.border_subtle)
                 .items_center()
-                .gap(6.0)
+                .gap(5.0)
                 .child(
                     text(tc_initial)
                         .key("video-transport-timecode")
-                        .w(88.0)
+                        .w(84.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(11.0, 600.0))
+                        .font(DirectionCTheme::mono_tabular(10.5, 600.0))
                         .color(t.accent_amber)
                         .live_text(&s.live_timecode),
                 )
                 .child(
                     text("/")
-                        .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                        .font(DirectionCTheme::mono_tabular(9.5, 500.0))
                         .color(t.text_muted)
                         .a11y_hidden(),
                 )
                 .child(
                     text(dur_label)
                         .key("video-transport-duration")
-                        .w(84.0)
+                        .w(80.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                        .font(DirectionCTheme::mono_tabular(10.0, 500.0))
                         .color(t.text_secondary),
                 ),
         );
 
+    let make_edit_btn = |key: &'static str,
+                         label_key: &'static str,
+                         tip_key: &'static str,
+                         highlighted: bool,
+                         danger: bool,
+                         on_click: fn(&mut ShellState)| {
+        let label = s.catalog.lookup(label_key);
+        let tip = s.catalog.lookup(tip_key);
+        let border_col = if danger && highlighted {
+            t.status_error.alpha(0.55)
+        } else if highlighted {
+            t.border_strong
+        } else {
+            t.border_subtle
+        };
+        let fill_col = if danger && highlighted {
+            t.status_error_soft
+        } else if highlighted {
+            t.bg_surface_raised
+        } else {
+            t.bg_canvas
+        };
+        let text_col = if danger && highlighted {
+            t.status_error
+        } else if highlighted {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+
+        el().key(key)
+            .role("button")
+            .label(label.clone())
+            .help(tip)
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(24.0)
+            .px(5.0)
+            .radius(5.0)
+            .fill(fill_col)
+            .hover_fill(t.bg_surface_hover)
+            .border(1.0, border_col)
+            .center()
+            .motion(Spring::NONE)
+            .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                on_click(s);
+                tx.instant();
+            })
+            .child(
+                text(label)
+                    .truncate()
+                    .font(DirectionCTheme::sans(10.0, 600.0))
+                    .color(text_col),
+            )
+    };
+
+    let edit_actions_row = row()
+        .key("timeline-edit-actions")
+        .w_full()
+        .min_w(0.0)
+        .h(24.0)
+        .items_center()
+        .gap(4.0)
+        .child(make_edit_btn(
+            "btn-timeline-split",
+            "timeline-action-split",
+            "timeline-action-split-tooltip",
+            avail.can_split || active_sel.is_some(),
+            false,
+            ShellState::trigger_timeline_split,
+        ))
+        .child(make_edit_btn(
+            "btn-timeline-trim-in",
+            "timeline-action-trim-in",
+            "timeline-action-trim-in-tooltip",
+            avail.can_trim_in,
+            false,
+            ShellState::trigger_timeline_trim_in,
+        ))
+        .child(make_edit_btn(
+            "btn-timeline-trim-out",
+            "timeline-action-trim-out",
+            "timeline-action-trim-out-tooltip",
+            avail.can_trim_out,
+            false,
+            ShellState::trigger_timeline_trim_out,
+        ))
+        .child(make_edit_btn(
+            "btn-timeline-move-left",
+            "timeline-action-move-left",
+            "timeline-action-move-left-tooltip",
+            avail.can_move_left,
+            false,
+            |s: &mut ShellState| s.trigger_timeline_move(-1),
+        ))
+        .child(make_edit_btn(
+            "btn-timeline-move-right",
+            "timeline-action-move-right",
+            "timeline-action-move-right-tooltip",
+            avail.can_move_right,
+            false,
+            |s: &mut ShellState| s.trigger_timeline_move(1),
+        ))
+        .child(make_edit_btn(
+            "btn-timeline-ripple-delete",
+            "timeline-action-ripple-delete",
+            "timeline-action-ripple-delete-tooltip",
+            avail.can_ripple_delete,
+            true,
+            ShellState::trigger_timeline_ripple_delete,
+        ));
+
     let playhead_track = el()
         .key("video-playhead-track")
         .label(track_label)
-        .w_full()
+        .help(scrub_tip)
+        .cursor(Cursor::ResizeColumn)
+        .grow(1.0)
         .min_w(0.0)
-        .h(26.0)
-        .radius(6.0)
-        .clip_rounded(6.0)
+        .h(20.0)
+        .radius(5.0)
+        .clip_rounded(5.0)
         .fill(t.bg_canvas)
         .border(1.0, t.border_subtle)
         .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
             s.set_playhead_track_width(rect[2]);
+            tx.live_only();
+        })
+        .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
+            let width = if d.w.is_finite() && d.w > 0.0 {
+                d.w
+            } else {
+                s.playhead_track_width
+            };
+            let frac = if width > 0.0 && d.x.is_finite() {
+                (d.x / width).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let settle = matches!(d.phase, Phase::Up);
+            s.scrub_video_playhead(frac, settle);
+            // Zero view() rebuilds on 120Hz pointer-move scrubbing: update Live<T> & LiveText only.
             tx.live_only();
         })
         .child(
@@ -3015,33 +3567,261 @@ fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) ->
         .child(
             el().key("video-playhead-needle")
                 .absolute(0.0, 0.0)
-                .size(PLAYHEAD_NEEDLE_W, 26.0)
+                .size(PLAYHEAD_NEEDLE_W, 20.0)
                 .radius(1.5)
                 .fill(t.accent_amber)
                 .live_offset(&s.live_playhead_offset)
                 .a11y_hidden(),
         );
 
+    let ruler_row = row()
+        .key("timeline-ruler-row")
+        .w_full()
+        .min_w(0.0)
+        .h(20.0)
+        .items_center()
+        .gap(TIMELINE_LANE_GAP)
+        .child(
+            text(format_timecode(Ticks::ZERO))
+                .w(TIMELINE_LABEL_W)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(9.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(playhead_track);
+
+    let mut tracks_col = col()
+        .key("timeline-tracks-container")
+        .w_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(4.0);
+
+    let empty_lane_hint = s.catalog.lookup("timeline-lane-empty");
+    let mut video_lane_idx = 0usize;
+    let mut overlay_lane_idx = 0usize;
+    let mut audio_lane_idx = 0usize;
+    let mut caption_lane_idx = 0usize;
+
+    if let Some(snap) = snapshot {
+        for lane in snap.lanes {
+            let counter = match lane.lane_kind {
+                TimelineLaneKind::Video => &mut video_lane_idx,
+                TimelineLaneKind::Overlay => &mut overlay_lane_idx,
+                TimelineLaneKind::Audio => &mut audio_lane_idx,
+                TimelineLaneKind::Captions => &mut caption_lane_idx,
+            };
+            let occurrence = *counter;
+            *counter = occurrence.saturating_add(1);
+
+            let lane_key = if occurrence == 0 {
+                format!("timeline-lane-{}", lane.lane_kind.key_slug())
+            } else {
+                format!("timeline-lane-{}-{}", lane.lane_kind.key_slug(), occurrence)
+            };
+            let (accent_color, clip_tint) = timeline_lane_accent(t, lane.lane_kind);
+            let lane_title = s.catalog.lookup(lane.lane_kind.label_key());
+
+            let lane_header = row()
+                .key(format!("{lane_key}-header"))
+                .w(TIMELINE_LABEL_W)
+                .h(TIMELINE_LANE_H)
+                .px(6.0)
+                .radius(5.0)
+                .fill(t.bg_canvas)
+                .border(1.0, t.border_subtle)
+                .items_center()
+                .gap(5.0)
+                .child(
+                    el().key(format!("{lane_key}-dot"))
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(if lane.clips.is_empty() {
+                            t.text_muted.alpha(0.45)
+                        } else {
+                            accent_color
+                        })
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(lane_title)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(10.0, 600.0))
+                        .color(if lane.clips.is_empty() {
+                            t.text_muted
+                        } else {
+                            t.text_secondary
+                        }),
+                );
+
+            let mut clip_rail = el()
+                .key(format!("{lane_key}-rail"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(TIMELINE_LANE_H)
+                .radius(5.0)
+                .clip_rounded(5.0)
+                .fill(t.bg_canvas)
+                .border(1.0, t.border_subtle);
+
+            if lane.clips.is_empty() {
+                clip_rail = clip_rail.child(
+                    row()
+                        .key(format!("{lane_key}-empty"))
+                        .w_full()
+                        .h_full()
+                        .px(8.0)
+                        .items_center()
+                        .child(
+                            text(empty_lane_hint.clone())
+                                .truncate()
+                                .font(DirectionCTheme::sans(9.5, 400.0))
+                                .color(t.text_muted.alpha(0.65)),
+                        ),
+                );
+            } else {
+                for clip in lane.clips {
+                    let is_selected = active_sel.as_ref().is_some_and(|sel| {
+                        sel.track_id == clip.track_id
+                            && sel.clip_id == clip.clip_id
+                            && sel.is_audio == clip.is_audio
+                    });
+                    let clip_x = (clip.start_frac * rail_w).clamp(0.0, (rail_w - 4.0).max(0.0));
+                    let clip_w = (clip.width_frac * rail_w)
+                        .max(8.0)
+                        .min((rail_w - clip_x).max(4.0));
+                    let clip_track_id = clip.track_id.clone();
+                    let clip_id = clip.clip_id.clone();
+                    let clip_is_audio = clip.is_audio;
+
+                    let mut tip_args = FluentArgs::new();
+                    tip_args.set("name", clip.name.clone());
+                    tip_args.set("start", format_timecode(clip.timeline_in));
+                    tip_args.set("duration", format_timecode(clip.duration));
+                    let clip_tip = s.catalog.lookup_args("timeline-clip-tooltip", &tip_args);
+
+                    let mut clip_el = el()
+                        .key(format!("timeline-clip-{}", clip.clip_id))
+                        .role("button")
+                        .label(clip.name.clone())
+                        .help(clip_tip)
+                        .focusable(true)
+                        .focus_selected(is_selected)
+                        .absolute(clip_x, 2.0)
+                        .size(clip_w, TIMELINE_LANE_H - 4.0)
+                        .radius(4.0)
+                        .clip_rounded(4.0)
+                        .fill(clip_tint)
+                        .border(
+                            if is_selected { 1.5 } else { 1.0 },
+                            if is_selected {
+                                t.accent_amber
+                            } else {
+                                accent_color.alpha(0.55)
+                            },
+                        )
+                        .motion(Spring::NONE)
+                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                            s.select_timeline_clip(
+                                clip_track_id.clone(),
+                                clip_id.clone(),
+                                clip_is_audio,
+                            );
+                            tx.instant();
+                        });
+
+                    if let Some(pixels) = s.timeline_clip_pixels.get(&clip.clip_id) {
+                        clip_el = clip_el.child(
+                            el().key(format!("timeline-clip-media-{}", clip.clip_id))
+                                .absolute(0.0, 0.0)
+                                .w_full()
+                                .h_full()
+                                .pixels_fit(pixels, SurfaceFit::Fill)
+                                .opacity(if clip.is_audio { 0.92 } else { 0.62 })
+                                .a11y_hidden(),
+                        );
+                    }
+
+                    if clip_w >= 34.0 {
+                        clip_el = clip_el.child(
+                            row()
+                                .key(format!("timeline-clip-label-row-{}", clip.clip_id))
+                                .absolute(0.0, 0.0)
+                                .w_full()
+                                .h_full()
+                                .px(5.0)
+                                .items_center()
+                                .child(
+                                    el().key(format!("timeline-clip-scrim-{}", clip.clip_id))
+                                        .px(4.0)
+                                        .py(1.0)
+                                        .radius(3.0)
+                                        .fill(Color::srgb(0x131315).alpha(0.76))
+                                        .child(
+                                            text(clip.name.clone())
+                                                .w((clip_w - 18.0).max(10.0))
+                                                .truncate()
+                                                .font(DirectionCTheme::sans(9.5, 600.0))
+                                                .color(t.text_primary),
+                                        ),
+                                ),
+                        );
+                    }
+
+                    clip_rail = clip_rail.child(clip_el);
+                }
+            }
+
+            // Live 120Hz vertical playhead cursor overlaid cleanly across every track lane.
+            clip_rail = clip_rail.child(
+                el().key(format!("{lane_key}-playhead"))
+                    .absolute(0.0, 0.0)
+                    .size(2.0, TIMELINE_LANE_H)
+                    .fill(t.accent_amber.alpha(0.9))
+                    .live_offset(&s.live_playhead_offset)
+                    .a11y_hidden(),
+            );
+
+            tracks_col = tracks_col.child(
+                row()
+                    .key(lane_key)
+                    .w_full()
+                    .min_w(0.0)
+                    .h(TIMELINE_LANE_H)
+                    .items_center()
+                    .gap(TIMELINE_LANE_GAP)
+                    .child(lane_header)
+                    .child(clip_rail),
+            );
+        }
+    }
+
     col()
         .key("slot-video-transport")
         .w_full()
         .min_w(0.0)
-        .h(VIDEO_TRANSPORT_H)
+        .h(VIDEO_TIMELINE_DOCK_H)
         .px(14.0)
-        .py(10.0)
+        .py(8.0)
         .fill(t.bg_surface)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
-        .gap(8.0)
+        .gap(5.0)
         .child(
             text(heading)
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
+                .font(DirectionCTheme::sans(9.5, 700.0).tracking(0.8))
                 .color(t.text_muted),
         )
         .child(controls_row)
-        .child(playhead_track)
+        .child(edit_actions_row)
+        .child(ruler_row)
+        .child(tracks_col)
 }
 
 fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
@@ -3156,6 +3936,7 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     }
 
     if let Some(video) = &s.video_playback {
+        let resolved_pane_w = fixed_width.unwrap_or_else(|| s.layout.resolved_widths().center);
         let mut pane = col()
             .key(PaneSlot::Canvas.element_key())
             .h_full()
@@ -3163,7 +3944,7 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
             .clip_x()
             .child(header)
             .child(view_video_gpu_viewport(s, video))
-            .child(view_video_transport_dock(s, video));
+            .child(view_video_transport_dock(s, video, resolved_pane_w));
 
         pane = match fixed_width {
             Some(w) => pane.w(w),

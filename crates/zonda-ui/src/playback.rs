@@ -222,6 +222,7 @@ pub struct ActiveVideoViewportSnapshot {
     pub composition_id: String,
     pub revision: u64,
     pub is_playing: bool,
+    pub is_scrubbing: bool,
     pub frame: EvaluatedFrame,
     pub video_source: Option<VideoStreamSource>,
 }
@@ -268,6 +269,7 @@ pub struct VideoPlaybackController {
     meta: TimedCompositionMeta,
     revision: u64,
     playing: bool,
+    scrubbing: bool,
     playhead: Ticks,
     play_anchor_t: Option<f64>,
     play_anchor_ticks: Ticks,
@@ -313,6 +315,7 @@ impl VideoPlaybackController {
             meta,
             revision,
             playing: autoplay,
+            scrubbing: false,
             playhead: clamped_playhead,
             play_anchor_t: None,
             play_anchor_ticks: clamped_playhead,
@@ -343,13 +346,14 @@ impl VideoPlaybackController {
         ) else {
             return false;
         };
+        let revision_changed = self.revision != revision;
         self.project_dir = project_dir.to_path_buf();
         self.meta = meta;
         self.revision = revision;
         self.playhead = clamp_playhead(self.playhead, self.meta.duration);
         if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
             self.evaluated_frame = frame;
-            self.sync_decoder_for_current_frame(project, false);
+            self.sync_decoder_for_current_frame_ex(project, revision_changed, true);
         }
         true
     }
@@ -364,6 +368,17 @@ impl VideoPlaybackController {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn is_scrubbing(&self) -> bool {
+        self.scrubbing
+    }
+
+    /// Returns how many stale seek requests were coalesced in `zonda-media`'s `pending_seek` mailbox.
+    pub fn coalesced_seek_count(&self) -> u64 {
+        self.decoder
+            .as_ref()
+            .map_or(0, AsyncVideoDecoder::coalesced_seek_count)
     }
 
     pub fn playhead(&self) -> Ticks {
@@ -450,6 +465,39 @@ impl VideoPlaybackController {
         }
     }
 
+    /// Scrubs the playhead at 120Hz via `zonda-media`'s coalesced `pending_seek` mailbox without
+    /// blocking intermediate pointer-move ticks (`settle_headless = false` during drag move;
+    /// `settle_headless = true` on drag release so headless snapshots capture the final target frame).
+    pub fn scrub_to_coalesced(
+        &mut self,
+        project: &Project,
+        target: Ticks,
+        settle_headless: bool,
+    ) -> Ticks {
+        self.playing = false;
+        self.scrubbing = !settle_headless;
+        let clamped = clamp_playhead(target, self.meta.duration);
+        self.playhead = clamped;
+        self.play_anchor_ticks = clamped;
+        self.play_anchor_t = None;
+        if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
+            self.evaluated_frame = frame;
+            self.sync_decoder_for_current_frame_ex(project, true, settle_headless);
+        }
+        clamped
+    }
+
+    /// Scrubs the playhead to a normalized `[0.0, 1.0]` fraction of the Timeline duration.
+    pub fn scrub_normalized(
+        &mut self,
+        project: &Project,
+        fraction: f32,
+        settle_headless: bool,
+    ) -> Ticks {
+        let target = crate::timeline::normalized_to_ticks(fraction, self.meta.duration);
+        self.scrub_to_coalesced(project, target, settle_headless)
+    }
+
     /// Advances playback from Rune's monotonic simulation/wall clock `t` (seconds).
     ///
     /// Returns `true` when playback is active and playhead/decoder state was stepped.
@@ -512,6 +560,7 @@ impl VideoPlaybackController {
             composition_id: self.meta.composition_id.clone(),
             revision: self.revision,
             is_playing: self.playing,
+            is_scrubbing: self.scrubbing,
             frame: self.evaluated_frame.clone(),
             video_source,
         }
@@ -529,6 +578,15 @@ impl VideoPlaybackController {
     }
 
     fn sync_decoder_for_current_frame(&mut self, project: &Project, force_seek: bool) {
+        self.sync_decoder_for_current_frame_ex(project, force_seek, true);
+    }
+
+    fn sync_decoder_for_current_frame_ex(
+        &mut self,
+        project: &Project,
+        force_seek: bool,
+        settle_headless: bool,
+    ) {
         let primary_video: Option<EvaluatedVideoLayer> = self
             .evaluated_frame
             .video_layers()
@@ -597,13 +655,13 @@ impl VideoPlaybackController {
         if force_seek || needs_reopen {
             self.last_requested_source_frame = Some(request_key);
             decoder.request_seek(vid.source_time);
-            if self.headless {
+            if self.headless && settle_headless {
                 let _ = decoder.wait_until_settled(HEADLESS_DECODE_SETTLE_TIMEOUT);
             }
         } else if self.last_requested_source_frame.as_ref() != Some(&request_key) {
             self.last_requested_source_frame = Some(request_key);
             decoder.request_frame(vid.source_time);
-            if self.headless {
+            if self.headless && settle_headless {
                 let _ = decoder.wait_until_settled(HEADLESS_DECODE_SETTLE_TIMEOUT);
             }
         }

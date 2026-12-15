@@ -1144,6 +1144,21 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("playback::WakeupSlot")
         impl.symbol("playback::format_timecode")
         impl.symbol("playback::resolve_active_timed_composition")
+        impl.symbol("timeline::SelectedTimelineClip")
+        impl.symbol("timeline::TimelineLaneKind")
+        impl.symbol("timeline::TimelineSnapshot")
+        impl.symbol("timeline::build_timeline_snapshot")
+        impl.symbol("timeline::build_split_clip_transaction")
+        impl.symbol("timeline::build_trim_clip_in_transaction")
+        impl.symbol("timeline::build_trim_clip_out_transaction")
+        impl.symbol("timeline::build_move_clip_transaction")
+        impl.symbol("timeline::build_ripple_delete_clip_transaction")
+        impl.symbol("timeline_cache::CachedFilmstrip")
+        impl.symbol("timeline_cache::CachedWaveform")
+        impl.symbol("timeline_cache::WaveformPeakCache")
+        impl.symbol("timeline_cache::load_or_generate_video_filmstrip")
+        impl.symbol("timeline_cache::load_or_generate_waveform_peaks")
+        impl.symbol("timeline_cache::warm_timeline_media_cache")
         impl.symbol("viewport::ViewportCompositor")
         impl.symbol("viewport::build_viewport_draw_params")
         impl.symbol("viewport::fit_canvas_rect_in_slot")
@@ -1165,6 +1180,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-acp/tests/acceptance_render_frame_host_contract.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
     ]
 }
 
@@ -1257,6 +1273,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
     ]
 }
 
@@ -1350,6 +1367,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
     ]
 }
 
@@ -1362,6 +1380,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
     ]
 }
 
