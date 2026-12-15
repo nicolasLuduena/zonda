@@ -402,21 +402,31 @@ pub fn import_image_copy(
             if existing_sha == sha256 {
                 requested_name
             } else if asset_file_name.is_some() {
-                // Explicit destination name requested: atomically replace inside assets/.
-                let _ = write_atomic(&canonical_assets, &requested_name, &bytes)?;
-                requested_name
+                return Err(DocError::InvalidField {
+                    field: "asset_file_name",
+                    reason: "asset name already in use with different content",
+                });
             } else {
                 let disambiguated = disambiguate_file_name(&requested_name, &sha256);
-                if let Some(existing_disambig) =
-                    verify_existing_child_within_root(&canonical_assets, &disambiguated)?
-                    && !existing_disambig.is_file()
-                {
-                    return Err(DocError::InvalidImage {
-                        path: existing_disambig,
-                        reason: "existing disambiguated asset path is not a regular file",
-                    });
+                match verify_existing_child_within_root(&canonical_assets, &disambiguated)? {
+                    Some(existing_disambig) => {
+                        if !existing_disambig.is_file() {
+                            return Err(DocError::InvalidImage {
+                                path: existing_disambig,
+                                reason: "existing disambiguated asset path is not a regular file",
+                            });
+                        }
+                        if sha256_file(&existing_disambig)? != sha256 {
+                            return Err(DocError::InvalidField {
+                                field: "asset_file_name",
+                                reason: "disambiguated asset name already in use with different content",
+                            });
+                        }
+                    }
+                    None => {
+                        let _ = write_atomic(&canonical_assets, &disambiguated, &bytes)?;
+                    }
                 }
-                let _ = write_atomic(&canonical_assets, &disambiguated, &bytes)?;
                 disambiguated
             }
         }
@@ -661,5 +671,77 @@ mod tests {
         fake.extend_from_slice(&0u32.to_be_bytes());
         fake.extend_from_slice(&16u32.to_be_bytes());
         assert!(probe_image_dimensions(&fake, Path::new("zero.png")).is_err());
+    }
+
+    #[test]
+    fn explicit_asset_name_collision_with_different_content_fails_without_overwriting() {
+        use crate::project::init_project_in_dir;
+        use tempfile::TempDir;
+
+        fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&width.to_be_bytes());
+            png.extend_from_slice(&height.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            png
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (project_dir, _) =
+            init_project_in_dir(&tmp.path().join("proj"), "Collision", "2026-12-15T10:00:00Z")
+                .expect("init");
+
+        let img_a = tmp.path().join("a.png");
+        let img_b = tmp.path().join("b.png");
+        let bytes_a = minimal_png(16, 16);
+        let bytes_b = minimal_png(32, 24);
+        fs::write(&img_a, &bytes_a).expect("write a");
+        fs::write(&img_b, &bytes_b).expect("write b");
+
+        let first = import_image_copy(&project_dir, &img_a, "media-a", Some("hero.png"))
+            .expect("import a");
+        assert_eq!(first.asset_path, "assets/hero.png");
+
+        // Same content with the same explicit name reuses the asset idempotently.
+        let same = import_image_copy(&project_dir, &img_a, "media-a-dup", Some("hero.png"))
+            .expect("re-import identical bytes");
+        assert_eq!(same.asset_path, "assets/hero.png");
+        assert_eq!(same.sha256, first.sha256);
+
+        // Different content with the same explicit name must fail and preserve original bytes.
+        let err = import_image_copy(&project_dir, &img_b, "media-b", Some("hero.png"))
+            .expect_err("explicit name collision with different content must be rejected");
+        assert!(matches!(
+            err,
+            DocError::InvalidField {
+                field: "asset_file_name",
+                ..
+            }
+        ));
+        assert_eq!(
+            fs::read(project_dir.join("assets").join("hero.png")).expect("read hero.png"),
+            bytes_a,
+            "original copied asset must remain intact on collision"
+        );
+
+        // Inferred name collision disambiguates non-destructively while keeping original intact.
+        let img_a2_dir = tmp.path().join("other");
+        fs::create_dir_all(&img_a2_dir).expect("mkdir");
+        let img_b_same_name = img_a2_dir.join("hero.png");
+        fs::write(&img_b_same_name, &bytes_b).expect("write b as hero.png");
+        let disambiguated = import_image_copy(&project_dir, &img_b_same_name, "media-b2", None)
+            .expect("inferred name collision disambiguates");
+        assert_ne!(disambiguated.asset_path, "assets/hero.png");
+        assert_eq!(
+            fs::read(project_dir.join("assets").join("hero.png")).expect("read original"),
+            bytes_a
+        );
+        assert_eq!(
+            fs::read(project_dir.join(&disambiguated.asset_path)).expect("read disambiguated"),
+            bytes_b
+        );
     }
 }

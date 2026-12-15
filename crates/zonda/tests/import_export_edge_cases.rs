@@ -172,3 +172,72 @@ fn cli_import_and_export_work_hermetically_without_home_and_auto_select_sole_del
         String::from_utf8_lossy(&ambig_out.stderr)
     );
 }
+
+#[test]
+fn cli_import_explicit_name_collision_with_different_content_preserves_original_asset() {
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("collision-proj");
+    let (canonical_dir, _) =
+        init_project_in_dir(&project_dir, "Collision CLI", "2026-12-15T10:00:00Z").expect("init");
+
+    // First import using explicit `--name shared.png`.
+    let first = Command::new(zonda_bin())
+        .args([
+            "import",
+            fixture_quad_path().to_string_lossy().as_ref(),
+            "--project",
+            canonical_dir.to_string_lossy().as_ref(),
+            "--id",
+            "media-a",
+            "--name",
+            "shared.png",
+        ])
+        .env_remove("HOME")
+        .output()
+        .expect("import media-a");
+    assert!(
+        first.status.success(),
+        "first import failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let asset_path = canonical_dir.join("assets").join("shared.png");
+    let original_bytes = std::fs::read(&asset_path).expect("read original shared.png");
+
+    // Build a second distinct valid PNG on disk.
+    let second_src = tmp.path().join("other.png");
+    let second_buf = zonda_render::RgbaImageBuffer::new(2, 2, vec![10u8; 16]).expect("buf");
+    let second_png = zonda_render::encode_png_bytes(&second_buf).expect("encode");
+    std::fs::write(&second_src, &second_png).expect("write second png");
+
+    // Second import with different media-id but colliding `--name shared.png` must fail cleanly.
+    let second = Command::new(zonda_bin())
+        .args([
+            "import",
+            second_src.to_string_lossy().as_ref(),
+            "--project",
+            canonical_dir.to_string_lossy().as_ref(),
+            "--id",
+            "media-b",
+            "--name",
+            "shared.png",
+        ])
+        .env_remove("HOME")
+        .output()
+        .expect("import media-b");
+    assert!(!second.status.success());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("already in use with different content"),
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&asset_path).expect("read after rejected import"),
+        original_bytes,
+        "original asset bytes must not be overwritten"
+    );
+
+    let (_, reloaded) = load_project_dir(&canonical_dir).expect("reload project");
+    assert!(reloaded.media.contains_key("media-a"));
+    assert!(!reloaded.media.contains_key("media-b"));
+}
