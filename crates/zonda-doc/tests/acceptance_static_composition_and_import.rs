@@ -386,6 +386,7 @@ fn adversarial_document_validation_rejects_broken_references_and_invalid_values(
             size_bytes: 120,
             width: 32,
             height: 32,
+            duration: None,
         },
     );
     nan_proj.compositions.insert(
