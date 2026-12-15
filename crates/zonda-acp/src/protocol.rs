@@ -13,6 +13,8 @@ pub struct InitializeResult {
     pub agent_name: Option<String>,
     #[serde(default)]
     pub agent_version: Option<String>,
+    #[serde(default)]
+    pub supports_mcp_http: bool,
 }
 
 /// Lifecycle state of an agent tool-call step.

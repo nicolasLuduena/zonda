@@ -471,5 +471,10 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
             );
             Ok(())
         }
+        DiffOp::CopyDocUpdated {
+            path: _,
+            old_content: _,
+            new_content: _,
+        } => Ok(()),
     }
 }

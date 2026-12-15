@@ -57,6 +57,12 @@ pub enum AcpError {
     #[error("ACP JSON-RPC error ({code}): {message}")]
     RpcError { code: i64, message: String },
 
+    #[error("AgentHost resource not found: {reason}")]
+    HostNotFound { reason: String },
+
+    #[error("AgentHost rejected operation: {reason}")]
+    HostRejected { reason: String },
+
     #[error("an ACP prompt turn is already in progress for this session")]
     TurnInProgress,
 

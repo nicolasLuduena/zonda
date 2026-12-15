@@ -713,6 +713,7 @@ ael.Component("zondad") {
         ref.invariant("canonical_path_boundaries")
         ref.invariant("atomic_transactions_and_undo_redo")
         ref.invariant("localhost_daemon_security")
+        ref.invariant("sqlite_time_travel_snapshots")
     ]
 }
 
@@ -883,6 +884,8 @@ impl.Bind(ref.component("zonda_doc")) {
     owns = [impl.glob("crates/zonda-doc/src/**")]
     code = [
         impl.symbol("project::Project")
+        impl.symbol("copy_doc::validate_copy_doc_path")
+        impl.symbol("copy_doc::sync_copy_docs_to_disk")
         impl.symbol("eval::eval")
         impl.symbol("eval::eval_deliverable")
         impl.symbol("eval::eval_deliverable_at")
@@ -960,6 +963,9 @@ impl.Bind(ref.component("zonda_acp")) {
     owns = [impl.glob("crates/zonda-acp/src/**")]
     code = [
         impl.symbol("client::AcpSession")
+        impl.symbol("host::AgentHost")
+        impl.symbol("host::build_zonda_mcp_server_config")
+        impl.symbol("host::zonda_mcp_tool_descriptors")
         impl.symbol("profile::AgentProfile")
         impl.symbol("protocol::AgentEvent")
         impl.symbol("store::ChatStore")
@@ -972,6 +978,9 @@ impl.Bind(ref.component("zondad")) {
     code = [
         impl.symbol("chat::ChatManager")
         impl.symbol("discovery::DiscoveryInfo")
+        impl.symbol("mcp::DaemonAgentHost")
+        impl.symbol("mcp::MCP_ENDPOINT_PATH")
+        impl.symbol("security::RequestAuth")
         impl.symbol("security::SecurityState")
         impl.symbol("server::start_daemon")
         impl.symbol("client::DaemonClient")
@@ -1002,6 +1011,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
     verified_by = [
         impl.file("crates/zonda/tests/acceptance_workspace_and_ael.rs")
         impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
+        impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
     ]
 }
 
@@ -1016,9 +1026,11 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
+        impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
+        impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
@@ -1034,9 +1046,11 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
+        impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
+        impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
@@ -1082,6 +1096,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_variables_mirror_sync.rs")
+        impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
@@ -1094,6 +1109,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
+        impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
@@ -1110,6 +1126,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
 impl.Bind(ref.invariant("sqlite_time_travel_snapshots")) {
     verified_by = [
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
     ]
 }

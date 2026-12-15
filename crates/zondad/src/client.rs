@@ -26,7 +26,8 @@ use crate::protocol::{
     ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
     ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
+    SnapshotListResponse, SnapshotRestoreRequest, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -252,6 +253,46 @@ impl DaemonClient {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/redo", &req)
+            .await
+    }
+
+    pub async fn list_time_travel_snapshots(
+        &self,
+        project_dir: &Path,
+    ) -> Result<SnapshotListResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshots/list", &req)
+            .await
+    }
+
+    pub async fn create_time_travel_snapshot(
+        &self,
+        project_dir: &Path,
+        label: &str,
+    ) -> Result<SnapshotCreateResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = SnapshotCreateRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            label: label.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshots/create", &req)
+            .await
+    }
+
+    pub async fn restore_time_travel_snapshot(
+        &self,
+        project_dir: &Path,
+        snapshot_id: &str,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = SnapshotRestoreRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            snapshot_id: snapshot_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshots/restore", &req)
             .await
     }
 

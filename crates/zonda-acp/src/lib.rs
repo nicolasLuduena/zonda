@@ -11,6 +11,7 @@
 pub mod bounds;
 pub mod client;
 pub mod error;
+pub mod host;
 pub mod profile;
 pub mod protocol;
 pub mod store;
@@ -23,6 +24,13 @@ pub use bounds::{
 };
 pub use client::{AcpSession, PromptTurnHandle};
 pub use error::AcpError;
+pub use host::{
+    AgentHost, HostFuture, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_INSPECT_COPY_DOCS,
+    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
+    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RUN_MEDIA_TOOL, McpToolDescriptor, TurnSnapshotContext,
+    ZONDA_MCP_SERVER_NAME, ZONDA_MCP_TOOL_NAMES, build_zonda_mcp_server_config,
+    validate_mcp_server_config, zonda_mcp_tool_descriptors,
+};
 pub use profile::{
     AgentProfile, AgentProfileKind, McpServerConfig, McpTransport, find_mock_acp_binary,
 };

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
 use zonda_doc::Project;
+use zonda_engine::SnapshotMetadata;
 use zonda_plugin::{LoadedPlugin, PluginRegistry, PluginWarning, ResolvedPlatformPreset};
 use zonda_proto::{DocumentDiff, Transaction};
 
@@ -243,4 +244,36 @@ pub struct ChatCloseResponse {
     pub project_dir: String,
     pub thread_id: String,
     pub closed: bool,
+}
+
+/// Request payload for `POST /v1/projects/snapshots/create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreateRequest {
+    pub project_dir: String,
+    pub label: String,
+}
+
+/// Request payload for `POST /v1/projects/snapshots/restore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRestoreRequest {
+    pub project_dir: String,
+    pub snapshot_id: String,
+}
+
+/// Response returned by `POST /v1/projects/snapshots/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotListResponse {
+    pub project_dir: String,
+    pub snapshots: Vec<SnapshotMetadata>,
+}
+
+/// Response returned by `POST /v1/projects/snapshots/create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreateResponse {
+    pub project_dir: String,
+    pub snapshot: SnapshotMetadata,
 }

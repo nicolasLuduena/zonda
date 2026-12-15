@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Transform2D, Variable,
-    VariableId, VariableValue, validate_identifier, validate_label,
+    VariableId, VariableValue, validate_copy_doc_content, validate_copy_doc_path,
+    validate_identifier, validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
@@ -183,6 +184,13 @@ pub enum DiffOp {
         old_variable_id: Option<VariableId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_variable_id: Option<VariableId>,
+    },
+    CopyDocUpdated {
+        path: String,
+        #[serde(default)]
+        old_content: Option<String>,
+        #[serde(default)]
+        new_content: Option<String>,
     },
 }
 
@@ -406,6 +414,26 @@ impl DiffOp {
                 }
                 if let Some(var_id) = new_variable_id {
                     var_id.validate("diff.new_variable_id")?;
+                }
+                Ok(())
+            }
+            Self::CopyDocUpdated {
+                path,
+                old_content,
+                new_content,
+            } => {
+                let normalized = validate_copy_doc_path(path)?;
+                if normalized != *path {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.path",
+                        reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+                    });
+                }
+                if let Some(old) = old_content {
+                    validate_copy_doc_content(old)?;
+                }
+                if let Some(new) = new_content {
+                    validate_copy_doc_content(new)?;
                 }
                 Ok(())
             }

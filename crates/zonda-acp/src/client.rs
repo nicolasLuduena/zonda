@@ -15,7 +15,8 @@ use tokio::task::JoinHandle;
 
 use crate::bounds::{AcpLimits, validate_json_depth, validate_no_traversal};
 use crate::error::AcpError;
-use crate::profile::{AgentProfile, AgentProfileKind, McpServerConfig};
+use crate::host::validate_mcp_server_config;
+use crate::profile::{AgentProfile, AgentProfileKind, McpServerConfig, McpTransport};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, StopReason, parse_session_update,
     parse_stop_reason,
@@ -124,6 +125,9 @@ impl AcpSession {
         mcp_servers: Vec<McpServerConfig>,
     ) -> Result<Self, AcpError> {
         profile.validate()?;
+        for server in &mcp_servers {
+            validate_mcp_server_config(server)?;
+        }
         validate_no_traversal(cwd)?;
         let canonical_cwd = fs::canonicalize(cwd).map_err(|source| AcpError::Io {
             path: cwd.to_path_buf(),
@@ -182,6 +186,7 @@ impl AcpSession {
                 protocol_version: ACP_PROTOCOL_VERSION,
                 agent_name: None,
                 agent_version: None,
+                supports_mcp_http: false,
             },
             session_id: String::new(),
             limits,
@@ -226,14 +231,30 @@ impl AcpSession {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
+        let supports_mcp_http = init_result
+            .get("agentCapabilities")
+            .and_then(|caps| caps.get("mcpCapabilities"))
+            .and_then(|mcp| mcp.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         session.initialize = InitializeResult {
             protocol_version,
             agent_name,
             agent_version,
+            supports_mcp_http,
         };
 
-        // 2. ACP `session/new` handshake (passing standard `mcpServers` list).
-        let mcp_servers_val = match serde_json::to_value(&mcp_servers) {
+        // 2. ACP `session/new` handshake (passing standard `mcpServers` list, omitting HTTP MCP
+        //    entries unless the agent advertised `agentCapabilities.mcpCapabilities.http: true`).
+        let negotiated_mcp_servers: Vec<McpServerConfig> = mcp_servers
+            .into_iter()
+            .filter(|server| match &server.transport {
+                McpTransport::Http { .. } => session.initialize.supports_mcp_http,
+                McpTransport::Stdio { .. } => true,
+            })
+            .collect();
+        let mcp_servers_val = match serde_json::to_value(&negotiated_mcp_servers) {
             Ok(val) => val,
             Err(source) => {
                 let _ = session.close().await;

@@ -1,5 +1,7 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use axum::Json;
 use axum::extract::{Request, State};
@@ -13,8 +15,30 @@ use subtle::ConstantTimeEq;
 use zonda_doc::validate_json_depth;
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH};
 
+use crate::discovery::generate_bearer_token;
 use crate::error::DaemonError;
 use crate::protocol::ErrorResponse;
+
+/// Authenticated principal attached to validated `zondad` HTTP requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestAuth {
+    /// Authenticated with the per-user `0600` daemon bearer token (full loopback API + MCP access).
+    Daemon,
+    /// Authenticated with a per-session MCP bearer token (`/v1/mcp` only, scoped to one Project & thread).
+    McpSession {
+        project_dir: PathBuf,
+        thread_id: String,
+    },
+}
+
+#[derive(Clone)]
+struct McpSessionTokenEntry {
+    token_sha256: [u8; 32],
+    project_dir: PathBuf,
+    thread_id: String,
+}
+
+const MAX_ACTIVE_MCP_SESSION_TOKENS: usize = 256;
 
 /// Enforces ADR-0002 loopback-only bind (`127.0.0.1` or `[::1]`, never `0.0.0.0` or LAN).
 pub fn validate_loopback_bind(addr: SocketAddr) -> Result<(), DaemonError> {
@@ -24,12 +48,13 @@ pub fn validate_loopback_bind(addr: SocketAddr) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Constant-time bearer token verifier that stores only the SHA-256 digest of the expected token
-/// and never exposes secret material in `Debug`.
+/// Constant-time bearer token verifier that stores only SHA-256 digests of the daemon token
+/// and active per-session MCP tokens, never exposing secret material in `Debug`.
 #[derive(Clone)]
 pub struct SecurityState {
     expected_port: u16,
     expected_token_sha256: [u8; 32],
+    mcp_tokens: Arc<RwLock<Vec<McpSessionTokenEntry>>>,
 }
 
 impl fmt::Debug for SecurityState {
@@ -37,6 +62,7 @@ impl fmt::Debug for SecurityState {
         f.debug_struct("SecurityState")
             .field("expected_port", &self.expected_port)
             .field("expected_token_sha256", &"[REDACTED]")
+            .field("mcp_tokens", &"[REDACTED]")
             .finish()
     }
 }
@@ -49,20 +75,80 @@ impl SecurityState {
         Self {
             expected_port,
             expected_token_sha256,
+            mcp_tokens: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
+    pub fn expected_port(&self) -> u16 {
+        self.expected_port
+    }
+
+    /// Issues a fresh >= 256-bit per-session bearer token scoped strictly to `/v1/mcp` and
+    /// `(project_dir, thread_id)`, replacing any prior token for that same thread.
+    pub fn issue_mcp_session_token(
+        &self,
+        project_dir: PathBuf,
+        thread_id: String,
+    ) -> Result<String, DaemonError> {
+        let token = generate_bearer_token()?;
+        let digest = Sha256::digest(token.as_bytes());
+        let mut token_sha256 = [0u8; 32];
+        token_sha256.copy_from_slice(digest.as_slice());
+
+        let mut guard = self
+            .mcp_tokens
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|e| !(e.project_dir == project_dir && e.thread_id == thread_id));
+        if guard.len() >= MAX_ACTIVE_MCP_SESSION_TOKENS {
+            let _ = guard.remove(0);
+        }
+        guard.push(McpSessionTokenEntry {
+            token_sha256,
+            project_dir,
+            thread_id,
+        });
+        Ok(token)
+    }
+
+    /// Revokes all active per-session MCP bearer tokens bound to `(project_dir, thread_id)`.
+    pub fn revoke_mcp_session_tokens(&self, project_dir: &Path, thread_id: &str) {
+        let mut guard = self
+            .mcp_tokens
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|e| !(e.project_dir == project_dir && e.thread_id == thread_id));
+    }
+
+    /// Revokes every per-session MCP bearer token (called during daemon shutdown).
+    pub fn revoke_all_mcp_session_tokens(&self) {
+        let mut guard = self
+            .mcp_tokens
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
+    }
+
     pub fn verify_request_headers(&self, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+        let _ = self.verify_request_for_path(headers, "/v1/health")?;
+        Ok(())
+    }
+
+    pub fn verify_request_for_path(
+        &self,
+        headers: &HeaderMap,
+        path: &str,
+    ) -> Result<RequestAuth, (StatusCode, &'static str)> {
         validate_host_header(headers, self.expected_port)?;
         validate_origin_header(headers)?;
-        self.verify_authorization_header(headers)?;
-        Ok(())
+        self.verify_authorization_header(headers, path)
     }
 
     fn verify_authorization_header(
         &self,
         headers: &HeaderMap,
-    ) -> Result<(), (StatusCode, &'static str)> {
+        path: &str,
+    ) -> Result<RequestAuth, (StatusCode, &'static str)> {
         let mut iter = headers.get_all(AUTHORIZATION).iter();
         let Some(first) = iter.next() else {
             return Err((StatusCode::UNAUTHORIZED, "missing Authorization header"));
@@ -85,13 +171,36 @@ impl SecurityState {
 
         // Hash provided token before constant-time comparison so length differences cannot leak timing.
         let provided_digest = Sha256::digest(provided.as_bytes());
-        let matches = provided_digest
+        let daemon_matches = provided_digest
             .as_slice()
             .ct_eq(self.expected_token_sha256.as_slice());
-        if !bool::from(matches) {
-            return Err((StatusCode::UNAUTHORIZED, "invalid bearer token"));
+        if bool::from(daemon_matches) {
+            return Ok(RequestAuth::Daemon);
         }
-        Ok(())
+
+        if path == crate::mcp::MCP_ENDPOINT_PATH {
+            let guard = self
+                .mcp_tokens
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut matched: Option<RequestAuth> = None;
+            for entry in guard.iter() {
+                let eq = provided_digest
+                    .as_slice()
+                    .ct_eq(entry.token_sha256.as_slice());
+                if bool::from(eq) {
+                    matched = Some(RequestAuth::McpSession {
+                        project_dir: entry.project_dir.clone(),
+                        thread_id: entry.thread_id.clone(),
+                    });
+                }
+            }
+            if let Some(auth) = matched {
+                return Ok(auth);
+            }
+        }
+
+        Err((StatusCode::UNAUTHORIZED, "invalid bearer token"))
     }
 }
 
@@ -150,21 +259,25 @@ pub fn validate_origin_header(headers: &HeaderMap) -> Result<(), (StatusCode, &'
 /// Axum middleware enforcing `Host`, `Origin`, and constant-time `Authorization: Bearer` on every route.
 pub async fn security_middleware(
     State(security): State<SecurityState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err((status, message)) = security.verify_request_headers(request.headers()) {
-        let mut resp = (
-            status,
-            Json(ErrorResponse {
-                error: message.to_string(),
-            }),
-        )
-            .into_response();
-        resp.headers_mut()
-            .insert(CONNECTION, HeaderValue::from_static("close"));
-        return resp;
-    }
+    let auth = match security.verify_request_for_path(request.headers(), request.uri().path()) {
+        Ok(auth) => auth,
+        Err((status, message)) => {
+            let mut resp = (
+                status,
+                Json(ErrorResponse {
+                    error: message.to_string(),
+                }),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            return resp;
+        }
+    };
+    request.extensions_mut().insert(auth);
     next.run(request).await
 }
 

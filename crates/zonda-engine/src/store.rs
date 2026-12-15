@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{
-    DocError, ParseLimits, Project, load_project_dir_with_limits, save_project_dir,
-    validate_json_depth,
+    DocError, ParseLimits, Project, load_project_dir_with_limits, read_copy_docs, save_project_dir,
+    sync_copy_docs_to_disk, validate_copy_doc_sync_targets, validate_json_depth,
 };
 use zonda_proto::{Command, DocumentDiff, Transaction};
 
@@ -34,6 +35,7 @@ impl ProjectEngine {
     /// Opens an existing Zonda Project folder with explicit pre-decode [`ParseLimits`].
     pub fn open_with_limits(project_dir: &Path, limits: ParseLimits) -> Result<Self, EngineError> {
         let (canonical_dir, project) = load_project_dir_with_limits(project_dir, limits)?;
+        let copy_docs = read_copy_docs(&canonical_dir)?;
         let history = load_history_file(&canonical_dir, limits)?;
         let PersistedHistory {
             schema_version: _,
@@ -41,7 +43,9 @@ impl ProjectEngine {
             undo_stack,
             redo_stack,
         } = history;
-        let bus = CommandBus::from_parts(project, revision, undo_stack, redo_stack)?;
+        let bus = CommandBus::from_parts_with_copy_docs(
+            project, copy_docs, revision, undo_stack, redo_stack,
+        )?;
         Ok(Self {
             project_dir: canonical_dir,
             limits,
@@ -55,6 +59,10 @@ impl ProjectEngine {
 
     pub fn project(&self) -> &Project {
         self.bus.project()
+    }
+
+    pub fn copy_docs(&self) -> &BTreeMap<String, String> {
+        self.bus.copy_docs()
     }
 
     pub fn revision(&self) -> u64 {
@@ -77,16 +85,50 @@ impl ProjectEngine {
         self.bus.redo_len()
     }
 
-    /// Atomically commits `tx` and persists `zonda.json` and `.zonda/undo_history.json`.
+    /// Atomically commits `tx` and persists `zonda.json`, `docs/*.md`, and `.zonda/undo_history.json`.
     pub fn commit(
         &mut self,
         tx: Transaction,
         timestamp: impl Into<String>,
     ) -> Result<DocumentDiff, EngineError> {
-        let mut staged = self.bus.clone();
-        let diff = staged.commit(tx, timestamp)?;
-        self.persist_and_swap(staged, 1)?;
+        let (diff, _) = self.commit_with_pre_snapshot(tx, timestamp, None)?;
         Ok(diff)
+    }
+
+    /// Validates and stages `tx` in memory first; if `pre_snapshot_label` is `Some(label)`,
+    /// captures an automatic pre-mutation `.zonda/history.db` Time Travel Snapshot BEFORE writing
+    /// the mutated state to disk, ensuring failed transactions never create spurious snapshots.
+    pub fn commit_with_pre_snapshot(
+        &mut self,
+        tx: Transaction,
+        timestamp: impl Into<String>,
+        pre_snapshot_label: Option<&str>,
+    ) -> Result<(DocumentDiff, Option<SnapshotMetadata>), EngineError> {
+        let ts = timestamp.into();
+        let mut staged = self.bus.clone();
+        let diff = staged.commit(tx, ts.clone())?;
+        if staged.copy_docs() != self.bus.copy_docs() {
+            validate_copy_doc_sync_targets(
+                &self.project_dir,
+                self.bus.copy_docs(),
+                staged.copy_docs(),
+            )?;
+        }
+        let pre_snap = match pre_snapshot_label {
+            Some(label) => Some(SnapshotStore::create_snapshot(
+                &self.project_dir,
+                self.bus.project(),
+                self.bus.copy_docs(),
+                self.bus.revision(),
+                label,
+                SnapshotKind::Auto,
+                &ts,
+                self.limits,
+            )?),
+            None => None,
+        };
+        self.persist_and_swap(staged, 1)?;
+        Ok((diff, pre_snap))
     }
 
     /// Atomically undoes the latest committed Transaction and persists `zonda.json` and history.
@@ -105,7 +147,7 @@ impl ProjectEngine {
         Ok(diff)
     }
 
-    /// Captures a compressed Time Travel Snapshot of the current Project state in `.zonda/history.db`.
+    /// Captures a compressed Time Travel Snapshot of the current Project and Copy Docs state in `.zonda/history.db`.
     pub fn create_snapshot(
         &mut self,
         label: impl Into<String>,
@@ -117,6 +159,7 @@ impl ProjectEngine {
         SnapshotStore::create_snapshot(
             &self.project_dir,
             self.bus.project(),
+            self.bus.copy_docs(),
             self.bus.revision(),
             &label_str,
             kind,
@@ -160,19 +203,32 @@ impl ProjectEngine {
 
     /// Restores a Time Travel Snapshot as a single atomic, undoable [`Transaction`].
     ///
-    /// Reverts `zonda.json` to the exact captured document state while advancing `revision`
-    /// and leaving `assets/` and external source media untouched.
+    /// Reverts both `zonda.json` and attached `docs/*.md` Copy Docs to the exact captured state
+    /// while advancing `revision` and leaving `assets/` and external source media untouched.
     pub fn restore_snapshot(&mut self, snapshot_id: &str) -> Result<DocumentDiff, EngineError> {
-        let (meta, captured_project) =
+        let (meta, captured_project, captured_copy_docs) =
             SnapshotStore::load_snapshot(&self.project_dir, snapshot_id, self.limits)?;
         let restored_updated_at = captured_project.updated_at.clone();
         let tx_label = format!("Restore snapshot {} ({})", meta.snapshot_id, meta.label);
-        let tx = Transaction::single(
-            tx_label,
-            Command::RestoreDocument {
-                document: Box::new(captured_project),
-            },
-        )?;
+        let mut commands = vec![Command::RestoreDocument {
+            document: Box::new(captured_project),
+        }];
+        for (path, content) in &captured_copy_docs {
+            if self.bus.copy_docs().get(path) != Some(content) {
+                commands.push(Command::UpsertCopyDoc {
+                    path: path.clone(),
+                    content: content.clone(),
+                });
+            }
+        }
+        for existing_path in self.bus.copy_docs().keys() {
+            if !captured_copy_docs.contains_key(existing_path) {
+                commands.push(Command::DeleteCopyDoc {
+                    path: existing_path.clone(),
+                });
+            }
+        }
+        let tx = Transaction::new(tx_label, commands)?;
         self.commit(tx, restored_updated_at)
     }
 
@@ -230,13 +286,29 @@ impl ProjectEngine {
             }
         };
 
-        // Pre-verify .zonda/ and undo_history.json boundaries before mutating zonda.json on disk.
+        // Pre-verify .zonda/, undo_history.json, and untracked Copy Doc collisions before mutating disk.
         let _ = verify_history_write_target(&self.project_dir)?;
+        let docs_changed = staged.copy_docs() != self.bus.copy_docs();
+        if docs_changed {
+            validate_copy_doc_sync_targets(
+                &self.project_dir,
+                self.bus.copy_docs(),
+                staged.copy_docs(),
+            )?;
+        }
 
         let _ = save_project_dir(&self.project_dir, staged.project())?;
-        if let Err(err) = save_history_file(&self.project_dir, &history_json) {
-            // Best-effort restore of previous zonda.json if persisting undo history fails.
+        if docs_changed && let Err(err) = sync_copy_docs_to_disk(&self.project_dir, staged.copy_docs()) {
             let _ = save_project_dir(&self.project_dir, self.bus.project());
+            let _ = sync_copy_docs_to_disk(&self.project_dir, self.bus.copy_docs());
+            return Err(err.into());
+        }
+        if let Err(err) = save_history_file(&self.project_dir, &history_json) {
+            // Best-effort restore of previous zonda.json and Copy Docs if persisting undo history fails.
+            let _ = save_project_dir(&self.project_dir, self.bus.project());
+            if docs_changed {
+                let _ = sync_copy_docs_to_disk(&self.project_dir, self.bus.copy_docs());
+            }
             return Err(err);
         }
 
