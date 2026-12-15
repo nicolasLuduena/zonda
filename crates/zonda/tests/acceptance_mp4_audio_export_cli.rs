@@ -271,6 +271,7 @@ fn cli_export_mp4_mixes_two_audio_clips_with_silence_gap_and_gain_syncs_aac_and_
             format: ExportFormat::Mp4,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");

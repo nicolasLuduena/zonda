@@ -206,6 +206,7 @@ fn audio_tracks_and_clips_roundtrip_and_evaluate_deterministically_with_exact_ti
             format: ExportFormat::Mp4,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
 
