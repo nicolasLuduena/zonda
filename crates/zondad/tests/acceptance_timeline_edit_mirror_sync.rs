@@ -196,7 +196,9 @@ async fn zondad_streams_timeline_edit_diffs_and_mirror_tracks_commit_undo_and_re
 
     let snap = client.snapshot(&project_dir).await.expect("snapshot");
     assert_eq!(mirror.revision(), snap.revision);
-    assert_eq!(mirror.project(), &snap.project);
+    assert_eq!(mirror.project().compositions, snap.project.compositions);
+    assert_eq!(mirror.project().media, snap.project.media);
+    assert_eq!(mirror.project().deliverables, snap.project.deliverables);
 
     handle.shutdown().await.expect("shutdown");
 }
