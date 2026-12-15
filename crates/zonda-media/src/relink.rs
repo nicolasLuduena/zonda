@@ -524,6 +524,13 @@ pub fn consolidate_project_media(
             })?;
         let requested_name = validate_asset_file_name(inferred_name)?;
         let sha256 = sha256_file(&canonical_source)?;
+        if sha256 != media.sha256 {
+            return Err(MediaError::ChecksumMismatch {
+                media_id: media.id.clone(),
+                expected: media.sha256.clone(),
+                actual: sha256,
+            });
+        }
 
         validated.push(ValidatedSource {
             media,

@@ -649,3 +649,78 @@ fn consolidate_prevalidates_missing_sources_and_disambiguates_name_collisions() 
         sha256_file(&b_canon).expect("orig 1")
     );
 }
+
+#[test]
+fn consolidate_rejects_modified_path_reference_source_with_checksum_mismatch_before_writing_assets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, mut project) = init_project_in_dir(
+        &tmp.path().join("proj-consolidate-checksum"),
+        "Consolidate Checksum Guard",
+        "2026-12-15T10:00:00Z",
+    )
+    .expect("init");
+
+    // 1. Healthy unmodified PathReference asset.
+    let healthy_src = tmp.path().join("healthy.mp4");
+    fs::copy(fixture_bt709_mp4(), &healthy_src).expect("copy healthy");
+    let healthy_canon = fs::canonicalize(&healthy_src).expect("canon healthy");
+    project.media.insert(
+        "media-1-healthy".to_string(),
+        SmartMedia {
+            id: "media-1-healthy".to_string(),
+            kind: MediaKind::Video,
+            storage: MediaStorage::PathReference,
+            asset_path: healthy_canon.to_string_lossy().into_owned(),
+            sha256: sha256_file(&healthy_canon).expect("sha healthy"),
+            size_bytes: fs::metadata(&healthy_canon).expect("meta healthy").len(),
+            width: 128,
+            height: 96,
+            duration: None,
+        },
+    );
+
+    // 2. Second PathReference whose backing file is overwritten in-place after import.
+    let modified_src = tmp.path().join("edited_in_place.mp4");
+    fs::copy(fixture_bt709_mp4(), &modified_src).expect("copy original");
+    let modified_canon = fs::canonicalize(&modified_src).expect("canon modified");
+    let original_sha = sha256_file(&modified_canon).expect("orig sha");
+    project.media.insert(
+        "media-2-modified".to_string(),
+        SmartMedia {
+            id: "media-2-modified".to_string(),
+            kind: MediaKind::Video,
+            storage: MediaStorage::PathReference,
+            asset_path: modified_canon.to_string_lossy().into_owned(),
+            sha256: original_sha.clone(),
+            size_bytes: fs::metadata(&modified_canon).expect("meta").len(),
+            width: 128,
+            height: 96,
+            duration: None,
+        },
+    );
+
+    // Overwrite the external file with different content (e.g., re-exported shorter clip).
+    fs::copy(fixture_yuv444p_mp4(), &modified_canon).expect("overwrite external source");
+    let mutated_sha = sha256_file(&modified_canon).expect("mutated sha");
+    assert_ne!(original_sha, mutated_sha);
+
+    let err = consolidate_project_media(&project_dir, &project, &[])
+        .expect_err("modified PathReference source must be rejected before writing assets");
+    assert!(
+        matches!(
+            err,
+            MediaError::ChecksumMismatch {
+                ref media_id,
+                ref expected,
+                ref actual,
+            } if media_id == "media-2-modified"
+                && expected == &original_sha
+                && actual == &mutated_sha
+        ),
+        "expected ChecksumMismatch for media-2-modified, got {err:?}"
+    );
+    assert!(
+        !project_dir.join(ASSETS_DIR_NAME).exists(),
+        "pre-validation checksum failure must not write partial files into assets/"
+    );
+}

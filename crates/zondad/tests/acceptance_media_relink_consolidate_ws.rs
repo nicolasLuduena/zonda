@@ -354,6 +354,37 @@ async fn daemon_relink_and_consolidate_stream_diffs_to_mirror_and_support_undo_r
         zondad::DaemonError::HttpStatus { status: 400, .. }
     ));
 
+    // Relative candidate_path and search_dir -> 400.
+    let rel_candidate_err = client
+        .relink_media(&RelinkMediaRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            media_id: Some("media-cam-a".to_string()),
+            candidate_path: Some("relative/clip.mp4".to_string()),
+            search_dir: None,
+            require_checksum_match: false,
+        })
+        .await
+        .expect_err("relative candidate_path must be rejected");
+    assert!(matches!(
+        rel_candidate_err,
+        zondad::DaemonError::HttpStatus { status: 400, .. }
+    ));
+
+    let rel_search_err = client
+        .relink_media(&RelinkMediaRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            media_id: None,
+            candidate_path: None,
+            search_dir: Some("relative/search".to_string()),
+            require_checksum_match: false,
+        })
+        .await
+        .expect_err("relative search_dir must be rejected");
+    assert!(matches!(
+        rel_search_err,
+        zondad::DaemonError::HttpStatus { status: 400, .. }
+    ));
+
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown daemon");
 }

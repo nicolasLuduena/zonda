@@ -58,7 +58,7 @@ pub enum MediaError {
     },
 
     #[error(
-        "relink candidate checksum mismatch for `{media_id}`: expected {expected}, got {actual}"
+        "checksum mismatch for smart media `{media_id}`: expected {expected}, got {actual}"
     )]
     ChecksumMismatch {
         media_id: String,

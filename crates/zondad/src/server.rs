@@ -1164,6 +1164,11 @@ async fn handle_media_relink(
         };
         let candidate_path = PathBuf::from(&raw_candidate);
         validate_no_traversal(&candidate_path)?;
+        if !candidate_path.is_absolute() {
+            return Err(ApiError(DaemonError::InvalidMediaRequest {
+                reason: "candidate_path must be an absolute path",
+            }));
+        }
         let existing = session
             .engine
             .project()
@@ -1188,6 +1193,11 @@ async fn handle_media_relink(
     } else if let Some(raw_search_dir) = req.search_dir {
         let search_dir = PathBuf::from(&raw_search_dir);
         validate_no_traversal(&search_dir)?;
+        if !search_dir.is_absolute() {
+            return Err(ApiError(DaemonError::InvalidMediaRequest {
+                reason: "search_dir must be an absolute path",
+            }));
+        }
         let project_snapshot = session.engine.project().clone();
         let media_id_filter = req.media_id.clone();
         let dir_for_scan = canonical_dir.clone();
