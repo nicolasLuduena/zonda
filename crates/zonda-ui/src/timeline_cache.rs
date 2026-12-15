@@ -1,20 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, MediaKind, ParseLimits, Project, read_bounded_file,
+    DocError, INTERNALS_DIR_NAME, MediaKind, ParseLimits, Project, SmartMedia, read_bounded_file,
     resolve_smart_media_path, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_media::{
-    ColorRange, ColorSpace, VideoDecoderSession, VideoFrame, decode_audio_pcm_48k_stereo,
-    ticks_to_sample_ceil, ticks_to_sample_floor,
+    ColorRange, ColorSpace, VideoDecoderSession, VideoFrame, WakeupCallback,
+    decode_audio_pcm_range_48k_stereo,
 };
 use zonda_render::{RgbaImageBuffer, decode_png_bytes, encode_png_bytes};
 use zonda_time::{Rational, Ticks};
@@ -34,6 +36,10 @@ pub const DEFAULT_THUMB_TILE_WIDTH: u32 = 48;
 pub const DEFAULT_THUMB_TILE_HEIGHT: u32 = 27;
 /// Default audio waveform peak bin count per clip.
 pub const DEFAULT_WAVEFORM_BINS: usize = 48;
+/// Default rendered RGBA8 waveform strip width in pixels.
+pub const DEFAULT_WAVEFORM_STRIP_WIDTH: u32 = 192;
+/// Default rendered RGBA8 waveform strip height in pixels.
+pub const DEFAULT_WAVEFORM_STRIP_HEIGHT: u32 = 24;
 
 const WAVEFORM_CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_THUMBNAIL_PNG_BYTES: usize = 4 * 1024 * 1024;
@@ -97,6 +103,439 @@ pub struct CachedWaveform {
     pub cache_path: PathBuf,
     pub peaks: Vec<f32>,
     pub from_cache: bool,
+}
+
+/// Classification of a clip's cached visual strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipVisualKind {
+    VideoFilmstrip,
+    OverlayImage,
+    AudioWaveform,
+}
+
+/// Content-addressed key for an in-memory timeline clip visual (`Pixels`), independent of document
+/// revision or clip ID so unrelated transactions and untouched clips reuse existing `Pixels` with
+/// zero disk I/O or decoding.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TimelineCacheContentKey {
+    pub project_dir: PathBuf,
+    pub media_id: String,
+    pub media_sha256: String,
+    pub kind: ClipVisualKind,
+    pub source_in: Ticks,
+    pub source_duration: Ticks,
+}
+
+/// Background cache job carrying only the self-contained metadata needed to load from
+/// `<project>/.zonda/cache/` or decode/generate off the UI thread.
+#[derive(Clone, Debug)]
+pub struct TimelineCacheJob {
+    pub key: TimelineCacheContentKey,
+    pub media: SmartMedia,
+}
+
+/// Completed RGBA8 visual strip produced by [`TimelineCacheWorker`] on its background thread.
+#[derive(Clone, Debug)]
+pub struct TimelineCacheResult {
+    pub key: TimelineCacheContentKey,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    pub from_disk_cache: bool,
+    pub failed: bool,
+}
+
+/// Snapshot of [`TimelineCacheWorker`] counters for observability and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimelineCacheWorkerStats {
+    pub submitted_jobs: u64,
+    pub completed_jobs: u64,
+    pub disk_cache_hits: u64,
+    pub disk_cache_misses: u64,
+    pub failed_jobs: u64,
+}
+
+/// Mapping of active `clip_id -> TimelineCacheContentKey` plus the deduplicated list of cache jobs
+/// required for a timed Composition.
+#[derive(Clone, Debug, Default)]
+pub struct CompositionCachePlan {
+    pub clip_keys: HashMap<String, TimelineCacheContentKey>,
+    pub jobs: Vec<TimelineCacheJob>,
+}
+
+/// Collects content-addressed cache keys for every video, overlay, and audio clip in
+/// `composition_id`, deduplicating identical `(media, source range)` jobs.
+pub fn collect_composition_cache_plan(
+    project_dir: &Path,
+    project: &Project,
+    composition_id: &str,
+) -> CompositionCachePlan {
+    let mut plan = CompositionCachePlan::default();
+    let Some(timeline) = crate::timeline::get_timed_timeline(project, composition_id) else {
+        return plan;
+    };
+
+    let mut seen_keys = HashSet::new();
+    let mut push_clip = |clip_id: &str,
+                         media_id: &str,
+                         kind: ClipVisualKind,
+                         source_in: Ticks,
+                         source_duration: Ticks| {
+        let Some(media) = project.media.get(media_id) else {
+            return;
+        };
+        let key = TimelineCacheContentKey {
+            project_dir: project_dir.to_path_buf(),
+            media_id: media_id.to_string(),
+            media_sha256: media.sha256.clone(),
+            kind,
+            source_in,
+            source_duration,
+        };
+        plan.clip_keys.insert(clip_id.to_string(), key.clone());
+        if seen_keys.insert(key.clone()) {
+            plan.jobs.push(TimelineCacheJob {
+                key,
+                media: media.clone(),
+            });
+        }
+    };
+
+    for track in &timeline.tracks {
+        for clip in &track.clips {
+            match track.kind {
+                zonda_doc::TrackKind::Video => {
+                    let source_dur = scaled_source_duration(clip.duration, clip.playback_rate);
+                    push_clip(
+                        &clip.id,
+                        &clip.media_id,
+                        ClipVisualKind::VideoFilmstrip,
+                        clip.source_in,
+                        source_dur,
+                    );
+                }
+                zonda_doc::TrackKind::Overlay => {
+                    // Still image thumbnails do not depend on timeline trim/split range.
+                    push_clip(
+                        &clip.id,
+                        &clip.media_id,
+                        ClipVisualKind::OverlayImage,
+                        Ticks::ZERO,
+                        Ticks::ZERO,
+                    );
+                }
+                zonda_doc::TrackKind::Caption => {}
+            }
+        }
+    }
+
+    for audio_track in project.audio_tracks(composition_id) {
+        for clip in &audio_track.clips {
+            let source_dur = scaled_source_duration(clip.duration, clip.playback_rate);
+            push_clip(
+                &clip.id,
+                &clip.media_id,
+                ClipVisualKind::AudioWaveform,
+                clip.source_in,
+                source_dur,
+            );
+        }
+    }
+
+    plan
+}
+
+struct CacheWorkerQueue {
+    pending: VecDeque<TimelineCacheJob>,
+    in_flight: usize,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct WorkerAtomicStats {
+    submitted_jobs: AtomicU64,
+    completed_jobs: AtomicU64,
+    disk_cache_hits: AtomicU64,
+    disk_cache_misses: AtomicU64,
+    failed_jobs: AtomicU64,
+}
+
+/// Dedicated background worker loading and generating timeline clip filmstrips and windowed audio
+/// waveforms under `<project>/.zonda/cache/` off the 120Hz UI thread, waking the UI via an opaque
+/// [`WakeupCallback`] (zero UI framework imports; ADR-0001).
+pub struct TimelineCacheWorker {
+    queue: Arc<(Mutex<CacheWorkerQueue>, Condvar)>,
+    results_rx: Mutex<mpsc::Receiver<TimelineCacheResult>>,
+    stats: Arc<WorkerAtomicStats>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TimelineCacheWorker {
+    /// Spawns a background cache worker thread that invokes `wakeup` whenever a clip visual finishes.
+    pub fn start(wakeup: WakeupCallback) -> Self {
+        let queue = Arc::new((
+            Mutex::new(CacheWorkerQueue {
+                pending: VecDeque::new(),
+                in_flight: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (results_tx, results_rx) = mpsc::channel();
+        let stats = Arc::new(WorkerAtomicStats::default());
+
+        let worker_queue = Arc::clone(&queue);
+        let worker_stats = Arc::clone(&stats);
+
+        let worker = thread::Builder::new()
+            .name("zonda-timeline-cache".to_string())
+            .spawn(move || {
+                run_cache_worker_loop(worker_queue, results_tx, worker_stats, wakeup);
+            })
+            .ok();
+
+        Self {
+            queue,
+            results_rx: Mutex::new(results_rx),
+            stats,
+            worker,
+        }
+    }
+
+    /// Enqueues missing clip cache jobs non-blockingly and wakes the background worker.
+    pub fn submit_jobs(&self, jobs: Vec<TimelineCacheJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let count = jobs.len() as u64;
+        self.stats.submitted_jobs.fetch_add(count, Ordering::SeqCst);
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.shutdown {
+            return;
+        }
+        for job in jobs {
+            guard.pending.push_back(job);
+        }
+        cvar.notify_all();
+    }
+
+    /// Non-blockingly drains all completed clip visuals ready for UI texture wrapping.
+    pub fn drain_results(&self) -> Vec<TimelineCacheResult> {
+        let rx = self
+            .results_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            out.push(item);
+        }
+        out
+    }
+
+    /// Waits up to `timeout` until all queued and in-flight cache jobs finish (used in
+    /// deterministic headless snapshot runs and tests; never called on the live 120Hz UI thread).
+    pub fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if guard.shutdown || (guard.pending.is_empty() && guard.in_flight == 0) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, _) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Returns a lock-free snapshot of worker job and disk hit/miss counters.
+    pub fn stats(&self) -> TimelineCacheWorkerStats {
+        TimelineCacheWorkerStats {
+            submitted_jobs: self.stats.submitted_jobs.load(Ordering::SeqCst),
+            completed_jobs: self.stats.completed_jobs.load(Ordering::SeqCst),
+            disk_cache_hits: self.stats.disk_cache_hits.load(Ordering::SeqCst),
+            disk_cache_misses: self.stats.disk_cache_misses.load(Ordering::SeqCst),
+            failed_jobs: self.stats.failed_jobs.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Signals clean shutdown and joins the background worker thread.
+    pub fn stop(&mut self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.shutdown = true;
+            guard.pending.clear();
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TimelineCacheWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_cache_worker_loop(
+    queue: Arc<(Mutex<CacheWorkerQueue>, Condvar)>,
+    results_tx: mpsc::Sender<TimelineCacheResult>,
+    stats: Arc<WorkerAtomicStats>,
+    wakeup: WakeupCallback,
+) {
+    loop {
+        let job = {
+            let (lock, cvar) = &*queue;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if let Some(next) = guard.pending.pop_front() {
+                    guard.in_flight = guard.in_flight.saturating_add(1);
+                    break next;
+                }
+                guard = cvar
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+
+        let result = execute_cache_job(&job);
+        if result.failed {
+            stats.failed_jobs.fetch_add(1, Ordering::SeqCst);
+        } else if result.from_disk_cache {
+            stats.disk_cache_hits.fetch_add(1, Ordering::SeqCst);
+        } else {
+            stats.disk_cache_misses.fetch_add(1, Ordering::SeqCst);
+        }
+        stats.completed_jobs.fetch_add(1, Ordering::SeqCst);
+
+        let _ = results_tx.send(result);
+
+        {
+            let (lock, cvar) = &*queue;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            cvar.notify_all();
+        }
+
+        wakeup();
+    }
+}
+
+fn execute_cache_job(job: &TimelineCacheJob) -> TimelineCacheResult {
+    let key = &job.key;
+    match key.kind {
+        ClipVisualKind::VideoFilmstrip => {
+            match load_or_generate_video_filmstrip_for_media(
+                &key.project_dir,
+                &job.media,
+                key.source_in,
+                key.source_duration,
+                DEFAULT_FILMSTRIP_TILES,
+                DEFAULT_THUMB_TILE_WIDTH,
+                DEFAULT_THUMB_TILE_HEIGHT,
+            ) {
+                Ok(strip) => TimelineCacheResult {
+                    key: key.clone(),
+                    width: strip.width,
+                    height: strip.height,
+                    rgba: strip.rgba,
+                    from_disk_cache: strip.from_cache,
+                    failed: false,
+                },
+                Err(_) => TimelineCacheResult {
+                    key: key.clone(),
+                    width: 0,
+                    height: 0,
+                    rgba: Arc::from([]),
+                    from_disk_cache: false,
+                    failed: true,
+                },
+            }
+        }
+        ClipVisualKind::OverlayImage => {
+            match load_or_generate_image_thumbnail_for_media(
+                &key.project_dir,
+                &job.media,
+                DEFAULT_THUMB_TILE_WIDTH,
+                DEFAULT_THUMB_TILE_HEIGHT,
+            ) {
+                Ok(thumb) => TimelineCacheResult {
+                    key: key.clone(),
+                    width: thumb.width,
+                    height: thumb.height,
+                    rgba: thumb.rgba,
+                    from_disk_cache: thumb.from_cache,
+                    failed: false,
+                },
+                Err(_) => TimelineCacheResult {
+                    key: key.clone(),
+                    width: 0,
+                    height: 0,
+                    rgba: Arc::from([]),
+                    from_disk_cache: false,
+                    failed: true,
+                },
+            }
+        }
+        ClipVisualKind::AudioWaveform => {
+            match load_or_generate_waveform_peaks_for_media(
+                &key.project_dir,
+                &job.media,
+                key.source_in,
+                key.source_duration,
+                DEFAULT_WAVEFORM_BINS,
+            ) {
+                Ok(wf) => {
+                    let rgba = render_waveform_rgba(
+                        &wf.peaks,
+                        DEFAULT_WAVEFORM_STRIP_WIDTH,
+                        DEFAULT_WAVEFORM_STRIP_HEIGHT,
+                        [16, 185, 129],
+                        [113, 113, 122],
+                    );
+                    TimelineCacheResult {
+                        key: key.clone(),
+                        width: DEFAULT_WAVEFORM_STRIP_WIDTH,
+                        height: DEFAULT_WAVEFORM_STRIP_HEIGHT,
+                        rgba: Arc::from(rgba.into_boxed_slice()),
+                        from_disk_cache: wf.from_cache,
+                        failed: false,
+                    }
+                }
+                Err(_) => TimelineCacheResult {
+                    key: key.clone(),
+                    width: 0,
+                    height: 0,
+                    rgba: Arc::from([]),
+                    from_disk_cache: false,
+                    failed: true,
+                },
+            }
+        }
+    }
 }
 
 /// In-memory index of clip thumbnail RGBA strips and audio waveform strips for the active timed
@@ -259,6 +698,33 @@ pub fn load_or_generate_video_filmstrip(
     tile_width: u32,
     tile_height: u32,
 ) -> Result<CachedFilmstrip, TimelineCacheError> {
+    let Some(media) = project.media.get(media_id) else {
+        return Err(TimelineCacheError::Doc(DocError::MissingReference {
+            kind: "smart_media",
+            id: media_id.to_string(),
+        }));
+    };
+    load_or_generate_video_filmstrip_for_media(
+        project_dir,
+        media,
+        source_in,
+        source_duration,
+        tile_count,
+        tile_width,
+        tile_height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_or_generate_video_filmstrip_for_media(
+    project_dir: &Path,
+    media: &SmartMedia,
+    source_in: Ticks,
+    source_duration: Ticks,
+    tile_count: u32,
+    tile_width: u32,
+    tile_height: u32,
+) -> Result<CachedFilmstrip, TimelineCacheError> {
     if tile_count == 0 || tile_count > 32 || tile_width == 0 || tile_height == 0 {
         return Err(TimelineCacheError::InvalidParam {
             field: "filmstrip_dimensions",
@@ -271,12 +737,6 @@ pub fn load_or_generate_video_filmstrip(
             reason: "filmstrip source_in must be non-negative and source_duration positive",
         });
     }
-    let Some(media) = project.media.get(media_id) else {
-        return Err(TimelineCacheError::Doc(DocError::MissingReference {
-            kind: "smart_media",
-            id: media_id.to_string(),
-        }));
-    };
     if media.kind != MediaKind::Video {
         return Err(TimelineCacheError::InvalidParam {
             field: "media.kind",
@@ -368,18 +828,27 @@ pub fn load_or_generate_image_thumbnail(
     thumb_width: u32,
     thumb_height: u32,
 ) -> Result<CachedFilmstrip, TimelineCacheError> {
-    if thumb_width == 0 || thumb_height == 0 || thumb_width > 512 || thumb_height > 512 {
-        return Err(TimelineCacheError::InvalidParam {
-            field: "thumbnail_dimensions",
-            reason: "thumbnail dimensions must be positive and bounded",
-        });
-    }
     let Some(media) = project.media.get(media_id) else {
         return Err(TimelineCacheError::Doc(DocError::MissingReference {
             kind: "smart_media",
             id: media_id.to_string(),
         }));
     };
+    load_or_generate_image_thumbnail_for_media(project_dir, media, thumb_width, thumb_height)
+}
+
+fn load_or_generate_image_thumbnail_for_media(
+    project_dir: &Path,
+    media: &SmartMedia,
+    thumb_width: u32,
+    thumb_height: u32,
+) -> Result<CachedFilmstrip, TimelineCacheError> {
+    if thumb_width == 0 || thumb_height == 0 || thumb_width > 512 || thumb_height > 512 {
+        return Err(TimelineCacheError::InvalidParam {
+            field: "thumbnail_dimensions",
+            reason: "thumbnail dimensions must be positive and bounded",
+        });
+    }
     if media.kind != MediaKind::Image {
         return Err(TimelineCacheError::InvalidParam {
             field: "media.kind",
@@ -437,11 +906,34 @@ pub fn load_or_generate_image_thumbnail(
 }
 
 /// Loads or generates an audio waveform peak summary JSON file under
-/// `<project>/.zonda/cache/waveforms/` without mutating source media.
+/// `<project>/.zonda/cache/waveforms/` using windowed audio decoding for `[source_in, source_in + source_duration)`
+/// without mutating source media.
 pub fn load_or_generate_waveform_peaks(
     project_dir: &Path,
     project: &Project,
     media_id: &str,
+    source_in: Ticks,
+    source_duration: Ticks,
+    bin_count: usize,
+) -> Result<CachedWaveform, TimelineCacheError> {
+    let Some(media) = project.media.get(media_id) else {
+        return Err(TimelineCacheError::Doc(DocError::MissingReference {
+            kind: "smart_media",
+            id: media_id.to_string(),
+        }));
+    };
+    load_or_generate_waveform_peaks_for_media(
+        project_dir,
+        media,
+        source_in,
+        source_duration,
+        bin_count,
+    )
+}
+
+fn load_or_generate_waveform_peaks_for_media(
+    project_dir: &Path,
+    media: &SmartMedia,
     source_in: Ticks,
     source_duration: Ticks,
     bin_count: usize,
@@ -458,12 +950,6 @@ pub fn load_or_generate_waveform_peaks(
             reason: "waveform source_in must be non-negative and source_duration positive",
         });
     }
-    let Some(media) = project.media.get(media_id) else {
-        return Err(TimelineCacheError::Doc(DocError::MissingReference {
-            kind: "smart_media",
-            id: media_id.to_string(),
-        }));
-    };
     if !matches!(media.kind, MediaKind::Audio | MediaKind::Video) {
         return Err(TimelineCacheError::InvalidParam {
             field: "media.kind",
@@ -508,30 +994,11 @@ pub fn load_or_generate_waveform_peaks(
         });
     }
 
-    // Cache miss or corrupted file: decode audio read-only via zonda-media and slice exact tick range.
+    // Cache miss or corrupted file: decode only the clip's [source_in, source_in + source_duration)
+    // audio window read-only via zonda-media (avoiding decoding full multi-minute files).
     let source_path = resolve_smart_media_path(project_dir, media)?;
-    let pcm = decode_audio_pcm_48k_stereo(&source_path)?;
-    let total_frames = pcm.frame_count();
-    let start_frame = ticks_to_sample_floor(source_in, pcm.sample_rate)
-        .ok()
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0)
-        .min(total_frames);
-    let end_ticks = Ticks::new(
-        source_in
-            .as_i64()
-            .saturating_add(source_duration.as_i64()),
-    );
-    let end_frame = ticks_to_sample_ceil(end_ticks, pcm.sample_rate)
-        .ok()
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(total_frames)
-        .clamp(start_frame, total_frames);
-    let pcm_slice = pcm
-        .samples
-        .get(start_frame.saturating_mul(2)..end_frame.saturating_mul(2))
-        .unwrap_or(&[]);
-    let peaks = compute_waveform_peaks(pcm_slice, bin_count);
+    let pcm = decode_audio_pcm_range_48k_stereo(&source_path, source_in, source_duration)?;
+    let peaks = compute_waveform_peaks(&pcm.samples, bin_count);
 
     let payload = WaveformPeakCache {
         schema_version: WAVEFORM_CACHE_SCHEMA_VERSION,

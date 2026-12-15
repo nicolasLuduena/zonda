@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +33,10 @@ use crate::timeline::{
     resolve_nudge_move_target, resolve_selected_clip, resolve_trim_in_target,
     resolve_trim_out_target,
 };
-use crate::timeline_cache::{render_waveform_rgba, warm_timeline_media_cache};
+use crate::timeline_cache::{
+    CompositionCachePlan, TimelineCacheContentKey, TimelineCacheWorker,
+    collect_composition_cache_plan,
+};
 use crate::viewport::{
     ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
     build_add_page_transaction, build_reorder_page_transaction, evaluate_active_static_canvas,
@@ -59,6 +62,8 @@ const PALETTE_DIALOG_W: f32 = 580.0;
 const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IN_MEMORY_TIMELINE_PIXELS: usize = 256;
 
 /// Custom application launch options parsed from `rune::extra_args()`.
 #[derive(Clone, Debug, Default)]
@@ -236,8 +241,11 @@ struct ShellState {
     live_playhead_offset: Live<[f32; 2]>,
     selected_timeline_clip: Option<SelectedTimelineClip>,
     pending_select_clip: Option<(String, String)>,
-    timeline_cache_key: Option<(PathBuf, String, u64)>,
-    timeline_clip_pixels: HashMap<String, Pixels>,
+    cache_wakeup: WakeupSlot,
+    timeline_cache_worker: TimelineCacheWorker,
+    timeline_clip_keys: HashMap<String, TimelineCacheContentKey>,
+    timeline_pixel_cache: HashMap<TimelineCacheContentKey, Pixels>,
+    timeline_cache_in_flight: HashSet<TimelineCacheContentKey>,
 }
 
 impl ViewportHost for ShellState {
@@ -308,6 +316,9 @@ impl ShellState {
             layout.selection_mut().selected_deliverable_id = Some(deliv);
         }
 
+        let cache_wakeup = WakeupSlot::new();
+        let timeline_cache_worker = TimelineCacheWorker::start(cache_wakeup.decoder_callback());
+
         let mut state = Self {
             catalog,
             theme: DirectionCTheme::default(),
@@ -347,8 +358,11 @@ impl ShellState {
             live_playhead_offset: Live::new([0.0, 0.0]),
             selected_timeline_clip: None,
             pending_select_clip: None,
-            timeline_cache_key: None,
-            timeline_clip_pixels: HashMap::new(),
+            cache_wakeup,
+            timeline_cache_worker,
+            timeline_clip_keys: HashMap::new(),
+            timeline_pixel_cache: HashMap::new(),
+            timeline_cache_in_flight: HashSet::new(),
         };
 
         if let Some(ev) = initial_event {
@@ -433,8 +447,7 @@ impl ShellState {
             self.active_static_canvas = None;
             self.video_playback = None;
             self.selected_timeline_clip = None;
-            self.timeline_cache_key = None;
-            self.timeline_clip_pixels.clear();
+            self.timeline_clip_keys.clear();
             return;
         };
         let proj = mirror.project();
@@ -464,8 +477,7 @@ impl ShellState {
             self.selected_page_id = Some(canvas.page_id.clone());
             self.video_playback = None;
             self.selected_timeline_clip = None;
-            self.timeline_cache_key = None;
-            self.timeline_clip_pixels.clear();
+            self.timeline_clip_keys.clear();
             self.active_static_canvas = evaluated;
             return;
         }
@@ -527,43 +539,63 @@ impl ShellState {
                     resolve_selected_clip(proj, &comp_id, self.selected_timeline_clip.as_ref());
             }
 
-            let cache_key = (
-                mirror.project_dir().to_path_buf(),
-                comp_id.clone(),
-                mirror.revision(),
-            );
-            if self.timeline_cache_key.as_ref() != Some(&cache_key) {
-                let warmed = warm_timeline_media_cache(mirror.project_dir(), proj, &comp_id);
-                let mut pixel_map = HashMap::new();
-                for (clip_id, strip) in warmed.filmstrips {
-                    pixel_map.insert(
-                        clip_id,
-                        Pixels::from_shared(strip.width, strip.height, strip.rgba),
-                    );
-                }
-                for (clip_id, wf) in warmed.waveforms {
-                    let rgba = render_waveform_rgba(
-                        &wf.peaks,
-                        192,
-                        24,
-                        [16, 185, 129],
-                        [113, 113, 122],
-                    );
-                    pixel_map.insert(
-                        clip_id,
-                        Pixels::from_shared(192, 24, Arc::from(rgba.into_boxed_slice())),
-                    );
-                }
-                self.timeline_clip_pixels = pixel_map;
-                self.timeline_cache_key = Some(cache_key);
-            }
+            let plan = collect_composition_cache_plan(mirror.project_dir(), proj, &comp_id);
+            self.sync_timeline_media_cache(plan);
         } else {
             self.selected_timeline_clip = None;
-            self.timeline_cache_key = None;
-            self.timeline_clip_pixels.clear();
+            self.timeline_clip_keys.clear();
         }
 
         self.refresh_video_live_hud();
+    }
+
+    fn sync_timeline_media_cache(&mut self, plan: CompositionCachePlan) {
+        self.timeline_clip_keys = plan.clip_keys;
+
+        let mut missing_jobs = Vec::new();
+        for job in plan.jobs {
+            if self.timeline_pixel_cache.contains_key(&job.key)
+                || self.timeline_cache_in_flight.contains(&job.key)
+            {
+                continue;
+            }
+            self.timeline_cache_in_flight.insert(job.key.clone());
+            missing_jobs.push(job);
+        }
+
+        if !missing_jobs.is_empty() {
+            self.timeline_cache_worker.submit_jobs(missing_jobs);
+            if self.headless {
+                let _ = self
+                    .timeline_cache_worker
+                    .wait_until_idle(HEADLESS_CACHE_TIMEOUT);
+                let _ = self.drain_timeline_cache_results();
+            }
+        }
+
+        if self.timeline_pixel_cache.len() > MAX_IN_MEMORY_TIMELINE_PIXELS {
+            let active_keys: HashSet<TimelineCacheContentKey> =
+                self.timeline_clip_keys.values().cloned().collect();
+            self.timeline_pixel_cache
+                .retain(|k, _| active_keys.contains(k));
+        }
+    }
+
+    fn drain_timeline_cache_results(&mut self) -> bool {
+        let results = self.timeline_cache_worker.drain_results();
+        if results.is_empty() {
+            return false;
+        }
+        let mut updated = false;
+        for result in results {
+            let _ = self.timeline_cache_in_flight.remove(&result.key);
+            if !result.failed && result.width > 0 && result.height > 0 {
+                let pixels = Pixels::from_shared(result.width, result.height, result.rgba);
+                self.timeline_pixel_cache.insert(result.key, pixels);
+                updated = true;
+            }
+        }
+        updated
     }
 
     fn refresh_video_live_hud(&mut self) {
@@ -1187,12 +1219,17 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn setup(s: &mut ShellState, waker: Waker) {
     // Wrap `rune::Waker` (`Arc<dyn Fn() + Send + Sync>`) into opaque closures; invoke as `waker()`.
     let bridge_waker = waker.clone();
+    let cache_waker = waker.clone();
     s.bridge.set_waker(Arc::new(move || bridge_waker()));
+    s.cache_wakeup.set(Box::new(move || cache_waker()));
     s.video_wakeup.set(Box::new(move || waker()));
 }
 
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.sync_palette_query();
+    if s.drain_timeline_cache_results() {
+        changed = true;
+    }
     let events = s.bridge.drain_events();
     if !events.is_empty() {
         for ev in events {
@@ -3734,7 +3771,11 @@ fn view_video_transport_dock(
                             tx.instant();
                         });
 
-                    if let Some(pixels) = s.timeline_clip_pixels.get(&clip.clip_id) {
+                    if let Some(pixels) = s
+                        .timeline_clip_keys
+                        .get(&clip.clip_id)
+                        .and_then(|key| s.timeline_pixel_cache.get(key))
+                    {
                         clip_el = clip_el.child(
                             el().key(format!("timeline-clip-media-{}", clip.clip_id))
                                 .absolute(0.0, 0.0)

@@ -20,7 +20,8 @@ mod relink;
 pub use audio::{
     AudioExtractReport, AudioProbe, MAX_AUDIO_MIX_SAMPLES, MAX_EXTRACTED_AUDIO_BYTES, PcmMixClip,
     StereoPcmBuffer, TARGET_AUDIO_CHANNELS, TARGET_AUDIO_SAMPLE_RATE, WHISPER_AUDIO_CHANNELS,
-    WHISPER_AUDIO_SAMPLE_RATE, decode_audio_pcm_48k_stereo, extract_audio_to_wav,
+    WHISPER_AUDIO_SAMPLE_RATE, decode_audio_pcm_48k_stereo, decode_audio_pcm_range_48k_stereo,
+    extract_audio_to_wav,
     extract_audio_to_wav_with_limit, mix_audio_plan, mix_pcm_clips, probe_audio, sample_to_ticks,
     ticks_to_sample_ceil, ticks_to_sample_floor,
 };

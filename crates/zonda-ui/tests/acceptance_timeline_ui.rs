@@ -13,7 +13,8 @@ use zonda_doc::{
     load_project_dir, save_project_dir, save_transcript_asset, sha256_file,
 };
 use zonda_media::{
-    ImportOptions, Mp4EncodeConfig, open_project_h264_mp4_encoder, smart_media_import,
+    ImportOptions, Mp4EncodeConfig, decode_audio_pcm_range_48k_stereo,
+    open_project_h264_mp4_encoder, smart_media_import,
 };
 use zonda_render::{RgbaImageBuffer, compare_rgba_images, encode_png_bytes};
 use zonda_time::{FrameRate, Rational, Ticks};
@@ -29,7 +30,8 @@ use zonda_ui::timeline::{
 };
 use zonda_ui::timeline_cache::{
     DEFAULT_FILMSTRIP_TILES, DEFAULT_THUMB_TILE_HEIGHT, DEFAULT_THUMB_TILE_WIDTH,
-    DEFAULT_WAVEFORM_BINS, ensure_project_cache_subdir, load_or_generate_image_thumbnail,
+    DEFAULT_WAVEFORM_BINS, TimelineCacheContentKey, TimelineCacheWorker,
+    collect_composition_cache_plan, ensure_project_cache_subdir, load_or_generate_image_thumbnail,
     load_or_generate_video_filmstrip, load_or_generate_waveform_peaks, warm_timeline_media_cache,
 };
 use zonda_ui::viewport::fit_canvas_rect_in_slot;
@@ -859,6 +861,157 @@ fn timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_without_mutat
         sha256_file(&audio_asset).expect("hash audio after"),
         audio_hash_before
     );
+}
+
+#[test]
+fn background_cache_worker_reuses_content_keys_across_edits_and_uses_windowed_audio_decode() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let proj_dir = tmp.path().join("AsyncCacheStudio");
+    let scratch_dir = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch_dir).expect("mkdir scratch");
+
+    let (canonical_dir, mut project) = create_multitrack_and_static_project(&proj_dir, &scratch_dir);
+
+    // 1. Verify windowed audio decode only decodes the requested [1s, 2s) slice of a 3s WAV
+    //    (0..1s silence, 1..2s loud 440Hz tone, 2..3s silence).
+    let segmented_wav = scratch_dir.join("segmented_3s.wav");
+    {
+        let sample_rate: u32 = 48_000;
+        let num_samples = sample_rate * 3;
+        let data_bytes = num_samples * 2;
+        let riff_size = 36 + data_bytes;
+        let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let pcm: i16 = if (sample_rate..sample_rate * 2).contains(&i) {
+                let t = (i as f32) / (sample_rate as f32);
+                ((std::f32::consts::PI * 2.0 * 440.0 * t).sin() * 28_000.0) as i16
+            } else {
+                0
+            };
+            wav.extend_from_slice(&pcm.to_le_bytes());
+        }
+        fs::write(&segmented_wav, wav).expect("write 3s segmented wav");
+    }
+
+    let tone_window = decode_audio_pcm_range_48k_stereo(
+        &segmented_wav,
+        Ticks::from_seconds(1).expect("1s"),
+        Ticks::from_seconds(1).expect("1s"),
+    )
+    .expect("decode middle 1s tone window");
+    assert!(
+        tone_window.frame_count() <= 50_000 && tone_window.frame_count() >= 46_000,
+        "windowed decode must return ~1s (48k frames), not full 3s (got {})",
+        tone_window.frame_count()
+    );
+    assert!(
+        tone_window.peak_abs() > 0.55,
+        "middle 1s window must contain the 440Hz tone (peak={})",
+        tone_window.peak_abs()
+    );
+
+    let silence_window = decode_audio_pcm_range_48k_stereo(
+        &segmented_wav,
+        Ticks::from_seconds(2).expect("2s"),
+        Ticks::from_seconds(1).expect("1s"),
+    )
+    .expect("decode trailing 1s silence window");
+    assert!(
+        silence_window.frame_count() <= 50_000,
+        "trailing 1s window must stay bounded to ~1s (got {})",
+        silence_window.frame_count()
+    );
+    assert!(
+        silence_window.peak_abs() < 0.01,
+        "trailing 1s window must be silent (peak={})",
+        silence_window.peak_abs()
+    );
+
+    // 2. Verify TimelineCacheWorker runs asynchronously with wakeup callback and content-keyed
+    //    deduplication (zero work on unrelated edits, only changed clip on Trim).
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wake_count);
+    let mut worker = TimelineCacheWorker::start(Box::new(move || {
+        wake_counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let mut resident_keys: HashSet<TimelineCacheContentKey> = HashSet::new();
+    let sync_missing = |worker: &TimelineCacheWorker,
+                        resident: &mut HashSet<TimelineCacheContentKey>,
+                        proj: &Project|
+     -> usize {
+        let plan = collect_composition_cache_plan(&canonical_dir, proj, "comp-reel");
+        let missing: Vec<_> = plan
+            .jobs
+            .into_iter()
+            .filter(|job| !resident.contains(&job.key))
+            .collect();
+        let count = missing.len();
+        worker.submit_jobs(missing);
+        assert!(worker.wait_until_idle(Duration::from_secs(5)));
+        for res in worker.drain_results() {
+            assert!(!res.failed);
+            assert!(res.width > 0 && res.height > 0);
+            resident.insert(res.key);
+        }
+        count
+    };
+
+    // Initial open submits 3 jobs (video, overlay, audio) off-thread and invokes opaque wakeup.
+    assert_eq!(sync_missing(&worker, &mut resident_keys, &project), 3);
+    assert_eq!(worker.stats().completed_jobs, 3);
+    assert!(wake_count.load(Ordering::SeqCst) >= 3);
+
+    // Unrelated edit (renaming a deliverable) -> 0 new cache jobs, 0 disk reads!
+    project
+        .deliverables
+        .get_mut("deliv-timed")
+        .expect("deliv-timed")
+        .name = "Reel Master v2".to_string();
+    assert_eq!(sync_missing(&worker, &mut resident_keys, &project), 0);
+    assert_eq!(worker.stats().completed_jobs, 3);
+
+    // Trimming the overlay clip (still image) -> 0 new cache jobs (range-independent)!
+    if let CompositionKind::Timed { timeline } = &mut project
+        .compositions
+        .get_mut("comp-reel")
+        .expect("comp-reel")
+        .body
+    {
+        timeline.tracks[1].clips[0].duration = Ticks::from_millis(500).expect("500ms");
+    }
+    assert_eq!(sync_missing(&worker, &mut resident_keys, &project), 0);
+    assert_eq!(worker.stats().completed_jobs, 3);
+
+    // Trimming only the video clip's duration -> submits ONLY 1 job (untouched overlay + audio reused)!
+    if let CompositionKind::Timed { timeline } = &mut project
+        .compositions
+        .get_mut("comp-reel")
+        .expect("comp-reel")
+        .body
+    {
+        timeline.tracks[0].clips[0].duration = Ticks::from_millis(600).expect("600ms");
+    }
+    assert_eq!(sync_missing(&worker, &mut resident_keys, &project), 1);
+    assert_eq!(worker.stats().completed_jobs, 4);
+
+    worker.stop();
 }
 
 #[test]
