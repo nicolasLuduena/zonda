@@ -533,6 +533,7 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
+        let frame_text_keys = collect_text_keys(&frame.layers)?;
         for layer in &frame.layers {
             match layer {
                 EvaluatedLayer::Image(img) => {
@@ -540,7 +541,7 @@ impl SceneRenderer {
                 }
                 EvaluatedLayer::Video(_) => {}
                 EvaluatedLayer::Text(text) => {
-                    self.prepare_single_text_layer(device, queue, max_dim, text)?;
+                    self.prepare_single_text_layer(device, queue, max_dim, text, &frame_text_keys)?;
                 }
             }
         }
@@ -614,7 +615,7 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
-        let scene_text_keys = collect_scene_text_keys(scene)?;
+        let scene_text_keys = collect_text_keys(&scene.layers)?;
         for layer in &scene.layers {
             if let EvaluatedLayer::Text(text_layer) = layer {
                 self.prepare_single_text_layer(device, queue, max_dim, text_layer, &scene_text_keys)?;
@@ -754,7 +755,7 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
-        let scene_text_keys = collect_scene_text_keys(scene)?;
+        let scene_text_keys = collect_text_keys(&scene.layers)?;
         for layer in &scene.layers {
             match layer {
                 EvaluatedLayer::Image(img) => {
@@ -1400,9 +1401,9 @@ fn create_uniform_buffer(
     (buffer, bind_group)
 }
 
-fn collect_scene_text_keys(scene: &EvaluatedScene) -> Result<HashSet<TextCacheKey>, RenderError> {
+fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>, RenderError> {
     let mut keys = HashSet::new();
-    for layer in &scene.layers {
+    for layer in layers {
         if let EvaluatedLayer::Text(text) = layer {
             keys.insert(TextCacheKey::from_layer(text));
             if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
@@ -1473,22 +1474,6 @@ fn compute_canvas_quad_ndc(
         [bl[0], bl[1], 0.0, 1.0],
         [br[0], br[1], 1.0, 1.0],
     ]
-}
-
-fn compute_layer_quad_ndc(
-    layer: &EvaluatedImageLayer,
-    canvas_width: u32,
-    canvas_height: u32,
-    params: &ViewportDrawParams,
-) -> [[f32; 4]; 4] {
-    compute_quad_ndc(
-        layer.transform,
-        layer.source_width,
-        layer.source_height,
-        canvas_width,
-        canvas_height,
-        params,
-    )
 }
 
 fn compute_quad_ndc(
