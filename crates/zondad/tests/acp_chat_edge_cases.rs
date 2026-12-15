@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use zonda_acp::{
-    AgentEvent, AgentProfileKind, StopReason, TurnStatus, find_mock_acp_binary,
+    AgentEvent, AgentProfileKind, ChatStore, ChatTurn, DEFAULT_MAX_TURNS_PER_THREAD, StopReason,
+    TurnStatus, find_mock_acp_binary,
 };
 use zondad::{
     ChatPromptRequest, ChatStartRequest, DaemonClient, DaemonConfig, DaemonError, DocumentMirror,
@@ -307,5 +308,117 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
 
     ws_a.close().await.expect("close ws_a");
     ws_b.close().await.expect("close ws_b");
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_back_turn() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Bounds Guard", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+
+    // 1. Seed a thread already at DEFAULT_MAX_TURNS_PER_THREAD so adding one more turn hits
+    //    TooManyTurns BEFORE any subprocess is spawned or session/prompt is sent.
+    let started = client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("full-thread".to_string()),
+            title: None,
+            program: Some("/nonexistent/must-never-spawn-agent".to_string()),
+            args: None,
+        })
+        .await
+        .expect("start full-thread");
+    assert_eq!(started.thread.turns.len(), 0);
+
+    let store = ChatStore::new(&proj_path).expect("open ChatStore");
+    let mut full_thread = store.load_thread("full-thread").expect("load full-thread");
+    for idx in 1..=(DEFAULT_MAX_TURNS_PER_THREAD as u64) {
+        full_thread.turns.push(ChatTurn {
+            turn_id: format!("turn-{idx}"),
+            turn_index: idx,
+            prompt: "p".to_string(),
+            assistant_text: "a".to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            status: TurnStatus::Completed,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+            started_at: "2026-12-15T10:00:00Z".to_string(),
+            completed_at: Some("2026-12-15T10:00:01Z".to_string()),
+        });
+    }
+    store.save_thread(&full_thread).expect("seed max_turns thread");
+
+    // If spawn ran before save_thread, the nonexistent binary would return 404/500 I/O error.
+    // Because save_thread runs first, TooManyTurns fires with 400 Bad Request and never spawns.
+    let too_many_err = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "full-thread".to_string(),
+            prompt: "one turn too many".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect_err("exceeding max_turns must fail before spawning agent");
+    assert!(
+        matches!(too_many_err, DaemonError::HttpStatus { status: 400, ref message } if message.contains("turn count")),
+        "expected 400 TooManyTurns before spawn, got: {too_many_err:?}"
+    );
+
+    // 2. When save_thread succeeds but spawning the agent subprocess fails, the saved Running turn
+    //    is rolled back cleanly so zero dangling Running turn remains on disk.
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("rollback-thread".to_string()),
+            title: None,
+            program: Some("/nonexistent/missing-acp-binary".to_string()),
+            args: None,
+        })
+        .await
+        .expect("start rollback-thread");
+
+    let spawn_err = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-thread".to_string(),
+            prompt: "should roll back".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect_err("missing agent binary must fail");
+    assert!(matches!(spawn_err, DaemonError::HttpStatus { .. }));
+
+    let after_rollback = client
+        .get_chat_thread(&proj_path, "rollback-thread")
+        .await
+        .expect("load rollback-thread");
+    assert!(
+        after_rollback.thread.turns.is_empty(),
+        "failed start_prompt/spawn must roll back the pre-saved Running turn, found: {:?}",
+        after_rollback.thread.turns
+    );
+
     daemon.shutdown().await.expect("shutdown daemon");
 }

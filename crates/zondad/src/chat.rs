@@ -217,24 +217,10 @@ impl ChatManager {
             }
         };
 
-        // Ensure live ACP subprocess session (reusing existing live session across turns).
-        let session =
-            ensure_live_session(&runtime, &effective_profile, canonical_project, force_respawn)
-                .await?;
-
-        // Start ACP prompt; if a cached session died between turns, respawn once transparently.
-        let (session, turn_handle) = match session.start_prompt(&req.prompt).await {
-            Ok(handle) => (session, handle),
-            Err(AcpError::SessionClosed) => {
-                let fresh =
-                    ensure_live_session(&runtime, &effective_profile, canonical_project, true)
-                        .await?;
-                let handle = fresh.start_prompt(&req.prompt).await?;
-                (fresh, handle)
-            }
-            Err(err) => return Err(DaemonError::Acp(err)),
-        };
-
+        // Build and persist the Running turn BEFORE starting the ACP subprocess or writing
+        // `session/prompt` so turn-count (`TooManyTurns`) and file-size (`FileTooLarge`) bounds
+        // fail cleanly without letting an untracked agent act on the prompt.
+        let previous_thread = thread.clone();
         let turn_index = thread
             .turns
             .last()
@@ -264,6 +250,45 @@ impl ChatManager {
             thread.turns.push(initial_turn.clone());
             let _ = store.save_thread(&thread)?;
         }
+
+        // Ensure live ACP subprocess session and start the prompt; roll back the saved turn if
+        // spawning or sending `session/prompt` fails so no dangling Running turn persists.
+        let start_result: Result<(Arc<AcpSession>, zonda_acp::PromptTurnHandle), DaemonError> =
+            async {
+                let session = ensure_live_session(
+                    &runtime,
+                    &effective_profile,
+                    canonical_project,
+                    force_respawn,
+                )
+                .await?;
+
+                match session.start_prompt(&req.prompt).await {
+                    Ok(handle) => Ok((session, handle)),
+                    Err(AcpError::SessionClosed) => {
+                        let fresh = ensure_live_session(
+                            &runtime,
+                            &effective_profile,
+                            canonical_project,
+                            true,
+                        )
+                        .await?;
+                        let handle = fresh.start_prompt(&req.prompt).await?;
+                        Ok((fresh, handle))
+                    }
+                    Err(err) => Err(DaemonError::Acp(err)),
+                }
+            }
+            .await;
+
+        let (session, turn_handle) = match start_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _store_guard = runtime.store_lock.lock().await;
+                let _ = store.save_thread(&previous_thread);
+                return Err(err);
+            }
+        };
 
         let runtime_bg = Arc::clone(&runtime);
         let session_bg = Arc::clone(&session);
