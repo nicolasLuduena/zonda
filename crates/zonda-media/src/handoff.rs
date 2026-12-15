@@ -1,6 +1,9 @@
 use std::sync::Mutex;
 
+use zonda_doc::MAX_CANVAS_DIMENSION;
 use zonda_time::Ticks;
+
+use crate::error::MediaError;
 
 const MAX_RECYCLED_BUFFERS: usize = 3;
 
@@ -65,6 +68,122 @@ impl VideoFrame {
         self.y_plane.resize(y_len, 0);
         self.u_plane.resize(uv_len, 128);
         self.v_plane.resize(uv_len, 128);
+    }
+
+    /// Converts this planar `YUV420P` frame into tightly packed straight RGBA8 pixels using the
+    /// exact same BT.709 / BT.601 limited/full-range equations as `zonda-render`'s `yuv420p.wgsl`.
+    pub fn to_rgba8(&self) -> Result<Vec<u8>, MediaError> {
+        let width = self.width;
+        let height = self.height;
+        if width == 0
+            || height == 0
+            || width > MAX_CANVAS_DIMENSION
+            || height > MAX_CANVAS_DIMENSION
+        {
+            return Err(MediaError::InvalidDimensions { width, height });
+        }
+
+        let w = width as usize;
+        let h = height as usize;
+        let uv_w = width.div_ceil(2) as usize;
+        let uv_h = height.div_ceil(2) as usize;
+        let y_stride = self.y_stride as usize;
+        let uv_stride = self.uv_stride as usize;
+        if y_stride < w || uv_stride < uv_w {
+            return Err(MediaError::DecodeFailed {
+                message: format!(
+                    "invalid YUV420P strides y={y_stride} uv={uv_stride} for {width}x{height}"
+                ),
+            });
+        }
+
+        let min_y_len = h
+            .saturating_sub(1)
+            .checked_mul(y_stride)
+            .and_then(|v| v.checked_add(w))
+            .ok_or(MediaError::InvalidDimensions { width, height })?;
+        let min_uv_len = uv_h
+            .saturating_sub(1)
+            .checked_mul(uv_stride)
+            .and_then(|v| v.checked_add(uv_w))
+            .ok_or(MediaError::InvalidDimensions { width, height })?;
+        if self.y_plane.len() < min_y_len
+            || self.u_plane.len() < min_uv_len
+            || self.v_plane.len() < min_uv_len
+        {
+            return Err(MediaError::DecodeFailed {
+                message: "YUV420P plane buffers are shorter than required for frame dimensions"
+                    .to_string(),
+            });
+        }
+
+        let total_bytes = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(MediaError::InvalidDimensions { width, height })?;
+        let mut rgba = Vec::with_capacity(total_bytes);
+
+        for row in 0..h {
+            let y_row_offset = row.saturating_mul(y_stride);
+            let uv_row_offset = (row / 2).saturating_mul(uv_stride);
+            let y_row = self
+                .y_plane
+                .get(y_row_offset..y_row_offset.saturating_add(w))
+                .ok_or_else(|| MediaError::DecodeFailed {
+                    message: "Y plane row out of bounds".to_string(),
+                })?;
+            let u_row = self
+                .u_plane
+                .get(uv_row_offset..uv_row_offset.saturating_add(uv_w))
+                .ok_or_else(|| MediaError::DecodeFailed {
+                    message: "U plane row out of bounds".to_string(),
+                })?;
+            let v_row = self
+                .v_plane
+                .get(uv_row_offset..uv_row_offset.saturating_add(uv_w))
+                .ok_or_else(|| MediaError::DecodeFailed {
+                    message: "V plane row out of bounds".to_string(),
+                })?;
+
+            for (col, &y_byte) in y_row.iter().enumerate() {
+                let uv_col = col / 2;
+                let u_byte = u_row.get(uv_col).copied().unwrap_or(128);
+                let v_byte = v_row.get(uv_col).copied().unwrap_or(128);
+
+                let y_raw = f32::from(y_byte) / 255.0;
+                let u_raw = f32::from(u_byte) / 255.0;
+                let v_raw = f32::from(v_byte) / 255.0;
+
+                let (y, cb, cr) = match self.color_range {
+                    ColorRange::Full => (y_raw, u_raw - 128.0 / 255.0, v_raw - 128.0 / 255.0),
+                    ColorRange::Limited => (
+                        (y_raw - 16.0 / 255.0) * (255.0 / 219.0),
+                        (u_raw - 128.0 / 255.0) * (255.0 / 224.0),
+                        (v_raw - 128.0 / 255.0) * (255.0 / 224.0),
+                    ),
+                };
+
+                let (r, g, b) = match self.color_space {
+                    ColorSpace::Bt709 => (
+                        y + 1.5748 * cr,
+                        y - 0.187_324_27 * cb - 0.468_124_27 * cr,
+                        y + 1.8556 * cb,
+                    ),
+                    ColorSpace::Bt601 => (
+                        y + 1.402 * cr,
+                        y - 0.344_136 * cb - 0.714_136 * cr,
+                        y + 1.772 * cb,
+                    ),
+                };
+
+                let r_u8 = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g_u8 = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b_u8 = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[r_u8, g_u8, b_u8, 255]);
+            }
+        }
+
+        Ok(rgba)
     }
 }
 

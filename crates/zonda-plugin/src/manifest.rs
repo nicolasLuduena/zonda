@@ -144,7 +144,11 @@ impl ExportDefaults {
     pub fn validate(&self) -> Result<(), PluginError> {
         let Self { format, frame_rate } = self;
         match format {
-            ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => {}
+            ExportFormat::Png
+            | ExportFormat::Jpg
+            | ExportFormat::Webp
+            | ExportFormat::Pdf
+            | ExportFormat::Mp4 => {}
         }
         frame_rate
             .validate()

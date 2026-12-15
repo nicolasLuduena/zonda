@@ -565,8 +565,8 @@ ael.Component("zonda_render") {
 ael.Component("zonda_media") {
     parent = ref.component("zonda_non_ui")
     runtime = "in_process_rust_crate"
-    title = "zonda-media (L3 Smart Media Import and async FFmpeg decode)"
-    statement = "Isolates ffmpeg-next 9.1 planar YUV420P async decoding, recycled triple-buffer FrameHandoff, coalesced seek mailbox, and non-destructive Smart Media Import."
+    title = "zonda-media (L3 Smart Media Import, async FFmpeg decode, and H.264 MP4 encode)"
+    statement = "Isolates ffmpeg-next 9.1 planar YUV420P async/session decoding, H.264 MP4 encoding behind VideoFrameEncoder traits with ExportJobProgress tracking, recycled triple-buffer FrameHandoff, coalesced seek mailbox, and non-destructive Smart Media Import."
     uses = [
         ael.Use(ref.component("zonda_doc")) {
             purpose = "Construct validated SmartMedia records and reuse canonical path/hash helpers."
@@ -731,7 +731,7 @@ ael.Component("zonda_cli") {
             purpose = "Render evaluated static and timed Compositions offscreen via wgpu and export deterministic PNG/JPG/WebP/PDF."
         }
         ael.Use(ref.component("zonda_media")) {
-            purpose = "Run Smart Media Import and decode planar YUV420P video frames at exact timestamps."
+            purpose = "Run Smart Media Import, decode planar YUV420P video frames at exact timestamps, and encode video-only H.264 MP4 exports."
         }
         ael.Use(ref.component("zondad")) {
             purpose = "Auto-spawn and communicate with zondad over authenticated loopback HTTP."
@@ -909,8 +909,12 @@ impl.Bind(ref.component("zonda_media")) {
     code = [
         impl.symbol("import::smart_media_import")
         impl.symbol("decode::AsyncVideoDecoder")
+        impl.symbol("decode::VideoDecoderSession")
         impl.symbol("decode::probe_video")
         impl.symbol("decode::decode_frame_at")
+        impl.symbol("encode::VideoFrameEncoder")
+        impl.symbol("encode::ExportJobProgress")
+        impl.symbol("encode::open_project_h264_mp4_encoder")
         impl.symbol("handoff::FrameHandoff")
     ]
 }
@@ -984,9 +988,11 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
+        impl.file("crates/zonda-media/tests/acceptance_h264_mp4_encode.rs")
     ]
 }
 
@@ -1002,6 +1008,7 @@ impl.Bind(ref.invariant("exact_rational_time")) {
     verified_by = [
         impl.file("crates/zonda-time/tests/acceptance_exact_time.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_overlay_and_mp4_model.rs")
     ]
 }
 
@@ -1010,6 +1017,7 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
     ]
 }
 

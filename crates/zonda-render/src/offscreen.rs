@@ -445,6 +445,26 @@ impl OffscreenGpu {
         RgbaImageBuffer::new(width, height, pixels)
     }
 
+    /// Renders an [`EvaluatedFrame`] offscreen using the canonical headless export target format
+    /// (`Bgra8Unorm`, `srgb_blend = true`) and returns straight RGBA8 pixels.
+    ///
+    /// Shared by both `export_frame_png` (`zonda render-frame`) and video frame export (`zonda export --mp4`)
+    /// so every exported video frame is produced by the exact same `zonda-render` GPU compositor.
+    pub fn render_frame_rgba(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        let params = ViewportDrawParams::full_target(
+            frame.output_width,
+            frame.output_height,
+            wgpu::TextureFormat::Bgra8Unorm,
+            true,
+        );
+        self.render_frame_offscreen(renderer, project_dir, frame, &params)
+    }
+
     /// Renders an [`EvaluatedFrame`] offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes
     /// deterministic PNG bytes (without guide overlays), and atomically writes the file strictly
     /// inside `<project>/exports/`.
@@ -569,6 +589,12 @@ impl OffscreenGpu {
         base_rel_out: &str,
         target_root: ExportTargetRoot<'_>,
     ) -> Result<ExportReport, RenderError> {
+        if format == ExportFormat::Mp4 {
+            return Err(RenderError::Doc(DocError::InvalidField {
+                field: "export.format",
+                reason: "MP4 export requires the timed video export pipeline",
+            }));
+        }
         if scenes.is_empty() {
             return Err(RenderError::Doc(DocError::InvalidField {
                 field: "composition.pages",
@@ -623,6 +649,12 @@ impl OffscreenGpu {
                 .map(encode_webp_bytes)
                 .collect::<Result<Vec<_>, _>>()?,
             ExportFormat::Pdf => vec![encode_pdf_bytes(&rendered_pages)?],
+            ExportFormat::Mp4 => {
+                return Err(RenderError::Doc(DocError::InvalidField {
+                    field: "export.format",
+                    reason: "MP4 export requires the timed video export pipeline",
+                }));
+            }
         };
 
         // 4. Create validated parent directories and write every output atomically.
