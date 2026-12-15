@@ -911,8 +911,11 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("copy_doc::validate_copy_doc_path")
         impl.symbol("copy_doc::sync_copy_docs_to_disk")
         impl.symbol("eval::eval")
+        impl.symbol("eval::eval_audio_plan")
         impl.symbol("eval::eval_deliverable")
         impl.symbol("eval::eval_deliverable_at")
+        impl.symbol("audio::AudioTrack")
+        impl.symbol("audio::AudioClip")
         impl.symbol("media::import_image_copy")
         impl.symbol("media::resolve_smart_media_path")
         impl.symbol("bounds::validate_json_depth")
@@ -979,10 +982,15 @@ impl.Bind(ref.component("zonda_media")) {
     code = [
         impl.symbol("audio::extract_audio_to_wav")
         impl.symbol("import::smart_media_import")
+        impl.symbol("audio::probe_audio")
+        impl.symbol("audio::decode_audio_pcm_48k_stereo")
+        impl.symbol("audio::mix_pcm_clips")
+        impl.symbol("audio::mix_audio_plan")
         impl.symbol("decode::AsyncVideoDecoder")
         impl.symbol("decode::VideoDecoderSession")
         impl.symbol("decode::probe_video")
         impl.symbol("decode::decode_frame_at")
+        impl.symbol("encode::AudioEncodeConfig")
         impl.symbol("encode::VideoFrameEncoder")
         impl.symbol("encode::ExportJobProgress")
         impl.symbol("encode::open_project_h264_mp4_encoder")
@@ -1058,6 +1066,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
+        impl.file("crates/zonda-media/tests/acceptance_audio_mix_and_aac_mp4.rs")
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
@@ -1090,6 +1099,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_mp4_audio_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
@@ -1113,6 +1123,7 @@ impl.Bind(ref.invariant("exact_rational_time")) {
         impl.file("crates/zonda-time/tests/acceptance_exact_time.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-doc/tests/acceptance_overlay_and_mp4_model.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_audio_tracks_and_eval.rs")
     ]
 }
 
@@ -1120,8 +1131,10 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
+        impl.file("crates/zonda-media/tests/acceptance_audio_mix_and_aac_mp4.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_mp4_audio_export_cli.rs")
     ]
 }
 

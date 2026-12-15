@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{AudioTrack, MAX_AUDIO_TRACKS};
 use crate::bounds::{
     DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file, validate_json_depth,
     validate_json_value_depth,
@@ -54,6 +55,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compositions: BTreeMap<String, Composition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audio_tracks: BTreeMap<String, Vec<AudioTrack>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deliverables: BTreeMap<String, Deliverable>,
     #[serde(default)]
     pub ext: BTreeMap<String, serde_json::Value>,
@@ -74,11 +77,90 @@ impl Project {
             variables: BTreeMap::new(),
             variable_bindings: Vec::new(),
             compositions: BTreeMap::new(),
+            audio_tracks: BTreeMap::new(),
             deliverables: BTreeMap::new(),
             ext: BTreeMap::new(),
         };
         project.validate()?;
         Ok(project)
+    }
+
+    /// Returns the ordered [`AudioTrack`] slice attached to `composition_id` (empty if none).
+    pub fn audio_tracks(&self, composition_id: &str) -> &[AudioTrack] {
+        self.audio_tracks
+            .get(composition_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Validates and appends an [`AudioTrack`] to a timed [`Composition`] without mutating the
+    /// project on error.
+    pub fn add_audio_track(
+        &mut self,
+        composition_id: impl Into<String>,
+        track: AudioTrack,
+    ) -> Result<(), DocError> {
+        let comp_id = composition_id.into();
+        let Some(comp) = self.compositions.get(&comp_id) else {
+            return Err(DocError::MissingReference {
+                kind: "composition",
+                id: comp_id,
+            });
+        };
+        let timeline = match &comp.body {
+            CompositionKind::Timed { timeline } => timeline,
+            CompositionKind::Static { pages: _ } => {
+                return Err(DocError::InvalidField {
+                    field: "audio_tracks",
+                    reason: "audio tracks require a timed composition",
+                });
+            }
+        };
+
+        track.validate(&self.media, timeline.duration)?;
+
+        let existing_audio = self.audio_tracks.get(&comp_id).map(Vec::as_slice).unwrap_or(&[]);
+        if existing_audio.len() >= MAX_AUDIO_TRACKS {
+            return Err(DocError::InvalidField {
+                field: "audio_tracks",
+                reason: "composition exceeds maximum allowed audio tracks",
+            });
+        }
+
+        let mut seen_track_ids: BTreeSet<&str> = timeline
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .chain(existing_audio.iter().map(|t| t.id.as_str()))
+            .collect();
+        if !seen_track_ids.insert(track.id.as_str()) {
+            return Err(DocError::InvalidField {
+                field: "audio_tracks",
+                reason: "duplicate track id within composition",
+            });
+        }
+
+        let mut seen_clip_ids: BTreeSet<&str> = timeline
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id.as_str()))
+            .chain(
+                existing_audio
+                    .iter()
+                    .flat_map(|t| t.clips.iter().map(|c| c.id.as_str())),
+            )
+            .collect();
+        for clip in &track.clips {
+            if !seen_clip_ids.insert(clip.id.as_str()) {
+                return Err(DocError::InvalidField {
+                    field: "audio_tracks",
+                    reason: "duplicate clip id across tracks in composition",
+                });
+            }
+        }
+
+        self.audio_tracks.entry(comp_id).or_default().push(track);
+        Ok(())
     }
 
     /// Looks up a generic [`Variable`] by its identifier string.
@@ -168,6 +250,7 @@ impl Project {
             variables,
             variable_bindings,
             compositions,
+            audio_tracks,
             deliverables,
             ext,
         } = self;
@@ -251,6 +334,54 @@ impl Project {
                 });
             }
             comp.validate_with_transcripts(media, transcripts)?;
+        }
+
+        for (comp_id, tracks) in audio_tracks {
+            let Some(comp) = compositions.get(comp_id) else {
+                return Err(DocError::MissingReference {
+                    kind: "composition",
+                    id: comp_id.clone(),
+                });
+            };
+            let timeline = match &comp.body {
+                CompositionKind::Timed { timeline } => timeline,
+                CompositionKind::Static { pages: _ } => {
+                    return Err(DocError::InvalidField {
+                        field: "audio_tracks",
+                        reason: "audio tracks require a timed composition",
+                    });
+                }
+            };
+            if tracks.len() > MAX_AUDIO_TRACKS {
+                return Err(DocError::InvalidField {
+                    field: "audio_tracks",
+                    reason: "composition exceeds maximum allowed audio tracks",
+                });
+            }
+            let mut seen_track_ids: BTreeSet<&str> =
+                timeline.tracks.iter().map(|t| t.id.as_str()).collect();
+            let mut seen_clip_ids: BTreeSet<&str> = timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter().map(|c| c.id.as_str()))
+                .collect();
+            for track in tracks {
+                track.validate(media, timeline.duration)?;
+                if !seen_track_ids.insert(track.id.as_str()) {
+                    return Err(DocError::InvalidField {
+                        field: "audio_tracks",
+                        reason: "duplicate track id within composition",
+                    });
+                }
+                for clip in &track.clips {
+                    if !seen_clip_ids.insert(clip.id.as_str()) {
+                        return Err(DocError::InvalidField {
+                            field: "audio_tracks",
+                            reason: "duplicate clip id across tracks in composition",
+                        });
+                    }
+                }
+            }
         }
 
         if variable_bindings.len() > MAX_VARIABLE_BINDINGS {

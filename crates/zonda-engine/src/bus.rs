@@ -1554,6 +1554,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         variables: a_variables,
         variable_bindings: a_variable_bindings,
         compositions: a_compositions,
+        audio_tracks: a_audio_tracks,
         deliverables: a_deliverables,
         ext: a_ext,
     } = a;
@@ -1567,6 +1568,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         variables: b_variables,
         variable_bindings: b_variable_bindings,
         compositions: b_compositions,
+        audio_tracks: b_audio_tracks,
         deliverables: b_deliverables,
         ext: b_ext,
     } = b;
@@ -1579,6 +1581,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         && a_variables == b_variables
         && a_variable_bindings == b_variable_bindings
         && a_compositions == b_compositions
+        && a_audio_tracks == b_audio_tracks
         && a_deliverables == b_deliverables
         && a_ext == b_ext
 }

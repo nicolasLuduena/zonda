@@ -20,16 +20,17 @@ use std::process::ExitCode;
 use clap::Parser;
 use serde::Serialize;
 use zonda_doc::{
-    CompositionKind, DocError, EvaluatedLayer, ExportFormat, ParseLimits, eval,
+    CompositionKind, DocError, EvaluatedLayer, ExportFormat, ParseLimits, eval, eval_audio_plan,
     eval_deliverable_at, eval_deliverable_pages, eval_static_composition_pages,
     format_export_page_rel_path, load_project_dir, read_bounded_file, resolve_export_path_in_dir,
     resolve_project_export_path, resolve_smart_media_path, save_project_dir, validate_no_traversal,
 };
 use zonda_engine::{ProjectEngine, SnapshotMetadata};
 use zonda_media::{
-    ColorRange, ColorSpace, ExportJobProgress, ImportOptions, Mp4EncodeConfig, VideoDecoderSession,
-    decode_frame_at, open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder,
-    smart_media_import,
+    AudioEncodeConfig, ColorRange, ColorSpace, ExportJobProgress, ImportOptions, Mp4EncodeConfig,
+    TARGET_AUDIO_SAMPLE_RATE, VideoDecoderSession, decode_frame_at, mix_audio_plan,
+    open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder, smart_media_import,
+    ticks_to_sample_floor,
 };
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use zonda_render::{
@@ -692,6 +693,10 @@ struct Mp4ExportCliOutput {
     height: u32,
     frames_encoded: u64,
     encoder_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_encoder_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_samples_encoded: Option<u64>,
     progress: ExportJobProgress,
 }
 
@@ -780,7 +785,9 @@ fn run_mp4_export(
     let (output_width, output_height) =
         output_override.unwrap_or((timeline.width, timeline.height));
     let total_frames = timeline.frame_count()?;
-    let encode_config =
+    let audio_plan = eval_audio_plan(doc, &composition_id)?;
+
+    let mut encode_config =
         Mp4EncodeConfig::new(output_width, output_height, timeline.frame_rate, total_frames);
     encode_config.validate()?;
 
@@ -797,6 +804,12 @@ fn run_mp4_export(
         }
     }
 
+    let mixed_audio = mix_audio_plan(canonical_dir, doc, &audio_plan)?;
+    if mixed_audio.is_some() {
+        encode_config = encode_config.with_audio(AudioEncodeConfig::stereo_48khz());
+        encode_config.validate()?;
+    }
+
     let gpu = OffscreenGpu::new()?;
     let mut renderer = SceneRenderer::new();
     renderer.ensure_device(gpu.device_key(), gpu.device());
@@ -808,6 +821,7 @@ fn run_mp4_export(
 
     const MAX_CACHED_VIDEO_DECODERS: usize = 16;
     let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
+    let mut audio_frames_fed: usize = 0;
 
     for frame_idx in 0..total_frames {
         let ticks = timeline.frame_tick(frame_idx)?;
@@ -868,6 +882,31 @@ fn run_mp4_export(
 
         let rendered = gpu.render_frame_rgba(&mut renderer, canonical_dir, &frame)?;
         encoder.encode_rgba_frame(&rendered.pixels, frame_idx)?;
+
+        if let Some(pcm) = mixed_audio.as_ref() {
+            let next_ticks = timeline.frame_tick(frame_idx.saturating_add(1))?;
+            let target_audio_frames =
+                usize::try_from(ticks_to_sample_floor(next_ticks, TARGET_AUDIO_SAMPLE_RATE)?)
+                    .unwrap_or(pcm.frame_count())
+                    .min(pcm.frame_count());
+            if target_audio_frames > audio_frames_fed {
+                let start_idx = audio_frames_fed.saturating_mul(2);
+                let end_idx = target_audio_frames.saturating_mul(2);
+                if let Some(chunk) = pcm.samples.get(start_idx..end_idx) {
+                    encoder.encode_audio_pcm_f32(chunk)?;
+                }
+                audio_frames_fed = target_audio_frames;
+            }
+        }
+    }
+
+    if let Some(pcm) = mixed_audio.as_ref()
+        && audio_frames_fed < pcm.frame_count()
+    {
+        let start_idx = audio_frames_fed.saturating_mul(2);
+        if let Some(tail) = pcm.samples.get(start_idx..) {
+            encoder.encode_audio_pcm_f32(tail)?;
+        }
     }
 
     let report = encoder.finish()?;
@@ -879,20 +918,36 @@ fn run_mp4_export(
             height: report.height,
             frames_encoded: report.frames_encoded,
             encoder_name: report.encoder_name,
+            audio_encoder_name: report.audio_encoder_name.clone(),
+            audio_samples_encoded: report
+                .audio_encoder_name
+                .as_ref()
+                .map(|_| report.audio_samples_encoded),
             progress: report.progress,
         };
         let rendered = serde_json::to_string_pretty(&payload)
             .map_err(|source| CliError::MalformedExportJson { source })?;
         println!("{rendered}");
     } else {
-        println!(
-            "Exported `{target_id}` ({} frames, {}x{}, {}) to {}",
-            report.frames_encoded,
-            report.width,
-            report.height,
-            report.encoder_name,
-            report.output_path.display()
-        );
+        match report.audio_encoder_name.as_deref() {
+            Some(audio_enc) => println!(
+                "Exported `{target_id}` ({} frames, {}x{}, {} + {}) to {}",
+                report.frames_encoded,
+                report.width,
+                report.height,
+                report.encoder_name,
+                audio_enc,
+                report.output_path.display()
+            ),
+            None => println!(
+                "Exported `{target_id}` ({} frames, {}x{}, {}) to {}",
+                report.frames_encoded,
+                report.width,
+                report.height,
+                report.encoder_name,
+                report.output_path.display()
+            ),
+        }
     }
 
     Ok(())

@@ -1,418 +1,944 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ChannelLayout;
 use ffmpeg_next::format::sample::{Sample, Type as SampleType};
-use ffmpeg_next::frame::Audio as FfAudioFrame;
-use ffmpeg_next::software::resampling::Context as ResampleContext;
-use zonda_doc::validate_no_traversal;
-use zonda_time::Ticks;
+use ffmpeg_next::software::resampling::Context as ResamplingContext;
+use ffmpeg_next::util::frame::audio::Audio as FfAudioFrame;
+use zonda_doc::{
+    DocError, EvaluatedAudioPlan, Project, resolve_smart_media_path, validate_no_traversal,
+};
+use zonda_time::{Rational, TICKS_PER_SECOND, Ticks, TimeError};
 
+pub use crate::audio_extract::{
+    AudioExtractReport, MAX_EXTRACTED_AUDIO_BYTES, WHISPER_AUDIO_CHANNELS,
+    WHISPER_AUDIO_SAMPLE_RATE, extract_audio_to_wav, extract_audio_to_wav_with_limit,
+};
 use crate::decode::ensure_ffmpeg_initialized;
 use crate::error::MediaError;
 
-/// Canonical Whisper audio sample rate (16 kHz).
-pub const WHISPER_AUDIO_SAMPLE_RATE: u32 = 16_000;
+/// Canonical target audio sample rate for mixing and AAC export (`48_000 Hz`).
+///
+/// Divides `TICKS_PER_SECOND` (`705_600_000 / 48_000 = 14_700`) with zero remainder.
+pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 
-/// Canonical Whisper audio channel count (mono).
-pub const WHISPER_AUDIO_CHANNELS: u16 = 1;
+/// Canonical target audio channel count for mixing and AAC export (stereo).
+pub const TARGET_AUDIO_CHANNELS: u16 = 2;
 
-/// Maximum extracted PCM16 audio byte size allowed from a single media file (512 MiB).
-pub const MAX_EXTRACTED_AUDIO_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum per-channel sample frames accepted in a single in-memory PCM mix buffer
+/// (10 minutes at 48 kHz = 28,800,000 stereo frames), checked before allocation.
+pub const MAX_AUDIO_MIX_SAMPLES: u64 = 48_000 * 600;
 
-const WAV_HEADER_BYTES: usize = 44;
-static AUDIO_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_PROBE_AUDIO_PACKETS: u64 = 1_000_000;
+const MAX_RESAMPLER_FLUSH_ITERATIONS: usize = 64;
 
-/// Metadata describing an extracted 16 kHz mono PCM16 WAV file produced by [`extract_audio_to_wav`].
+/// Probed audio stream metadata returned by [`probe_audio`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioExtractReport {
-    pub wav_path: PathBuf,
+pub struct AudioProbe {
     pub sample_rate: u32,
     pub channels: u16,
-    pub sample_count: u64,
     pub duration: Ticks,
+    /// Canonical lowercase FFmpeg codec identifier name (for example `"aac"`, `"pcm_s16le"`).
+    pub codec_name: String,
+    pub bit_rate: u64,
 }
 
-/// Decodes the best audio stream of `source_path` read-only via `ffmpeg-next`, resamples to
-/// 16 kHz mono signed 16-bit PCM, and writes a standard RIFF/WAVE file atomically to
-/// `output_wav_path` without mutating `source_path`.
-pub fn extract_audio_to_wav(
-    source_path: &Path,
-    output_wav_path: &Path,
-) -> Result<AudioExtractReport, MediaError> {
-    extract_audio_to_wav_with_limit(source_path, output_wav_path, MAX_EXTRACTED_AUDIO_BYTES)
+/// Decoded or mixed interleaved stereo `f32` PCM buffer (`[L0, R0, L1, R1, ...]`).
+///
+/// Samples are guaranteed finite and bounded within `[-1.0, 1.0]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StereoPcmBuffer {
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
 }
 
-/// Same as [`extract_audio_to_wav`] with an explicit maximum extracted PCM byte bound.
-pub fn extract_audio_to_wav_with_limit(
-    source_path: &Path,
-    output_wav_path: &Path,
-    max_pcm_bytes: u64,
-) -> Result<AudioExtractReport, MediaError> {
-    validate_no_traversal(source_path)?;
-    validate_no_traversal(output_wav_path)?;
+impl StereoPcmBuffer {
+    /// Allocates an exact silence stereo PCM buffer of `frame_count` stereo frames.
+    pub fn new_silence(sample_rate: u32, frame_count: usize) -> Result<Self, MediaError> {
+        if sample_rate == 0 {
+            return Err(MediaError::EncodeFailed {
+                message: "audio sample_rate must be greater than zero".to_string(),
+            });
+        }
+        let frames_u64 = u64::try_from(frame_count).map_err(|_| MediaError::EncodeFailed {
+            message: "audio frame count overflows u64".to_string(),
+        })?;
+        if frames_u64 > MAX_AUDIO_MIX_SAMPLES {
+            return Err(MediaError::EncodeFailed {
+                message: format!(
+                    "audio frame count {frames_u64} exceeds maximum supported limit ({MAX_AUDIO_MIX_SAMPLES})"
+                ),
+            });
+        }
+        let total_samples = frame_count
+            .checked_mul(usize::from(TARGET_AUDIO_CHANNELS))
+            .ok_or_else(|| MediaError::EncodeFailed {
+                message: "audio buffer sample count overflow".to_string(),
+            })?;
+        Ok(Self {
+            sample_rate,
+            samples: vec![0.0_f32; total_samples],
+        })
+    }
+
+    /// Number of stereo frames (`samples.len() / 2`).
+    pub fn frame_count(&self) -> usize {
+        self.samples.len() / usize::from(TARGET_AUDIO_CHANNELS)
+    }
+
+    /// Exact duration of this buffer in `zonda-time` [`Ticks`].
+    pub fn duration(&self) -> Result<Ticks, MediaError> {
+        let frames = u64::try_from(self.frame_count()).map_err(|_| TimeError::Overflow)?;
+        sample_to_ticks(frames, self.sample_rate)
+    }
+
+    /// Computes RMS energy across both stereo channels over the half-open `[start, end)` tick span.
+    pub fn rms_in_range(&self, start: Ticks, end: Ticks) -> Result<f64, MediaError> {
+        if start < Ticks::ZERO || end < start {
+            return Err(MediaError::Time(TimeError::InvalidRange { start, end }));
+        }
+        if start == end || self.samples.is_empty() {
+            return Ok(0.0);
+        }
+        let total_frames = self.frame_count();
+        let start_frame = usize::try_from(ticks_to_sample_floor(start, self.sample_rate)?)
+            .unwrap_or(total_frames)
+            .min(total_frames);
+        let end_frame = usize::try_from(ticks_to_sample_floor(end, self.sample_rate)?)
+            .unwrap_or(total_frames)
+            .min(total_frames);
+        if end_frame <= start_frame {
+            return Ok(0.0);
+        }
+
+        let start_idx = start_frame.saturating_mul(2);
+        let end_idx = end_frame.saturating_mul(2);
+        let Some(slice) = self.samples.get(start_idx..end_idx) else {
+            return Ok(0.0);
+        };
+        if slice.is_empty() {
+            return Ok(0.0);
+        }
+
+        let mut sum_sq: f64 = 0.0;
+        for &sample in slice {
+            let v = if sample.is_finite() {
+                f64::from(sample)
+            } else {
+                0.0
+            };
+            sum_sq += v * v;
+        }
+        Ok((sum_sq / (slice.len() as f64)).sqrt())
+    }
+
+    /// Maximum absolute finite sample amplitude in this buffer.
+    pub fn peak_abs(&self) -> f32 {
+        self.samples
+            .iter()
+            .copied()
+            .filter(|s| s.is_finite())
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max)
+    }
+}
+
+/// Pure in-memory audio clip placement input for [`mix_pcm_clips`].
+#[derive(Debug, Clone, Copy)]
+pub struct PcmMixClip<'a> {
+    pub pcm: &'a StereoPcmBuffer,
+    pub timeline_in: Ticks,
+    pub duration: Ticks,
+    pub source_in: Ticks,
+    pub playback_rate: Rational,
+    pub gain: f32,
+}
+
+/// Converts a non-negative `zonda-time` tick timestamp into an exact integer sample frame index
+/// using `i128` floor division (`floor(ticks * sample_rate / TICKS_PER_SECOND)`).
+pub fn ticks_to_sample_floor(ticks: Ticks, sample_rate: u32) -> Result<u64, MediaError> {
+    if sample_rate == 0 {
+        return Err(MediaError::Time(TimeError::ZeroDenominator));
+    }
+    if ticks < Ticks::ZERO {
+        return Err(MediaError::Time(TimeError::NegativeDuration {
+            duration: ticks,
+        }));
+    }
+    let numerator = i128::from(ticks.as_i64())
+        .checked_mul(i128::from(sample_rate))
+        .ok_or(TimeError::Overflow)?;
+    let denominator = i128::from(TICKS_PER_SECOND);
+    let samples = numerator / denominator;
+    u64::try_from(samples).map_err(|_| MediaError::Time(TimeError::Overflow))
+}
+
+/// Converts a non-negative `zonda-time` tick duration into an exact integer sample frame count
+/// using `i128` ceiling division (`ceil(ticks * sample_rate / TICKS_PER_SECOND)`).
+pub fn ticks_to_sample_ceil(ticks: Ticks, sample_rate: u32) -> Result<u64, MediaError> {
+    if sample_rate == 0 {
+        return Err(MediaError::Time(TimeError::ZeroDenominator));
+    }
+    if ticks < Ticks::ZERO {
+        return Err(MediaError::Time(TimeError::NegativeDuration {
+            duration: ticks,
+        }));
+    }
+    let numerator = i128::from(ticks.as_i64())
+        .checked_mul(i128::from(sample_rate))
+        .ok_or(TimeError::Overflow)?;
+    let denominator = i128::from(TICKS_PER_SECOND);
+    let denom_minus_one = denominator.checked_sub(1).ok_or(TimeError::Overflow)?;
+    let samples = numerator
+        .checked_add(denom_minus_one)
+        .ok_or(TimeError::Overflow)?
+        / denominator;
+    u64::try_from(samples).map_err(|_| MediaError::Time(TimeError::Overflow))
+}
+
+/// Converts a zero-based sample frame index at `sample_rate` into exact `zonda-time` [`Ticks`].
+pub fn sample_to_ticks(sample_index: u64, sample_rate: u32) -> Result<Ticks, MediaError> {
+    if sample_rate == 0 {
+        return Err(MediaError::Time(TimeError::ZeroDenominator));
+    }
+    let numerator = i128::from(sample_index)
+        .checked_mul(i128::from(TICKS_PER_SECOND))
+        .ok_or(TimeError::Overflow)?;
+    let denominator = i128::from(sample_rate);
+    let half = denominator / 2;
+    let ticks = numerator
+        .checked_add(half)
+        .ok_or(TimeError::Overflow)?
+        / denominator;
+    i64::try_from(ticks)
+        .map(Ticks::new)
+        .map_err(|_| MediaError::Time(TimeError::Overflow))
+}
+
+/// Probes an audio or A/V container file's best audio stream metadata without mutating disk state.
+pub fn probe_audio(path: &Path) -> Result<AudioProbe, MediaError> {
+    validate_no_traversal(path)?;
     ensure_ffmpeg_initialized()?;
 
-    let meta = fs::metadata(source_path).map_err(|source| MediaError::Io {
-        path: source_path.to_path_buf(),
+    let meta = std::fs::metadata(path).map_err(|source| MediaError::Io {
+        path: path.to_path_buf(),
         source,
     })?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(MediaError::OpenFailed {
-            path: source_path.to_path_buf(),
-            message: "expected a non-empty regular media file".to_string(),
+            path: path.to_path_buf(),
+            message: "expected a non-empty regular audio media file".to_string(),
         });
     }
 
-    let parent_dir = output_wav_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent_dir).map_err(|source| MediaError::Io {
-        path: parent_dir.to_path_buf(),
-        source,
-    })?;
-
-    let mut ictx = ffmpeg::format::input(source_path).map_err(|err| MediaError::OpenFailed {
-        path: source_path.to_path_buf(),
+    let mut ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
+        path: path.to_path_buf(),
         message: err.to_string(),
     })?;
 
-    let (audio_stream_idx, mut decoder) = {
+    let (stream_index, time_base, sample_rate, channels, codec_name, bit_rate, header_duration) = {
         let stream = ictx
             .streams()
             .best(ffmpeg::media::Type::Audio)
             .ok_or_else(|| MediaError::NoAudioStream {
-                path: source_path.to_path_buf(),
+                path: path.to_path_buf(),
             })?;
-        let idx = stream.index();
-        let codec_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        let stream_index = stream.index();
+        let time_base = stream.time_base();
+
+        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
             .map_err(|err| MediaError::OpenFailed {
-                path: source_path.to_path_buf(),
+                path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-        let dec = codec_ctx
+        let decoder = context
             .decoder()
             .audio()
             .map_err(|err| MediaError::OpenFailed {
-                path: source_path.to_path_buf(),
+                path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-        (idx, dec)
-    };
 
-    let temp_wav_path = create_unique_temp_wav_path(parent_dir);
-    let mut temp_guard = TempFileGuard::new(temp_wav_path.clone());
-
-    let sample_count = {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&temp_wav_path)
-            .map_err(|source| MediaError::Io {
-                path: temp_wav_path.clone(),
-                source,
-            })?;
-        let mut writer = BufWriter::new(file);
-        // Reserve 44 bytes for the final RIFF/WAVE header.
-        writer
-            .write_all(&[0u8; WAV_HEADER_BYTES])
-            .map_err(|source| MediaError::Io {
-                path: temp_wav_path.clone(),
-                source,
-            })?;
-
-        let mut resampler: Option<(Sample, ChannelLayout, u32, ResampleContext)> = None;
-        let mut decoded = FfAudioFrame::empty();
-        let mut total_pcm_bytes: u64 = 0;
-
-        for (stream, packet) in ictx.packets() {
-            if stream.index() != audio_stream_idx {
-                continue;
-            }
-            if let Err(err) = decoder.send_packet(&packet) {
-                return Err(MediaError::DecodeFailed {
-                    message: format!("failed to send audio packet to decoder: {err}"),
-                });
-            }
-            drain_decoded_audio_frames(
-                &mut decoder,
-                &mut decoded,
-                &mut resampler,
-                &mut writer,
-                &temp_wav_path,
-                &mut total_pcm_bytes,
-                max_pcm_bytes,
-            )?;
+        let sample_rate = decoder.rate();
+        let channels = decoder.channels();
+        if sample_rate == 0 || channels == 0 {
+            return Err(MediaError::UnsupportedFormat {
+                path: path.to_path_buf(),
+                reason: "audio stream has zero sample rate or channel count",
+            });
         }
 
-        let _ = decoder.send_eof();
+        let codec_name = decoder.id().name().to_string();
+        let bit_rate = u64::try_from(decoder.bit_rate()).unwrap_or(0);
+        let header_duration = extract_audio_duration_ticks(&ictx, &stream)?;
+        (
+            stream_index,
+            time_base,
+            sample_rate,
+            channels,
+            codec_name,
+            bit_rate,
+            header_duration,
+        )
+    };
+
+    let duration = if header_duration > Ticks::ZERO {
+        header_duration
+    } else {
+        scan_audio_packet_duration(&mut ictx, stream_index, time_base)?
+    };
+
+    Ok(AudioProbe {
+        sample_rate,
+        channels,
+        duration,
+        codec_name,
+        bit_rate,
+    })
+}
+
+/// Decodes and resamples an audio or A/V file's best audio stream into a 48 kHz interleaved
+/// stereo `f32` [`StereoPcmBuffer`] without mutating the source file on disk.
+pub fn decode_audio_pcm_48k_stereo(path: &Path) -> Result<StereoPcmBuffer, MediaError> {
+    validate_no_traversal(path)?;
+    ensure_ffmpeg_initialized()?;
+
+    let meta = std::fs::metadata(path).map_err(|source| MediaError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(MediaError::OpenFailed {
+            path: path.to_path_buf(),
+            message: "expected a non-empty regular audio media file".to_string(),
+        });
+    }
+
+    let mut ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+
+    let (audio_stream_idx, mut decoder, src_rate, src_channels) = {
+        let stream = ictx
+            .streams()
+            .best(ffmpeg::media::Type::Audio)
+            .ok_or_else(|| MediaError::NoAudioStream {
+                path: path.to_path_buf(),
+            })?;
+        let idx = stream.index();
+        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|err| MediaError::OpenFailed {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            })?;
+        let dec = context
+            .decoder()
+            .audio()
+            .map_err(|err| MediaError::OpenFailed {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            })?;
+        let rate = dec.rate();
+        let channels = dec.channels();
+        if rate == 0 || channels == 0 {
+            return Err(MediaError::UnsupportedFormat {
+                path: path.to_path_buf(),
+                reason: "audio stream has zero sample rate or channel count",
+            });
+        }
+        (idx, dec, rate, channels)
+    };
+
+    let mut resampler: Option<ResamplingContext> = None;
+
+    let max_interleaved_samples = usize::try_from(MAX_AUDIO_MIX_SAMPLES)
+        .unwrap_or(usize::MAX / 2)
+        .saturating_mul(usize::from(TARGET_AUDIO_CHANNELS));
+    let mut out_samples: Vec<f32> = Vec::new();
+    let mut decoded = FfAudioFrame::empty();
+
+    for (stream, packet) in ictx.packets() {
+        if stream.index() != audio_stream_idx {
+            continue;
+        }
+        if decoder.send_packet(&packet).is_err() {
+            continue;
+        }
         drain_decoded_audio_frames(
             &mut decoder,
             &mut decoded,
             &mut resampler,
-            &mut writer,
-            &temp_wav_path,
-            &mut total_pcm_bytes,
-            max_pcm_bytes,
+            src_channels,
+            src_rate,
+            max_interleaved_samples,
+            &mut out_samples,
         )?;
+    }
 
-        if let Some((_, _, _, ctx)) = &mut resampler {
-            loop {
-                let mut resampled = new_whisper_pcm16_frame();
-                let delay = ctx.flush(&mut resampled).map_err(|err| MediaError::DecodeFailed {
-                    message: format!("audio resampler flush failed: {err}"),
-                })?;
-                if resampled.samples() == 0 {
-                    break;
-                }
-                write_pcm16_frame(
-                    &resampled,
-                    &mut writer,
-                    &temp_wav_path,
-                    &mut total_pcm_bytes,
-                    max_pcm_bytes,
-                )?;
-                if delay.is_none() {
-                    break;
-                }
-            }
-        }
+    let _ = decoder.send_eof();
+    drain_decoded_audio_frames(
+        &mut decoder,
+        &mut decoded,
+        &mut resampler,
+        src_channels,
+        src_rate,
+        max_interleaved_samples,
+        &mut out_samples,
+    )?;
 
-        if total_pcm_bytes == 0 {
-            return Err(MediaError::DecodeFailed {
-                message: "audio stream produced zero decodable samples".to_string(),
+    // Flush any remaining FIR resampler tail samples once at EOF.
+    if let Some(resampler) = resampler.as_mut() {
+        flush_resampler_tail(resampler, max_interleaved_samples, &mut out_samples)?;
+    }
+
+    Ok(StereoPcmBuffer {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        samples: out_samples,
+    })
+}
+
+/// Deterministically mixes multiple 48 kHz stereo PCM clips onto a `[0, duration)` timeline with
+/// exact `zonda-time` integer sample placement, rational playback rate, gain scaling, and safe
+/// soft-knee clipping protection (zero NaN/Inf, strictly bounded to `[-1.0, 1.0]`).
+pub fn mix_pcm_clips(
+    duration: Ticks,
+    clips: &[PcmMixClip<'_>],
+) -> Result<StereoPcmBuffer, MediaError> {
+    if duration <= Ticks::ZERO {
+        return Err(MediaError::EncodeFailed {
+            message: "audio mix duration must be strictly positive".to_string(),
+        });
+    }
+    let total_frames_u64 = ticks_to_sample_ceil(duration, TARGET_AUDIO_SAMPLE_RATE)?;
+    if total_frames_u64 > MAX_AUDIO_MIX_SAMPLES {
+        return Err(MediaError::EncodeFailed {
+            message: format!(
+                "audio mix sample count {total_frames_u64} exceeds maximum supported limit ({MAX_AUDIO_MIX_SAMPLES})"
+            ),
+        });
+    }
+    let total_frames = usize::try_from(total_frames_u64).map_err(|_| MediaError::EncodeFailed {
+        message: "audio mix sample count overflows usize".to_string(),
+    })?;
+    let total_samples = total_frames
+        .checked_mul(usize::from(TARGET_AUDIO_CHANNELS))
+        .ok_or_else(|| MediaError::EncodeFailed {
+            message: "audio mix buffer length overflow".to_string(),
+        })?;
+
+    // Validate every clip before allocating the accumulation buffer.
+    for clip in clips {
+        if clip.pcm.sample_rate != TARGET_AUDIO_SAMPLE_RATE {
+            return Err(MediaError::EncodeFailed {
+                message: format!(
+                    "expected {} Hz PCM clip for mixing, got {} Hz",
+                    TARGET_AUDIO_SAMPLE_RATE, clip.pcm.sample_rate
+                ),
             });
         }
+        if !clip
+            .pcm
+            .samples
+            .len()
+            .is_multiple_of(usize::from(TARGET_AUDIO_CHANNELS))
+        {
+            return Err(MediaError::EncodeFailed {
+                message: "stereo PCM clip buffer length must be even".to_string(),
+            });
+        }
+        if clip.timeline_in < Ticks::ZERO {
+            return Err(MediaError::EncodeFailed {
+                message: "clip timeline_in cannot be negative".to_string(),
+            });
+        }
+        if clip.duration <= Ticks::ZERO {
+            return Err(MediaError::EncodeFailed {
+                message: "clip duration must be strictly positive".to_string(),
+            });
+        }
+        if clip.source_in < Ticks::ZERO {
+            return Err(MediaError::EncodeFailed {
+                message: "clip source_in cannot be negative".to_string(),
+            });
+        }
+        if !clip.playback_rate.is_positive() {
+            return Err(MediaError::EncodeFailed {
+                message: "clip playback_rate must be strictly positive".to_string(),
+            });
+        }
+        if !clip.gain.is_finite() || clip.gain < 0.0 {
+            return Err(MediaError::EncodeFailed {
+                message: format!("clip gain {} must be finite and non-negative", clip.gain),
+            });
+        }
+    }
 
-        let data_size_u32 = u32::try_from(total_pcm_bytes).map_err(|_| {
-            MediaError::AudioLimitExceeded {
-                actual: total_pcm_bytes,
-                max: u64::from(u32::MAX),
+    let mut acc = vec![0.0_f64; total_samples];
+
+    for clip in clips {
+        if clip.gain == 0.0 || clip.pcm.frame_count() == 0 {
+            continue;
+        }
+        let dst_start_u64 = ticks_to_sample_floor(clip.timeline_in, TARGET_AUDIO_SAMPLE_RATE)?;
+        let clip_end_ticks = clip.timeline_in.checked_add(clip.duration)?;
+        let dst_end_u64 =
+            ticks_to_sample_floor(clip_end_ticks, TARGET_AUDIO_SAMPLE_RATE)?.min(total_frames_u64);
+        if dst_end_u64 <= dst_start_u64 {
+            continue;
+        }
+
+        let src_start_u64 = ticks_to_sample_floor(clip.source_in, TARGET_AUDIO_SAMPLE_RATE)?;
+        let src_frames = clip.pcm.frame_count();
+        let gain = f64::from(clip.gain);
+
+        let span_frames = usize::try_from(dst_end_u64.saturating_sub(dst_start_u64))
+            .map_err(|_| MediaError::Time(TimeError::Overflow))?;
+        let dst_start =
+            usize::try_from(dst_start_u64).map_err(|_| MediaError::Time(TimeError::Overflow))?;
+
+        if clip.playback_rate == Rational::ONE {
+            let src_start =
+                usize::try_from(src_start_u64).map_err(|_| MediaError::Time(TimeError::Overflow))?;
+            for k in 0..span_frames {
+                let src_frame = src_start.saturating_add(k);
+                if src_frame >= src_frames {
+                    break;
+                }
+                let src_idx = src_frame.saturating_mul(2);
+                let dst_idx = dst_start.saturating_add(k).saturating_mul(2);
+                let (l, r) = read_sanitized_stereo_frame(&clip.pcm.samples, src_idx);
+                if let Some(dst_pair) = acc.get_mut(dst_idx..dst_idx.saturating_add(2))
+                    && let [dst_l, dst_r] = dst_pair
+                {
+                    *dst_l += l * gain;
+                    *dst_r += r * gain;
+                }
             }
-        })?;
-        let header = build_wav_header(
-            WHISPER_AUDIO_SAMPLE_RATE,
-            WHISPER_AUDIO_CHANNELS,
-            16,
-            data_size_u32,
-        );
+        } else {
+            let rate_num = i128::from(clip.playback_rate.num());
+            let rate_den = i128::from(clip.playback_rate.den());
+            let src_start_num = i128::from(src_start_u64)
+                .checked_mul(rate_den)
+                .ok_or(TimeError::Overflow)?;
+            for k in 0..span_frames {
+                let offset_num = i128::from(k as u64)
+                    .checked_mul(rate_num)
+                    .ok_or(TimeError::Overflow)?;
+                let pos_num = src_start_num
+                    .checked_add(offset_num)
+                    .ok_or(TimeError::Overflow)?;
+                let idx0_i128 = pos_num / rate_den;
+                let rem_i128 = pos_num % rate_den;
+                let Ok(idx0) = usize::try_from(idx0_i128) else {
+                    break;
+                };
+                if idx0 >= src_frames {
+                    break;
+                }
+                let (l0, r0) = read_sanitized_stereo_frame(&clip.pcm.samples, idx0.saturating_mul(2));
+                let (l, r) = if rem_i128 == 0 || idx0.saturating_add(1) >= src_frames {
+                    (l0, r0)
+                } else {
+                    let frac = (rem_i128 as f64) / (rate_den as f64);
+                    let (l1, r1) = read_sanitized_stereo_frame(
+                        &clip.pcm.samples,
+                        idx0.saturating_add(1).saturating_mul(2),
+                    );
+                    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+                };
+                let dst_idx = dst_start.saturating_add(k).saturating_mul(2);
+                if let Some(dst_pair) = acc.get_mut(dst_idx..dst_idx.saturating_add(2))
+                    && let [dst_l, dst_r] = dst_pair
+                {
+                    *dst_l += l * gain;
+                    *dst_r += r * gain;
+                }
+            }
+        }
+    }
 
-        writer.flush().map_err(|source| MediaError::Io {
-            path: temp_wav_path.clone(),
-            source,
-        })?;
-        let mut inner = writer.into_inner().map_err(|err| MediaError::Io {
-            path: temp_wav_path.clone(),
-            source: err.into_error(),
-        })?;
-        inner
-            .seek(SeekFrom::Start(0))
-            .map_err(|source| MediaError::Io {
-                path: temp_wav_path.clone(),
-                source,
-            })?;
-        inner.write_all(&header).map_err(|source| MediaError::Io {
-            path: temp_wav_path.clone(),
-            source,
-        })?;
-        inner.flush().map_err(|source| MediaError::Io {
-            path: temp_wav_path.clone(),
-            source,
-        })?;
+    let mut samples = Vec::with_capacity(total_samples);
+    for sample in acc {
+        samples.push(soft_clip_sample(sample));
+    }
 
-        total_pcm_bytes / 2
-    };
-
-    fs::rename(&temp_wav_path, output_wav_path).map_err(|source| MediaError::Io {
-        path: output_wav_path.to_path_buf(),
-        source,
-    })?;
-    temp_guard.disarm();
-
-    let samples_i64 = i64::try_from(sample_count).map_err(|_| zonda_time::TimeError::Overflow)?;
-    let duration = Ticks::from_time_base(samples_i64, 1, i64::from(WHISPER_AUDIO_SAMPLE_RATE))?;
-
-    Ok(AudioExtractReport {
-        wav_path: output_wav_path.to_path_buf(),
-        sample_rate: WHISPER_AUDIO_SAMPLE_RATE,
-        channels: WHISPER_AUDIO_CHANNELS,
-        sample_count,
-        duration,
+    Ok(StereoPcmBuffer {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        samples,
     })
+}
+
+/// Decodes, resamples, and mixes every active audio span in an [`EvaluatedAudioPlan`] (including
+/// explicit `AudioTrack` clips and optional video-attached audio) into 48 kHz stereo PCM.
+///
+/// Returns `Ok(None)` when the composition defines no explicit `AudioTrack`s AND none of its
+/// visible video clips contain an audio stream (preserving video-only MP4 export).
+pub fn mix_audio_plan(
+    project_dir: &Path,
+    project: &Project,
+    plan: &EvaluatedAudioPlan,
+) -> Result<Option<StereoPcmBuffer>, MediaError> {
+    validate_no_traversal(project_dir)?;
+    project.validate()?;
+
+    let mut decoded_cache: HashMap<PathBuf, Option<StereoPcmBuffer>> = HashMap::new();
+    let mut resolved_spans: Vec<(PathBuf, usize)> = Vec::new();
+
+    for (span_idx, span) in plan.spans.iter().enumerate() {
+        let media =
+            project
+                .media
+                .get(&span.media_id)
+                .ok_or_else(|| MediaError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: span.media_id.clone(),
+                }))?;
+        let canonical_source = resolve_smart_media_path(project_dir, media)?;
+        if !decoded_cache.contains_key(&canonical_source) {
+            match decode_audio_pcm_48k_stereo(&canonical_source) {
+                Ok(buf) => {
+                    decoded_cache.insert(canonical_source.clone(), Some(buf));
+                }
+                Err(MediaError::NoAudioStream { .. }) if span.optional_video_audio => {
+                    decoded_cache.insert(canonical_source.clone(), None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if decoded_cache
+            .get(&canonical_source)
+            .is_some_and(Option::is_some)
+        {
+            resolved_spans.push((canonical_source, span_idx));
+        }
+    }
+
+    if !plan.has_explicit_audio_tracks && resolved_spans.is_empty() {
+        return Ok(None);
+    }
+
+    let mut mix_clips: Vec<PcmMixClip<'_>> = Vec::with_capacity(resolved_spans.len());
+    for (path, span_idx) in &resolved_spans {
+        let Some(span) = plan.spans.get(*span_idx) else {
+            continue;
+        };
+        let Some(Some(pcm)) = decoded_cache.get(path) else {
+            continue;
+        };
+        mix_clips.push(PcmMixClip {
+            pcm,
+            timeline_in: span.timeline_in,
+            duration: span.duration,
+            source_in: span.source_in,
+            playback_rate: span.playback_rate,
+            gain: span.effective_gain,
+        });
+    }
+
+    let mixed = mix_pcm_clips(plan.duration, &mix_clips)?;
+    Ok(Some(mixed))
 }
 
 fn drain_decoded_audio_frames(
     decoder: &mut ffmpeg::decoder::Audio,
     decoded: &mut FfAudioFrame,
-    resampler: &mut Option<(Sample, ChannelLayout, u32, ResampleContext)>,
-    writer: &mut BufWriter<File>,
-    temp_wav_path: &Path,
-    total_pcm_bytes: &mut u64,
-    max_pcm_bytes: u64,
+    resampler_slot: &mut Option<ResamplingContext>,
+    fallback_channels: u16,
+    fallback_rate: u32,
+    max_interleaved_samples: usize,
+    out_samples: &mut Vec<f32>,
 ) -> Result<(), MediaError> {
     while decoder.receive_frame(decoded).is_ok() {
-        let in_format = decoded.format();
-        let in_rate = decoded.rate();
-        if in_rate == 0 {
-            return Err(MediaError::DecodeFailed {
-                message: "decoded audio frame reported zero sample rate".to_string(),
-            });
+        let in_samples = decoded.samples();
+        if in_samples == 0 {
+            continue;
         }
-        let in_layout = if decoded.channel_layout().is_empty() {
-            let fallback = ChannelLayout::default(i32::from(decoded.channels().max(1)));
-            decoded.set_channel_layout(fallback);
-            fallback
-        } else {
-            decoded.channel_layout()
-        };
 
-        let needs_new = match resampler {
-            Some((fmt, layout, rate, _)) => {
-                *fmt != in_format || *layout != in_layout || *rate != in_rate
+        let frame_channels = match decoded.channels() {
+            0 => fallback_channels,
+            ch => ch,
+        };
+        let frame_layout = normalize_channel_layout(decoded.channel_layout(), frame_channels);
+        decoded.set_channel_layout(frame_layout);
+
+        let frame_rate = match decoded.rate() {
+            0 => fallback_rate,
+            r => r,
+        };
+        decoded.set_rate(frame_rate);
+
+        let frame_format = decoded.format();
+
+        let needs_new_resampler = match resampler_slot.as_ref() {
+            Some(existing) => {
+                let def = existing.input();
+                def.format != frame_format
+                    || def.channel_layout != frame_layout
+                    || def.rate != frame_rate
             }
             None => true,
         };
-        if needs_new {
-            let ctx = ResampleContext::get(
-                in_format,
-                in_layout,
-                in_rate,
-                Sample::I16(SampleType::Packed),
-                ChannelLayout::MONO,
-                WHISPER_AUDIO_SAMPLE_RATE,
+        if needs_new_resampler {
+            if let Some(prev) = resampler_slot.as_mut() {
+                flush_resampler_tail(prev, max_interleaved_samples, out_samples)?;
+            }
+            let fresh = ResamplingContext::get(
+                frame_format,
+                frame_layout,
+                frame_rate,
+                Sample::F32(SampleType::Packed),
+                ChannelLayout::STEREO,
+                TARGET_AUDIO_SAMPLE_RATE,
             )
             .map_err(|err| MediaError::DecodeFailed {
                 message: format!("failed to initialize audio resampler: {err}"),
             })?;
-            *resampler = Some((in_format, in_layout, in_rate, ctx));
+            *resampler_slot = Some(fresh);
         }
 
-        if let Some((_, _, _, ctx)) = resampler {
-            let mut resampled = new_whisper_pcm16_frame();
-            let _ = ctx
-                .run(decoded, &mut resampled)
-                .map_err(|err| MediaError::DecodeFailed {
-                    message: format!("audio resample failed: {err}"),
-                })?;
-            if resampled.samples() > 0 {
-                write_pcm16_frame(
-                    &resampled,
-                    writer,
-                    temp_wav_path,
-                    total_pcm_bytes,
-                    max_pcm_bytes,
-                )?;
-            }
-        }
+        let Some(resampler) = resampler_slot.as_mut() else {
+            return Err(MediaError::DecodeFailed {
+                message: "audio resampler unavailable".to_string(),
+            });
+        };
+
+        let delay_in = resampler
+            .delay()
+            .map(|d| u64::try_from(d.input).unwrap_or(0))
+            .unwrap_or(0);
+        let total_in = u64::try_from(in_samples)
+            .unwrap_or(0)
+            .saturating_add(delay_in);
+        let est_out_u64 = total_in
+            .saturating_mul(u64::from(TARGET_AUDIO_SAMPLE_RATE))
+            .saturating_add(u64::from(frame_rate.max(1)))
+            / u64::from(frame_rate.max(1));
+        let alloc_frames = usize::try_from(est_out_u64.saturating_add(64)).unwrap_or(4_096);
+
+        let mut resampled = FfAudioFrame::new(
+            Sample::F32(SampleType::Packed),
+            alloc_frames.max(64),
+            ChannelLayout::STEREO,
+        );
+        resampled.set_rate(TARGET_AUDIO_SAMPLE_RATE);
+
+        resampler
+            .run(decoded, &mut resampled)
+            .map_err(|err| MediaError::DecodeFailed {
+                message: format!("audio resampling failed: {err}"),
+            })?;
+
+        append_packed_stereo_f32(&resampled, max_interleaved_samples, out_samples)?;
     }
     Ok(())
 }
 
-fn new_whisper_pcm16_frame() -> FfAudioFrame {
-    let mut frame = FfAudioFrame::empty();
-    frame.set_format(Sample::I16(SampleType::Packed));
-    frame.set_channel_layout(ChannelLayout::MONO);
-    frame.set_rate(WHISPER_AUDIO_SAMPLE_RATE);
-    frame
-}
-
-fn write_pcm16_frame(
-    frame: &FfAudioFrame,
-    writer: &mut BufWriter<File>,
-    temp_wav_path: &Path,
-    total_pcm_bytes: &mut u64,
-    max_pcm_bytes: u64,
+fn flush_resampler_tail(
+    resampler: &mut ResamplingContext,
+    max_interleaved_samples: usize,
+    out_samples: &mut Vec<f32>,
 ) -> Result<(), MediaError> {
-    let sample_count = frame.samples();
-    let byte_len = sample_count.checked_mul(2).ok_or(MediaError::DecodeFailed {
-        message: "resampled audio byte length overflow".to_string(),
-    })?;
-    let next_total = total_pcm_bytes
-        .checked_add(byte_len as u64)
-        .ok_or(MediaError::AudioLimitExceeded {
-            actual: u64::MAX,
-            max: max_pcm_bytes,
-        })?;
-    if next_total > max_pcm_bytes {
-        return Err(MediaError::AudioLimitExceeded {
-            actual: next_total,
-            max: max_pcm_bytes,
-        });
+    for _ in 0..MAX_RESAMPLER_FLUSH_ITERATIONS {
+        let mut flushed = FfAudioFrame::new(
+            Sample::F32(SampleType::Packed),
+            4_096,
+            ChannelLayout::STEREO,
+        );
+        flushed.set_rate(TARGET_AUDIO_SAMPLE_RATE);
+        match resampler.flush(&mut flushed) {
+            Ok(delay) => {
+                let produced = flushed.samples();
+                if produced > 0 {
+                    append_packed_stereo_f32(&flushed, max_interleaved_samples, out_samples)?;
+                }
+                if delay.is_none() || produced == 0 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
     }
-    let plane = frame.data(0);
-    let Some(bytes) = plane.get(..byte_len) else {
-        return Err(MediaError::DecodeFailed {
-            message: "resampled audio plane shorter than expected sample count".to_string(),
-        });
-    };
-    writer.write_all(bytes).map_err(|source| MediaError::Io {
-        path: temp_wav_path.to_path_buf(),
-        source,
-    })?;
-    *total_pcm_bytes = next_total;
     Ok(())
 }
 
-fn build_wav_header(
-    sample_rate: u32,
-    channels: u16,
-    bits_per_sample: u16,
-    data_size: u32,
-) -> Vec<u8> {
-    let block_align = channels.saturating_mul(bits_per_sample / 8);
-    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
-    let riff_chunk_size = 36u32.saturating_add(data_size);
-
-    let mut hdr = Vec::with_capacity(WAV_HEADER_BYTES);
-    hdr.extend_from_slice(b"RIFF");
-    hdr.extend_from_slice(&riff_chunk_size.to_le_bytes());
-    hdr.extend_from_slice(b"WAVE");
-    hdr.extend_from_slice(b"fmt ");
-    hdr.extend_from_slice(&16u32.to_le_bytes());
-    hdr.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-    hdr.extend_from_slice(&channels.to_le_bytes());
-    hdr.extend_from_slice(&sample_rate.to_le_bytes());
-    hdr.extend_from_slice(&byte_rate.to_le_bytes());
-    hdr.extend_from_slice(&block_align.to_le_bytes());
-    hdr.extend_from_slice(&bits_per_sample.to_le_bytes());
-    hdr.extend_from_slice(b"data");
-    hdr.extend_from_slice(&data_size.to_le_bytes());
-    hdr
-}
-
-fn create_unique_temp_wav_path(parent_dir: &Path) -> PathBuf {
-    let pid = std::process::id();
-    let seq = AUDIO_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut rand_bytes = [0u8; 4];
-    let _ = getrandom::fill(&mut rand_bytes);
-    let suffix = u32::from_le_bytes(rand_bytes);
-    parent_dir.join(format!(".zonda-audio-{pid}-{seq}-{suffix:08x}.wav.tmp"))
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+fn append_packed_stereo_f32(
+    frame: &FfAudioFrame,
+    max_interleaved_samples: usize,
+    out_samples: &mut Vec<f32>,
+) -> Result<(), MediaError> {
+    let sample_frames = frame.samples();
+    if sample_frames == 0 {
+        return Ok(());
     }
+    let count = sample_frames.saturating_mul(usize::from(TARGET_AUDIO_CHANNELS));
+    if out_samples.len().saturating_add(count) > max_interleaved_samples {
+        return Err(MediaError::DecodeFailed {
+            message: format!(
+                "decoded audio exceeds maximum supported buffer limit ({MAX_AUDIO_MIX_SAMPLES} frames)"
+            ),
+        });
+    }
+    let plane = frame.plane::<f32>(0);
+    let slice = plane.get(..count).ok_or_else(|| MediaError::DecodeFailed {
+        message: "resampled audio frame plane shorter than expected sample count".to_string(),
+    })?;
+    out_samples.reserve(count);
+    for &sample in slice {
+        let sanitized = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        out_samples.push(sanitized);
+    }
+    Ok(())
+}
 
-    fn disarm(&mut self) {
-        self.armed = false;
+fn normalize_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout {
+    if !layout.is_empty() && layout.channels() > 0 {
+        layout
+    } else {
+        ChannelLayout::default(i32::from(channels))
     }
 }
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+fn extract_audio_duration_ticks(
+    ictx: &ffmpeg::format::context::Input,
+    stream: &ffmpeg::Stream<'_>,
+) -> Result<Ticks, MediaError> {
+    let stream_dur = stream.duration();
+    if stream_dur > 0 && stream_dur != ffmpeg::ffi::AV_NOPTS_VALUE {
+        let tb = stream.time_base();
+        if tb.numerator() > 0 && tb.denominator() > 0 {
+            return Ok(Ticks::from_time_base(
+                stream_dur,
+                i64::from(tb.numerator()),
+                i64::from(tb.denominator()),
+            )?);
         }
+    }
+
+    let container_dur = ictx.duration();
+    if container_dur > 0 && container_dur != ffmpeg::ffi::AV_NOPTS_VALUE {
+        return Ok(Ticks::from_time_base(
+            container_dur,
+            1,
+            i64::from(ffmpeg::ffi::AV_TIME_BASE),
+        )?);
+    }
+
+    Ok(Ticks::ZERO)
+}
+
+fn scan_audio_packet_duration(
+    ictx: &mut ffmpeg::format::context::Input,
+    audio_stream_idx: usize,
+    tb: ffmpeg::Rational,
+) -> Result<Ticks, MediaError> {
+    let tb_num = i64::from(tb.numerator());
+    let tb_den = i64::from(tb.denominator());
+    if tb_num <= 0 || tb_den <= 0 {
+        return Ok(Ticks::ZERO);
+    }
+
+    let mut total_dur: i64 = 0;
+    let mut min_pts: Option<i64> = None;
+    let mut max_end: Option<i64> = None;
+    let mut scanned: u64 = 0;
+
+    for (stream, packet) in ictx.packets() {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_PROBE_AUDIO_PACKETS {
+            break;
+        }
+        if stream.index() != audio_stream_idx {
+            continue;
+        }
+        let dur = packet.duration().max(0);
+        total_dur = total_dur.saturating_add(dur);
+        if let Some(pts) = packet.pts() {
+            min_pts = Some(min_pts.map_or(pts, |m| m.min(pts)));
+            let end = pts.saturating_add(dur);
+            max_end = Some(max_end.map_or(end, |m| m.max(end)));
+        }
+    }
+
+    let span = match (min_pts, max_end) {
+        (Some(start), Some(end)) if end > start => end.saturating_sub(start),
+        _ => total_dur,
+    };
+    if span > 0 {
+        Ok(Ticks::from_time_base(span, tb_num, tb_den)?)
+    } else {
+        Ok(Ticks::ZERO)
+    }
+}
+
+#[inline]
+fn read_sanitized_stereo_frame(samples: &[f32], idx: usize) -> (f64, f64) {
+    let l = samples
+        .get(idx)
+        .copied()
+        .filter(|s| s.is_finite())
+        .map(f64::from)
+        .unwrap_or(0.0);
+    let r = samples
+        .get(idx.saturating_add(1))
+        .copied()
+        .filter(|s| s.is_finite())
+        .map(f64::from)
+        .unwrap_or(0.0);
+    (l, r)
+}
+
+/// Linearly passes samples within `[-0.95, 0.95]` and smoothly soft-clips peaks into `[-1.0, 1.0]`,
+/// neutralizing any non-finite value to `0.0`.
+#[inline]
+pub(crate) fn soft_clip_sample(sample: f64) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f64 = 0.95;
+    const HEADROOM: f64 = 1.0 - KNEE;
+    let abs = sample.abs();
+    let limited = if abs <= KNEE {
+        sample
+    } else {
+        let excess = (abs - KNEE) / HEADROOM;
+        sample.signum() * (KNEE + HEADROOM * excess.tanh())
+    };
+    (limited as f32).clamp(-1.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_48khz_tick_sample_conversions_have_zero_drift() {
+        for ms in [0_i64, 1, 10, 33, 250, 500, 1_000, 60_000] {
+            let ticks = Ticks::from_millis(ms).expect("ms ticks");
+            let samples = ticks_to_sample_floor(ticks, TARGET_AUDIO_SAMPLE_RATE).expect("samples");
+            assert_eq!(samples, (ms as u64) * 48);
+            assert_eq!(
+                sample_to_ticks(samples, TARGET_AUDIO_SAMPLE_RATE).expect("roundtrip"),
+                ticks
+            );
+        }
+    }
+
+    #[test]
+    fn soft_clip_is_linear_below_knee_and_strictly_bounded_for_hot_or_nan_inputs() {
+        assert!((soft_clip_sample(0.5) - 0.5).abs() < 1e-6);
+        assert!((soft_clip_sample(-0.9) + 0.9).abs() < 1e-6);
+        assert_eq!(soft_clip_sample(f64::NAN), 0.0);
+        assert_eq!(soft_clip_sample(f64::INFINITY), 0.0);
+        assert_eq!(soft_clip_sample(f64::NEG_INFINITY), 0.0);
+        let hot = soft_clip_sample(12.0);
+        assert!(hot.is_finite() && hot > 0.95 && hot <= 1.0);
+        let neg_hot = soft_clip_sample(-12.0);
+        assert!(neg_hot.is_finite() && (-1.0..-0.95).contains(&neg_hot));
     }
 }

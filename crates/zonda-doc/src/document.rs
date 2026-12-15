@@ -130,6 +130,7 @@ impl Transform2D {
 pub enum MediaKind {
     Image,
     Video,
+    Audio,
 }
 
 /// Storage strategy used when ingesting a [`SmartMedia`] asset.
@@ -175,9 +176,6 @@ impl SmartMedia {
         } = self;
 
         validate_identifier(id, "media.id")?;
-        match kind {
-            MediaKind::Image | MediaKind::Video => {}
-        }
         match storage {
             MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
                 let _ = validate_relative_asset_path(asset_path)?;
@@ -202,7 +200,19 @@ impl SmartMedia {
                 reason: "asset size must be greater than zero",
             });
         }
-        validate_dimensions(*width, *height, "media.dimensions")?;
+        match kind {
+            MediaKind::Image | MediaKind::Video => {
+                validate_dimensions(*width, *height, "media.dimensions")?;
+            }
+            MediaKind::Audio => {
+                if *width != 0 || *height != 0 {
+                    return Err(DocError::InvalidField {
+                        field: "media.dimensions",
+                        reason: "audio SmartMedia must have zero visual dimensions",
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -764,7 +774,7 @@ impl Clip {
                 };
                 match asset.kind {
                     MediaKind::Video => {}
-                    MediaKind::Image => {
+                    MediaKind::Image | MediaKind::Audio => {
                         return Err(DocError::InvalidField {
                             field: "clip.media_id",
                             reason: "video track clip must reference video SmartMedia",
@@ -781,7 +791,7 @@ impl Clip {
                 };
                 match asset.kind {
                     MediaKind::Image => {}
-                    MediaKind::Video => {
+                    MediaKind::Video | MediaKind::Audio => {
                         return Err(DocError::InvalidField {
                             field: "clip.media_id",
                             reason: "overlay track clip must reference image SmartMedia",

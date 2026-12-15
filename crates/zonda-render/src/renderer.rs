@@ -667,7 +667,7 @@ impl SceneRenderer {
                 EvaluatedLayer::Image(img) => {
                     self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
                 }
-                EvaluatedLayer::Video(_) => {}
+                EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
                 EvaluatedLayer::Text(text) => {
                     self.prepare_single_text_layer(device, queue, max_dim, text, &frame_text_keys)?;
                 }
@@ -924,7 +924,7 @@ impl SceneRenderer {
                 EvaluatedLayer::Image(img) => {
                     self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
                 }
-                EvaluatedLayer::Video(_) => {}
+                EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
                 EvaluatedLayer::Text(text) => {
                     self.prepare_single_text_layer(device, queue, max_dim, text, &scene_text_keys)?;
                 }
@@ -1261,6 +1261,7 @@ impl SceneRenderer {
                     pass.set_bind_group(1, &cached.bind_group, &[]);
                     pass.draw(0..6, 0..1);
                 }
+                EvaluatedLayer::Audio(_) => {}
             }
         }
 

@@ -1,5 +1,6 @@
-use zonda_time::Ticks;
+use zonda_time::{Rational, Ticks};
 
+use crate::audio::{AudioClip, AudioTrack};
 use crate::document::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, MAX_FONT_SIZE,
     MIN_FONT_SIZE, MediaStorage, Page, SmartMedia, TextAlignment, TextStyle, Timeline, Track,
@@ -47,12 +48,56 @@ pub struct EvaluatedTextLayer {
     pub opacity: f32,
 }
 
+/// Pure evaluated audio clip active at an exact `zonda-time` tick `t`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedAudioLayer {
+    pub track_id: String,
+    pub clip_id: String,
+    pub media_id: String,
+    pub storage: MediaStorage,
+    pub asset_path: String,
+    pub source_time: Ticks,
+    pub timeline_in: Ticks,
+    pub duration: Ticks,
+    pub source_in: Ticks,
+    pub playback_rate: Rational,
+    pub effective_gain: f32,
+}
+
 /// Unified evaluated layer emitted by pure evaluation in back-to-front painter's order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EvaluatedLayer {
     Image(EvaluatedImageLayer),
     Video(EvaluatedVideoLayer),
     Text(EvaluatedTextLayer),
+    Audio(EvaluatedAudioLayer),
+}
+
+/// Pure evaluated audio clip span across a timed Composition's Timeline for deterministic mixing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedAudioSpan {
+    pub track_id: String,
+    pub clip_id: String,
+    pub media_id: String,
+    pub storage: MediaStorage,
+    pub asset_path: String,
+    pub timeline_in: Ticks,
+    pub duration: Ticks,
+    pub source_in: Ticks,
+    pub playback_rate: Rational,
+    pub effective_gain: f32,
+    /// `true` for attached audio from a visible `TrackKind::Video` clip (optional if video-only);
+    /// `false` for explicit [`AudioTrack`] clips (which require a decodable audio stream).
+    pub optional_video_audio: bool,
+}
+
+/// Pure, deterministic timeline audio mix plan emitted by [`eval_audio_plan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedAudioPlan {
+    pub composition_id: String,
+    pub duration: Ticks,
+    pub has_explicit_audio_tracks: bool,
+    pub spans: Vec<EvaluatedAudioSpan>,
 }
 
 /// Pure, deterministic evaluated scene produced for static Compositions at `t = 0`.
@@ -168,6 +213,161 @@ pub fn eval_deliverable_at(
             })?;
 
     eval_composition_at_inner(project, composition, t, Some((*width, *height)))
+}
+
+/// Purely evaluates the deterministic audio mix plan for a timed [`Composition`], including
+/// attached audio spans from visible [`TrackKind::Video`] clips and unmuted [`AudioTrack`] clips.
+pub fn eval_audio_plan(
+    project: &Project,
+    composition_id: &str,
+) -> Result<EvaluatedAudioPlan, DocError> {
+    project.validate()?;
+    let composition =
+        project
+            .compositions
+            .get(composition_id)
+            .ok_or_else(|| DocError::MissingReference {
+                kind: "composition",
+                id: composition_id.to_string(),
+            })?;
+
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { pages: _ } => {
+            return Err(DocError::InvalidField {
+                field: "composition.body",
+                reason: "audio plan evaluation requires a timed composition",
+            });
+        }
+    };
+
+    let mut spans = Vec::new();
+
+    // 1. Visible Video tracks may carry attached audio streams (`optional_video_audio = true`).
+    for track in &timeline.tracks {
+        let Track {
+            id: track_id,
+            name: _,
+            kind,
+            visible,
+            clips,
+        } = track;
+
+        if !*visible {
+            continue;
+        }
+        match kind {
+            TrackKind::Video => {
+                for clip in clips {
+                    let Clip {
+                        id: clip_id,
+                        name: _,
+                        media_id,
+                        timeline_in,
+                        duration,
+                        source_in,
+                        playback_rate,
+                        opacity: _,
+                        transform: _,
+                    } = clip;
+                    let media =
+                        project
+                            .media
+                            .get(media_id)
+                            .ok_or_else(|| DocError::MissingReference {
+                                kind: "smart_media",
+                                id: media_id.clone(),
+                            })?;
+                    spans.push(EvaluatedAudioSpan {
+                        track_id: track_id.clone(),
+                        clip_id: clip_id.clone(),
+                        media_id: media.id.clone(),
+                        storage: media.storage,
+                        asset_path: media.asset_path.clone(),
+                        timeline_in: *timeline_in,
+                        duration: *duration,
+                        source_in: *source_in,
+                        playback_rate: *playback_rate,
+                        effective_gain: 1.0,
+                        optional_video_audio: true,
+                    });
+                }
+            }
+            TrackKind::Overlay | TrackKind::Caption => {}
+        }
+    }
+
+    // 2. Explicit AudioTracks attached to this timed Composition.
+    let explicit_tracks = project.audio_tracks(composition_id);
+    for audio_track in explicit_tracks {
+        let AudioTrack {
+            id: track_id,
+            name: _,
+            gain: track_gain,
+            muted: track_muted,
+            clips,
+        } = audio_track;
+
+        if *track_muted {
+            continue;
+        }
+
+        for clip in clips {
+            let AudioClip {
+                id: clip_id,
+                name: _,
+                media_id,
+                timeline_in,
+                duration,
+                source_in,
+                playback_rate,
+                gain: clip_gain,
+                muted: clip_muted,
+            } = clip;
+
+            if *clip_muted {
+                continue;
+            }
+
+            let effective_gain = track_gain * clip_gain;
+            if !effective_gain.is_finite() || effective_gain < 0.0 {
+                return Err(DocError::InvalidField {
+                    field: "audio_clip.gain",
+                    reason: "effective audio gain must be finite and non-negative",
+                });
+            }
+
+            let media =
+                project
+                    .media
+                    .get(media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    })?;
+
+            spans.push(EvaluatedAudioSpan {
+                track_id: track_id.clone(),
+                clip_id: clip_id.clone(),
+                media_id: media.id.clone(),
+                storage: media.storage,
+                asset_path: media.asset_path.clone(),
+                timeline_in: *timeline_in,
+                duration: *duration,
+                source_in: *source_in,
+                playback_rate: *playback_rate,
+                effective_gain,
+                optional_video_audio: false,
+            });
+        }
+    }
+
+    Ok(EvaluatedAudioPlan {
+        composition_id: composition_id.to_string(),
+        duration: timeline.duration,
+        has_explicit_audio_tracks: !explicit_tracks.is_empty(),
+        spans,
+    })
 }
 
 /// Purely evaluates page 0 of a static [`Composition`] at `t = 0` without I/O or timeline overhead.
@@ -434,6 +634,79 @@ fn eval_timed_timeline(
                     }));
                 }
             }
+        }
+    }
+
+    // Evaluate active unmuted audio clips on explicit AudioTracks for this timed Composition.
+    for audio_track in project.audio_tracks(composition_id) {
+        let AudioTrack {
+            id: track_id,
+            name: _,
+            gain: track_gain,
+            muted: track_muted,
+            clips,
+        } = audio_track;
+
+        if *track_muted {
+            continue;
+        }
+
+        for clip in clips {
+            let AudioClip {
+                id: clip_id,
+                name: _,
+                media_id,
+                timeline_in,
+                duration,
+                source_in,
+                playback_rate,
+                gain: clip_gain,
+                muted: clip_muted,
+            } = clip;
+
+            if *clip_muted {
+                continue;
+            }
+
+            let range = clip.timeline_range()?;
+            if !range.contains(t) {
+                continue;
+            }
+
+            let offset = t.checked_sub(*timeline_in)?;
+            let scaled_offset = offset.checked_mul_rational(*playback_rate)?;
+            let source_time = source_in.checked_add(scaled_offset)?;
+
+            let effective_gain = track_gain * clip_gain;
+            if !effective_gain.is_finite() || effective_gain < 0.0 {
+                return Err(DocError::InvalidField {
+                    field: "audio_clip.gain",
+                    reason: "effective audio gain must be finite and non-negative",
+                });
+            }
+
+            let media: &SmartMedia =
+                project
+                    .media
+                    .get(media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    })?;
+
+            evaluated_layers.push(EvaluatedLayer::Audio(EvaluatedAudioLayer {
+                track_id: track_id.clone(),
+                clip_id: clip_id.clone(),
+                media_id: media.id.clone(),
+                storage: media.storage,
+                asset_path: media.asset_path.clone(),
+                source_time,
+                timeline_in: *timeline_in,
+                duration: *duration,
+                source_in: *source_in,
+                playback_rate: *playback_rate,
+                effective_gain,
+            }));
         }
     }
 
