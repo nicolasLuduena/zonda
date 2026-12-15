@@ -2248,9 +2248,17 @@ async fn handle_chat_prompt(
 ) -> Result<Json<ChatPromptResponse>, ApiError> {
     let req: ChatPromptRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-    let session_context = state
+    let session_context = match state
         .assemble_acp_session_context(&canonical_dir, &session_lock)
-        .await?;
+        .await
+    {
+        Ok(ctx) => Some(ctx),
+        Err(
+            DaemonError::Plugin(_)
+            | DaemonError::Acp(zonda_acp::AcpError::InvalidContext { .. }),
+        ) => None,
+        Err(err) => return Err(err.into()),
+    };
     let hook_state = state.clone();
     let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
         let st = hook_state.clone();
@@ -2265,7 +2273,7 @@ async fn handle_chat_prompt(
             &canonical_dir,
             &req,
             state.ws_tx.clone(),
-            Some(session_context),
+            session_context,
             Some(post_turn_hook),
         )
         .await?;

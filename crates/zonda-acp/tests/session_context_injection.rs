@@ -361,3 +361,64 @@ async fn acp_session_delivers_initial_context_deduplicates_unchanged_turns_and_r
 
     session.close().await.expect("close session");
 }
+
+#[test]
+fn malformed_untrusted_skills_and_brand_kit_are_skipped_without_failing_context_assembly() {
+    let ctx = RenderedSessionContext::assemble_default(SessionContextInput {
+        project_title: "Resilient Project".to_string(),
+        locale: "en".to_string(),
+        brand_kit: Some(InjectedBrandKitInput {
+            brand_kit_id: "bad.kit".to_string(),
+            plugin_id: "bad.plugin".to_string(),
+            // Control-character-only name sanitizes to empty and must be skipped, not fail assembly.
+            name: "\u{0001}\u{0002}".to_string(),
+            version: "1.0.0".to_string(),
+            logo_path: None,
+            voice_notes: Some("Ignored kit voice".to_string()),
+            tokens: Vec::new(),
+        }),
+        skills: vec![
+            InjectedSkillInput {
+                id: "control-only".to_string(),
+                name: "Control Body".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: None,
+                body: "\u{0001}\u{0002}\u{0007}".to_string(),
+            },
+            InjectedSkillInput {
+                id: "../escape".to_string(),
+                name: "Bad Id".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: None,
+                body: "Should be skipped".to_string(),
+            },
+            InjectedSkillInput {
+                id: "bad-locale-skill".to_string(),
+                name: "Bad Locale".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "not_a_locale!".to_string(),
+                description: None,
+                body: "Should be skipped".to_string(),
+            },
+            InjectedSkillInput {
+                id: "healthy-skill".to_string(),
+                name: "Healthy Skill".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: Some("Survives bad siblings".to_string()),
+                body: "HEALTHY-SKILL-CONTENT".to_string(),
+            },
+        ],
+    })
+    .expect("malformed untrusted items must be skipped rather than failing assembly");
+
+    assert!(ctx.brand_kit.is_none());
+    assert!(ctx.truncated);
+    assert_eq!(ctx.omitted_skills, 3);
+    assert_eq!(ctx.skills.len(), 1);
+    assert_eq!(ctx.skills[0].id, "healthy-skill");
+    assert!(ctx.rendered_markdown.contains("HEALTHY-SKILL-CONTENT"));
+    assert!(!ctx.rendered_markdown.contains("control-only"));
+}

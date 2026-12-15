@@ -663,3 +663,90 @@ async fn editing_project_skill_or_brand_kit_and_triggering_reload_refreshes_next
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn control_character_only_project_skill_is_skipped_without_blocking_chat_prompts() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("rt");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+
+    let (project_dir, _) = init_project_in_dir(
+        &projects_dir.join("control-char-skill"),
+        "Control Char Resilience",
+        "2026-12-15T10:00:00Z",
+    )
+    .expect("init project");
+    let project_str = project_dir.to_string_lossy().into_owned();
+
+    // A project-local skill whose body is only a C0 control character (`\u{0001}`) passes
+    // `zonda-plugin`'s `trim().is_empty()` check and loads as an active skill, then becomes empty
+    // after ACP sanitization. It must be skipped cleanly without blocking chat prompts.
+    write_file_creating_parents(
+        &project_dir
+            .join(PLUGINS_DIR_NAME)
+            .join(SKILLS_DIR_NAME)
+            .join("control-only.md"),
+        "---\nid: control-only\nname: Control Only\n---\n\n\u{0001}\n",
+    );
+    write_file_creating_parents(
+        &project_dir
+            .join(PLUGINS_DIR_NAME)
+            .join(SKILLS_DIR_NAME)
+            .join("hook-writer.md"),
+        "---\nid: hook-writer\nname: Healthy Hook\n---\n\nHEALTHY-PROJECT-HOOK-BODY\n",
+    );
+
+    let daemon = spawn_test_daemon(runtime_dir, config_dir.clone(), projects_dir).await;
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+
+    client
+        .apply_brand_kit(&project_dir, BUILTIN_BRAND_KIT_STUDIO_ID, Some(&config_dir))
+        .await
+        .expect("apply studio-ember brand kit");
+
+    let mut ws = client
+        .connect_ws(Some(&project_dir))
+        .await
+        .expect("connect WS");
+    let _ = ws.next_message().await;
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: project_str.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("resilient-thread".to_string()),
+            title: Some("Resilience Check".to_string()),
+            program: Some(mock_bin_str),
+            args: None,
+        })
+        .await
+        .expect("start resilient thread");
+
+    // Chat prompt MUST succeed (not 400), skip `control-only`, and still inject healthy skills + Brand Kit.
+    let echo = run_echo_context_turn(&client, &mut ws, &project_str, "resilient-thread").await;
+    let initial = &echo["initial_context"];
+    let turn_text = echo["turn_context_text"]
+        .as_str()
+        .expect("turn context text");
+
+    assert_eq!(initial["omitted_skills"].as_u64(), Some(1));
+    assert_eq!(initial["truncated"].as_bool(), Some(true));
+
+    let skill_ids: Vec<&str> = initial["skills"]
+        .as_array()
+        .expect("skills array")
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(!skill_ids.contains(&"control-only"));
+    assert!(skill_ids.contains(&SKILL_ID_HOOK_WRITER));
+    assert!(turn_text.contains("HEALTHY-PROJECT-HOOK-BODY"));
+    assert!(turn_text.contains("Studio Ember"));
+    assert!(!turn_text.contains("control-only"));
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown daemon");
+}

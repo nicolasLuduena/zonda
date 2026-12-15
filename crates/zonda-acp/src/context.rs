@@ -277,8 +277,11 @@ impl RenderedSessionContext {
         }
 
         let mut overall_truncated = title_trunc;
+        let mut omitted_skills: usize = 0;
 
         // Deduplicate skills deterministically by ID, keeping highest-precedence source on collision.
+        // Untrusted skills that fail sanitization (invalid id/locale) are skipped and counted rather
+        // than aborting session context assembly for the entire project.
         let mut dedup_skills: BTreeMap<String, InjectedSkillInput> = BTreeMap::new();
         for skill in skills {
             let (clean_id, _) = sanitize_single_line(&skill.id, MAX_SINGLE_LINE_META_BYTES);
@@ -287,13 +290,12 @@ impl RenderedSessionContext {
                 || clean_id.contains('/')
                 || clean_id.contains('\\')
                 || clean_id.chars().any(char::is_whitespace)
+                || validate_bcp47_locale(&skill.locale).is_err()
             {
-                return Err(AcpError::InvalidContext {
-                    field: "skills.id",
-                    reason: "skill id must be non-empty without whitespace or path traversal",
-                });
+                omitted_skills = omitted_skills.saturating_add(1);
+                overall_truncated = true;
+                continue;
             }
-            validate_bcp47_locale(&skill.locale)?;
 
             let replace = match dedup_skills.get(&clean_id) {
                 Some(existing) => skill.source >= existing.source,
@@ -333,7 +335,7 @@ impl RenderedSessionContext {
         let mut final_brand_kit: Option<InjectedBrandKit> = None;
         if let Some(kit_in) = brand_kit {
             let remaining = max_body_end.saturating_sub(rendered.len());
-            if let Some((kit, kit_md)) = build_brand_kit_section(kit_in, limits, remaining)? {
+            if let Some((kit, kit_md)) = build_brand_kit_section(kit_in, limits, remaining) {
                 if kit.truncated {
                     overall_truncated = true;
                 }
@@ -347,7 +349,6 @@ impl RenderedSessionContext {
 
         // 2. Assemble and render active Skills in deterministic sorted ID order within budgets.
         let mut final_skills: Vec<InjectedSkill> = Vec::new();
-        let mut omitted_skills: usize = 0;
 
         let total_candidates = dedup_skills.len();
         let all_candidates: Vec<InjectedSkillInput> = dedup_skills.into_values().collect();
@@ -374,7 +375,7 @@ impl RenderedSessionContext {
                 .saturating_sub(rendered.len())
                 .saturating_sub(reserve);
 
-            match build_skill_section(skill_in, limits, available)? {
+            match build_skill_section(skill_in, limits, available) {
                 Some((skill, skill_md)) => {
                     if skill.truncated {
                         overall_truncated = true;
@@ -575,7 +576,7 @@ fn build_brand_kit_section(
     input: InjectedBrandKitInput,
     limits: SessionContextLimits,
     available_bytes: usize,
-) -> Result<Option<(InjectedBrandKit, String)>, AcpError> {
+) -> Option<(InjectedBrandKit, String)> {
     let InjectedBrandKitInput {
         brand_kit_id,
         plugin_id,
@@ -592,10 +593,7 @@ fn build_brand_kit_section(
     let (clean_version, ver_trunc) = sanitize_single_line(&version, MAX_SINGLE_LINE_META_BYTES);
 
     if clean_id.is_empty() || clean_plugin.is_empty() || clean_name.is_empty() {
-        return Err(AcpError::InvalidContext {
-            field: "brand_kit",
-            reason: "brand_kit id, plugin_id, and name must be non-empty",
-        });
+        return None;
     }
 
     let mut truncated = id_trunc || plug_trunc || name_trunc || ver_trunc;
@@ -679,7 +677,7 @@ fn build_brand_kit_section(
     let section_budget = available_bytes.saturating_sub(1);
     let mut rendered = render_brand_kit_markdown(&kit);
     if rendered.len() <= section_budget {
-        return Ok(Some((kit, rendered)));
+        return Some((kit, rendered));
     }
 
     // Fit within remaining budget: first shrink voice_notes, then drop trailing tokens if needed.
@@ -696,7 +694,7 @@ fn build_brand_kit_section(
         kit.truncated = true;
         rendered = render_brand_kit_markdown(&kit);
         if rendered.len() <= section_budget {
-            return Ok(Some((kit, rendered)));
+            return Some((kit, rendered));
         }
     }
 
@@ -707,9 +705,9 @@ fn build_brand_kit_section(
     }
 
     if rendered.len() <= section_budget {
-        Ok(Some((kit, rendered)))
+        Some((kit, rendered))
     } else {
-        Ok(None)
+        None
     }
 }
 
@@ -751,7 +749,7 @@ fn build_skill_section(
     input: InjectedSkillInput,
     limits: SessionContextLimits,
     available_bytes: usize,
-) -> Result<Option<(InjectedSkill, String)>, AcpError> {
+) -> Option<(InjectedSkill, String)> {
     let InjectedSkillInput {
         id,
         name,
@@ -784,10 +782,7 @@ fn build_skill_section(
     let sanitized_body = sanitize_multiline(&body);
     let neutralized_body = neutralize_context_tags(sanitized_body.trim());
     if neutralized_body.is_empty() {
-        return Err(AcpError::InvalidContext {
-            field: "skills.body",
-            reason: "skill body cannot be empty",
-        });
+        return None;
     }
 
     let (per_skill_body, body_trunc) =
@@ -810,14 +805,14 @@ fn build_skill_section(
 
     let rendered = render_skill_markdown(&skill);
     if rendered.len() <= section_budget {
-        return Ok(Some((skill, rendered)));
+        return Some((skill, rendered));
     }
 
     // Try shrinking the skill body to fit the remaining total context budget.
     let empty_body_len = rendered.len().saturating_sub(skill.body.len());
     let body_budget = section_budget.saturating_sub(empty_body_len);
     if body_budget < MIN_TRUNCATED_SKILL_BODY_BYTES {
-        return Ok(None);
+        return None;
     }
 
     let (shrunk, _) = truncate_utf8_bytes(&skill.body, body_budget, TRUNCATION_MARKER);
@@ -825,9 +820,9 @@ fn build_skill_section(
     skill.truncated = true;
     let fitted = render_skill_markdown(&skill);
     if fitted.len() <= section_budget {
-        Ok(Some((skill, fitted)))
+        Some((skill, fitted))
     } else {
-        Ok(None)
+        None
     }
 }
 
