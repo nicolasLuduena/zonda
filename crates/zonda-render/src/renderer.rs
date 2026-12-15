@@ -450,7 +450,32 @@ impl SceneRenderer {
     ) -> Result<String, RenderError> {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
         let hash = validate_runtime_wgsl(wgsl_source, kind, zonda_doc::MAX_WGSL_SHADER_BYTES)?;
+        let mod_key = RuntimeShaderKey {
+            shader_hash: hash.clone(),
+            kind,
+        };
+        let mut protected_mods = gpu.prepared_module_keys();
+        protected_mods.insert(mod_key.clone());
+        if protected_mods.len() > MAX_CACHED_RUNTIME_MODULES {
+            // Standalone compile exceeds cap alongside active prepared frame; reserve for the new key.
+            let mut single = HashSet::new();
+            single.insert(mod_key.clone());
+            gpu.reserve_runtime_modules(&single)?;
+            gpu.prepared_filtered.clear();
+            gpu.prepared_transitions.clear();
+        } else {
+            gpu.reserve_runtime_modules(&protected_mods)?;
+        }
         gpu.ensure_runtime_module(device, &hash, kind, wgsl_source)?;
+
+        let pipe_key = RuntimePipelineKey {
+            shader_hash: hash.clone(),
+            kind,
+            format,
+        };
+        let mut protected_pipes = HashSet::new();
+        protected_pipes.insert(pipe_key);
+        gpu.reserve_runtime_pipelines(&protected_pipes)?;
         gpu.ensure_runtime_pipeline(device, &hash, kind, format)?;
         Ok(hash)
     }
@@ -934,6 +959,107 @@ impl SceneRenderer {
         gpu.ensure_uniform_slots(device, req_v)?;
         gpu.ensure_effect_uniform_slots(device, req_e)?;
 
+        // Phase 1: Validate every runtime shader pass across the entire frame up front so we
+        // reserve cache capacity ONCE without ever evicting modules/pipelines mid-frame.
+        let mut validated_modules: HashMap<RuntimeShaderKey, String> = HashMap::new();
+        let mut filtered_hashes: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut transition_hashes: HashMap<usize, (String, Vec<String>, Vec<String>)> =
+            HashMap::new();
+        let mut needed_prepass_pipes: HashSet<RuntimePipelineKey> = HashSet::new();
+
+        for (layer_idx, layer) in frame.layers.iter().enumerate() {
+            match layer {
+                EvaluatedLayer::Filtered(filtered) => {
+                    let mut hashes = Vec::with_capacity(filtered.filters.len());
+                    let intermediate_count = filtered.filters.len().saturating_sub(1);
+                    for (idx, pass) in filtered.filters.iter().enumerate() {
+                        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, pass)?;
+                        let mod_key = RuntimeShaderKey {
+                            shader_hash: hash.clone(),
+                            kind: ShaderKind::Filter,
+                        };
+                        validated_modules.entry(mod_key).or_insert(wgsl);
+                        if idx < intermediate_count {
+                            needed_prepass_pipes.insert(RuntimePipelineKey {
+                                shader_hash: hash.clone(),
+                                kind: ShaderKind::Filter,
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                            });
+                        }
+                        hashes.push(hash);
+                    }
+                    filtered_hashes.insert(layer_idx, hashes);
+                }
+                EvaluatedLayer::Transition(tr) => {
+                    let (tr_wgsl, tr_hash) =
+                        resolve_and_validate_shader_pass(project_dir, &tr.shader)?;
+                    validated_modules
+                        .entry(RuntimeShaderKey {
+                            shader_hash: tr_hash.clone(),
+                            kind: ShaderKind::Transition,
+                        })
+                        .or_insert(tr_wgsl);
+
+                    let mut from_hashes = Vec::with_capacity(tr.from.filters.len());
+                    for pass in &tr.from.filters {
+                        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, pass)?;
+                        validated_modules
+                            .entry(RuntimeShaderKey {
+                                shader_hash: hash.clone(),
+                                kind: ShaderKind::Filter,
+                            })
+                            .or_insert(wgsl);
+                        needed_prepass_pipes.insert(RuntimePipelineKey {
+                            shader_hash: hash.clone(),
+                            kind: ShaderKind::Filter,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                        });
+                        from_hashes.push(hash);
+                    }
+
+                    let mut to_hashes = Vec::with_capacity(tr.to.filters.len());
+                    for pass in &tr.to.filters {
+                        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, pass)?;
+                        validated_modules
+                            .entry(RuntimeShaderKey {
+                                shader_hash: hash.clone(),
+                                kind: ShaderKind::Filter,
+                            })
+                            .or_insert(wgsl);
+                        needed_prepass_pipes.insert(RuntimePipelineKey {
+                            shader_hash: hash.clone(),
+                            kind: ShaderKind::Filter,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                        });
+                        to_hashes.push(hash);
+                    }
+
+                    transition_hashes.insert(layer_idx, (tr_hash, from_hashes, to_hashes));
+                }
+                EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Video(_)
+                | EvaluatedLayer::Text(_)
+                | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Audio(_) => {}
+            }
+        }
+
+        let needed_module_keys: HashSet<RuntimeShaderKey> =
+            validated_modules.keys().cloned().collect();
+        gpu.reserve_runtime_modules(&needed_module_keys)?;
+        for (mod_key, wgsl) in &validated_modules {
+            gpu.ensure_runtime_module(device, &mod_key.shader_hash, mod_key.kind, wgsl)?;
+        }
+        gpu.reserve_runtime_pipelines(&needed_prepass_pipes)?;
+        for pipe_key in &needed_prepass_pipes {
+            gpu.ensure_runtime_pipeline(
+                device,
+                &pipe_key.shader_hash,
+                pipe_key.kind,
+                pipe_key.format,
+            )?;
+        }
+
         let time_secs = (frame.time.as_i64() as f64 / TICKS_PER_SECOND_F64) as f32;
         let mut pre_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("zonda-render runtime shader prepass encoder"),
@@ -943,13 +1069,11 @@ impl SceneRenderer {
         for (layer_idx, layer) in frame.layers.iter().enumerate() {
             match layer {
                 EvaluatedLayer::Filtered(filtered) => {
-                    let mut validated_hashes: Vec<String> =
-                        Vec::with_capacity(filtered.filters.len());
-                    for pass in &filtered.filters {
-                        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, pass)?;
-                        gpu.ensure_runtime_module(device, &hash, ShaderKind::Filter, &wgsl)?;
-                        validated_hashes.push(hash);
-                    }
+                    let Some(validated_hashes) = filtered_hashes.get(&layer_idx) else {
+                        return Err(RenderError::InvalidShaderSyntax {
+                            message: "filtered layer missing validated shader hashes".to_string(),
+                        });
+                    };
 
                     let Some(final_pass) = filtered.filters.last() else {
                         return Err(RenderError::InvalidShaderSyntax {
@@ -1064,18 +1188,22 @@ impl SceneRenderer {
                     );
                 }
                 EvaluatedLayer::Transition(tr) => {
-                    let (tr_wgsl, tr_hash) =
-                        resolve_and_validate_shader_pass(project_dir, &tr.shader)?;
-                    gpu.ensure_runtime_module(device, &tr_hash, ShaderKind::Transition, &tr_wgsl)?;
+                    let Some((tr_hash, from_hashes, to_hashes)) =
+                        transition_hashes.remove(&layer_idx)
+                    else {
+                        return Err(RenderError::InvalidShaderSyntax {
+                            message: "transition layer missing validated shader hashes".to_string(),
+                        });
+                    };
 
                     let from_tex = render_transition_input_to_canvas_rgba8(
                         gpu,
                         device,
                         queue,
-                        project_dir,
                         &mut pre_encoder,
                         frame,
                         &tr.from,
+                        &from_hashes,
                         time_secs,
                         max_dim,
                     )?;
@@ -1083,10 +1211,10 @@ impl SceneRenderer {
                         gpu,
                         device,
                         queue,
-                        project_dir,
                         &mut pre_encoder,
                         frame,
                         &tr.to,
+                        &to_hashes,
                         time_secs,
                         max_dim,
                     )?;
@@ -1651,8 +1779,9 @@ impl SceneRenderer {
             gpu.ensure_yuv_pipeline(device, params.format);
         }
 
-        // Ensure runtime `.wgsl` pipelines for `params.format` are compiled & cached up front.
-        let mut needed_runtime_pipelines: Vec<(String, ShaderKind)> = Vec::new();
+        // Ensure runtime `.wgsl` pipelines for `params.format` are reserved & cached up front
+        // without evicting any pipeline needed by the current frame.
+        let mut needed_runtime_pipelines: HashSet<RuntimePipelineKey> = HashSet::new();
         for (layer_idx, layer) in frame.layers.iter().enumerate() {
             match layer {
                 EvaluatedLayer::Filtered(_) => {
@@ -1662,8 +1791,11 @@ impl SceneRenderer {
                         }
                     })?;
                     if !prepared.is_empty {
-                        needed_runtime_pipelines
-                            .push((prepared.final_shader_hash.clone(), ShaderKind::Filter));
+                        needed_runtime_pipelines.insert(RuntimePipelineKey {
+                            shader_hash: prepared.final_shader_hash.clone(),
+                            kind: ShaderKind::Filter,
+                            format: params.format,
+                        });
                     }
                 }
                 EvaluatedLayer::Transition(tr) => {
@@ -1672,8 +1804,11 @@ impl SceneRenderer {
                             key: format!("transition[{}]", tr.transition_id),
                         }
                     })?;
-                    needed_runtime_pipelines
-                        .push((prepared.shader_hash.clone(), ShaderKind::Transition));
+                    needed_runtime_pipelines.insert(RuntimePipelineKey {
+                        shader_hash: prepared.shader_hash.clone(),
+                        kind: ShaderKind::Transition,
+                        format: params.format,
+                    });
                 }
                 EvaluatedLayer::Image(_)
                 | EvaluatedLayer::Video(_)
@@ -1682,8 +1817,14 @@ impl SceneRenderer {
                 | EvaluatedLayer::Audio(_) => {}
             }
         }
-        for (shader_hash, kind) in needed_runtime_pipelines {
-            gpu.ensure_runtime_pipeline(device, &shader_hash, kind, params.format)?;
+        gpu.reserve_runtime_pipelines(&needed_runtime_pipelines)?;
+        for pipe_key in needed_runtime_pipelines {
+            gpu.ensure_runtime_pipeline(
+                device,
+                &pipe_key.shader_hash,
+                pipe_key.kind,
+                pipe_key.format,
+            )?;
         }
 
         pass.set_scissor_rect(sx, sy, sw, sh);
@@ -2502,6 +2643,78 @@ impl GpuState {
         offset
     }
 
+    fn prepared_module_keys(&self) -> HashSet<RuntimeShaderKey> {
+        let mut keys = HashSet::new();
+        for prepared in self.prepared_filtered.values() {
+            if !prepared.is_empty {
+                keys.insert(RuntimeShaderKey {
+                    shader_hash: prepared.final_shader_hash.clone(),
+                    kind: ShaderKind::Filter,
+                });
+            }
+        }
+        for prepared in self.prepared_transitions.values() {
+            keys.insert(RuntimeShaderKey {
+                shader_hash: prepared.shader_hash.clone(),
+                kind: ShaderKind::Transition,
+            });
+        }
+        keys
+    }
+
+    fn reserve_runtime_modules(
+        &mut self,
+        needed: &HashSet<RuntimeShaderKey>,
+    ) -> Result<(), RenderError> {
+        if needed.len() > MAX_CACHED_RUNTIME_MODULES {
+            return Err(RenderError::ShaderComplexityExceeded {
+                reason: format!(
+                    "frame requires {} distinct runtime shader modules (max {MAX_CACHED_RUNTIME_MODULES})",
+                    needed.len()
+                ),
+            });
+        }
+        let new_needed = needed
+            .iter()
+            .filter(|k| !self.runtime_modules.contains_key(*k))
+            .count();
+        if self.runtime_modules.len().saturating_add(new_needed) > MAX_CACHED_RUNTIME_MODULES {
+            // Evict only modules NOT required by the active/needed set, and prune their pipelines.
+            self.runtime_modules.retain(|k, _| needed.contains(k));
+            self.runtime_pipelines.retain(|p, _| {
+                let mod_key = RuntimeShaderKey {
+                    shader_hash: p.shader_hash.clone(),
+                    kind: p.kind,
+                };
+                self.runtime_modules.contains_key(&mod_key)
+            });
+        }
+        Ok(())
+    }
+
+    fn reserve_runtime_pipelines(
+        &mut self,
+        needed: &HashSet<RuntimePipelineKey>,
+    ) -> Result<(), RenderError> {
+        if needed.len() > MAX_CACHED_RUNTIME_PIPELINES {
+            return Err(RenderError::ShaderComplexityExceeded {
+                reason: format!(
+                    "frame requires {} distinct runtime shader pipelines (max {MAX_CACHED_RUNTIME_PIPELINES})",
+                    needed.len()
+                ),
+            });
+        }
+        let new_needed = needed
+            .iter()
+            .filter(|k| !self.runtime_pipelines.contains_key(*k))
+            .count();
+        if self.runtime_pipelines.len().saturating_add(new_needed) > MAX_CACHED_RUNTIME_PIPELINES {
+            // Evict only pipelines NOT required by the active/needed set.
+            self.runtime_pipelines.retain(|k, _| needed.contains(k));
+        }
+        Ok(())
+    }
+
     fn ensure_runtime_module(
         &mut self,
         device: &wgpu::Device,
@@ -2515,10 +2728,6 @@ impl GpuState {
         };
         if self.runtime_modules.contains_key(&key) {
             return Ok(());
-        }
-        if self.runtime_modules.len() >= MAX_CACHED_RUNTIME_MODULES {
-            self.runtime_modules.clear();
-            self.runtime_pipelines.clear();
         }
         let module = compile_runtime_module_checked(device, kind, wgsl_source)?;
         self.runtime_modules.insert(key, module);
@@ -2553,9 +2762,6 @@ impl GpuState {
             ShaderKind::Filter => &self.effect_filter_pipeline_layout,
             ShaderKind::Transition => &self.effect_transition_pipeline_layout,
         };
-        if self.runtime_pipelines.len() >= MAX_CACHED_RUNTIME_PIPELINES {
-            self.runtime_pipelines.clear();
-        }
         let pipeline = compile_runtime_pipeline_checked(
             device,
             layout,
@@ -3177,10 +3383,10 @@ fn render_transition_input_to_canvas_rgba8(
     gpu: &mut GpuState,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    project_dir: &Path,
     encoder: &mut wgpu::CommandEncoder,
     frame: &EvaluatedFrame,
     input: &EvaluatedTransitionInput,
+    filter_hashes: &[String],
     time_secs: f32,
     max_dim: u32,
 ) -> Result<wgpu::Texture, RenderError> {
@@ -3338,16 +3544,14 @@ fn render_transition_input_to_canvas_rgba8(
         }
     }
 
-    for filter_pass in &input.filters {
-        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, filter_pass)?;
-        gpu.ensure_runtime_module(device, &hash, ShaderKind::Filter, &wgsl)?;
+    for (filter_pass, hash) in input.filters.iter().zip(filter_hashes.iter()) {
         let (next_tex, next_bg) = run_intermediate_filter_pass(
             gpu,
             device,
             queue,
             encoder,
             &cur_bg,
-            &hash,
+            hash,
             filter_pass,
             cw,
             ch,

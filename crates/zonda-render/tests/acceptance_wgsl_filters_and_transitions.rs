@@ -931,3 +931,210 @@ struct TooBig { a: array<vec4<f32>, 8> }
         .expect("transition must succeed on same healthy GPU device");
     verify_or_update_golden(&valid_tr_img, "v6_transition_t50_golden.png");
 }
+
+#[test]
+fn full_runtime_shader_cache_never_evicts_active_frame_modules_or_pipelines() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (proj_dir, project) = build_filter_and_transition_project(tmp.path());
+
+    let gpu = OffscreenGpu::new().expect("init offscreen wgpu");
+    let mut renderer = SceneRenderer::new();
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+
+    // Fill the runtime module cache to 127/128 entries and the runtime pipeline cache to
+    // 255/256 entries so the very next multi-effect frame triggers both module and pipeline
+    // eviction.
+    let base_passthrough = r#"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return textureSample(input_tex, input_sampler, uv) + params.control * 0.0;
+}
+"#;
+    for i in 0..127usize {
+        let src = format!("// filler shader {i}\n{base_passthrough}");
+        renderer
+            .validate_and_compile_runtime_shader(
+                gpu.device(),
+                ShaderKind::Filter,
+                &src,
+                wgpu::TextureFormat::Bgra8Unorm,
+            )
+            .expect("compile filler Bgra8Unorm");
+        renderer
+            .validate_and_compile_runtime_shader(
+                gpu.device(),
+                ShaderKind::Filter,
+                &src,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )
+            .expect("compile filler Rgba8Unorm");
+    }
+    let extra_pipe_src = format!("// filler shader 0\n{base_passthrough}");
+    renderer
+        .validate_and_compile_runtime_shader(
+            gpu.device(),
+            ShaderKind::Filter,
+            &extra_pipe_src,
+            wgpu::TextureFormat::Rgba16Float,
+        )
+        .expect("compile 255th pipeline");
+    assert_eq!(renderer.cached_runtime_pipeline_count(), 255);
+
+    // Build a single frame combining a 2-pass filtered layer (2 distinct filter modules +
+    // intermediate Rgba8Unorm prepass pipeline) AND a transition layer (1 distinct transition
+    // module) so preparing & rendering the frame crosses both cache limits in one frame.
+    let filtered_scene = eval_static_composition(&project, "comp-filter").expect("eval filtered");
+    let tr_frame = eval(&project, "comp-transition", ms(1_000)).expect("eval transition 50%");
+
+    let EvaluatedLayer::Filtered(mut filtered_layer) = filtered_scene.layers[0].clone() else {
+        panic!("expected Filtered layer");
+    };
+    let intermediate_filter_wgsl = format!("// intermediate chain pass\n{COLOR_GRADE_FILTER_WGSL}");
+    let mut second_pass = filtered_layer.filters[0].clone();
+    second_pass.binding_id = "fx-chain-step-0".to_string();
+    second_pass.source = ShaderSource::Inline {
+        wgsl: intermediate_filter_wgsl.clone(),
+    };
+    second_pass.expected_sha256 = Some(sha256_bytes(intermediate_filter_wgsl.as_bytes()));
+    filtered_layer.filters.insert(0, second_pass);
+
+    let combined_frame = EvaluatedFrame {
+        time: tr_frame.time,
+        composition_id: "comp-combined-cache-eviction".to_string(),
+        page_id: None,
+        canvas_width: 128,
+        canvas_height: 96,
+        output_width: 128,
+        output_height: 96,
+        background: ColorRgba::from_u8(0, 0, 0, 255),
+        layers: vec![
+            EvaluatedLayer::Filtered(filtered_layer),
+            tr_frame.layers[0].clone(),
+        ],
+    };
+
+    // Baseline render on a fresh renderer for pixel-identity comparison.
+    let mut fresh_renderer = SceneRenderer::new();
+    let expected = gpu
+        .render_frame_rgba(&mut fresh_renderer, &proj_dir, &combined_frame)
+        .expect("fresh renderer combined frame");
+
+    // Render on the full-cache renderer: must evict only stale entries and NEVER evict modules
+    // or pipelines needed by the active frame.
+    let rendered = gpu
+        .render_frame_rgba(&mut renderer, &proj_dir, &combined_frame)
+        .expect("full-cache renderer must not fail with MissingPreparedShaderEffect");
+    assert_eq!(
+        rendered.pixels, expected.pixels,
+        "full-cache eviction render must match fresh render pixel-for-pixel"
+    );
+
+    // Simulate `zonda-ui` reusing prepared frame state across multiple `render_frame_into_pass`
+    // calls (and across target formats) without re-running `prepare_frame_effects`.
+    for format in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba16Float,
+    ] {
+        let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("cache-eviction-reuse-target"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 96,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cache-eviction-reuse-encoder"),
+            });
+        let params = ViewportDrawParams {
+            rect: [0.0, 0.0, 128.0, 96.0],
+            origin: [0.0, 0.0],
+            size: [128, 96],
+            scissor: [0, 0, 128, 96],
+            format,
+            srgb_blend: true,
+            opacity: 1.0,
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cache-eviction-reuse-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            renderer
+                .render_frame_into_pass(
+                    gpu.device(),
+                    gpu.queue(),
+                    &mut pass,
+                    &combined_frame,
+                    &params,
+                )
+                .expect("reused prepared state must render cleanly into any format");
+        }
+        gpu.queue().submit(std::iter::once(encoder.finish()));
+    }
+
+    // Part B: Fill only the pipeline cache (255/256 pipelines across 64 modules, leaving module
+    // cache well under 128) so `prepare_frame_effects` does NOT evict modules, and
+    // `render_frame_into_pass` specifically hits pipeline-cache eviction for a multi-effect frame.
+    let mut pipe_full_renderer = SceneRenderer::new();
+    pipe_full_renderer.ensure_device(gpu.device_key(), gpu.device());
+    let formats = [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ];
+    let mut compiled_pipes = 0usize;
+    'fill_pipes: for i in 0..64usize {
+        let src = format!("// pipe filler {i}\n{base_passthrough}");
+        for format in formats {
+            if compiled_pipes >= 255 {
+                break 'fill_pipes;
+            }
+            pipe_full_renderer
+                .validate_and_compile_runtime_shader(gpu.device(), ShaderKind::Filter, &src, format)
+                .expect("compile pipe filler");
+            compiled_pipes += 1;
+        }
+    }
+    assert_eq!(pipe_full_renderer.cached_runtime_pipeline_count(), 255);
+    let rendered_pipe_evict = gpu
+        .render_frame_rgba(&mut pipe_full_renderer, &proj_dir, &combined_frame)
+        .expect("pipeline-only cache saturation must not evict active frame pipelines");
+    assert_eq!(
+        rendered_pipe_evict.pixels, expected.pixels,
+        "pipeline-only cache eviction render must match fresh render pixel-for-pixel"
+    );
+}
