@@ -224,3 +224,66 @@ fn read_applied_platform_preset_handles_absent_tampered_and_invalid_comp_id() {
         "tampered ext payload must fail strict deserialization"
     );
 }
+
+#[test]
+fn replacing_shadowing_plugin_without_preset_restores_lower_tier_builtin_preset() {
+    let tmp = TempDir::new().expect("tempdir");
+    let global_cfg = tmp.path().join("global");
+    let project_dir = tmp.path().join("project");
+
+    // Global plugin `acme.presets` shadows the built-in `9:16` preset and adds `acme-only`.
+    write_manifest(
+        &global_cfg.join(PLUGINS_DIR_NAME).join("acme.json"),
+        &PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "acme.presets".to_string(),
+            name: "Acme Global Presets".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            platform_presets: vec![
+                make_preset("9:16", 720, 1280),
+                make_preset("acme-only", 600, 600),
+            ],
+        },
+    );
+
+    // Project-local `acme.presets` replaces the global `acme.presets` WITHOUT redefining `9:16`.
+    write_manifest(
+        &project_dir.join(PLUGINS_DIR_NAME).join("acme.json"),
+        &PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "acme.presets".to_string(),
+            name: "Acme Project Presets".to_string(),
+            version: "2.0.0".to_string(),
+            description: None,
+            platform_presets: vec![make_preset("acme-project", 900, 900)],
+        },
+    );
+
+    let registry = PluginRegistry::discover(Some(&global_cfg), Some(&project_dir))
+        .expect("discover merged");
+    assert!(registry.warnings().is_empty());
+
+    // Built-in `9:16` must be restored rather than deleted!
+    let restored_9_16 = registry
+        .platform_preset("9:16")
+        .expect("built-in 9:16 must be restored when shadowing plugin drops it");
+    assert_eq!(restored_9_16.source, PluginSource::BuiltIn);
+    assert_eq!(
+        restored_9_16.plugin_id,
+        zonda_plugin::BUILTIN_PLATFORM_PRESETS_PLUGIN_ID
+    );
+    assert_eq!((restored_9_16.preset.width, restored_9_16.preset.height), (1080, 1920));
+    assert!(
+        registry
+            .apply_platform_preset_commands("9:16", "comp_main")
+            .is_ok()
+    );
+
+    // `acme-only` (only in the replaced global plugin) is gone, while `acme-project` is active.
+    assert!(registry.platform_preset("acme-only").is_none());
+    let project_preset = registry
+        .platform_preset("acme-project")
+        .expect("project preset active");
+    assert_eq!(project_preset.source, PluginSource::ProjectLocal);
+}

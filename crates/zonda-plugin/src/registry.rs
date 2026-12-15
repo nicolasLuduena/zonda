@@ -131,6 +131,10 @@ impl PluginRegistry {
             registry.scan_parent_plugins_dir(proj_dir, PluginSource::ProjectLocal, limits);
         }
 
+        // Rebuild resolved presets from the settled winning plugins in ascending tier order so
+        // replacing a plugin never deletes a lower-tier preset it had been shadowing.
+        registry.rebuild_platform_presets();
+
         Ok(registry)
     }
 
@@ -203,41 +207,36 @@ impl PluginRegistry {
         source: PluginSource,
         manifest_path: Option<String>,
     ) {
-        let plugin_id = manifest.id.clone();
-
-        // If a higher tier replaces a plugin with the same plugin_id, clear any stale presets
-        // previously contributed by that replaced plugin_id before registering its new presets.
-        if let Some(previous) = self.plugins.get(&plugin_id) {
-            for old_preset in &previous.manifest.platform_presets {
-                let owned_by_prev = self
-                    .platform_presets
-                    .get(&old_preset.id)
-                    .is_some_and(|entry| entry.plugin_id == plugin_id);
-                if owned_by_prev {
-                    let _ = self.platform_presets.remove(&old_preset.id);
-                }
-            }
-        }
-
-        for preset in &manifest.platform_presets {
-            self.platform_presets.insert(
-                preset.id.clone(),
-                ResolvedPlatformPreset {
-                    preset: preset.clone(),
-                    plugin_id: plugin_id.clone(),
-                    source,
-                },
-            );
-        }
-
         self.plugins.insert(
-            plugin_id,
+            manifest.id.clone(),
             LoadedPlugin {
                 manifest,
                 source,
                 manifest_path,
             },
         );
+    }
+
+    fn rebuild_platform_presets(&mut self) {
+        self.platform_presets.clear();
+        for tier in [
+            PluginSource::BuiltIn,
+            PluginSource::Global,
+            PluginSource::ProjectLocal,
+        ] {
+            for loaded in self.plugins.values().filter(|plugin| plugin.source == tier) {
+                for preset in &loaded.manifest.platform_presets {
+                    self.platform_presets.insert(
+                        preset.id.clone(),
+                        ResolvedPlatformPreset {
+                            preset: preset.clone(),
+                            plugin_id: loaded.manifest.id.clone(),
+                            source: loaded.source,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     fn scan_parent_plugins_dir(
