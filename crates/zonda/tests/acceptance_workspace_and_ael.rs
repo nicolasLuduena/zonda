@@ -64,12 +64,59 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
     assert!(
-        !cargo_toml.contains("[patch.crates-io]"),
-        "root Cargo.toml must not declare [patch.crates-io] in A1"
+        cargo_toml.contains("[patch.crates-io]"),
+        "root Cargo.toml must declare [patch.crates-io] for A2 GPU crates"
     );
+
+    let patch_section = cargo_toml
+        .split("[patch.crates-io]")
+        .nth(1)
+        .expect("patch.crates-io section")
+        .split("\n[")
+        .next()
+        .unwrap_or("");
+    let patch_keys: Vec<String> = patch_section
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let (key, value) = line
+                .split_once('=')
+                .expect("patch entry must be key = value");
+            assert!(
+                value.contains("https://github.com/anomalyco/rune")
+                    && value.contains("547d36fb660b41e4d3e3dddfcc7e88f242d079e7"),
+                "patch `{key}` must pin Rune rev 547d36fb660b41e4d3e3dddfcc7e88f242d079e7, got: {line}"
+            );
+            key.trim().to_string()
+        })
+        .collect();
+    let mut sorted_patch_keys = patch_keys.clone();
+    sorted_patch_keys.sort();
+    assert_eq!(
+        sorted_patch_keys,
+        vec![
+            "naga".to_string(),
+            "wgpu".to_string(),
+            "wgpu-hal".to_string(),
+        ],
+        "root Cargo.toml [patch.crates-io] must contain ONLY wgpu, wgpu-hal, and naga in A2"
+    );
+
+    for forbidden_early_crate in ["winit", "parley_engine"] {
+        assert!(
+            !cargo_toml.contains(forbidden_early_crate),
+            "root Cargo.toml must not introduce {forbidden_early_crate} before U1"
+        );
+    }
+
     assert!(
         cargo_toml.contains("crates/zonda-doc"),
         "root Cargo.toml must register crates/zonda-doc"
+    );
+    assert!(
+        cargo_toml.contains("crates/zonda-render"),
+        "root Cargo.toml must register crates/zonda-render"
     );
     assert!(
         cargo_toml.contains("crates/zonda"),
@@ -79,7 +126,6 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
     for unintroduced_crate in [
         "zonda-time",
         "zonda-engine",
-        "zonda-render",
         "zonda-media",
         "zonda-proto",
         "zonda-plugin",
@@ -106,9 +152,55 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
     crate_dirs.sort();
     assert_eq!(
         crate_dirs,
-        vec!["zonda".to_string(), "zonda-doc".to_string()],
-        "crates/ must contain only zonda and zonda-doc in A1"
+        vec![
+            "zonda".to_string(),
+            "zonda-doc".to_string(),
+            "zonda-render".to_string(),
+        ],
+        "crates/ must contain only zonda, zonda-doc, and zonda-render in A2"
     );
+}
+
+#[test]
+fn workspace_contains_zero_rune_imports_in_a2() {
+    let root = repo_root();
+    fn visit_rs_files(dir: &Path, found: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = entry.file_name();
+                    if name != "target" {
+                        visit_rs_files(&path, found);
+                    }
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    found.push(path);
+                }
+            }
+        }
+    }
+
+    let mut rs_files = Vec::new();
+    visit_rs_files(&root.join("crates"), &mut rs_files);
+    assert!(!rs_files.is_empty());
+
+    for path in rs_files {
+        // Skip this acceptance test file itself (which contains simulated probe strings).
+        if path.ends_with("acceptance_workspace_and_ael.rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read rs file");
+        for line in content.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !trimmed.starts_with("use rune")
+                    && !trimmed.starts_with("extern crate rune")
+                    && !trimmed.contains("rune::"),
+                "forbidden rune reference in {}: {trimmed}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -179,6 +271,31 @@ fn ael_check_rejects_simulated_forbidden_imports() {
             "crates/zonda/src/forbidden_rune_probe.rs",
             "use rune::App;\n",
             "rune import inside zonda CLI",
+        ),
+        (
+            "crates/zonda-render/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zonda-render",
+        ),
+        (
+            "crates/zonda-render/src/forbidden_engine_probe.rs",
+            "use zonda_engine::Engine;\n",
+            "zonda_engine import inside zonda-render",
+        ),
+        (
+            "crates/zonda-render/src/forbidden_sqlite_probe.rs",
+            "use rusqlite::Connection;\n",
+            "rusqlite import inside zonda-render",
+        ),
+        (
+            "crates/zonda-render/src/forbidden_ffmpeg_probe.rs",
+            "use ffmpeg_next::format;\n",
+            "ffmpeg_next import inside zonda-render",
+        ),
+        (
+            "crates/zonda-doc/src/forbidden_render_probe.rs",
+            "use zonda_render::SceneRenderer;\n",
+            "upward zonda_render import inside zonda-doc",
         ),
     ];
 
