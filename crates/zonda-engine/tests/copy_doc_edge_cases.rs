@@ -558,8 +558,8 @@ fn large_copy_doc_snapshot_near_limit_restores_and_undoes_with_delta_history() {
         .create_named_snapshot("Near 64 KiB cap", "2026-12-15T21:11:00Z")
         .expect("create tight snapshot");
     assert!(
-        tight_snap.uncompressed_bytes > 48 * 1024 && tight_snap.uncompressed_bytes < 64 * 1024,
-        "tight snapshot uncompressed={} should be near 64 KiB limit",
+        tight_snap.uncompressed_bytes > 0 && tight_snap.uncompressed_bytes < 64 * 1024,
+        "tight snapshot project JSON uncompressed={} should fit under 64 KiB limit",
         tight_snap.uncompressed_bytes
     );
 
@@ -590,5 +590,117 @@ fn large_copy_doc_snapshot_near_limit_restores_and_undoes_with_delta_history() {
     assert_eq!(
         tight_engine.copy_doc_content("docs/tight-0.md"),
         Some("# Tight 0 updated\n")
+    );
+}
+
+#[test]
+fn snapshot_and_restore_succeed_when_total_copy_docs_exceed_project_json_byte_limit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (canonical_dir, _) = seed_two_deliverable_project(&tmp, "exceed-4mib-docs");
+    let mut engine = ProjectEngine::open(&canonical_dir).expect("open");
+
+    // 9 attached docs of ~480 KiB each (~4.32 MiB total > default 4 MiB ParseLimits::max_bytes).
+    let mut original_contents = Vec::new();
+    for idx in 0..9usize {
+        let content = format!(
+            "# Large Doc {idx}\n\n{}\n",
+            "x".repeat(480 * 1024)
+        );
+        let tx = Transaction::single(
+            format!("Attach 480 KiB doc {idx}"),
+            Command::CreateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc: CopyDoc {
+                    id: format!("big-{idx}"),
+                    title: format!("Big Doc {idx}"),
+                    path: format!("docs/big-{idx}.md"),
+                    language: Some("en".to_string()),
+                },
+                content: content.clone(),
+            },
+        )
+        .expect("create big doc tx");
+        let _ = engine
+            .commit(tx, format!("2026-12-15T22:00:{idx:02}Z"))
+            .expect("commit big doc");
+        original_contents.push(content);
+    }
+
+    let total_copy_doc_bytes: usize = original_contents.iter().map(String::len).sum();
+    assert!(
+        total_copy_doc_bytes > zonda_doc::ParseLimits::default().max_bytes,
+        "fixture total Copy Doc bytes ({total_copy_doc_bytes}) must exceed default 4 MiB project JSON limit"
+    );
+
+    // 1. Named snapshot capture succeeds without hitting FileTooLarge.
+    let named_snap = engine
+        .create_named_snapshot("Over 4 MiB total docs", "2026-12-15T22:01:00Z")
+        .expect("create_named_snapshot must succeed when total Copy Docs > 4 MiB");
+
+    // 2. AI-turn style commit_with_pre_snapshot succeeds cleanly when mutating one doc + zonda.json.
+    let edited_doc0 = "# Big Doc 0 edited by AI turn\n\nConcise replacement copy.\n".to_string();
+    let tx_ai_turn = Transaction::new(
+        "AI turn edit",
+        vec![
+            Command::RenameDeliverable {
+                deliverable_id: "d1".to_string(),
+                name: "AI Renamed Deliverable".to_string(),
+            },
+            Command::UpdateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc_id: "big-0".to_string(),
+                content: edited_doc0.clone(),
+            },
+        ],
+    )
+    .expect("ai turn tx");
+    let (_, pre_snap) = engine
+        .commit_with_pre_snapshot(
+            tx_ai_turn,
+            "2026-12-15T22:02:00Z",
+            Some("AI turn pre-snapshot"),
+        )
+        .expect("commit_with_pre_snapshot must succeed when total Copy Docs > 4 MiB");
+    let pre_snap = pre_snap.expect("pre-turn snapshot created");
+    assert_eq!(
+        engine.project().deliverables.get("d1").map(|d| d.name.as_str()),
+        Some("AI Renamed Deliverable")
+    );
+    assert_eq!(
+        engine.copy_doc_content("docs/big-0.md"),
+        Some(edited_doc0.as_str())
+    );
+
+    // 3. Restoring the pre-turn snapshot reverts both zonda.json and docs/big-0.md across restarts.
+    let _ = engine
+        .restore_snapshot(&pre_snap.snapshot_id)
+        .expect("restore pre-turn snapshot must succeed");
+    assert_eq!(
+        engine.project().deliverables.get("d1").map(|d| d.name.as_str()),
+        Some("Deliverable 1")
+    );
+    assert_eq!(
+        fs::read_to_string(canonical_dir.join(DOCS_DIR_NAME).join("big-0.md")).expect("big-0"),
+        original_contents[0]
+    );
+    assert_eq!(
+        fs::read_to_string(canonical_dir.join(DOCS_DIR_NAME).join("big-8.md")).expect("big-8"),
+        original_contents[8]
+    );
+
+    // 4. Reopen across process restart, verify undo/redo and named snapshot restore.
+    drop(engine);
+    let mut reopened = ProjectEngine::open(&canonical_dir).expect("reopen");
+    let _ = reopened.undo().expect("undo restore");
+    assert_eq!(
+        reopened.copy_doc_content("docs/big-0.md"),
+        Some(edited_doc0.as_str())
+    );
+    let _ = reopened
+        .restore_snapshot(&named_snap.snapshot_id)
+        .expect("restore named snapshot");
+    assert_eq!(
+        reopened.copy_doc_content("docs/big-0.md"),
+        Some(original_contents[0].as_str())
     );
 }

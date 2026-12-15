@@ -86,14 +86,6 @@ pub struct SnapshotMetadata {
     pub payload_sha256: String,
 }
 
-#[derive(Serialize)]
-struct SnapshotBundleRef<'a> {
-    bundle_version: u32,
-    project: &'a Project,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    copy_docs: &'a BTreeMap<String, String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotBundle {
@@ -125,15 +117,43 @@ impl SnapshotStore {
         project.validate()?;
         validate_copy_docs_consistency(project, copy_docs)?;
 
-        let bundle = SnapshotBundleRef {
-            bundle_version: SNAPSHOT_BUNDLE_VERSION,
-            project,
-            copy_docs,
-        };
-        let canonical_json =
-            serde_json::to_string(&bundle).map_err(|_| EngineError::CorruptSnapshot {
-                reason: "failed to serialize snapshot bundle",
+        let mut encoded_docs: Vec<(&str, i64, i64, String, Vec<u8>)> =
+            Vec::with_capacity(copy_docs.len());
+        for (rel_path, content) in copy_docs {
+            let doc_bytes = content.as_bytes();
+            let doc_sha = sha256_bytes(doc_bytes);
+            let doc_compressed = compress_gzip(doc_bytes)?;
+            if doc_compressed.is_empty() {
+                return Err(EngineError::CorruptSnapshot {
+                    reason: "compressed Copy Doc payload cannot be empty",
+                });
+            }
+            if doc_compressed.len() > MAX_COPY_DOC_BYTES.saturating_add(1024) {
+                return Err(EngineError::Doc(DocError::FileTooLarge {
+                    actual: doc_compressed.len() as u64,
+                    max: MAX_COPY_DOC_BYTES,
+                }));
+            }
+            let doc_uncomp_i64 = i64::try_from(doc_bytes.len()).map_err(|_| {
+                EngineError::CorruptSnapshot {
+                    reason: "Copy Doc uncompressed size exceeds SQLite integer range",
+                }
             })?;
+            let doc_comp_i64 = i64::try_from(doc_compressed.len()).map_err(|_| {
+                EngineError::CorruptSnapshot {
+                    reason: "Copy Doc compressed size exceeds SQLite integer range",
+                }
+            })?;
+            encoded_docs.push((
+                rel_path.as_str(),
+                doc_uncomp_i64,
+                doc_comp_i64,
+                doc_sha,
+                doc_compressed,
+            ));
+        }
+
+        let canonical_json = project.to_json_pretty()?;
         let raw_bytes = canonical_json.as_bytes();
         if raw_bytes.len() > limits.max_bytes {
             return Err(EngineError::Doc(DocError::FileTooLarge {
@@ -141,7 +161,7 @@ impl SnapshotStore {
                 max: limits.max_bytes,
             }));
         }
-        validate_json_depth(raw_bytes, limits.max_depth.saturating_add(1))?;
+        validate_json_depth(raw_bytes, limits.max_depth)?;
 
         let payload_sha256 = sha256_bytes(raw_bytes);
         let compressed = compress_gzip(raw_bytes)?;
@@ -226,6 +246,29 @@ impl SnapshotStore {
                 ],
             )
             .map_err(|source| EngineError::SnapshotDb { source })?;
+
+        for (rel_path, doc_uncomp_i64, doc_comp_i64, doc_sha, doc_compressed) in &encoded_docs {
+            let _ = tx
+                .execute(
+                    "INSERT INTO snapshot_copy_docs (
+                        snapshot_id,
+                        rel_path,
+                        uncompressed_bytes,
+                        compressed_bytes,
+                        payload_sha256,
+                        payload_compressed
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        &snapshot_id,
+                        rel_path,
+                        doc_uncomp_i64,
+                        doc_comp_i64,
+                        doc_sha,
+                        doc_compressed.as_slice(),
+                    ],
+                )
+                .map_err(|source| EngineError::SnapshotDb { source })?;
+        }
 
         let _ = tx
             .execute(
@@ -356,9 +399,13 @@ impl SnapshotStore {
     ) -> Result<(SnapshotMetadata, Project, BTreeMap<String, String>), EngineError> {
         validate_identifier(snapshot_id, "snapshot_id")?;
 
-        let sqlite_len_limit = i32::try_from(limits.max_bytes)
-            .unwrap_or(i32::MAX)
-            .max(MAX_METADATA_SQLITE_LENGTH_BYTES);
+        let sqlite_len_limit = i32::try_from(
+            limits
+                .max_bytes
+                .max(MAX_COPY_DOC_BYTES.saturating_add(1024)),
+        )
+        .unwrap_or(i32::MAX)
+        .max(MAX_METADATA_SQLITE_LENGTH_BYTES);
         let Some(conn) = open_readonly_if_exists(canonical_project_dir, sqlite_len_limit)? else {
             return Err(EngineError::SnapshotNotFound {
                 snapshot_id: snapshot_id.to_string(),
@@ -523,7 +570,7 @@ fn decode_snapshot_payload(
     // Legacy A4 / AI2 snapshot row containing a raw `Project` JSON payload plus optional
     // `snapshot_copy_docs` rows.
     let project = Project::from_json_bytes_with_limits(decompressed, limits)?;
-    let copy_docs = load_snapshot_copy_docs(conn, snapshot_id, limits)?;
+    let copy_docs = load_snapshot_copy_docs(conn, snapshot_id)?;
     validate_copy_docs_consistency(&project, &copy_docs).map_err(|err| match err {
         EngineError::Doc(doc_err) => EngineError::Doc(doc_err),
         _ => EngineError::CorruptSnapshot {
@@ -536,12 +583,11 @@ fn decode_snapshot_payload(
 fn load_snapshot_copy_docs(
     conn: &Connection,
     snapshot_id: &str,
-    limits: ParseLimits,
 ) -> Result<BTreeMap<String, String>, EngineError> {
     if !table_exists(conn, "snapshot_copy_docs")? {
         return Ok(BTreeMap::new());
     }
-    let max_doc_bytes = MAX_COPY_DOC_BYTES.min(limits.max_bytes);
+    let max_doc_bytes = MAX_COPY_DOC_BYTES;
 
     let doc_count: i64 = conn
         .query_row(
