@@ -46,3 +46,51 @@ stage-compositions-count = { $count ->
 }
 stage-ws-live = WS Live
 stage-ws-syncing = Syncing…
+
+# Workspace layout modes & splitters (U2a)
+layout-mode-switcher-label = Workspace Layout Mode
+layout-mode-chat-first = Chat-First
+layout-mode-chat-first-tooltip = Switch to Chat-First layout (Chat center, Canvas & compact Timeline right)
+layout-mode-editor-first = Editor-First
+layout-mode-editor-first-tooltip = Switch to Editor-First layout (Large Canvas & Timeline center, Chat & Inspector right)
+
+splitter-left-center-label = Resize Resources and Center pane
+splitter-left-center-tooltip = Drag to resize Left Resources and Center pane (double-click to reset)
+splitter-center-right-label = Resize Center and Right pane
+splitter-center-right-tooltip = Drag to resize Center and Right pane (double-click to reset)
+
+# Resizable workspace pane slots (U2a containers for U3–U5)
+pane-resources-title = RESOURCES
+pane-resources-subtitle = Project deliverables, layers, media, presets, and skills
+pane-chat-copy-title = Chat & Copy
+pane-chat-copy-subtitle = ACP assistant turns, copy docs, and creative workflow
+pane-chat-inspector-title = Chat & Inspector
+pane-chat-inspector-subtitle = Compact assistant thread and property inspector
+pane-canvas-compact-title = Canvas & Preview
+pane-canvas-compact-subtitle = Live composition viewport with compact timeline & slide strip
+pane-canvas-studio-title = Canvas & Multi-Track Timeline
+pane-canvas-studio-subtitle = Primary 120Hz viewport and multi-track timeline stage
+pane-canvas-mode-compact = Compact
+pane-canvas-mode-expanded = Studio
+pane-viewport-ready-title = 120Hz GPU Viewport Slot
+pane-viewport-ready-subtitle = Non-destructive wgpu composition surface ready for active deliverables.
+pane-timeline-compact-heading = COMPACT TIMELINE / SLIDE STRIP
+pane-timeline-multitrack-heading = MULTI-TRACK TIMELINE
+timeline-track-video = Video
+timeline-track-audio = Audio
+timeline-track-captions = Captions
+
+# Left Sidebar resource slot headings (U3a–U3e)
+resource-section-deliverables = Deliverables
+resource-section-layers = Layers
+resource-section-media = Smart Media
+resource-section-brand-presets = Brand & Presets
+resource-section-skills = Skills
+resource-slot-ready-hint = Workspace slot ready for project resources.
+
+# Chat & Inspector sub-tabs (U5a–U5e)
+chat-tab-chat = Chat
+chat-tab-copy = Copy Doc
+chat-tab-inspector = Inspector
+chat-slot-ready-hint = Select a project or send an ACP prompt to drive non-destructive transactions.
+chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…

@@ -61,6 +61,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs`
 - `crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs`
 - `crates/zondad/tests/acceptance_whisper_media_tool.rs`
+- `crates/zonda-ui/tests/acceptance_workspace_layout.rs`
 
 ## Threat model and adversarial checks
 

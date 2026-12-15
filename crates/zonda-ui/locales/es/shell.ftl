@@ -46,3 +46,51 @@ stage-compositions-count = { $count ->
 }
 stage-ws-live = WS Activo
 stage-ws-syncing = Sincronizando…
+
+# Modos de diseño del espacio de trabajo y divisores (U2a)
+layout-mode-switcher-label = Modo de espacio de trabajo
+layout-mode-chat-first = Chat primero
+layout-mode-chat-first-tooltip = Cambiar al diseño Chat primero (Chat al centro, Lienzo y línea compacta a la derecha)
+layout-mode-editor-first = Editor primero
+layout-mode-editor-first-tooltip = Cambiar al diseño Editor primero (Lienzo y línea multipista al centro, Chat e inspector a la derecha)
+
+splitter-left-center-label = Redimensionar panel de Recursos y panel central
+splitter-left-center-tooltip = Arrastra para redimensionar Recursos y el panel central (doble clic para restablecer)
+splitter-center-right-label = Redimensionar panel central y panel derecho
+splitter-center-right-tooltip = Arrastra para redimensionar el panel central y el panel derecho (doble clic para restablecer)
+
+# Ranuras de paneles redimensionables (contenedores U2a para U3–U5)
+pane-resources-title = RECURSOS
+pane-resources-subtitle = Entregables, capas, medios, preajustes y habilidades del proyecto
+pane-chat-copy-title = Chat y textos
+pane-chat-copy-subtitle = Turnos del asistente ACP, documentos de texto y flujo creativo
+pane-chat-inspector-title = Chat e inspector
+pane-chat-inspector-subtitle = Hilo compacto del asistente e inspector de propiedades
+pane-canvas-compact-title = Lienzo y vista previa
+pane-canvas-compact-subtitle = Visor en vivo con línea compacta y diapositivas
+pane-canvas-studio-title = Lienzo y línea de tiempo
+pane-canvas-studio-subtitle = Visor principal de 120Hz y línea de tiempo multipista
+pane-canvas-mode-compact = Compacto
+pane-canvas-mode-expanded = Estudio
+pane-viewport-ready-title = Ranura de visor GPU 120Hz
+pane-viewport-ready-subtitle = Superficie wgpu no destructiva lista para entregables activos.
+pane-timeline-compact-heading = LÍNEA COMPACTA / DIAPOSITIVAS
+pane-timeline-multitrack-heading = LÍNEA DE TIEMPO MULTIPISTA
+timeline-track-video = Vídeo
+timeline-track-audio = Audio
+timeline-track-captions = Subtítulos
+
+# Secciones de recursos de la barra lateral izquierda (U3a–U3e)
+resource-section-deliverables = Entregables
+resource-section-layers = Capas
+resource-section-media = Medios inteligentes
+resource-section-brand-presets = Marca y preajustes
+resource-section-skills = Habilidades
+resource-slot-ready-hint = Ranura del espacio lista para los recursos del proyecto.
+
+# Pestañas de Chat e Inspector (U5a–U5e)
+chat-tab-chat = Chat
+chat-tab-copy = Textos
+chat-tab-inspector = Inspector
+chat-slot-ready-hint = Selecciona un proyecto o envía una orden ACP para aplicar transacciones no destructivas.
+chat-composer-placeholder = Pide a Zonda editar, ajustar o subtitular…
