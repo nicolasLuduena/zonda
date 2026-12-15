@@ -214,6 +214,7 @@ fn cli_export_mp4_renders_video_plus_image_overlay_matches_render_frame_goldens_
             format: ExportFormat::Mp4,
             width: 256,
             height: 192,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");
@@ -484,6 +485,7 @@ fn cli_export_mp4_rejects_path_escapes_symlinks_conflicting_flags_and_static_com
             format: ExportFormat::Mp4,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     project.deliverables.insert(
@@ -495,6 +497,7 @@ fn cli_export_mp4_rejects_path_escapes_symlinks_conflicting_flags_and_static_com
             format: ExportFormat::Png,
             width: 64,
             height: 64,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save");

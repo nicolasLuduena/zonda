@@ -69,6 +69,7 @@ fn seed_project(tmp: &TempDir, name: &str) -> (PathBuf, Project) {
             format: ExportFormat::Png,
             width: 256,
             height: 128,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save seeded project");

@@ -126,6 +126,7 @@ fn cli_export_png_reflects_bound_color_variable_before_rebind_after_rebind_and_a
             format: ExportFormat::Png,
             width: 320,
             height: 160,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save seeded project");

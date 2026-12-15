@@ -151,6 +151,7 @@ fn cli_import_and_export_png_matches_golden_pixel_for_pixel() {
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save project");
@@ -293,6 +294,7 @@ fn cli_rejects_path_traversal_on_import_and_export_without_panicking() {
             format: ExportFormat::Png,
             width: 32,
             height: 32,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &project).expect("save");

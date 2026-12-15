@@ -114,6 +114,7 @@ fn seed_project_with_text_and_image(tmp: &TempDir, name: &str) -> (PathBuf, Proj
             format: ExportFormat::Png,
             width: 320,
             height: 160,
+            copy_docs: Vec::new(),
         },
     );
 

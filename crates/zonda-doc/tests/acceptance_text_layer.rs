@@ -183,6 +183,7 @@ fn multilingual_text_layer_roundtrip_and_pure_eval_preserves_painters_order() {
             format: ExportFormat::Png,
             width: 400,
             height: 240,
+            copy_docs: Vec::new(),
         },
     );
 

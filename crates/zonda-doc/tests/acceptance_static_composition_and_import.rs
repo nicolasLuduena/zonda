@@ -104,6 +104,7 @@ fn static_composition_deliverable_layer_smart_media_roundtrip_and_pure_eval_at_z
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
 
@@ -352,6 +353,7 @@ fn adversarial_document_validation_rejects_broken_references_and_invalid_values(
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     assert!(project.validate().is_err());

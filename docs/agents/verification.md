@@ -19,10 +19,12 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-doc/tests/acceptance_audio_tracks_and_eval.rs`
 - `crates/zonda-doc/tests/acceptance_text_layer.rs`
 - `crates/zonda-doc/tests/acceptance_variables_and_bindings.rs`
+- `crates/zonda-doc/tests/acceptance_copy_docs.rs`
 - `crates/zonda-proto/tests/acceptance_proto_and_bounds.rs`
 - `crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs`
 - `crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs`
 - `crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs`
+- `crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs`
 - `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
 - `crates/zonda-media/tests/acceptance_h264_mp4_encode.rs`
 - `crates/zonda-media/tests/acceptance_audio_mix_and_aac_mp4.rs`
@@ -52,6 +54,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs`
 - `crates/zondad/tests/acceptance_acp_ws_and_persistence.rs`
 - `crates/zondad/tests/acceptance_variables_mirror_sync.rs`
+- `crates/zondad/tests/acceptance_copy_doc_ws_sync.rs`
 - `crates/zonda-ui/tests/acceptance_i18n_and_theme.rs`
 - `crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs`
 - `crates/zonda-ui/tests/acceptance_headless_shell.rs`

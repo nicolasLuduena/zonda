@@ -123,6 +123,7 @@ fn cli_auto_spawns_zondad_in_isolated_runtime_dir_and_executes_project_tx_undo_r
                 format: ExportFormat::Png,
                 width: 64,
                 height: 64,
+                copy_docs: Vec::new(),
             },
         },
     )

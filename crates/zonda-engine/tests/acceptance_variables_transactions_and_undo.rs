@@ -69,6 +69,7 @@ fn seed_text_project(tmp: &TempDir, name: &str) -> (PathBuf, Project) {
             format: ExportFormat::Png,
             width: 256,
             height: 128,
+            copy_docs: Vec::new(),
         },
     );
 
