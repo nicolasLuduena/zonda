@@ -870,6 +870,10 @@ struct WorkerDecodeState {
     last_decoded_pts: Option<Ticks>,
     last_published_pts: Option<Ticks>,
     at_eof: bool,
+    /// Set whenever the demuxer/decoder may no longer be aligned with `current` (e.g. after a
+    /// decode error or after a seek/packet feed preempted before any frame was decoded), forcing
+    /// the next request to seek and flush unconditionally.
+    needs_resync: bool,
     decoded_frame_count: u64,
 }
 
@@ -882,6 +886,7 @@ impl WorkerDecodeState {
             last_decoded_pts: None,
             last_published_pts: None,
             at_eof: false,
+            needs_resync: false,
             decoded_frame_count: 0,
         }
     }
@@ -973,11 +978,13 @@ fn decode_worker_loop(
                 }
             }
             Ok(SeekOutcome::Preempted) => {
-                // Reset partially-drained stream state so the newer pending target seeks cleanly.
-                state.reset_stream_state();
+                // Keep `state` intact: frames were only consumed via `drain_session_frames` and
+                // preemption is checked before pulling the next packet, so `current`/`buffered_ahead`
+                // and `needs_resync` still match the exact demuxer/decoder position.
             }
             Err(err) => {
                 state.reset_stream_state();
+                state.needs_resync = true;
                 mailbox.set_error(err.to_string());
                 wakeup();
             }
@@ -1005,7 +1012,9 @@ fn decode_worker_target(
     let clamped_target = target.max(Ticks::ZERO);
     let forward_window = Ticks::from_seconds(FORWARD_DECODE_WINDOW_SECS)?;
 
-    let needs_seek = if let Some(cur) = state.current.as_ref() {
+    let needs_seek = if state.needs_resync {
+        true
+    } else if let Some(cur) = state.current.as_ref() {
         if clamped_target < cur.pts {
             true
         } else {
@@ -1051,6 +1060,8 @@ fn decode_worker_target(
         }
         decoder.flush();
         state.reset_stream_state();
+        // Demuxer is no longer guaranteed at stream start until a decoded frame establishes `current`.
+        state.needs_resync = true;
     }
 
     let tb_num = i64::from(time_base.numerator());
@@ -1081,35 +1092,51 @@ fn decode_worker_target(
         return finish_worker_target(state);
     }
 
+    if state.current.is_some() {
+        state.needs_resync = false;
+    }
+
+    if mailbox.has_pending_seek_or_shutdown() {
+        return Ok(SeekOutcome::Preempted);
+    }
+
     let mut reached_target = false;
     for (stream, packet) in ictx.packets() {
-        if mailbox.has_pending_seek_or_shutdown() {
-            return Ok(SeekOutcome::Preempted);
-        }
         if stream.index() != video_stream_idx {
+            if mailbox.has_pending_seek_or_shutdown() {
+                return Ok(SeekOutcome::Preempted);
+            }
             continue;
         }
-        if decoder.send_packet(&packet).is_err() {
-            continue;
+        if state.current.is_none() {
+            state.needs_resync = true;
         }
-        if drain_session_frames(
-            decoder,
-            &mut decoded,
-            tb_num,
-            tb_den,
-            stream_start_ticks,
-            frame_step,
-            probe,
-            &mut state.scaler,
-            clamped_target,
-            &mut state.current,
-            &mut state.buffered_ahead,
-            &mut state.last_decoded_pts,
-            &mut state.decoded_frame_count,
-            false,
-        )? {
+        if decoder.send_packet(&packet).is_ok()
+            && drain_session_frames(
+                decoder,
+                &mut decoded,
+                tb_num,
+                tb_den,
+                stream_start_ticks,
+                frame_step,
+                probe,
+                &mut state.scaler,
+                clamped_target,
+                &mut state.current,
+                &mut state.buffered_ahead,
+                &mut state.last_decoded_pts,
+                &mut state.decoded_frame_count,
+                false,
+            )?
+        {
             reached_target = true;
             break;
+        }
+        if state.current.is_some() {
+            state.needs_resync = false;
+        }
+        if mailbox.has_pending_seek_or_shutdown() {
+            return Ok(SeekOutcome::Preempted);
         }
     }
 
@@ -1134,6 +1161,10 @@ fn decode_worker_target(
         )?;
     }
 
+    if state.current.is_some() {
+        state.needs_resync = false;
+    }
+
     if mailbox.has_pending_seek_or_shutdown() {
         return Ok(SeekOutcome::Preempted);
     }
@@ -1143,11 +1174,14 @@ fn decode_worker_target(
 
 fn finish_worker_target(state: &mut WorkerDecodeState) -> Result<SeekOutcome, MediaError> {
     if state.current.is_some() {
+        state.needs_resync = false;
         Ok(SeekOutcome::Decoded)
     } else if let Some(first) = state.buffered_ahead.pop_front() {
         state.current = Some(first);
+        state.needs_resync = false;
         Ok(SeekOutcome::Decoded)
     } else {
+        state.needs_resync = true;
         Err(MediaError::DecodeFailed {
             message: "stream produced no decodable video frames".to_string(),
         })

@@ -303,3 +303,46 @@ fn async_decoder_request_frame_suppresses_duplicate_publishes_between_120hz_tick
     assert_eq!(wake_count.load(Ordering::SeqCst), 4);
     decoder.stop();
 }
+
+#[test]
+fn async_decoder_preempted_mid_stream_then_seek_zero_returns_exact_frame_zero() {
+    use std::time::Duration;
+    use zonda_media::AsyncVideoDecoder;
+
+    let mp4 = fixture_bt709_mp4();
+    let expected_f0 = decode_frame_at(&mp4, Ticks::ZERO).expect("reference frame 0");
+
+    let mut decoder = AsyncVideoDecoder::open(&mp4, Box::new(|| {})).expect("open async decoder");
+    let handoff = decoder.handoff();
+
+    // Advance mid-stream to frame 15 (0.5s), then repeatedly preempt a forward decode with a
+    // seek back to Ticks::ZERO (Start button) to ensure the demuxer never stays mid-stream.
+    let t_mid = FrameRate::FPS_30.frame_to_ticks(15).expect("frame 15");
+    let t_late = FrameRate::FPS_30.frame_to_ticks(28).expect("frame 28");
+
+    for _ in 0..8 {
+        decoder.request_frame(t_mid);
+        assert!(decoder.wait_until_settled(Duration::from_secs(2)));
+        if let Some(mid) = handoff.try_take_newer(0) {
+            handoff.recycle(mid);
+        }
+
+        // Start a forward decode toward frame 28 and immediately preempt with seek(0).
+        decoder.request_frame(t_late);
+        decoder.request_seek(Ticks::ZERO);
+        assert!(decoder.wait_until_settled(Duration::from_secs(2)));
+
+        let landed = handoff
+            .try_take_newer(0)
+            .expect("seek(0) after preemption must publish frame 0");
+        assert_eq!(
+            landed.pts,
+            Ticks::ZERO,
+            "seek(0) after mid-stream preemption must land on PTS 0, not mid-stream"
+        );
+        assert_eq!(landed.y_plane, expected_f0.y_plane);
+        handoff.recycle(landed);
+    }
+
+    decoder.stop();
+}
