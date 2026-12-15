@@ -277,10 +277,7 @@ pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i64> {
             }
         }
 
-        let (chosen_idx, chosen_bonus) = match best_pos {
-            Some(pair) => pair,
-            None => return None,
-        };
+        let (chosen_idx, chosen_bonus) = best_pos?;
         // Ensure remaining query characters can still fit if we jumped past first_pos;
         // if not, fall back to first_pos which is guaranteed to preserve feasibility.
         let remaining_needed = q_chars.len().saturating_sub(qi + 1);
