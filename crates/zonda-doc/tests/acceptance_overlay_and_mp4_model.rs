@@ -35,6 +35,7 @@ fn make_video_smart_media(id: &str) -> SmartMedia {
         size_bytes: 4_096,
         width: 128,
         height: 96,
+        duration: None,
     }
 }
 

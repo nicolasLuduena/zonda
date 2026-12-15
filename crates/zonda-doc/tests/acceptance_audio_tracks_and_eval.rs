@@ -35,6 +35,7 @@ fn make_video_smart_media(id: &str) -> SmartMedia {
         size_bytes: 4_096,
         width: 128,
         height: 96,
+        duration: None,
     }
 }
 
@@ -48,6 +49,7 @@ fn make_audio_smart_media(id: &str) -> SmartMedia {
         size_bytes: 16_384,
         width: 0,
         height: 0,
+        duration: None,
     }
 }
 
@@ -303,6 +305,7 @@ fn adversarial_audio_validation_rejects_overlap_bad_gain_image_media_static_comp
         size_bytes: 1_024,
         width: 128,
         height: 96,
+        duration: None,
     };
     assert!(bad_audio_media.validate().is_err());
 

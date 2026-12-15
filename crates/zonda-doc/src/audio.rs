@@ -217,6 +217,7 @@ mod tests {
                 size_bytes: 2_048,
                 width: 0,
                 height: 0,
+                duration: None,
             },
         );
         media

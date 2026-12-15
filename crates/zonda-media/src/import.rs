@@ -8,6 +8,7 @@ use zonda_doc::{
     import_image_copy, sha256_file, validate_asset_file_name, validate_identifier,
     validate_no_traversal, verify_existing_child_within_root,
 };
+use zonda_time::Ticks;
 
 use crate::audio::probe_audio;
 use crate::decode::probe_video;
@@ -117,11 +118,28 @@ pub fn smart_media_import(
     };
 
     // Probe video or audio container & codec before touching `<project>/assets/`.
-    let (media_kind, width, height) = match probe_video(source_path) {
-        Ok(probe) => (MediaKind::Video, probe.width, probe.height),
+    let (media_kind, width, height, duration) = match probe_video(source_path) {
+        Ok(probe) => {
+            let duration = if probe.duration > Ticks::ZERO {
+                Some(probe.duration)
+            } else if probe.frame_count > 0 {
+                i64::try_from(probe.frame_count)
+                    .ok()
+                    .and_then(|frames| probe.frame_rate.frame_to_ticks(frames).ok())
+                    .filter(|dur| *dur > Ticks::ZERO)
+            } else {
+                None
+            };
+            (MediaKind::Video, probe.width, probe.height, duration)
+        }
         Err(MediaError::NoVideoStream { .. }) => {
-            let _audio_probe = probe_audio(source_path)?;
-            (MediaKind::Audio, 0, 0)
+            let audio_probe = probe_audio(source_path)?;
+            let duration = if audio_probe.duration > Ticks::ZERO {
+                Some(audio_probe.duration)
+            } else {
+                None
+            };
+            (MediaKind::Audio, 0, 0, duration)
         }
         Err(err) => return Err(err),
     };
@@ -184,6 +202,7 @@ pub fn smart_media_import(
         size_bytes,
         width,
         height,
+        duration,
     };
     media.validate()?;
     Ok(media)

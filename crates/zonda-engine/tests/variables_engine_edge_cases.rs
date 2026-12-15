@@ -22,6 +22,7 @@ fn sample_project_with_text_and_image() -> Project {
             size_bytes: 512,
             width: 64,
             height: 64,
+            duration: None,
         },
     );
     project.compositions.insert(

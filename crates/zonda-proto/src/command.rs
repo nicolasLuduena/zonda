@@ -2,16 +2,56 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty,
-    MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT,
-    MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D, Variable, VariableId,
-    VariableValue, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
-    validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
-    validate_json_value_depth as doc_validate_json_value_depth, validate_label,
+    AudioClip, Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind,
+    LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D,
+    Variable, VariableId, VariableValue, validate_bcp47_language_tag, validate_copy_doc_content,
+    validate_copy_doc_path, validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace,
+    validate_identifier, validate_json_value_depth as doc_validate_json_value_depth,
+    validate_label,
 };
+use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::error::ProtoError;
+
+/// Target for [`Command::RippleDelete`]: either a specific [`Clip`] on a track or an exact
+/// half-open [`TimeRange`] (`[start, end)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RippleDeleteTarget {
+    /// Removes the named clip on `track_id` and shifts downstream clips left by its exact duration.
+    Clip { track_id: String, clip_id: String },
+    /// Removes the exact half-open timeline interval `[range.start, range.end)` and shifts
+    /// downstream clips left by `range.duration()`. When `track_id` is `Some`, applies only to
+    /// that track; when `None`, applies across all timeline tracks and explicit composition
+    /// audio tracks.
+    Range {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track_id: Option<String>,
+        range: TimeRange,
+    },
+}
+
+impl RippleDeleteTarget {
+    /// Validates all static field invariants of this [`RippleDeleteTarget`] exhaustively.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            Self::Clip { track_id, clip_id } => {
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                Ok(())
+            }
+            Self::Range { track_id, range } => {
+                if let Some(tid) = track_id {
+                    validate_identifier(tid, "command.track_id")?;
+                }
+                let _ = validate_positive_nonnegative_range(*range, "command.range")?;
+                Ok(())
+            }
+        }
+    }
+}
 
 /// A single typed, validated intent describing one atomic edit operation against a Zonda document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -150,6 +190,49 @@ pub enum Command {
         track: Track,
         #[serde(default)]
         index: Option<usize>,
+    },
+
+    /// Adjusts an existing timed [`Clip`]'s timeline placement (`timeline_in`, `duration`) and
+    /// source-media start (`source_in`) using exact `zonda-time` [`Ticks`], enforcing
+    /// `0 <= source_in < source_out <= media_duration` and track non-overlap invariants.
+    TrimClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        timeline_in: Ticks,
+        duration: Ticks,
+        source_in: Ticks,
+    },
+
+    /// Splits an existing timed [`Clip`] at exact Timeline tick `split_at` into two contiguous
+    /// clips preserving exact source continuity (zero dropped or duplicated frame ticks).
+    SplitClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        split_at: Ticks,
+        new_clip_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_clip_name: Option<String>,
+    },
+
+    /// Repositions an existing timed [`Clip`] to exact Timeline start tick `new_timeline_in` on
+    /// the same track or another compatible track (`target_track_id`), enforcing track kind
+    /// compatibility, timeline bounds, and non-overlap invariants.
+    MoveClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_track_id: Option<String>,
+        new_timeline_in: Ticks,
+    },
+
+    /// Removes a clip or exact [`TimeRange`] and shifts downstream clips left by the exact
+    /// removed tick duration without leaving drift or negative timestamps.
+    RippleDelete {
+        composition_id: String,
+        target: RippleDeleteTarget,
     },
 }
 
@@ -351,6 +434,78 @@ impl Command {
                 let _ = index;
                 validate_identifier(composition_id, "command.composition_id")?;
                 track.validate_structure()?;
+                Ok(())
+            }
+            Self::TrimClip {
+                composition_id,
+                track_id,
+                clip_id,
+                timeline_in,
+                duration,
+                source_in,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                let _ = validate_clip_bounds_static(*timeline_in, *duration, *source_in, "command")?;
+                Ok(())
+            }
+            Self::SplitClip {
+                composition_id,
+                track_id,
+                clip_id,
+                split_at,
+                new_clip_id,
+                new_clip_name,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                if *split_at < Ticks::ZERO {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.split_at",
+                        reason: "split_at tick cannot be negative",
+                    });
+                }
+                validate_identifier(new_clip_id, "command.new_clip_id")?;
+                if new_clip_id == clip_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.new_clip_id",
+                        reason: "new_clip_id must differ from source clip_id",
+                    });
+                }
+                if let Some(name) = new_clip_name {
+                    validate_label(name, "command.new_clip_name")?;
+                }
+                Ok(())
+            }
+            Self::MoveClip {
+                composition_id,
+                track_id,
+                clip_id,
+                target_track_id,
+                new_timeline_in,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                if let Some(target) = target_track_id {
+                    validate_identifier(target, "command.target_track_id")?;
+                }
+                if *new_timeline_in < Ticks::ZERO {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.new_timeline_in",
+                        reason: "new_timeline_in cannot be negative",
+                    });
+                }
+                Ok(())
+            }
+            Self::RippleDelete {
+                composition_id,
+                target,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                target.validate()?;
                 Ok(())
             }
         }
@@ -756,4 +911,150 @@ pub(crate) fn validate_layer_static(layer: &Layer) -> Result<(), ProtoError> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_positive_nonnegative_range(
+    range: TimeRange,
+    field: &'static str,
+) -> Result<Ticks, ProtoError> {
+    if range.start < Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "time range start cannot be negative",
+        });
+    }
+    if range.is_empty() {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "time range must have strictly positive duration",
+        });
+    }
+    let duration = range
+        .duration()
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    if duration <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "time range must have strictly positive duration",
+        });
+    }
+    Ok(duration)
+}
+
+pub(crate) fn validate_clip_bounds_static(
+    timeline_in: Ticks,
+    duration: Ticks,
+    source_in: Ticks,
+    prefix: &'static str,
+) -> Result<TimeRange, ProtoError> {
+    if timeline_in < Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: prefix,
+            reason: "clip timeline_in cannot be negative",
+        });
+    }
+    if duration <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: prefix,
+            reason: "clip duration must be strictly positive",
+        });
+    }
+    if source_in < Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: prefix,
+            reason: "clip source_in cannot be negative",
+        });
+    }
+    TimeRange::from_start_duration(timeline_in, duration)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))
+}
+
+pub(crate) fn validate_clip_static(clip: &Clip) -> Result<TimeRange, ProtoError> {
+    let Clip {
+        id,
+        name,
+        media_id,
+        timeline_in,
+        duration,
+        source_in,
+        playback_rate,
+        opacity,
+        transform,
+    } = clip;
+
+    validate_identifier(id, "clip.id")?;
+    validate_label(name, "clip.name")?;
+    validate_identifier(media_id, "clip.media_id")?;
+    let range = validate_clip_bounds_static(*timeline_in, *duration, *source_in, "clip")?;
+    if !playback_rate.is_positive() {
+        return Err(ProtoError::InvalidField {
+            field: "clip.playback_rate",
+            reason: "clip playback_rate must be strictly positive",
+        });
+    }
+    if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+        return Err(ProtoError::InvalidField {
+            field: "clip.opacity",
+            reason: "opacity must be finite and within [0.0, 1.0]",
+        });
+    }
+    transform.validate()?;
+    let scaled_dur = duration
+        .checked_mul_rational(*playback_rate)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    if scaled_dur <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: "clip.duration",
+            reason: "clip source span must be strictly positive",
+        });
+    }
+    let _ = source_in
+        .checked_add(scaled_dur)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    Ok(range)
+}
+
+pub(crate) fn validate_audio_clip_static(clip: &AudioClip) -> Result<TimeRange, ProtoError> {
+    let AudioClip {
+        id,
+        name,
+        media_id,
+        timeline_in,
+        duration,
+        source_in,
+        playback_rate,
+        gain,
+        muted,
+    } = clip;
+
+    let _ = muted;
+    validate_identifier(id, "audio_clip.id")?;
+    validate_label(name, "audio_clip.name")?;
+    validate_identifier(media_id, "audio_clip.media_id")?;
+    let range = validate_clip_bounds_static(*timeline_in, *duration, *source_in, "audio_clip")?;
+    if !playback_rate.is_positive() {
+        return Err(ProtoError::InvalidField {
+            field: "audio_clip.playback_rate",
+            reason: "audio clip playback_rate must be strictly positive",
+        });
+    }
+    if !gain.is_finite() || !(0.0..=MAX_AUDIO_GAIN).contains(gain) {
+        return Err(ProtoError::InvalidField {
+            field: "audio_clip.gain",
+            reason: "audio gain must be finite and within [0.0, MAX_AUDIO_GAIN]",
+        });
+    }
+    let scaled_dur = duration
+        .checked_mul_rational(*playback_rate)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    if scaled_dur <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: "audio_clip.duration",
+            reason: "audio clip source span must be strictly positive",
+        });
+    }
+    let _ = source_in
+        .checked_add(scaled_dur)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    Ok(range)
 }

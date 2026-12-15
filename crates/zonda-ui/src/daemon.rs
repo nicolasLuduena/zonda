@@ -1206,6 +1206,298 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                 }
                 let _ = timeline.tracks.remove(*index);
             }
+            DiffOp::ClipTrimmed {
+                composition_id,
+                track_id,
+                clip_id,
+                old_timeline_in,
+                old_duration,
+                old_source_in,
+                new_timeline_in,
+                new_duration,
+                new_source_in,
+            } => {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                let track = timeline
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == *track_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("track `{track_id}` not found"),
+                    })?;
+                let clip = track
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == *clip_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("clip `{clip_id}` not found"),
+                    })?;
+                if clip.timeline_in != *old_timeline_in
+                    || clip.duration != *old_duration
+                    || clip.source_in != *old_source_in
+                {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("clip `{clip_id}` timing diverged in mirror"),
+                    });
+                }
+                clip.timeline_in = *new_timeline_in;
+                clip.duration = *new_duration;
+                clip.source_in = *new_source_in;
+            }
+            DiffOp::ClipSplit {
+                composition_id,
+                track_id,
+                clip_id,
+                clip_index,
+                old_duration,
+                left_duration,
+                right_clip,
+            } => {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                let track = timeline
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == *track_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("track `{track_id}` not found"),
+                    })?;
+                let clip = track.clips.get_mut(*clip_index).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("clip split index {clip_index} out of bounds"),
+                    }
+                })?;
+                if clip.id != *clip_id || clip.duration != *old_duration {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("clip `{clip_id}` diverged in mirror during split"),
+                    });
+                }
+                clip.duration = *left_duration;
+                track
+                    .clips
+                    .insert(clip_index.saturating_add(1), right_clip.clone());
+            }
+            DiffOp::ClipSplitReverted {
+                composition_id,
+                track_id,
+                clip_id,
+                clip_index,
+                left_duration,
+                restored_duration,
+                right_clip_id,
+            } => {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                let track = timeline
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == *track_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("track `{track_id}` not found"),
+                    })?;
+                let right_index = clip_index.saturating_add(1);
+                let left_ok = track
+                    .clips
+                    .get(*clip_index)
+                    .is_some_and(|c| c.id == *clip_id && c.duration == *left_duration);
+                let right_ok = track
+                    .clips
+                    .get(right_index)
+                    .is_some_and(|c| c.id == *right_clip_id);
+                if !left_ok || !right_ok {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "split clip pair `{clip_id}`/`{right_clip_id}` diverged in mirror"
+                        ),
+                    });
+                }
+                let _ = track.clips.remove(right_index);
+                if let Some(left) = track.clips.get_mut(*clip_index) {
+                    left.duration = *restored_duration;
+                }
+            }
+            DiffOp::ClipMoved {
+                composition_id,
+                from_track_id,
+                from_index,
+                to_track_id,
+                to_index,
+                clip_id,
+                old_timeline_in,
+                new_timeline_in,
+            } => {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                let from_track_idx = timeline
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == *from_track_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("source track `{from_track_id}` not found"),
+                    })?;
+                let to_track_idx = timeline
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == *to_track_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("target track `{to_track_id}` not found"),
+                    })?;
+                let target_len_after_remove = {
+                    let to_track =
+                        timeline
+                            .tracks
+                            .get(to_track_idx)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!("target track `{to_track_id}` not found"),
+                            })?;
+                    if from_track_idx == to_track_idx {
+                        to_track.clips.len().saturating_sub(1)
+                    } else {
+                        to_track.clips.len()
+                    }
+                };
+                if *to_index > target_len_after_remove {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("clip move target index {to_index} out of bounds"),
+                    });
+                }
+                let mut clip = {
+                    let from_track = timeline.tracks.get_mut(from_track_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!("source track `{from_track_id}` not found"),
+                        }
+                    })?;
+                    let existing = from_track.clips.get(*from_index).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!("clip move source index {from_index} out of bounds"),
+                        }
+                    })?;
+                    if existing.id != *clip_id || existing.timeline_in != *old_timeline_in {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!("clip `{clip_id}` diverged in mirror during move"),
+                        });
+                    }
+                    from_track.clips.remove(*from_index)
+                };
+                clip.timeline_in = *new_timeline_in;
+                let to_track = timeline.tracks.get_mut(to_track_idx).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("target track `{to_track_id}` not found"),
+                    }
+                })?;
+                to_track.clips.insert(*to_index, clip);
+            }
+            DiffOp::TimelineRippleApplied {
+                composition_id,
+                removed_range: _,
+                track_transitions,
+                audio_track_transitions,
+            } => {
+                // Pre-validate timeline and audio track targets before mutating the mirror.
+                let mut track_indices = Vec::with_capacity(track_transitions.len());
+                {
+                    let timeline = find_timeline_mut(project, composition_id)?;
+                    for transition in track_transitions {
+                        let track_idx = timeline
+                            .tracks
+                            .iter()
+                            .position(|t| t.id == transition.track_id)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", transition.track_id),
+                            })?;
+                        let track =
+                            timeline
+                                .tracks
+                                .get(track_idx)
+                                .ok_or_else(|| DaemonError::MirrorApply {
+                                    reason: format!("track `{}` not found", transition.track_id),
+                                })?;
+                        if track.clips != transition.old_clips {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "track `{}` clips diverged in mirror during ripple",
+                                    transition.track_id
+                                ),
+                            });
+                        }
+                        track_indices.push(track_idx);
+                    }
+                }
+
+                let mut audio_track_indices = Vec::with_capacity(audio_track_transitions.len());
+                if !audio_track_transitions.is_empty() {
+                    let audio_tracks =
+                        project.audio_tracks.get(composition_id).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` audio tracks not found in mirror"
+                                ),
+                            }
+                        })?;
+                    for transition in audio_track_transitions {
+                        let audio_idx = audio_tracks
+                            .iter()
+                            .position(|t| t.id == transition.track_id)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!(
+                                    "audio track `{}` not found",
+                                    transition.track_id
+                                ),
+                            })?;
+                        let audio_track =
+                            audio_tracks
+                                .get(audio_idx)
+                                .ok_or_else(|| DaemonError::MirrorApply {
+                                    reason: format!(
+                                        "audio track `{}` not found",
+                                        transition.track_id
+                                    ),
+                                })?;
+                        if audio_track.clips != transition.old_clips {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "audio track `{}` clips diverged in mirror during ripple",
+                                    transition.track_id
+                                ),
+                            });
+                        }
+                        audio_track_indices.push(audio_idx);
+                    }
+                }
+
+                {
+                    let timeline = find_timeline_mut(project, composition_id)?;
+                    for (track_idx, transition) in
+                        track_indices.into_iter().zip(track_transitions.iter())
+                    {
+                        let track = timeline.tracks.get_mut(track_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", transition.track_id),
+                            }
+                        })?;
+                        track.clips = transition.new_clips.clone();
+                    }
+                }
+
+                if !audio_track_transitions.is_empty() {
+                    let audio_tracks =
+                        project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` audio tracks not found in mirror"
+                                ),
+                            }
+                        })?;
+                    for (audio_idx, transition) in audio_track_indices
+                        .into_iter()
+                        .zip(audio_track_transitions.iter())
+                    {
+                        let audio_track = audio_tracks.get_mut(audio_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("audio track `{}` not found", transition.track_id),
+                            }
+                        })?;
+                        audio_track.clips = transition.new_clips.clone();
+                    }
+                }
+            }
         }
     }
     Ok(())

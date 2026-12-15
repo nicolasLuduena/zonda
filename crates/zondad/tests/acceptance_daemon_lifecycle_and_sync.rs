@@ -46,6 +46,7 @@ fn seed_static_project(project_dir: &Path) {
             size_bytes: 128,
             width: 32,
             height: 32,
+            duration: None,
         },
     );
     project.compositions.insert(

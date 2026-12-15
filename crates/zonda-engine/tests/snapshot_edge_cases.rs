@@ -302,6 +302,7 @@ fn timed_composition_with_exact_ticks_roundtrips_through_snapshot_and_restore() 
             size_bytes: 4096,
             width: 320,
             height: 240,
+            duration: None,
         },
     );
     let one_sec = Ticks::from_seconds(1).expect("1s");
@@ -497,6 +498,7 @@ fn restore_refuses_file_too_large_without_mutating_doc_or_wiping_undo_history_an
             size_bytes: 256,
             width: 64,
             height: 64,
+            duration: None,
         },
     );
     let mut layers = Vec::new();

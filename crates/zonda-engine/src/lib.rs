@@ -13,6 +13,7 @@ mod error;
 mod history;
 mod snapshots;
 mod store;
+mod timeline;
 
 pub use bus::CommandBus;
 pub use error::EngineError;

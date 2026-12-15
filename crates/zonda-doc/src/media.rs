@@ -694,6 +694,7 @@ pub fn import_image_copy(
         size_bytes,
         width,
         height,
+        duration: None,
     };
     media.validate()?;
     Ok(media)

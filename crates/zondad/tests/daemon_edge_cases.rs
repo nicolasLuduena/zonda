@@ -69,6 +69,7 @@ async fn mirror_applies_all_diff_op_variants_identically_to_server_snapshot() {
             size_bytes: 64,
             width: 32,
             height: 32,
+            duration: None,
         },
     );
     doc.compositions.insert(
@@ -500,6 +501,7 @@ async fn external_disk_edit_broadcasts_resync_required_before_tx_and_mirror_resy
             size_bytes: 256,
             width: 64,
             height: 64,
+            duration: None,
         },
     );
     save_project_dir(&canonical, &external_doc).expect("save external edit");

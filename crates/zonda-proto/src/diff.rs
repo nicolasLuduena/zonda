@@ -2,16 +2,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    CopyDoc, Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
+    AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
+    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
     Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
     validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
+use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_canvas_dimensions, validate_deliverable_static, validate_document_replaced_copy_docs,
+    validate_audio_clip_static, validate_canvas_dimensions, validate_clip_bounds_static,
+    validate_clip_static, validate_deliverable_static, validate_document_replaced_copy_docs,
     validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
-    validate_layer_static, validate_variable_proto,
+    validate_layer_static, validate_positive_nonnegative_range, validate_variable_proto,
 };
 use crate::error::ProtoError;
 
@@ -72,6 +75,112 @@ impl CompositionDimensions {
             }
         }
     }
+}
+
+/// Before/after clip lists for a single [`zonda_doc::Track`] affected by a ripple timeline edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackClipsTransition {
+    pub track_id: String,
+    pub old_clips: Vec<Clip>,
+    pub new_clips: Vec<Clip>,
+}
+
+impl TrackClipsTransition {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let Self {
+            track_id,
+            old_clips,
+            new_clips,
+        } = self;
+        validate_identifier(track_id, "diff.track_id")?;
+        validate_clip_slice_non_overlapping(old_clips)?;
+        validate_clip_slice_non_overlapping(new_clips)?;
+        Ok(())
+    }
+}
+
+fn validate_clip_slice_non_overlapping(clips: &[Clip]) -> Result<(), ProtoError> {
+    let mut seen_ids = BTreeSet::new();
+    let mut ranges: Vec<TimeRange> = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let range = validate_clip_static(clip)?;
+        if !seen_ids.insert(clip.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "diff.clips",
+                reason: "duplicate clip id within track transition",
+            });
+        }
+        ranges.push(range);
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    for pair in ranges.windows(2) {
+        if let (Some(prev), Some(next)) = (pair.first(), pair.get(1))
+            && prev.intersects(*next)
+        {
+            return Err(ProtoError::InvalidField {
+                field: "diff.clips",
+                reason: "clips within track transition must not overlap",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Before/after clip lists for a single [`zonda_doc::AudioTrack`] affected by a ripple timeline edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioTrackClipsTransition {
+    pub track_id: String,
+    pub old_clips: Vec<AudioClip>,
+    pub new_clips: Vec<AudioClip>,
+}
+
+impl AudioTrackClipsTransition {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let Self {
+            track_id,
+            old_clips,
+            new_clips,
+        } = self;
+        validate_identifier(track_id, "diff.track_id")?;
+        validate_audio_clip_slice_non_overlapping(old_clips)?;
+        validate_audio_clip_slice_non_overlapping(new_clips)?;
+        Ok(())
+    }
+}
+
+fn validate_audio_clip_slice_non_overlapping(clips: &[AudioClip]) -> Result<(), ProtoError> {
+    if clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+        return Err(ProtoError::InvalidField {
+            field: "diff.audio_clips",
+            reason: "audio track transition exceeds maximum allowed clip count",
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut ranges: Vec<TimeRange> = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let range = validate_audio_clip_static(clip)?;
+        if !seen_ids.insert(clip.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "diff.audio_clips",
+                reason: "duplicate clip id within audio track transition",
+            });
+        }
+        ranges.push(range);
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    for pair in ranges.windows(2) {
+        if let (Some(prev), Some(next)) = (pair.first(), pair.get(1))
+            && prev.intersects(*next)
+        {
+            return Err(ProtoError::InvalidField {
+                field: "diff.audio_clips",
+                reason: "clips within audio track transition must not overlap",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Classification of the revision transition represented by a [`DocumentDiff`].
@@ -221,6 +330,52 @@ pub enum DiffOp {
         composition_id: String,
         index: usize,
         track_id: String,
+    },
+    ClipTrimmed {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        old_timeline_in: Ticks,
+        old_duration: Ticks,
+        old_source_in: Ticks,
+        new_timeline_in: Ticks,
+        new_duration: Ticks,
+        new_source_in: Ticks,
+    },
+    ClipSplit {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        clip_index: usize,
+        old_duration: Ticks,
+        left_duration: Ticks,
+        right_clip: Clip,
+    },
+    ClipSplitReverted {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        clip_index: usize,
+        left_duration: Ticks,
+        restored_duration: Ticks,
+        right_clip_id: String,
+    },
+    ClipMoved {
+        composition_id: String,
+        from_track_id: String,
+        from_index: usize,
+        to_track_id: String,
+        to_index: usize,
+        clip_id: String,
+        old_timeline_in: Ticks,
+        new_timeline_in: Ticks,
+    },
+    TimelineRippleApplied {
+        composition_id: String,
+        removed_range: TimeRange,
+        track_transitions: Vec<TrackClipsTransition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio_track_transitions: Vec<AudioTrackClipsTransition>,
     },
 }
 
@@ -524,6 +679,160 @@ impl DiffOp {
                 let _ = index;
                 validate_identifier(composition_id, "diff.composition_id")?;
                 validate_identifier(track_id, "diff.track_id")?;
+                Ok(())
+            }
+            Self::ClipTrimmed {
+                composition_id,
+                track_id,
+                clip_id,
+                old_timeline_in,
+                old_duration,
+                old_source_in,
+                new_timeline_in,
+                new_duration,
+                new_source_in,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                validate_identifier(clip_id, "diff.clip_id")?;
+                let _ = validate_clip_bounds_static(
+                    *old_timeline_in,
+                    *old_duration,
+                    *old_source_in,
+                    "diff.old_clip",
+                )?;
+                let _ = validate_clip_bounds_static(
+                    *new_timeline_in,
+                    *new_duration,
+                    *new_source_in,
+                    "diff.new_clip",
+                )?;
+                Ok(())
+            }
+            Self::ClipSplit {
+                composition_id,
+                track_id,
+                clip_id,
+                clip_index,
+                old_duration,
+                left_duration,
+                right_clip,
+            } => {
+                let _ = clip_index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                validate_identifier(clip_id, "diff.clip_id")?;
+                if *old_duration <= Ticks::ZERO
+                    || *left_duration <= Ticks::ZERO
+                    || *left_duration >= *old_duration
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.left_duration",
+                        reason: "left_duration must satisfy 0 < left_duration < old_duration",
+                    });
+                }
+                let _ = validate_clip_static(right_clip)?;
+                if right_clip.id == *clip_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.right_clip",
+                        reason: "right_clip.id must differ from source clip_id",
+                    });
+                }
+                let combined = left_duration
+                    .checked_add(right_clip.duration)
+                    .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+                if combined != *old_duration {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.right_clip",
+                        reason: "left_duration + right_clip.duration must equal old_duration",
+                    });
+                }
+                Ok(())
+            }
+            Self::ClipSplitReverted {
+                composition_id,
+                track_id,
+                clip_id,
+                clip_index,
+                left_duration,
+                restored_duration,
+                right_clip_id,
+            } => {
+                let _ = clip_index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                validate_identifier(clip_id, "diff.clip_id")?;
+                validate_identifier(right_clip_id, "diff.right_clip_id")?;
+                if right_clip_id == clip_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.right_clip_id",
+                        reason: "right_clip_id must differ from source clip_id",
+                    });
+                }
+                if *left_duration <= Ticks::ZERO || *restored_duration <= *left_duration {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.restored_duration",
+                        reason: "restored_duration must be strictly greater than positive left_duration",
+                    });
+                }
+                Ok(())
+            }
+            Self::ClipMoved {
+                composition_id,
+                from_track_id,
+                from_index,
+                to_track_id,
+                to_index,
+                clip_id,
+                old_timeline_in,
+                new_timeline_in,
+            } => {
+                let _ = (from_index, to_index);
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(from_track_id, "diff.from_track_id")?;
+                validate_identifier(to_track_id, "diff.to_track_id")?;
+                validate_identifier(clip_id, "diff.clip_id")?;
+                if *old_timeline_in < Ticks::ZERO || *new_timeline_in < Ticks::ZERO {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timeline_in",
+                        reason: "clip timeline_in cannot be negative",
+                    });
+                }
+                Ok(())
+            }
+            Self::TimelineRippleApplied {
+                composition_id,
+                removed_range,
+                track_transitions,
+                audio_track_transitions,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                let _ = validate_positive_nonnegative_range(*removed_range, "diff.removed_range")?;
+                if audio_track_transitions.len() > MAX_AUDIO_TRACKS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.audio_track_transitions",
+                        reason: "timeline ripple diff exceeds maximum allowed audio tracks",
+                    });
+                }
+                let mut seen_tracks = BTreeSet::new();
+                for transition in track_transitions {
+                    transition.validate()?;
+                    if !seen_tracks.insert(transition.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.track_transitions",
+                            reason: "duplicate track_id in timeline ripple diff",
+                        });
+                    }
+                }
+                for transition in audio_track_transitions {
+                    transition.validate()?;
+                    if !seen_tracks.insert(transition.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.audio_track_transitions",
+                            reason: "duplicate track_id in timeline ripple diff",
+                        });
+                    }
+                }
                 Ok(())
             }
         }

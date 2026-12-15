@@ -36,6 +36,7 @@ fn make_video_smart_media(id: &str, storage: MediaStorage, asset_path: &str, siz
         size_bytes,
         width: 128,
         height: 96,
+        duration: None,
     }
 }
 

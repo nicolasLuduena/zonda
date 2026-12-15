@@ -110,10 +110,12 @@ ael.Invariant("deterministic_project_persistence") {
 ael.Invariant("exact_rational_time") {
     category = "consistency"
     title = "Exact integer/rational time without floating-point drift"
-    statement = "All timed Timeline, Track, Clip, and eval(doc, t) calculations use exact zonda-time integer ticks and reduced rationals with zero floating-point drift."
+    statement = "All timed Timeline, Track, Clip, eval(doc, t), and timeline edit Command/Transaction calculations use exact zonda-time integer ticks and reduced rationals with zero floating-point drift."
     scope = [
         ref.component("zonda_time")
         ref.component("zonda_doc")
+        ref.component("zonda_proto")
+        ref.component("zonda_engine")
     ]
 }
 
@@ -383,6 +385,9 @@ ael.Component("zonda_proto") {
     title = "zonda-proto (L4 typed protocol crate)"
     statement = "Defines typed Command, Transaction, DocumentDiff, and bounded pre-decode JSON parsers without engine internals or Rune."
     uses = [
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Parameterize timeline edit Commands and DiffOps exclusively with exact Ticks and TimeRange values."
+        }
         ael.Use(ref.component("zonda_doc")) {
             purpose = "Reference core document types and reuse bounded JSON depth and identifier validators."
         }
@@ -424,6 +429,7 @@ ael.Component("zonda_proto") {
     preserves = [
         ref.invariant("strict_layer_firewall")
         ref.invariant("bounded_untrusted_parsing")
+        ref.invariant("exact_rational_time")
         ref.invariant("atomic_transactions_and_undo_redo")
     ]
 }
@@ -487,6 +493,9 @@ ael.Component("zonda_engine") {
     title = "zonda-engine (L2 Command Bus, Undo/Redo, and SQLite Time Travel Snapshots)"
     statement = "Owns atomic Transaction execution, monotonic revision tracking, deterministic Undo/Redo persistence, and compressed SQLite Time Travel Snapshots in .zonda/history.db."
     uses = [
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Validate and execute exact integer/rational timeline edit Transactions without floating-point drift."
+        }
         ael.Use(ref.component("zonda_doc")) {
             purpose = "Validate, transform, and atomically persist Project documents and .zonda/ history."
         }
@@ -528,6 +537,7 @@ ael.Component("zonda_engine") {
         ref.invariant("strict_layer_firewall")
         ref.invariant("bounded_untrusted_parsing")
         ref.invariant("canonical_path_boundaries")
+        ref.invariant("exact_rational_time")
         ref.invariant("atomic_transactions_and_undo_redo")
         ref.invariant("sqlite_time_travel_snapshots")
     ]
@@ -937,8 +947,11 @@ impl.Bind(ref.component("zonda_proto")) {
     owns = [impl.glob("crates/zonda-proto/src/**")]
     code = [
         impl.symbol("command::Command")
+        impl.symbol("command::RippleDeleteTarget")
         impl.symbol("command::Transaction")
         impl.symbol("diff::DocumentDiff")
+        impl.symbol("diff::TrackClipsTransition")
+        impl.symbol("diff::AudioTrackClipsTransition")
     ]
 }
 
@@ -1142,6 +1155,9 @@ impl.Bind(ref.invariant("exact_rational_time")) {
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-doc/tests/acceptance_overlay_and_mp4_model.rs")
         impl.file("crates/zonda-doc/tests/acceptance_audio_tracks_and_eval.rs")
+        impl.file("crates/zonda-proto/tests/acceptance_timeline_edit_proto.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs")
+        impl.file("crates/zonda/tests/acceptance_timeline_edit_render_cli.rs")
     ]
 }
 
@@ -1162,15 +1178,18 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs")
         impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_variables_mirror_sync.rs")
+        impl.file("crates/zondad/tests/acceptance_timeline_edit_mirror_sync.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda/tests/acceptance_variables_export_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_timeline_edit_render_cli.rs")
     ]
 }
 
