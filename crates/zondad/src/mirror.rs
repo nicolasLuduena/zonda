@@ -400,6 +400,16 @@ fn apply_single_op(
             copy_doc,
             content,
         } => {
+            let path_in_use = project.deliverables.values().any(|d| {
+                d.copy_docs
+                    .iter()
+                    .any(|existing| existing.path == copy_doc.path)
+            });
+            if path_in_use {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc path `{}` already exists", copy_doc.path),
+                });
+            }
             let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
                 DaemonError::MirrorApply {
                     reason: format!("deliverable `{deliverable_id}` not found"),
@@ -408,7 +418,7 @@ fn apply_single_op(
             if deliv
                 .copy_docs
                 .iter()
-                .any(|existing| existing.id == copy_doc.id || existing.path == copy_doc.path)
+                .any(|existing| existing.id == copy_doc.id)
             {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("copy doc `{}` already exists", copy_doc.id),
@@ -416,6 +426,11 @@ fn apply_single_op(
             }
             deliv.copy_docs.push(copy_doc.clone());
             if let Some(docs) = copy_docs {
+                if docs.contains_key(&copy_doc.path) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc content for `{}` already exists", copy_doc.path),
+                    });
+                }
                 docs.insert(copy_doc.path.clone(), content.clone());
             }
             Ok(())
@@ -439,9 +454,22 @@ fn apply_single_op(
                     reason: format!("copy doc `{copy_doc_id}` not found"),
                 });
             };
+            let matches_path = deliv
+                .copy_docs
+                .get(pos)
+                .is_some_and(|existing| existing.path == *path);
+            if !matches_path {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc `{copy_doc_id}` path mismatch during removal"),
+                });
+            }
             let _ = deliv.copy_docs.remove(pos);
-            if let Some(docs) = copy_docs {
-                let _ = docs.remove(path);
+            if let Some(docs) = copy_docs
+                && docs.remove(path).is_none()
+            {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("copy doc content for `{path}` missing during removal"),
+                });
             }
             Ok(())
         }
