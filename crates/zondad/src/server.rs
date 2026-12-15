@@ -44,10 +44,10 @@ use crate::error::DaemonError;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
-    ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
-    ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
-    ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
+    ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
+    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TxDispatchRequest, TxResponse, WsServerMessage,
@@ -570,6 +570,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         post(handle_apply_platform_preset),
                     )
                     .route(
+                        "/v1/plugins/brand-kits/apply",
+                        post(handle_apply_brand_kit),
+                    )
+                    .route(
                         "/v1/plugins/tools/transcribe",
                         post(handle_transcribe_media),
                     )
@@ -1057,6 +1061,46 @@ async fn handle_apply_platform_preset(
     let mut session = session_lock.lock().await;
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_apply_brand_kit(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ApplyBrandKitRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let tx =
+        registry.build_apply_brand_kit_transaction(&req.brand_kit_id, session.engine.project())?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
     session.refresh_hashes()?;
 
@@ -1687,7 +1731,9 @@ impl IntoResponse for ApiError {
             }
             DaemonError::MediaToolTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             DaemonError::Plugin(
-                PluginError::PresetNotFound { .. } | PluginError::ToolNotFound { .. },
+                PluginError::PresetNotFound { .. }
+                | PluginError::BrandKitNotFound { .. }
+                | PluginError::ToolNotFound { .. },
             )
             | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
             | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {

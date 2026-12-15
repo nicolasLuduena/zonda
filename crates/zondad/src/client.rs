@@ -22,10 +22,10 @@ use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
-    ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
-    ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
-    ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
+    ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
+    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TxDispatchRequest, TxResponse, WsServerMessage,
@@ -362,6 +362,25 @@ impl DaemonClient {
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
         self.request_json(Method::POST, "/v1/plugins/presets/apply", &req)
+            .await
+    }
+
+    pub async fn apply_brand_kit(
+        &self,
+        project_dir: &Path,
+        brand_kit_id: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = ApplyBrandKitRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            brand_kit_id: brand_kit_id.to_string(),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/plugins/brand-kits/apply", &req)
             .await
     }
 
