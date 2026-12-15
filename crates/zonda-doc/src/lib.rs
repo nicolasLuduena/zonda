@@ -10,6 +10,7 @@
 
 mod audio;
 mod bounds;
+mod caption;
 mod copy_doc;
 mod document;
 mod error;
@@ -26,6 +27,18 @@ pub use audio::{
 pub use bounds::{
     DEFAULT_MAX_JSON_BYTES, DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file,
     validate_json_depth, validate_json_value_depth,
+};
+pub use caption::{
+    AppliedCaptionStyleRef, AppliedCaptionStylesExt, CAPTION_STYLE_EXT_NAMESPACE,
+    CAPTION_STYLE_EXT_SCHEMA_VERSION, CaptionAnimationMode, CaptionEasing, CaptionOutlineStyle,
+    CaptionPillScope, CaptionPillStyle, CaptionScaleCurve, CaptionShadowStyle, CaptionStyle,
+    CaptionTrackStyle, CaptionWordState, DEFAULT_CAPTION_MAX_GAP_TICKS, EvaluatedCaptionLayer,
+    EvaluatedCaptionWord, MAX_CAPTION_CLIP_OVERRIDES_PER_TRACK, MAX_CAPTION_OUTLINE_WIDTH_PX,
+    MAX_CAPTION_PILL_PADDING_PX, MAX_CAPTION_PILL_RADIUS_PX, MAX_CAPTION_SCALE,
+    MAX_CAPTION_SHADOW_BLUR_PX, MAX_CAPTION_SHADOW_OFFSET_PX, MAX_CAPTION_TRACK_STYLES,
+    MAX_CAPTION_WORDS_PER_LINE, MIN_CAPTION_SCALE, MIN_CAPTION_WORDS_PER_LINE,
+    progress_bps_from_ticks, progress_f32_from_ticks, read_caption_styles_ext,
+    write_caption_styles_ext,
 };
 pub use copy_doc::{
     CopyDoc, DOCS_DIR_NAME, MAX_COPY_DOC_BYTES, MAX_COPY_DOC_PATH_BYTES,

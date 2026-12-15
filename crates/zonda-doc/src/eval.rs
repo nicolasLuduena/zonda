@@ -1,10 +1,15 @@
 use zonda_time::{Rational, Ticks};
 
 use crate::audio::{AudioClip, AudioTrack};
+use crate::caption::{
+    CaptionStyle, CaptionTrackStyle, CaptionWordState, DEFAULT_CAPTION_MAX_GAP_TICKS,
+    EvaluatedCaptionLayer, EvaluatedCaptionWord, progress_bps_from_ticks, progress_f32_from_ticks,
+    read_caption_styles_ext,
+};
 use crate::document::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, MAX_FONT_SIZE,
-    MIN_FONT_SIZE, MediaStorage, Page, SmartMedia, TextAlignment, TextStyle, Timeline, Track,
-    TrackKind, Transform2D,
+    MAX_TEXT_LAYER_BYTES, MIN_FONT_SIZE, MediaStorage, Page, SmartMedia, TextAlignment, TextStyle,
+    Timeline, Track, TrackKind, Transform2D,
 };
 use crate::error::DocError;
 use crate::project::Project;
@@ -71,6 +76,7 @@ pub enum EvaluatedLayer {
     Video(EvaluatedVideoLayer),
     Text(EvaluatedTextLayer),
     Audio(EvaluatedAudioLayer),
+    Caption(EvaluatedCaptionLayer),
 }
 
 /// Pure evaluated audio clip span across a timed Composition's Timeline for deterministic mixing.
@@ -528,6 +534,7 @@ fn eval_timed_timeline(
     } = timeline;
 
     let (output_width, output_height) = output_override.unwrap_or((*canvas_width, *canvas_height));
+    let caption_styles_ext = read_caption_styles_ext(project)?;
     let mut evaluated_layers = Vec::new();
 
     for track in tracks {
@@ -540,6 +547,26 @@ fn eval_timed_timeline(
         } = track;
 
         if !*visible {
+            continue;
+        }
+
+        if *kind == TrackKind::Caption
+            && let Some(track_binding) = caption_styles_ext
+                .as_ref()
+                .and_then(|ext| ext.track_style(composition_id, track_id))
+            && (track_binding.track_style.is_some() || !track_binding.clip_styles.is_empty())
+        {
+            if let Some(layer) = eval_styled_caption_track(
+                project,
+                track_id,
+                clips,
+                track_binding,
+                t,
+                *canvas_width,
+                *canvas_height,
+            )? {
+                evaluated_layers.push(layer);
+            }
             continue;
         }
 
@@ -722,6 +749,300 @@ fn eval_timed_timeline(
         output_height,
         background: *background,
         layers: evaluated_layers,
+    })
+}
+
+fn eval_styled_caption_track(
+    project: &Project,
+    track_id: &str,
+    clips: &[Clip],
+    track_binding: &CaptionTrackStyle,
+    t: Ticks,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Result<Option<EvaluatedLayer>, DocError> {
+    if clips.is_empty() {
+        return Ok(None);
+    }
+
+    // Sort references deterministically by exact timeline_in (with clip id tie-breaker).
+    let mut ordered: Vec<&Clip> = clips.iter().collect();
+    ordered.sort_by(|a, b| a.timeline_in.cmp(&b.timeline_in).then_with(|| a.id.cmp(&b.id)));
+
+    // First check whether an exact clip contains `t`.
+    let mut active_pos: Option<usize> = None;
+    for (idx, clip) in ordered.iter().enumerate() {
+        let range = clip.timeline_range()?;
+        if range.contains(t) {
+            active_pos = Some(idx);
+            break;
+        }
+    }
+
+    if let Some(pos) = active_pos {
+        let Some(&active_clip) = ordered.get(pos) else {
+            return Ok(None);
+        };
+        let Some(active_style) = track_binding.style_for_clip(&active_clip.id) else {
+            // Track has only clip-level overrides for other clips; preserve unstyled Text fallback.
+            let transcript =
+                project
+                    .transcripts
+                    .get(&active_clip.media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "transcript",
+                        id: active_clip.media_id.clone(),
+                    })?;
+            let font_size = ((canvas_height as f32) * 0.045).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            let max_width = ((canvas_width as f32) * 0.90).clamp(1.0, canvas_width as f32);
+            return Ok(Some(EvaluatedLayer::Text(EvaluatedTextLayer {
+                layer_id: active_clip.id.clone(),
+                text: active_clip.name.clone(),
+                language: transcript.language.clone(),
+                style: TextStyle {
+                    font_family: "Liberation Sans".to_string(),
+                    font_size,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: Some(max_width),
+                },
+                transform: active_clip.transform,
+                opacity: active_clip.opacity,
+            })));
+        };
+
+        let groups = partition_caption_phrase_groups(&ordered, track_binding)?;
+        let Some((group_start, group_end, group_style)) = groups
+            .into_iter()
+            .find(|(start, end, _)| pos >= *start && pos < *end)
+        else {
+            return Ok(None);
+        };
+        let _ = active_style;
+        let Some(slice) = ordered.get(group_start..group_end) else {
+            return Ok(None);
+        };
+        let layer = build_evaluated_caption_layer(
+            project,
+            track_id,
+            slice,
+            group_style,
+            Some(pos.saturating_sub(group_start)),
+            t,
+            canvas_width,
+            canvas_height,
+        )?;
+        return Ok(Some(EvaluatedLayer::Caption(layer)));
+    }
+
+    // No clip directly contains `t`; keep the phrase visible without flicker during short
+    // inter-word gaps (<= max_gap_ticks) inside an already-partitioned styled phrase.
+    let groups = partition_caption_phrase_groups(&ordered, track_binding)?;
+    for (group_start, group_end, group_style) in groups {
+        let Some(slice) = ordered.get(group_start..group_end) else {
+            continue;
+        };
+        let (Some(&first), Some(&last)) = (slice.first(), slice.last()) else {
+            continue;
+        };
+        let last_end = last.timeline_range()?.end;
+        if t >= first.timeline_in && t < last_end {
+            let layer = build_evaluated_caption_layer(
+                project,
+                track_id,
+                slice,
+                group_style,
+                None,
+                t,
+                canvas_width,
+                canvas_height,
+            )?;
+            return Ok(Some(EvaluatedLayer::Caption(layer)));
+        }
+    }
+
+    Ok(None)
+}
+
+fn partition_caption_phrase_groups<'a>(
+    ordered: &[&'a Clip],
+    track_binding: &'a CaptionTrackStyle,
+) -> Result<Vec<(usize, usize, &'a CaptionStyle)>, DocError> {
+    let mut groups: Vec<(usize, usize, &'a CaptionStyle)> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < ordered.len() {
+        let Some(&first_clip) = ordered.get(idx) else {
+            break;
+        };
+        let Some(style) = track_binding.style_for_clip(&first_clip.id) else {
+            idx = idx.saturating_add(1);
+            continue;
+        };
+
+        let max_words = usize::from(style.max_words_per_line.max(1));
+        let max_gap = style.max_gap_ticks.unwrap_or(DEFAULT_CAPTION_MAX_GAP_TICKS);
+        let group_start = idx;
+        let mut prev_end = first_clip.timeline_range()?.end;
+        let group_media_id = first_clip.media_id.as_str();
+        idx = idx.saturating_add(1);
+
+        while idx < ordered.len() && (idx.saturating_sub(group_start)) < max_words {
+            let Some(&next_clip) = ordered.get(idx) else {
+                break;
+            };
+            if next_clip.media_id != group_media_id {
+                break;
+            }
+            if track_binding.style_for_clip(&next_clip.id) != Some(style) {
+                break;
+            }
+            let gap = next_clip.timeline_in.checked_sub(prev_end)?;
+            if gap > max_gap {
+                break;
+            }
+            prev_end = next_clip.timeline_range()?.end;
+            idx = idx.saturating_add(1);
+        }
+
+        groups.push((group_start, idx, style));
+    }
+
+    Ok(groups)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_evaluated_caption_layer(
+    project: &Project,
+    track_id: &str,
+    phrase_clips: &[&Clip],
+    style: &CaptionStyle,
+    active_word_index: Option<usize>,
+    t: Ticks,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Result<EvaluatedCaptionLayer, DocError> {
+    let Some(&anchor_clip) = active_word_index
+        .and_then(|i| phrase_clips.get(i))
+        .or_else(|| phrase_clips.first())
+    else {
+        return Err(DocError::InvalidField {
+            field: "track.clips",
+            reason: "caption phrase group cannot be empty",
+        });
+    };
+
+    let transcript =
+        project
+            .transcripts
+            .get(&anchor_clip.media_id)
+            .ok_or_else(|| DocError::MissingReference {
+                kind: "transcript",
+                id: anchor_clip.media_id.clone(),
+            })?;
+
+    let mut full_text = String::new();
+    let mut words = Vec::with_capacity(phrase_clips.len());
+
+    for (word_idx, &clip) in phrase_clips.iter().enumerate() {
+        if word_idx > 0 {
+            full_text.push(' ');
+        }
+        let byte_start = full_text.len();
+        full_text.push_str(&clip.name);
+        let byte_end = full_text.len();
+
+        if full_text.len() > MAX_TEXT_LAYER_BYTES {
+            return Err(DocError::TextTooLong {
+                actual: full_text.len(),
+                max: MAX_TEXT_LAYER_BYTES,
+            });
+        }
+
+        let clip_range = clip.timeline_range()?;
+        let (state, elapsed_ticks, progress_bps, progress, scale, color, font_weight) =
+            if active_word_index == Some(word_idx) {
+                let elapsed = t.checked_sub(clip.timeline_in)?;
+                let bps = progress_bps_from_ticks(elapsed, clip.duration);
+                let prog = progress_f32_from_ticks(elapsed, clip.duration);
+                let sc = style.scale_curve.evaluate(prog);
+                (
+                    CaptionWordState::Active,
+                    elapsed,
+                    bps,
+                    prog,
+                    sc,
+                    style.active_color,
+                    style.active_font_weight,
+                )
+            } else if t >= clip_range.end {
+                (
+                    CaptionWordState::Spoken,
+                    clip.duration,
+                    10_000,
+                    1.0,
+                    style.scale_curve.base_scale,
+                    style.spoken_color,
+                    style.font_weight,
+                )
+            } else {
+                (
+                    CaptionWordState::Upcoming,
+                    Ticks::ZERO,
+                    0,
+                    0.0,
+                    style.scale_curve.base_scale,
+                    style.base_color,
+                    style.font_weight,
+                )
+            };
+
+        words.push(EvaluatedCaptionWord {
+            clip_id: clip.id.clone(),
+            word_index: word_idx,
+            text: clip.name.clone(),
+            byte_start,
+            byte_end,
+            state,
+            timeline_in: clip.timeline_in,
+            duration: clip.duration,
+            elapsed_ticks,
+            progress_bps,
+            progress,
+            scale,
+            color,
+            font_weight,
+        });
+    }
+
+    let font_size = style
+        .font_size
+        .unwrap_or_else(|| ((canvas_height as f32) * 0.055).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+    let max_width = style
+        .max_width
+        .or_else(|| Some(((canvas_width as f32) * 0.88).clamp(1.0, canvas_width as f32)));
+
+    Ok(EvaluatedCaptionLayer {
+        track_id: track_id.to_string(),
+        active_clip_id: active_word_index.map(|_| anchor_clip.id.clone()),
+        active_word_index,
+        full_text,
+        language: transcript.language.clone(),
+        mode: style.mode,
+        font_family: style.font_family.clone(),
+        font_size,
+        alignment: style.alignment,
+        max_width,
+        base_color: style.base_color,
+        active_color: style.active_color,
+        spoken_color: style.spoken_color,
+        background_pill: style.background_pill,
+        outline: style.outline,
+        shadow: style.shadow,
+        words,
+        transform: anchor_clip.transform,
+        opacity: anchor_clip.opacity,
     })
 }
 

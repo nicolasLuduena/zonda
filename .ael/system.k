@@ -949,6 +949,14 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("variables::LayerVariableBinding")
         impl.symbol("transcript::TranscriptDocument")
         impl.symbol("transcript::save_transcript_asset")
+        impl.symbol("caption::CaptionStyle")
+        impl.symbol("caption::CaptionAnimationMode")
+        impl.symbol("caption::CaptionScaleCurve")
+        impl.symbol("caption::EvaluatedCaptionLayer")
+        impl.symbol("caption::EvaluatedCaptionWord")
+        impl.symbol("caption::AppliedCaptionStylesExt")
+        impl.symbol("caption::read_caption_styles_ext")
+        impl.symbol("caption::write_caption_styles_ext")
     ]
 }
 
@@ -992,8 +1000,13 @@ impl.Bind(ref.component("zonda_plugin")) {
         impl.symbol("skill::build_set_project_skill_enabled_transaction")
         impl.symbol("builtin::builtin_platform_presets_manifest")
         impl.symbol("builtin::builtin_social_copy_manifest")
+        impl.symbol("builtin::builtin_caption_styles_manifest")
         impl.symbol("builtin::builtin_starter_skills")
         impl.symbol("builtin::builtin_whisper_media_tool_manifest")
+        impl.symbol("caption_style::CaptionStylePackManifest")
+        impl.symbol("caption_style::CaptionStylePreset")
+        impl.symbol("caption_style::ApplyCaptionStyleOptions")
+        impl.symbol("caption_style::read_applied_caption_styles")
     ]
 }
 
@@ -1112,6 +1125,8 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda/tests/acceptance_workspace_and_ael.rs")
         impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_social_copy_helpers.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_caption_style_pack.rs")
+        impl.file("crates/zonda-render/tests/acceptance_animated_captions_and_goldens.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zonda-acp/tests/acceptance_render_frame_host_contract.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
@@ -1127,6 +1142,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-plugin/tests/acceptance_brand_kit.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_social_copy_helpers.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_caption_style_pack.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_starter_skills.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
@@ -1140,6 +1156,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zondad/tests/acceptance_command_registry.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_social_copy_helpers.rs")
+        impl.file("crates/zondad/tests/acceptance_caption_style_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_skills_reload_and_toggle.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
@@ -1160,6 +1177,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-plugin/tests/acceptance_brand_kit.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_social_copy_helpers.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_caption_style_pack.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_starter_skills.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
@@ -1172,6 +1190,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_command_registry.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_social_copy_helpers.rs")
+        impl.file("crates/zondad/tests/acceptance_caption_style_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_skills_reload_and_toggle.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
@@ -1214,6 +1233,7 @@ impl.Bind(ref.invariant("exact_rational_time")) {
     verified_by = [
         impl.file("crates/zonda-time/tests/acceptance_exact_time.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_animated_captions_eval.rs")
         impl.file("crates/zonda-doc/tests/acceptance_overlay_and_mp4_model.rs")
         impl.file("crates/zonda-doc/tests/acceptance_audio_tracks_and_eval.rs")
         impl.file("crates/zonda-proto/tests/acceptance_timeline_edit_proto.rs")

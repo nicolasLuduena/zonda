@@ -11,6 +11,7 @@ use crate::bounds::{
     DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file, validate_json_depth,
     validate_json_value_depth,
 };
+use crate::caption::{CAPTION_STYLE_EXT_NAMESPACE, read_caption_styles_ext};
 use crate::document::{Composition, CompositionKind, Deliverable, SmartMedia};
 use crate::error::DocError;
 use crate::media::{MissingMedia, inspect_missing_media};
@@ -466,6 +467,9 @@ impl Project {
                 });
             }
             validate_json_value_depth(value, DEFAULT_MAX_JSON_DEPTH)?;
+        }
+        if ext.contains_key(CAPTION_STYLE_EXT_NAMESPACE) {
+            let _ = read_caption_styles_ext(self)?;
         }
         Ok(())
     }

@@ -43,7 +43,8 @@ pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
 pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
-    ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
+    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyPlatformPresetRequest, ChatCancelResponse,
+    ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,

@@ -16,8 +16,12 @@ use crate::brand_kit::{
 };
 use crate::builtin::{
     BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
-    builtin_platform_presets_manifest, builtin_social_copy_manifest, builtin_starter_skills,
-    builtin_whisper_media_tool_manifest,
+    builtin_caption_styles_manifest, builtin_platform_presets_manifest,
+    builtin_social_copy_manifest, builtin_starter_skills, builtin_whisper_media_tool_manifest,
+};
+use crate::caption_style::{
+    ApplyCaptionStyleOptions, CAPTION_STYLE_MANIFEST_FILE_NAME, CaptionStylePackManifest,
+    CaptionStylePreset,
 };
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
@@ -133,6 +137,17 @@ pub struct ResolvedCopyTemplate {
     pub manifest_path: Option<String>,
 }
 
+/// Resolved declarative Animated Caption Style preset paired with its owning plugin ID and tier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedCaptionStyle {
+    pub preset: CaptionStylePreset,
+    pub plugin_id: String,
+    pub source: PluginSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+}
+
 /// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs, skills, and warnings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginRegistry {
@@ -143,6 +158,7 @@ pub struct PluginRegistry {
     skills: BTreeMap<String, ResolvedSkill>,
     copy_guides: BTreeMap<String, ResolvedCopyGuide>,
     copy_templates: BTreeMap<String, ResolvedCopyTemplate>,
+    caption_styles: BTreeMap<String, ResolvedCaptionStyle>,
     warnings: Vec<PluginWarning>,
 }
 
@@ -185,6 +201,7 @@ impl PluginRegistry {
             skills: BTreeMap::new(),
             copy_guides: BTreeMap::new(),
             copy_templates: BTreeMap::new(),
+            caption_styles: BTreeMap::new(),
             warnings: Vec::new(),
         };
 
@@ -219,8 +236,14 @@ impl PluginRegistry {
         builtin_social_copy.validate()?;
         registry.register_social_copy_manifest(builtin_social_copy, PluginSource::BuiltIn, None);
 
-        // 2. Global user plugins (`~/.config/zonda/plugins/`) and skills (`~/.config/zonda/skills/`).
+        let builtin_caption_styles = builtin_caption_styles_manifest();
+        builtin_caption_styles.validate()?;
+        registry.register_caption_style_pack(builtin_caption_styles, PluginSource::BuiltIn, None);
+
+        // 2. Global user plugins (`~/.config/zonda/plugins/`), optional top-level
+        //    `~/.config/zonda/caption-styles.json`, and skills (`~/.config/zonda/skills/`).
         if let Some(cfg_dir) = global_config_dir {
+            registry.scan_global_caption_styles_file(cfg_dir, limits);
             registry.scan_parent_plugins_dir(cfg_dir, PluginSource::Global, limits);
             registry.scan_global_skills_dir(cfg_dir, limits);
         }
@@ -447,6 +470,53 @@ impl PluginRegistry {
             .build_instantiate_transaction(project, options)
     }
 
+    /// Returns all active Animated Caption Style presets sorted deterministically by preset ID.
+    pub fn caption_styles(&self) -> Vec<&ResolvedCaptionStyle> {
+        self.caption_styles.values().collect()
+    }
+
+    /// Looks up an active Animated Caption Style preset by preset ID (e.g. `"karaoke"`, `"word-highlight"`, `"pop"`).
+    pub fn caption_style(&self, preset_id: &str) -> Option<&ResolvedCaptionStyle> {
+        self.caption_styles.get(preset_id)
+    }
+
+    /// Emits typed `zonda-proto::Command`s applying caption style `preset_id` to a caption track or
+    /// specific caption clips without mutating `project` directly (ADR-0001).
+    pub fn apply_caption_style_commands(
+        &self,
+        preset_id: &str,
+        project: &Project,
+        options: &ApplyCaptionStyleOptions,
+    ) -> Result<Vec<Command>, PluginError> {
+        let resolved =
+            self.caption_styles
+                .get(preset_id)
+                .ok_or_else(|| PluginError::CaptionStyleNotFound {
+                    preset_id: preset_id.to_string(),
+                })?;
+        resolved
+            .preset
+            .apply_commands(&resolved.plugin_id, project, options)
+    }
+
+    /// Builds a validated atomic `zonda-proto::Transaction` applying caption style `preset_id` onto `project`.
+    pub fn build_apply_caption_style_transaction(
+        &self,
+        preset_id: &str,
+        project: &Project,
+        options: &ApplyCaptionStyleOptions,
+    ) -> Result<Transaction, PluginError> {
+        let resolved =
+            self.caption_styles
+                .get(preset_id)
+                .ok_or_else(|| PluginError::CaptionStyleNotFound {
+                    preset_id: preset_id.to_string(),
+                })?;
+        resolved
+            .preset
+            .build_apply_transaction(&resolved.plugin_id, project, options)
+    }
+
     /// Returns structured warnings emitted while loading untrusted global or project-local manifests.
     pub fn warnings(&self) -> &[PluginWarning] {
         &self.warnings
@@ -656,6 +726,32 @@ impl PluginRegistry {
         }
     }
 
+    fn register_caption_style_pack(
+        &mut self,
+        manifest: CaptionStylePackManifest,
+        source: PluginSource,
+        manifest_path: Option<String>,
+    ) {
+        let plugin_id = manifest.id;
+        for preset in manifest.caption_styles {
+            let should_insert = match self.caption_styles.get(&preset.id) {
+                Some(existing) => source >= existing.source,
+                None => true,
+            };
+            if should_insert {
+                self.caption_styles.insert(
+                    preset.id.clone(),
+                    ResolvedCaptionStyle {
+                        preset,
+                        plugin_id: plugin_id.clone(),
+                        source,
+                        manifest_path: manifest_path.clone(),
+                    },
+                );
+            }
+        }
+    }
+
     fn rebuild_platform_presets(&mut self) {
         self.platform_presets.clear();
         for tier in [
@@ -674,6 +770,55 @@ impl PluginRegistry {
                         },
                     );
                 }
+            }
+        }
+    }
+
+    fn scan_global_caption_styles_file(&mut self, cfg_dir: &Path, limits: PluginParseLimits) {
+        let canonical_cfg = match fs::canonicalize(cfg_dir) {
+            Ok(path) => path,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(_) => return,
+        };
+        if !canonical_cfg.is_dir() {
+            return;
+        }
+        match verify_existing_child_within_root(&canonical_cfg, CAPTION_STYLE_MANIFEST_FILE_NAME) {
+            Ok(Some(path)) => {
+                if path.is_file() {
+                    self.load_caption_style_file(&path, PluginSource::Global, limits);
+                } else {
+                    self.warnings.push(PluginWarning {
+                        source: PluginSource::Global,
+                        path: path.to_string_lossy().into_owned(),
+                        code: PluginWarningCode::InvalidManifest,
+                        message: format!(
+                            "{CAPTION_STYLE_MANIFEST_FILE_NAME} is not a regular file"
+                        ),
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(DocError::PathTraversal { path }) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::Global,
+                    path: path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::PathTraversal,
+                    message: format!(
+                        "{CAPTION_STYLE_MANIFEST_FILE_NAME} escapes config root via symlink"
+                    ),
+                });
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::Global,
+                    path: canonical_cfg
+                        .join(CAPTION_STYLE_MANIFEST_FILE_NAME)
+                        .to_string_lossy()
+                        .into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
             }
         }
     }
@@ -857,6 +1002,7 @@ impl PluginRegistry {
                     MEDIA_TOOL_MANIFEST_FILE_NAME,
                     BRAND_KIT_MANIFEST_FILE_NAME,
                     SOCIAL_COPY_MANIFEST_FILE_NAME,
+                    CAPTION_STYLE_MANIFEST_FILE_NAME,
                 ] {
                     match verify_existing_child_within_root(&canonical_entry, manifest_file_name) {
                         Ok(Some(manifest_path)) => {
@@ -886,6 +1032,8 @@ impl PluginRegistry {
                                     );
                                 } else if manifest_file_name == SOCIAL_COPY_MANIFEST_FILE_NAME {
                                     self.load_social_copy_file(&manifest_path, source, limits);
+                                } else if manifest_file_name == CAPTION_STYLE_MANIFEST_FILE_NAME {
+                                    self.load_caption_style_file(&manifest_path, source, limits);
                                 } else {
                                     self.load_manifest_file(
                                         &manifest_path,
@@ -998,6 +1146,11 @@ impl PluginRegistry {
 
         if looks_like_social_copy_manifest(&bytes, limits) {
             self.parse_and_register_social_copy(manifest_path, &bytes, source, limits);
+            return;
+        }
+
+        if looks_like_caption_style_manifest(&bytes, limits) {
+            self.parse_and_register_caption_styles(manifest_path, &bytes, source, limits);
             return;
         }
 
@@ -1196,6 +1349,64 @@ impl PluginRegistry {
         }
     }
 
+    fn load_caption_style_file(
+        &mut self,
+        manifest_path: &Path,
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        let doc_limits = ParseLimits {
+            max_bytes: limits.max_bytes,
+            max_depth: limits.max_depth,
+        };
+        let bytes = match read_bounded_file(manifest_path, doc_limits) {
+            Ok(bytes) => bytes,
+            Err(DocError::FileTooLarge { actual, max }) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::ManifestTooLarge,
+                    message: format!(
+                        "caption style pack manifest exceeds size limit ({actual} bytes > {max} bytes)"
+                    ),
+                });
+                return;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        self.parse_and_register_caption_styles(manifest_path, &bytes, source, limits);
+    }
+
+    fn parse_and_register_caption_styles(
+        &mut self,
+        manifest_path: &Path,
+        bytes: &[u8],
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        match CaptionStylePackManifest::from_json_bytes_with_limits(bytes, limits) {
+            Ok(manifest) => {
+                self.register_caption_style_pack(
+                    manifest,
+                    source,
+                    Some(manifest_path.to_string_lossy().into_owned()),
+                );
+            }
+            Err(err) => {
+                self.push_manifest_warning(manifest_path, source, err);
+            }
+        }
+    }
+
     fn push_manifest_warning(
         &mut self,
         manifest_path: &Path,
@@ -1219,6 +1430,7 @@ impl PluginRegistry {
             | PluginError::SkillNotFound { .. }
             | PluginError::CopyGuideNotFound { .. }
             | PluginError::CopyTemplateNotFound { .. }
+            | PluginError::CaptionStyleNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
             PluginError::SkillTooLarge { .. } => PluginWarningCode::SkillTooLarge,
@@ -1656,6 +1868,7 @@ impl PluginRegistry {
             | PluginError::SkillNotFound { .. }
             | PluginError::CopyGuideNotFound { .. }
             | PluginError::CopyTemplateNotFound { .. }
+            | PluginError::CaptionStyleNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_)
             | PluginError::Doc(DocError::InvalidField { .. })
@@ -1699,6 +1912,12 @@ struct TopLevelSocialCopyProbe {
     copy_guides: Option<serde_json::Value>,
     #[serde(default)]
     copy_templates: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct TopLevelCaptionStyleProbe {
+    #[serde(default)]
+    caption_styles: Option<serde_json::Value>,
 }
 
 fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
@@ -1749,5 +1968,20 @@ fn looks_like_social_copy_manifest(bytes: &[u8], limits: PluginParseLimits) -> b
     };
     serde_json::from_str::<TopLevelSocialCopyProbe>(text)
         .map(|probe| probe.copy_guides.is_some() || probe.copy_templates.is_some())
+        .unwrap_or(false)
+}
+
+fn looks_like_caption_style_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
+    if bytes.len() > limits.max_bytes {
+        return false;
+    }
+    if validate_json_depth(bytes, limits.max_depth).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    serde_json::from_str::<TopLevelCaptionStyleProbe>(text)
+        .map(|probe| probe.caption_styles.is_some())
         .unwrap_or(false)
 }

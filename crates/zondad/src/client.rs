@@ -24,7 +24,8 @@ use crate::commands::CommandRegistryResponse;
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
-    ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
+    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyPlatformPresetRequest, ChatCancelResponse,
+    ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
@@ -539,6 +540,18 @@ impl DaemonClient {
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
         self.request_json(Method::POST, "/v1/plugins/brand-kits/apply", &req)
+            .await
+    }
+
+    pub async fn apply_caption_style(
+        &self,
+        req: &ApplyCaptionStyleRequest,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(dir) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(dir))?;
+        }
+        self.request_json(Method::POST, "/v1/plugins/caption-styles/apply", req)
             .await
     }
 

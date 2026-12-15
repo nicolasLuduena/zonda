@@ -32,9 +32,9 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media,
 };
 use zonda_plugin::{
-    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, CopyTemplateInstantiateOptions,
-    GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry, ProjectSkillsExt,
-    SkillStateScope, build_set_project_skill_enabled_transaction,
+    ApplyCaptionStyleOptions, BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions,
+    CopyTemplateInstantiateOptions, GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry,
+    ProjectSkillsExt, SkillStateScope, build_set_project_skill_enabled_transaction,
     build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
     validate_skill_id,
 };
@@ -55,7 +55,8 @@ use crate::error::DaemonError;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
-    ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
+    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyPlatformPresetRequest, ChatCancelResponse,
+    ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
@@ -736,6 +737,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route(
                         "/v1/plugins/brand-kits/apply",
                         post(handle_apply_brand_kit),
+                    )
+                    .route(
+                        "/v1/plugins/caption-styles/apply",
+                        post(handle_apply_caption_style),
                     )
                     .route(
                         "/v1/plugins/social-copy/instantiate",
@@ -1894,6 +1899,54 @@ async fn handle_apply_brand_kit(
     }))
 }
 
+async fn handle_apply_caption_style(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ApplyCaptionStyleRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let options = ApplyCaptionStyleOptions {
+        composition_id: req.composition_id,
+        track_id: req.track_id,
+        clip_ids: req.clip_ids,
+    };
+    let tx = registry.build_apply_caption_style_transaction(
+        &req.preset_id,
+        session.engine.project(),
+        &options,
+    )?;
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    let _ = session.refresh_hashes();
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
 async fn handle_instantiate_copy_template(
     State(state): State<AppState>,
     body: Body,
@@ -2690,7 +2743,8 @@ impl IntoResponse for ApiError {
                 | PluginError::ToolNotFound { .. }
                 | PluginError::SkillNotFound { .. }
                 | PluginError::CopyGuideNotFound { .. }
-                | PluginError::CopyTemplateNotFound { .. },
+                | PluginError::CopyTemplateNotFound { .. }
+                | PluginError::CaptionStyleNotFound { .. },
             )
             | DaemonError::CopyDocNotFound { .. }
             | DaemonError::Media(
