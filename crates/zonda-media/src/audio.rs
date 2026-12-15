@@ -906,6 +906,10 @@ pub fn mix_audio_plan(
     }
     let total_frames_u64 = ticks_to_sample_ceil(plan.duration, TARGET_AUDIO_SAMPLE_RATE)?;
     if total_frames_u64 > MAX_AUDIO_MIX_SAMPLES {
+        if !plan.has_explicit_audio_tracks {
+            // Preserve video-only MP4 export for >10 min timelines that define no explicit AudioTracks.
+            return Ok(None);
+        }
         return Err(MediaError::EncodeFailed {
             message: format!(
                 "audio mix sample count {total_frames_u64} exceeds maximum supported limit ({MAX_AUDIO_MIX_SAMPLES})"
@@ -921,8 +925,15 @@ pub fn mix_audio_plan(
             message: "audio mix buffer length overflow".to_string(),
         })?;
 
-    // Only track whether each resolved path contains an audio stream (never cache full PCM buffers).
-    let mut has_audio_stream: HashMap<PathBuf, bool> = HashMap::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SourceAudioProbeStatus {
+        HasAudio,
+        NoAudioStream,
+        OptionalDecodeFailed,
+    }
+
+    // Track per-source availability without retaining decoded PCM buffers across spans.
+    let mut source_status: HashMap<PathBuf, SourceAudioProbeStatus> = HashMap::new();
     let mut acc: Option<Vec<f64>> = if plan.has_explicit_audio_tracks {
         Some(vec![0.0_f64; total_samples])
     } else {
@@ -948,13 +959,20 @@ pub fn mix_audio_plan(
                 }))?;
         let canonical_source = resolve_smart_media_path(project_dir, media)?;
 
-        if has_audio_stream.get(&canonical_source) == Some(&false) {
-            if !span.optional_video_audio {
-                return Err(MediaError::NoAudioStream {
-                    path: canonical_source,
-                });
+        match source_status.get(&canonical_source).copied() {
+            Some(SourceAudioProbeStatus::NoAudioStream) => {
+                if !span.optional_video_audio {
+                    return Err(MediaError::NoAudioStream {
+                        path: canonical_source,
+                    });
+                }
+                continue;
             }
-            continue;
+            Some(SourceAudioProbeStatus::OptionalDecodeFailed) if span.optional_video_audio => {
+                continue;
+            }
+            Some(SourceAudioProbeStatus::HasAudio | SourceAudioProbeStatus::OptionalDecodeFailed)
+            | None => {}
         }
 
         let Some((window_start, window_end)) = compute_span_source_window(
@@ -965,24 +983,34 @@ pub fn mix_audio_plan(
             span.playback_rate,
         )?
         else {
-            if !span.optional_video_audio && !has_audio_stream.contains_key(&canonical_source) {
+            if !span.optional_video_audio
+                && !matches!(
+                    source_status.get(&canonical_source),
+                    Some(SourceAudioProbeStatus::HasAudio)
+                )
+            {
                 let _ = probe_audio(&canonical_source)?;
-                has_audio_stream.insert(canonical_source, true);
+                source_status.insert(canonical_source, SourceAudioProbeStatus::HasAudio);
             }
             continue;
         };
 
         if span.effective_gain == 0.0 {
-            if !span.optional_video_audio && !has_audio_stream.contains_key(&canonical_source) {
+            if !span.optional_video_audio
+                && !matches!(
+                    source_status.get(&canonical_source),
+                    Some(SourceAudioProbeStatus::HasAudio)
+                )
+            {
                 let _ = probe_audio(&canonical_source)?;
-                has_audio_stream.insert(canonical_source, true);
+                source_status.insert(canonical_source, SourceAudioProbeStatus::HasAudio);
             }
             continue;
         }
 
         match decode_audio_window_48k_stereo(&canonical_source, window_start, Some(window_end)) {
             Ok(window_pcm) => {
-                has_audio_stream.insert(canonical_source, true);
+                source_status.insert(canonical_source, SourceAudioProbeStatus::HasAudio);
                 let mix_buf = acc.get_or_insert_with(|| vec![0.0_f64; total_samples]);
                 accumulate_clip_window(
                     mix_buf,
@@ -998,7 +1026,19 @@ pub fn mix_audio_plan(
                 // `window_pcm` drops immediately here before the next span is decoded.
             }
             Err(MediaError::NoAudioStream { .. }) if span.optional_video_audio => {
-                has_audio_stream.insert(canonical_source, false);
+                source_status.insert(canonical_source, SourceAudioProbeStatus::NoAudioStream);
+            }
+            Err(
+                MediaError::OpenFailed { .. }
+                | MediaError::DecodeFailed { .. }
+                | MediaError::UnsupportedFormat { .. },
+            ) if span.optional_video_audio => {
+                // Keep video-attached audio strictly best-effort so unsupported audio codecs,
+                // corrupt audio packets, or oversized windows never regress video-only MP4 export.
+                source_status.insert(
+                    canonical_source,
+                    SourceAudioProbeStatus::OptionalDecodeFailed,
+                );
             }
             Err(err) => return Err(err),
         }

@@ -501,3 +501,180 @@ fn mix_audio_plan_windowed_decode_aligns_trimmed_2x_playback_rate_excerpt() {
         "second half (source 2.0..3.0s) should be active tone, got {second_half}"
     );
 }
+
+#[test]
+fn mix_audio_plan_falls_back_to_video_only_when_optional_video_audio_fails_or_exceeds_limit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, mut project) = init_project_in_dir(
+        &tmp.path().join("opt-video-audio"),
+        "Optional Video Audio",
+        "2026-12-15T10:00:00Z",
+    )
+    .expect("init");
+
+    // 1. Corrupt media referenced by an optional video clip must NOT abort mix_audio_plan;
+    //    it should gracefully skip and fall back to Ok(None) (video-only), whereas an explicit
+    //    AudioTrack referencing the same corrupt file MUST still return an error.
+    let assets_dir = project_dir.join("assets");
+    fs::create_dir_all(&assets_dir).expect("mkdir assets");
+    let corrupt_file = assets_dir.join("corrupt_video.mp4");
+    fs::write(&corrupt_file, b"not-a-real-media-stream").expect("write corrupt");
+    let corrupt_sha = zonda_doc::sha256_file(&corrupt_file).expect("sha");
+    project.media.insert(
+        "media-corrupt-v".to_string(),
+        zonda_doc::SmartMedia {
+            id: "media-corrupt-v".to_string(),
+            kind: zonda_doc::MediaKind::Video,
+            storage: zonda_doc::MediaStorage::CopiedAsset,
+            asset_path: "assets/corrupt_video.mp4".to_string(),
+            sha256: corrupt_sha,
+            size_bytes: 23,
+            width: 128,
+            height: 96,
+        },
+    );
+
+    let one_sec = Ticks::from_seconds(1).expect("1s");
+    project.compositions.insert(
+        "comp-corrupt-opt".to_string(),
+        Composition {
+            id: "comp-corrupt-opt".to_string(),
+            name: "Corrupt Optional Audio".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: one_sec,
+                    tracks: vec![Track {
+                        id: "tv".to_string(),
+                        name: "Video".to_string(),
+                        kind: TrackKind::Video,
+                        visible: true,
+                        clips: vec![Clip {
+                            id: "cv".to_string(),
+                            name: "Corrupt Video".to_string(),
+                            media_id: "media-corrupt-v".to_string(),
+                            timeline_in: Ticks::ZERO,
+                            duration: one_sec,
+                            source_in: Ticks::ZERO,
+                            playback_rate: Rational::ONE,
+                            opacity: 1.0,
+                            transform: Transform2D {
+                                x: 64.0,
+                                y: 48.0,
+                                scale_x: 1.0,
+                                scale_y: 1.0,
+                                rotation_deg: 0.0,
+                            },
+                        }],
+                    }],
+                },
+            },
+        },
+    );
+
+    let opt_plan = eval_audio_plan(&project, "comp-corrupt-opt").expect("eval opt plan");
+    assert!(
+        mix_audio_plan(&project_dir, &project, &opt_plan)
+            .expect("optional video audio error must fall back to video-only")
+            .is_none()
+    );
+
+    // Explicit AudioTrack referencing the same corrupt file MUST still surface a real error.
+    project
+        .add_audio_track(
+            "comp-corrupt-opt",
+            AudioTrack {
+                id: "ta-corrupt".to_string(),
+                name: "Explicit Audio".to_string(),
+                gain: 1.0,
+                muted: false,
+                clips: vec![AudioClip {
+                    id: "ca-corrupt".to_string(),
+                    name: "Explicit Corrupt".to_string(),
+                    media_id: "media-corrupt-v".to_string(),
+                    timeline_in: Ticks::ZERO,
+                    duration: one_sec,
+                    source_in: Ticks::ZERO,
+                    playback_rate: Rational::ONE,
+                    gain: 1.0,
+                    muted: false,
+                }],
+            },
+        )
+        .expect("add explicit audio track");
+    let explicit_plan = eval_audio_plan(&project, "comp-corrupt-opt").expect("eval explicit plan");
+    assert!(
+        mix_audio_plan(&project_dir, &project, &explicit_plan).is_err(),
+        "explicit AudioTrack referencing corrupt source must fail loudly"
+    );
+
+    // 2. Timeline > 10 minutes (> MAX_AUDIO_MIX_SAMPLES) with NO explicit AudioTracks falls back
+    //    cleanly to Ok(None) (video-only), whereas with an explicit AudioTrack it still rejects.
+    let eleven_mins = Ticks::from_seconds(660).expect("11m");
+    project.compositions.insert(
+        "comp-long-vo".to_string(),
+        Composition {
+            id: "comp-long-vo".to_string(),
+            name: "Long Video Only".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: eleven_mins,
+                    tracks: vec![Track {
+                        id: "tv-long".to_string(),
+                        name: "Video".to_string(),
+                        kind: TrackKind::Video,
+                        visible: true,
+                        clips: vec![Clip {
+                            id: "cv-long".to_string(),
+                            name: "Long Clip".to_string(),
+                            media_id: "media-corrupt-v".to_string(),
+                            timeline_in: Ticks::ZERO,
+                            duration: eleven_mins,
+                            source_in: Ticks::ZERO,
+                            playback_rate: Rational::ONE,
+                            opacity: 1.0,
+                            transform: Transform2D {
+                                x: 64.0,
+                                y: 48.0,
+                                scale_x: 1.0,
+                                scale_y: 1.0,
+                                rotation_deg: 0.0,
+                            },
+                        }],
+                    }],
+                },
+            },
+        },
+    );
+    let long_vo_plan = eval_audio_plan(&project, "comp-long-vo").expect("eval long vo");
+    assert!(
+        mix_audio_plan(&project_dir, &project, &long_vo_plan)
+            .expect(">10m timeline without explicit audio tracks must fall back to video-only")
+            .is_none()
+    );
+
+    project
+        .add_audio_track(
+            "comp-long-vo",
+            AudioTrack {
+                id: "ta-long".to_string(),
+                name: "Long Audio".to_string(),
+                gain: 1.0,
+                muted: false,
+                clips: vec![],
+            },
+        )
+        .expect("add empty audio track");
+    let long_audio_plan = eval_audio_plan(&project, "comp-long-vo").expect("eval long audio");
+    assert!(
+        mix_audio_plan(&project_dir, &project, &long_audio_plan).is_err(),
+        ">10m timeline WITH explicit AudioTrack must still enforce MAX_AUDIO_MIX_SAMPLES"
+    );
+}
