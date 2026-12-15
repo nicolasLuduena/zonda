@@ -31,7 +31,12 @@ fn fixture_quad_path() -> PathBuf {
 fn assert_non_blank(img: &RgbaImageBuffer, label: &str) {
     assert!(!img.pixels.is_empty(), "{label} pixel buffer is empty");
     let first = &img.pixels[0..4];
-    let has_variation = img.pixels.chunks_exact(4).any(|px| px != first);
+    let has_variation = img
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px.as_slice() != first);
     assert!(
         has_variation,
         "{label} appears blank/uniform (all pixels == {first:?})"
