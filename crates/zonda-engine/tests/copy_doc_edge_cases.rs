@@ -254,3 +254,160 @@ fn post_open_symlink_planted_at_docs_dir_fails_before_mutating_zonda_json() {
 
     let _ = BTreeMap::<String, String>::new();
 }
+
+#[test]
+fn unattached_file_on_disk_is_never_overwritten_or_deleted_by_create_copy_doc_undo_or_restore() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (canonical_dir, _) = seed_two_deliverable_project(&tmp, "unattached-collision");
+    let docs_dir = canonical_dir.join(DOCS_DIR_NAME);
+    fs::create_dir_all(&docs_dir).expect("create docs dir");
+
+    let existing_path = docs_dir.join("x.md");
+    let original_bytes = b"# Hand-written Notes\n\n\xc2\xa1No borrar! Original copy.\n";
+    fs::write(&existing_path, original_bytes).expect("write unattached docs/x.md");
+
+    let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+    let pre_zonda = fs::read(canonical_dir.join(PROJECT_FILE_NAME)).expect("read pre zonda");
+
+    // 1. Direct CreateCopyDoc targeting an unattached file on disk must be rejected.
+    let create_tx = Transaction::single(
+        "Create colliding copy doc",
+        Command::CreateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc: CopyDoc {
+                id: "doc-x".to_string(),
+                title: "Colliding".to_string(),
+                path: "docs/x.md".to_string(),
+                language: Some("es".to_string()),
+            },
+            content: String::new(),
+        },
+    )
+    .expect("tx");
+    let err = engine
+        .commit(create_tx, "2026-12-15T20:00:00Z")
+        .expect_err("CreateCopyDoc must reject unattached file already on disk");
+    assert!(
+        matches!(
+            err,
+            EngineError::DuplicateId {
+                kind: "copy_doc_path",
+                ref id
+            } if id == "docs/x.md"
+        ),
+        "expected DuplicateId(copy_doc_path, docs/x.md), got: {err:?}"
+    );
+    assert_eq!(engine.revision(), 0);
+    assert!(matches!(engine.undo(), Err(EngineError::NothingToUndo)));
+    assert_eq!(
+        fs::read(&existing_path).expect("read original docs/x.md"),
+        original_bytes,
+        "original unattached file bytes must survive untouched"
+    );
+    assert_eq!(
+        fs::read(canonical_dir.join(PROJECT_FILE_NAME)).expect("read post zonda"),
+        pre_zonda
+    );
+
+    // 2. Multi-command tx creating docs/fresh.md + colliding docs/x.md must reject atomically
+    // before writing docs/fresh.md.
+    let multi_tx = Transaction::new(
+        "Fresh plus colliding",
+        vec![
+            Command::CreateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc: CopyDoc {
+                    id: "doc-fresh".to_string(),
+                    title: "Fresh".to_string(),
+                    path: "docs/fresh.md".to_string(),
+                    language: None,
+                },
+                content: "# Should not be written\n".to_string(),
+            },
+            Command::CreateCopyDoc {
+                deliverable_id: "d1".to_string(),
+                copy_doc: CopyDoc {
+                    id: "doc-x2".to_string(),
+                    title: "Colliding 2".to_string(),
+                    path: "docs/x.md".to_string(),
+                    language: None,
+                },
+                content: "overwrite".to_string(),
+            },
+        ],
+    )
+    .expect("multi_tx");
+    assert!(matches!(
+        engine.commit(multi_tx, "2026-12-15T20:01:00Z"),
+        Err(EngineError::DuplicateId {
+            kind: "copy_doc_path",
+            ..
+        })
+    ));
+    assert!(!docs_dir.join("fresh.md").exists());
+    assert_eq!(
+        fs::read(&existing_path).expect("read original docs/x.md"),
+        original_bytes
+    );
+
+    // 3. RestoreDocument from a snapshot must also refuse to overwrite an unattached file
+    // created at a captured path after that Copy Doc was undone.
+    let snap_doc_tx = Transaction::single(
+        "Attach snap doc",
+        Command::CreateCopyDoc {
+            deliverable_id: "d1".to_string(),
+            copy_doc: CopyDoc {
+                id: "doc-snap".to_string(),
+                title: "Snap Doc".to_string(),
+                path: "docs/snap.md".to_string(),
+                language: Some("en".to_string()),
+            },
+            content: "# Snapshot Content\n".to_string(),
+        },
+    )
+    .expect("snap_doc_tx");
+    let _ = engine
+        .commit(snap_doc_tx, "2026-12-15T20:02:00Z")
+        .expect("commit snap doc");
+    let snap = engine
+        .create_named_snapshot("With snap.md", "2026-12-15T20:03:00Z")
+        .expect("create snapshot");
+
+    // Undo detaches and removes docs/snap.md; then user writes an unattached file there by hand.
+    let _ = engine.undo().expect("undo attach");
+    let snap_disk = docs_dir.join("snap.md");
+    assert!(!snap_disk.exists());
+    let manual_bytes = b"# Manual Draft\n\nDo not clobber on restore.\n";
+    fs::write(&snap_disk, manual_bytes).expect("write manual docs/snap.md");
+
+    let restore_err = engine
+        .restore_snapshot(&snap.snapshot_id)
+        .expect_err("restore_snapshot must reject unattached file at captured path");
+    assert!(matches!(
+        restore_err,
+        EngineError::DuplicateId {
+            kind: "copy_doc_path",
+            ref id
+        } if id == "docs/snap.md"
+    ));
+    assert_eq!(
+        fs::read(&snap_disk).expect("manual docs/snap.md survives"),
+        manual_bytes
+    );
+
+    // Redo of the undone CreateCopyDoc must likewise reject without overwriting manual_bytes.
+    let redo_err = engine
+        .redo()
+        .expect_err("redo must reject unattached file at target path");
+    assert!(matches!(
+        redo_err,
+        EngineError::DuplicateId {
+            kind: "copy_doc_path",
+            ref id
+        } if id == "docs/snap.md"
+    ));
+    assert_eq!(
+        fs::read(&snap_disk).expect("manual docs/snap.md still survives"),
+        manual_bytes
+    );
+}

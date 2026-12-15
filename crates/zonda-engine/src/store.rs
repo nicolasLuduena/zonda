@@ -306,7 +306,26 @@ impl ProjectEngine {
             .collect();
 
         for (path, _) in &to_write {
-            let _ = resolve_copy_doc_path(&self.project_dir, path)?;
+            let resolved = resolve_copy_doc_path(&self.project_dir, path)?;
+            if !prev_copy_docs.contains_key(*path) {
+                // Never overwrite an unattached file already occupying this path on disk:
+                // committing would replace it and a later undo would permanently delete it.
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(_) => {
+                        return Err(EngineError::DuplicateId {
+                            kind: "copy_doc_path",
+                            id: (*path).to_string(),
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(EngineError::Doc(DocError::Io {
+                            path: resolved,
+                            source,
+                        }));
+                    }
+                }
+            }
         }
         for path in &to_remove {
             let _ = resolve_copy_doc_path(&self.project_dir, path)?;
