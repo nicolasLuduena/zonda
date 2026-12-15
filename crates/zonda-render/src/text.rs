@@ -461,7 +461,7 @@ impl TextEngine {
         &mut self,
         layer: &EvaluatedTextLayer,
     ) -> Result<(Layout<[u8; 4]>, TextLayoutMetrics), RenderError> {
-        let parsed_language = validate_text_layer(layer)?;
+        let (canonical_language, shaping_locale) = validate_text_layer(layer)?;
 
         let families = build_font_family_stack(&layer.style.font_family);
         let mut builder =
@@ -474,7 +474,7 @@ impl TextEngine {
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
             layer.style.font_weight,
         ))));
-        builder.push_default(StyleProperty::Locale(Some(parsed_language)));
+        builder.push_default(StyleProperty::Locale(shaping_locale));
         builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
 
         let mut layout = builder.build(&layer.text);
@@ -523,13 +523,15 @@ impl TextEngine {
             height,
             line_count,
             glyph_count,
-            language: parsed_language.as_str().to_string(),
+            language: canonical_language,
         };
         Ok((layout, metrics))
     }
 }
 
-pub(crate) fn validate_text_layer(layer: &EvaluatedTextLayer) -> Result<Language, RenderError> {
+pub(crate) fn validate_text_layer(
+    layer: &EvaluatedTextLayer,
+) -> Result<(String, Option<Language>), RenderError> {
     if layer.text.len() > MAX_TEXT_LAYER_BYTES {
         return Err(RenderError::InvalidTextLayer {
             reason: format!(
@@ -546,10 +548,7 @@ pub(crate) fn validate_text_layer(layer: &EvaluatedTextLayer) -> Result<Language
     validate_bcp47_language_tag(&layer.language).map_err(|err| RenderError::InvalidTextLayer {
         reason: err.to_string(),
     })?;
-    let parsed_lang =
-        Language::parse(&layer.language).map_err(|err| RenderError::InvalidTextLayer {
-            reason: format!("invalid BCP-47 language tag `{}`: {err}", layer.language),
-        })?;
+    let (canonical, shaping_locale) = resolve_bcp47_tag(&layer.language)?;
     layer
         .style
         .validate()
@@ -567,7 +566,123 @@ pub(crate) fn validate_text_layer(layer: &EvaluatedTextLayer) -> Result<Language
             reason: "text layer opacity must be finite and within [0.0, 1.0]".to_string(),
         });
     }
-    Ok(parsed_lang)
+    Ok((canonical, shaping_locale))
+}
+
+/// Canonicalizes a validated BCP-47 language tag per RFC 5646 §2.1.1 case rules and adapts it
+/// to an optional Parley/Parlance shaping `Language` (promoting extlang subtags such as
+/// `zh-cmn-Hans-CN` -> `cmn-Hans-CN` and returning `None` for private-use-only tags like `x-studio`).
+fn resolve_bcp47_tag(tag: &str) -> Result<(String, Option<Language>), RenderError> {
+    let mut subtags = tag.split('-').peekable();
+    let Some(raw_primary) = subtags.next() else {
+        return Err(RenderError::InvalidTextLayer {
+            reason: "missing primary BCP-47 subtag".to_string(),
+        });
+    };
+
+    if raw_primary.eq_ignore_ascii_case("x") {
+        let mut parts = vec!["x".to_string()];
+        for s in subtags {
+            parts.push(s.to_ascii_lowercase());
+        }
+        return Ok((parts.join("-"), None));
+    }
+
+    let primary = raw_primary.to_ascii_lowercase();
+    let mut canonical_parts = vec![primary.clone()];
+    let mut first_extlang: Option<String> = None;
+
+    if (2..=3).contains(&primary.len()) {
+        let mut ext_count = 0u8;
+        while ext_count < 3 {
+            let Some(&next) = subtags.peek() else {
+                break;
+            };
+            if next.len() == 3 && next.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let lower = next.to_ascii_lowercase();
+                if first_extlang.is_none() {
+                    first_extlang = Some(lower.clone());
+                }
+                canonical_parts.push(lower);
+                let _ = subtags.next();
+                ext_count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut script: Option<String> = None;
+    let mut region: Option<String> = None;
+
+    if let Some(&next) = subtags.peek()
+        && next.len() == 4
+        && next.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        let mut chars = next.chars();
+        let title = match chars.next() {
+            Some(first) => {
+                let mut s = String::with_capacity(4);
+                s.push(first.to_ascii_uppercase());
+                for c in chars {
+                    s.push(c.to_ascii_lowercase());
+                }
+                s
+            }
+            None => String::new(),
+        };
+        canonical_parts.push(title.clone());
+        script = Some(title);
+        let _ = subtags.next();
+    }
+
+    if let Some(&next) = subtags.peek() {
+        let is_region = (next.len() == 2 && next.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (next.len() == 3 && next.bytes().all(|b| b.is_ascii_digit()));
+        if is_region {
+            let upper = next.to_ascii_uppercase();
+            canonical_parts.push(upper.clone());
+            region = Some(upper);
+            let _ = subtags.next();
+        }
+    }
+
+    for tail in subtags {
+        canonical_parts.push(tail.to_ascii_lowercase());
+    }
+
+    let canonical = canonical_parts.join("-");
+
+    if let Ok(parsed) = Language::parse(&canonical) {
+        return Ok((canonical, Some(parsed)));
+    }
+
+    // Adapt valid extlang tags (e.g., `zh-cmn-Hans-CN`) to Parlance's `language[-Script][-REGION]`
+    // representation by preferring the extlang subtag (RFC 5646 §4.5) and falling back to primary.
+    let build_shaping_candidate = |lang: &str| -> String {
+        let mut s = String::from(lang);
+        if let Some(ref sc) = script {
+            s.push('-');
+            s.push_str(sc);
+        }
+        if let Some(ref reg) = region {
+            s.push('-');
+            s.push_str(reg);
+        }
+        s
+    };
+
+    if let Some(ref ext) = first_extlang
+        && let Ok(parsed) = Language::parse(&build_shaping_candidate(ext))
+    {
+        return Ok((canonical, Some(parsed)));
+    }
+
+    if let Ok(parsed) = Language::parse(&build_shaping_candidate(&primary)) {
+        return Ok((canonical, Some(parsed)));
+    }
+
+    Ok((canonical, None))
 }
 
 fn build_font_family_stack(font_family: &str) -> Vec<FontFamilyName<'static>> {
@@ -715,5 +830,24 @@ mod tests {
             r_img.rgba8, b_img.rgba8,
             "font_weight 700 must select bundled Bold face and differ from 400 Regular"
         );
+    }
+
+    #[test]
+    fn shape_preserves_full_canonical_bcp47_and_handles_extlang_and_private_use() {
+        let mut engine = TextEngine::new();
+
+        let variant = sample_text_layer("Grüß Gott", "de-de-1901", Some(240.0));
+        let m_var = engine.shape_text_layer(&variant).expect("shape variant");
+        assert_eq!(m_var.language, "de-DE-1901");
+
+        let extlang = sample_text_layer("Hello Mandarin", "zh-cmn-hans-cn", Some(240.0));
+        let m_ext = engine.shape_text_layer(&extlang).expect("shape extlang");
+        assert_eq!(m_ext.language, "zh-cmn-Hans-CN");
+        assert!(m_ext.glyph_count > 0);
+
+        let priv_use = sample_text_layer("Studio Copy", "X-Studio", Some(240.0));
+        let m_priv = engine.shape_text_layer(&priv_use).expect("shape private-use");
+        assert_eq!(m_priv.language, "x-studio");
+        assert!(m_priv.glyph_count > 0);
     }
 }

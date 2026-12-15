@@ -17,6 +17,8 @@ const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
 const INITIAL_UNIFORM_SLOTS: u32 = 256;
 const MAX_CACHED_TEXT_TEXTURES: usize = 128;
 const MAX_TEXT_LAYERS_PER_SCENE: usize = 256;
+/// Total GPU memory budget across cached text layer textures (128 MiB).
+const MAX_TEXT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Color matrix standard used by the GPU planar `YUV420P` shader pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +144,7 @@ struct CachedYuvTexture {
 struct CachedTextTexture {
     width: u32,
     height: u32,
+    size_bytes: usize,
     layout_width: f32,
     layout_height: f32,
     offset_x: f32,
@@ -154,6 +157,15 @@ struct CachedTextTexture {
 enum CachedTextEntry {
     Empty,
     Texture(CachedTextTexture),
+}
+
+impl CachedTextEntry {
+    fn size_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Texture(tex) => tex.size_bytes,
+        }
+    }
 }
 struct GpuState {
     shader: wgpu::ShaderModule,
@@ -177,6 +189,7 @@ struct GpuState {
     textures: HashMap<String, CachedTexture>,
     yuv_textures: HashMap<String, CachedYuvTexture>,
     text_textures: HashMap<TextCacheKey, CachedTextEntry>,
+    text_cache_bytes: usize,
 }
 
 /// Rune-free pure-`wgpu` scene renderer supporting per-format pipeline caching, dynamic uniform
@@ -647,13 +660,11 @@ impl SceneRenderer {
         let rasterized = self.text_engine.rasterize_text_layer(layer, max_dim)?;
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
 
-        if gpu.text_textures.len() >= MAX_CACHED_TEXT_TEXTURES {
-            gpu.text_textures
-                .retain(|existing_key, _| protected_keys.contains(existing_key));
-        }
-
         match rasterized {
             None => {
+                if gpu.text_textures.len() >= MAX_CACHED_TEXT_TEXTURES {
+                    evict_unprotected_text_cache(gpu, protected_keys);
+                }
                 gpu.text_textures.insert(key, CachedTextEntry::Empty);
             }
             Some(RasterizedText {
@@ -666,6 +677,30 @@ impl SceneRenderer {
                 rgba8,
                 is_color,
             }) => {
+                let tex_bytes = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| RenderError::TextLayoutExceededLimits {
+                        reason: "text texture byte size overflow".to_string(),
+                    })?;
+
+                if gpu.text_textures.len() >= MAX_CACHED_TEXT_TEXTURES
+                    || gpu.text_cache_bytes.saturating_add(tex_bytes) > MAX_TEXT_CACHE_BYTES
+                {
+                    evict_unprotected_text_cache(gpu, protected_keys);
+                }
+
+                if gpu.text_cache_bytes.saturating_add(tex_bytes) > MAX_TEXT_CACHE_BYTES {
+                    return Err(RenderError::TextLayoutExceededLimits {
+                        reason: format!(
+                            "active scene text textures ({} bytes) exceed GPU text cache budget ({MAX_TEXT_CACHE_BYTES} bytes)",
+                            gpu.text_cache_bytes.saturating_add(tex_bytes)
+                        ),
+                    });
+                }
+
+                let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("zonda-render text layer texture"),
                     size: wgpu::Extent3d {
@@ -680,6 +715,17 @@ impl SceneRenderer {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
+                if let Some(err) = pollster::block_on(val_scope.pop()) {
+                    let _ = pollster::block_on(oom_scope.pop());
+                    return Err(RenderError::TextLayoutExceededLimits {
+                        reason: format!("GPU rejected text texture allocation: {err}"),
+                    });
+                }
+                if let Some(err) = pollster::block_on(oom_scope.pop()) {
+                    return Err(RenderError::TextLayoutExceededLimits {
+                        reason: format!("GPU out of memory allocating text texture: {err}"),
+                    });
+                }
 
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -722,6 +768,7 @@ impl SceneRenderer {
                     CachedTextEntry::Texture(CachedTextTexture {
                         width,
                         height,
+                        size_bytes: tex_bytes,
                         layout_width,
                         layout_height,
                         offset_x,
@@ -731,6 +778,7 @@ impl SceneRenderer {
                         bind_group,
                     }),
                 );
+                gpu.text_cache_bytes = gpu.text_cache_bytes.saturating_add(tex_bytes);
             }
         }
 
@@ -1234,6 +1282,7 @@ impl GpuState {
             textures: HashMap::new(),
             yuv_textures: HashMap::new(),
             text_textures: HashMap::new(),
+            text_cache_bytes: 0,
         }
     }
 
@@ -1399,6 +1448,15 @@ fn create_uniform_buffer(
         }],
     });
     (buffer, bind_group)
+}
+
+fn evict_unprotected_text_cache(gpu: &mut GpuState, protected_keys: &HashSet<TextCacheKey>) {
+    gpu.text_textures
+        .retain(|existing_key, _| protected_keys.contains(existing_key));
+    gpu.text_cache_bytes = gpu
+        .text_textures
+        .values()
+        .fold(0usize, |acc, entry| acc.saturating_add(entry.size_bytes()));
 }
 
 fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>, RenderError> {

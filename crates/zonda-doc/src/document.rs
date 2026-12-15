@@ -292,8 +292,9 @@ impl TextStyle {
     }
 }
 
-/// Validates a generic BCP-47 language tag (for example `"en"`, `"es"`, `"es-419"`, `"zh-Hant-TW"`)
-/// structurally without any hardcoded language allowlist.
+/// Validates a generic BCP-47 language tag (for example `"en"`, `"es"`, `"es-419"`, `"zh-Hant-TW"`,
+/// `"zh-cmn-Hans-CN"`, `"de-DE-1901"`, or `"x-studio"`) structurally without any hardcoded
+/// language allowlist.
 pub fn validate_bcp47_language_tag(tag: &str) -> Result<(), DocError> {
     let invalid = |reason: &'static str| DocError::InvalidField {
         field: "layer.content.language",
@@ -320,15 +321,53 @@ pub fn validate_bcp47_language_tag(tag: &str) -> Result<(), DocError> {
     let Some(primary) = subtags.next() else {
         return Err(invalid("language tag missing primary language subtag"));
     };
-    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+
+    // Private-use-only BCP-47 tags: `x` followed by one or more 1..=8 alphanumeric subtags.
+    if primary.eq_ignore_ascii_case("x") {
+        let mut count = 0usize;
+        for subtag in subtags {
+            if subtag.is_empty() || subtag.len() > 8 {
+                return Err(invalid("BCP-47 private-use subtag length must be within 1..=8"));
+            }
+            count = count.saturating_add(1);
+        }
+        if count == 0 {
+            return Err(invalid(
+                "BCP-47 private-use tag must contain at least one subtag after `x`",
+            ));
+        }
+        return Ok(());
+    }
+
+    let primary_is_iso = (2..=3).contains(&primary.len())
+        && primary.bytes().all(|b| b.is_ascii_alphabetic());
+    let primary_is_registered = (5..=8).contains(&primary.len())
+        && primary.bytes().all(|b| b.is_ascii_alphabetic());
+    if !primary_is_iso && !primary_is_registered {
         return Err(invalid(
-            "primary BCP-47 language subtag must be 2 to 3 ASCII letters",
+            "primary BCP-47 language subtag must be 2 to 3 (or 5 to 8) ASCII letters, or `x` private-use",
         ));
     }
 
     let mut rest = subtags.peekable();
 
-    // Optional script subtag (4 ASCII letters) or region subtag (2 ASCII letters or 3 ASCII digits).
+    // Optional extended-language subtags (RFC 5646 §2.2.2: up to 3 `3ALPHA` subtags after a 2-3 letter primary).
+    if primary_is_iso {
+        let mut extlang_count = 0u8;
+        while extlang_count < 3 {
+            let Some(&next) = rest.peek() else {
+                break;
+            };
+            if next.len() == 3 && next.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let _ = rest.next();
+                extlang_count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Optional script subtag (4 ASCII letters) and/or region subtag (2 ASCII letters or 3 ASCII digits).
     let mut has_region = false;
     if let Some(&next) = rest.peek() {
         if next.len() == 4 && next.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -354,6 +393,7 @@ pub fn validate_bcp47_language_tag(tag: &str) -> Result<(), DocError> {
     let mut in_extension = false;
     let mut expect_extension_value = false;
     let mut seen_singletons: BTreeSet<u8> = BTreeSet::new();
+    let mut seen_variants: BTreeSet<String> = BTreeSet::new();
 
     for subtag in rest {
         if subtag.is_empty() || subtag.len() > 8 {
@@ -413,6 +453,9 @@ pub fn validate_bcp47_language_tag(tag: &str) -> Result<(), DocError> {
                 "invalid BCP-47 script, region, or variant subtag"
             };
             return Err(invalid(reason));
+        }
+        if !seen_variants.insert(subtag.to_ascii_lowercase()) {
+            return Err(invalid("duplicate BCP-47 variant subtag"));
         }
     }
 
@@ -1253,9 +1296,14 @@ mod tests {
             "es-AR",
             "es-419",
             "zh-Hant-TW",
+            "zh-cmn-Hans-CN",
             "ca-ES-valencia",
+            "de-DE-1901",
             "en-US-u-ca-gregory",
             "es-x-custom-1",
+            "x-studio",
+            "x-studio-studio",
+            "en-x-dup-dup",
             "de-1996",
         ] {
             assert!(
@@ -1265,9 +1313,10 @@ mod tests {
         }
         for bad in [
             "",
+            "x",
             "en_US",
             "en-12",
-            "en-ABC",
+            "en-1a2",
             "en-u",
             "en-u-a-b",
             "en-u-ca-u-tz",
@@ -1275,6 +1324,9 @@ mod tests {
             "en-123456789",
             "e-US",
             "engl",
+            "de-DE-1901-1901",
+            "ca-ES-valencia-VALENCIA",
+            "zh-aaa-bbb-ccc-ddd",
         ] {
             assert!(
                 validate_bcp47_language_tag(bad).is_err(),

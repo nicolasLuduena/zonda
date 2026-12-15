@@ -294,3 +294,58 @@ fn text_cache_eviction_and_multipage_pdf_export_with_text_layers_work() {
     let inspected = inspect_pdf_bytes(&pdf_bytes).expect("inspect pdf");
     assert_eq!(inspected.page_count, 2);
 }
+
+#[test]
+fn scene_exceeding_total_text_cache_byte_budget_fails_with_structured_error() {
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let mut renderer = SceneRenderer::new();
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+
+    // Build 12 distinct large multi-line text layers (~16 MiB each -> > 128 MiB budget) in one scene.
+    let big_block = "W ".repeat(420);
+    let layers: Vec<EvaluatedLayer> = (0..12u32)
+        .map(|idx| {
+            EvaluatedLayer::Text(EvaluatedTextLayer {
+                layer_id: format!("huge-{idx}"),
+                text: format!("{idx}: {big_block}"),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "sans-serif".to_string(),
+                    font_size: 120.0,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Left,
+                    max_width: Some(3600.0),
+                },
+                transform: Transform2D {
+                    x: 100.0,
+                    y: 100.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            })
+        })
+        .collect();
+
+    let scene = EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "oom-budget".to_string(),
+        page_id: "p1".to_string(),
+        canvas_width: 256,
+        canvas_height: 256,
+        output_width: 256,
+        output_height: 256,
+        background: ColorRgba::from_u8(0, 0, 0, 255),
+        layers,
+    };
+
+    let err = renderer
+        .prepare_text_layers(gpu.device(), gpu.queue(), &scene)
+        .expect_err("scene exceeding total GPU text texture byte budget must fail cleanly");
+    assert!(
+        matches!(err, RenderError::TextLayoutExceededLimits { .. }),
+        "expected TextLayoutExceededLimits, got {err:?}"
+    );
+}
