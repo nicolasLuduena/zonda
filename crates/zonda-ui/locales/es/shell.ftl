@@ -126,3 +126,27 @@ cmd-arg-project-path = Ruta del proyecto
 palette-undo-failed = No se pudo deshacer: { $reason }
 palette-redo-failed = No se pudo rehacer: { $reason }
 palette-commands-failed = No se pudieron cargar los comandos: { $reason }
+
+# Visor GPU de lienzo estático y tira de diapositivas multipágina (U4a)
+pane-canvas-static-title = Lienzo y diapositivas
+pane-canvas-static-subtitle = Visor GPU estático de 120Hz y tira multipágina
+viewport-static-badge = Estática · t = 0
+viewport-gpu-aria-label = Visor GPU en vivo de la composición
+viewport-page-position = Página { $index } / { $total }
+viewport-dimensions-badge = { $width } × { $height }
+slide-strip-heading = TIRA DE DIAPOSITIVAS
+slide-strip-page-count = { $count ->
+    [one] 1 página
+   *[other] { $count } páginas
+}
+slide-strip-add-page = + Añadir página
+slide-strip-add-page-tooltip = Añadir una nueva página a esta composición estática
+slide-strip-move-left = Mover izq.
+slide-strip-move-left-tooltip = Mover la página seleccionada hacia la izquierda
+slide-strip-move-right = Mover der.
+slide-strip-move-right-tooltip = Mover la página seleccionada hacia la derecha
+slide-strip-default-page-name = Diapositiva { $index }
+slide-strip-card-tooltip = Seleccionar página { $index }: { $name } ({ $width } × { $height })
+slide-strip-tx-add-page = Añadir página
+slide-strip-tx-reorder-page = Reordenar página
+tx-dispatch-failed = No se pudo aplicar la edición: { $reason }

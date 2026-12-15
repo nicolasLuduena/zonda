@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
-    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
-    Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
+    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Page, Project, Track,
+    TranscriptAsset, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
     validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
@@ -213,6 +213,22 @@ pub enum DiffOp {
         old_name: String,
         new_name: String,
     },
+    PageAdded {
+        composition_id: String,
+        index: usize,
+        page: Page,
+    },
+    PageRemoved {
+        composition_id: String,
+        index: usize,
+        page_id: String,
+    },
+    PageReordered {
+        composition_id: String,
+        page_id: String,
+        from_index: usize,
+        to_index: usize,
+    },
     LayerAdded {
         composition_id: String,
         page_id: String,
@@ -408,6 +424,37 @@ impl DiffOp {
                 validate_identifier(page_id, "diff.page_id")?;
                 validate_label(old_name, "diff.old_name")?;
                 validate_label(new_name, "diff.new_name")?;
+                Ok(())
+            }
+            Self::PageAdded {
+                composition_id,
+                index,
+                page,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                page.validate_structure()?;
+                Ok(())
+            }
+            Self::PageRemoved {
+                composition_id,
+                index,
+                page_id,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(page_id, "diff.page_id")?;
+                Ok(())
+            }
+            Self::PageReordered {
+                composition_id,
+                page_id,
+                from_index,
+                to_index,
+            } => {
+                let _ = (from_index, to_index);
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(page_id, "diff.page_id")?;
                 Ok(())
             }
             Self::LayerAdded {

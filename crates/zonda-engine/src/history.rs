@@ -115,6 +115,17 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             old_name: _,
             new_name: _,
         }
+        | DiffOp::PageAdded {
+            composition_id: _,
+            index: _,
+            page: _,
+        }
+        | DiffOp::PageReordered {
+            composition_id: _,
+            page_id: _,
+            from_index: _,
+            to_index: _,
+        }
         | DiffOp::LayerAdded {
             composition_id: _,
             page_id: _,
@@ -234,6 +245,11 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             audio_track_transitions: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
+        | DiffOp::PageRemoved {
+            composition_id: _,
+            index: _,
+            page_id: _,
+        }
         | DiffOp::LayerRemoved {
             composition_id: _,
             page_id: _,
@@ -289,6 +305,31 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             page_id: page_id.clone(),
             old_name: new_name.clone(),
             new_name: old_name.clone(),
+        }),
+        DiffOp::PageAdded {
+            composition_id,
+            index,
+            page,
+        } => Some(DiffOp::PageRemoved {
+            composition_id: composition_id.clone(),
+            index: *index,
+            page_id: page.id.clone(),
+        }),
+        DiffOp::PageRemoved {
+            composition_id: _,
+            index: _,
+            page_id: _,
+        } => None,
+        DiffOp::PageReordered {
+            composition_id,
+            page_id,
+            from_index,
+            to_index,
+        } => Some(DiffOp::PageReordered {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            from_index: *to_index,
+            to_index: *from_index,
         }),
         DiffOp::LayerAdded {
             composition_id,

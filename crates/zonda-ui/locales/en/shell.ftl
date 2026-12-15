@@ -126,3 +126,27 @@ cmd-arg-project-path = Project path
 palette-undo-failed = Could not undo: { $reason }
 palette-redo-failed = Could not redo: { $reason }
 palette-commands-failed = Could not load commands: { $reason }
+
+# Static GPU Canvas Viewport & Multi-Page Slide Strip (U4a)
+pane-canvas-static-title = Canvas & Slide Strip
+pane-canvas-static-subtitle = Static 120Hz GPU viewport and multi-page slide strip
+viewport-static-badge = Static · t = 0
+viewport-gpu-aria-label = Live GPU composition canvas viewport
+viewport-page-position = Page { $index } / { $total }
+viewport-dimensions-badge = { $width } × { $height }
+slide-strip-heading = SLIDE STRIP
+slide-strip-page-count = { $count ->
+    [one] 1 page
+   *[other] { $count } pages
+}
+slide-strip-add-page = + Add Page
+slide-strip-add-page-tooltip = Append a new page to this static composition
+slide-strip-move-left = Move Left
+slide-strip-move-left-tooltip = Move selected page earlier in the slide strip
+slide-strip-move-right = Move Right
+slide-strip-move-right-tooltip = Move selected page later in the slide strip
+slide-strip-default-page-name = Slide { $index }
+slide-strip-card-tooltip = Select page { $index }: { $name } ({ $width } × { $height })
+slide-strip-tx-add-page = Add page
+slide-strip-tx-reorder-page = Reorder page
+tx-dispatch-failed = Could not apply edit: { $reason }
