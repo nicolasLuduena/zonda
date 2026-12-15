@@ -9,9 +9,9 @@ use zonda_acp::{
     AcpError, AcpSession, AgentHost, AgentProfile, AgentProfileKind, HostFuture,
     MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_RELOAD_PLUGINS,
-    MCP_TOOL_RUN_MEDIA_TOOL, McpServerConfig, McpTransport, StopReason, TurnSnapshotContext,
-    ZONDA_MCP_SERVER_NAME, ZONDA_MCP_TOOL_NAMES, build_zonda_mcp_server_config,
-    zonda_mcp_tool_descriptors,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RUN_MEDIA_TOOL, McpServerConfig, McpTransport,
+    RenderFrameRequest, RenderFrameResult, StopReason, TurnSnapshotContext, ZONDA_MCP_SERVER_NAME,
+    ZONDA_MCP_TOOL_NAMES, build_zonda_mcp_server_config, zonda_mcp_tool_descriptors,
 };
 use zonda_proto::{Command, DiffKind, DiffOp, DocumentDiff, Transaction};
 
@@ -111,6 +111,31 @@ impl AgentHost for StubHost {
         let dir = project_dir.map(|p| p.to_string_lossy().into_owned());
         Box::pin(async move { Ok(json!({ "project_dir": dir, "plugins": [] })) })
     }
+
+    fn render_frame<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: RenderFrameRequest,
+    ) -> HostFuture<'a, RenderFrameResult> {
+        let dir = project_dir.to_string_lossy().into_owned();
+        Box::pin(async move {
+            Ok(RenderFrameResult {
+                project_dir: dir.clone(),
+                deliverable_id: request.deliverable_id,
+                composition_id: "comp-stub".to_string(),
+                target: request.target,
+                show_safe_zones: request.show_safe_zones,
+                width: 64,
+                height: 64,
+                relative_path: ".zonda/cache/qa/stub.png".to_string(),
+                output_path: format!("{dir}/.zonda/cache/qa/stub.png"),
+                mime_type: "image/png".to_string(),
+                png_bytes: 8,
+                sha256: "0".repeat(64),
+                png_base64: None,
+            })
+        })
+    }
 }
 
 #[tokio::test]
@@ -188,6 +213,7 @@ fn zonda_mcp_tool_descriptors_and_loopback_config_enforce_security_contracts() {
             MCP_TOOL_DISPATCH_TRANSACTION,
             MCP_TOOL_RUN_MEDIA_TOOL,
             MCP_TOOL_RELOAD_PLUGINS,
+            MCP_TOOL_RENDER_FRAME,
         ]
     );
 
