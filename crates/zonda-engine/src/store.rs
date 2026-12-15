@@ -5,7 +5,9 @@ use zonda_proto::{DocumentDiff, Transaction};
 
 use crate::bus::CommandBus;
 use crate::error::EngineError;
-use crate::history::{PersistedHistory, load_history_file, save_history_file};
+use crate::history::{
+    PersistedHistory, load_history_file, save_history_file, verify_history_write_target,
+};
 
 /// Disk-backed transactional engine over a local Zonda Project folder.
 ///
@@ -105,6 +107,9 @@ impl ProjectEngine {
             staged.redo_stack().to_vec(),
         )?;
         let history_json = history.to_json_pretty()?;
+
+        // Pre-verify .zonda/ and undo_history.json boundaries before mutating zonda.json on disk.
+        let _ = verify_history_write_target(&self.project_dir)?;
 
         let _ = save_project_dir(&self.project_dir, staged.project())?;
         if let Err(err) = save_history_file(&self.project_dir, &history_json) {

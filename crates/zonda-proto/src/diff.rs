@@ -201,8 +201,15 @@ pub struct DocumentDiff {
 }
 
 impl DocumentDiff {
-    /// Validates monotonic revision advancement and all contained [`DiffOp`]s exhaustively.
+    /// Validates monotonic revision advancement and all contained [`DiffOp`]s exhaustively
+    /// against [`ProtoParseLimits::default`].
     pub fn validate(&self) -> Result<(), ProtoError> {
+        self.validate_with_limits(ProtoParseLimits::default())
+    }
+
+    /// Validates monotonic revision advancement and all contained [`DiffOp`]s exhaustively
+    /// against explicit [`ProtoParseLimits`].
+    pub fn validate_with_limits(&self, limits: ProtoParseLimits) -> Result<(), ProtoError> {
         let Self {
             base_revision,
             revision,
@@ -210,6 +217,11 @@ impl DocumentDiff {
             label,
             ops,
         } = self;
+        let ProtoParseLimits {
+            max_bytes: _,
+            max_depth: _,
+            max_commands,
+        } = limits;
 
         match kind {
             DiffKind::Commit | DiffKind::Undo | DiffKind::Redo => {}
@@ -229,6 +241,12 @@ impl DocumentDiff {
             return Err(ProtoError::InvalidField {
                 field: "diff.ops",
                 reason: "diff must contain at least one operation",
+            });
+        }
+        if ops.len() > max_commands {
+            return Err(ProtoError::TooManyCommands {
+                actual: ops.len(),
+                max: max_commands,
             });
         }
         for op in ops {
@@ -257,7 +275,7 @@ impl DocumentDiff {
         limits: ProtoParseLimits,
     ) -> Result<Self, ProtoError> {
         let diff: Self = decode_bounded_json(bytes, limits)?;
-        diff.validate()?;
+        diff.validate_with_limits(limits)?;
         Ok(diff)
     }
 

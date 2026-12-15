@@ -263,6 +263,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 let tx = match (file, inline) {
                     (Some(path), None) => {
                         validate_no_traversal(&path)?;
+                        let meta = std::fs::metadata(&path).map_err(|source| CliError::Io {
+                            path: path.clone(),
+                            source,
+                        })?;
+                        if !meta.is_file() {
+                            return Err(CliError::NotAFile { path });
+                        }
                         let bytes = read_bounded_file(
                             &path,
                             ParseLimits {

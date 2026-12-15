@@ -136,4 +136,14 @@ fn cli_tx_undo_redo_json_output_parses_as_monotonic_document_diffs() {
     );
     assert!(!huge_out.status.success());
     assert!(!String::from_utf8_lossy(&huge_out.stderr).contains("panicked at"));
+
+    // Passing a directory as --file fails cleanly without panicking.
+    let dir_str = tmp.path().to_string_lossy().to_string();
+    let dir_out = run_zonda(
+        &["tx", "apply", "--project", &proj_str, "--file", &dir_str],
+        &config_dir,
+        &projects_dir,
+    );
+    assert!(!dir_out.status.success());
+    assert!(!String::from_utf8_lossy(&dir_out.stderr).contains("panicked at"));
 }

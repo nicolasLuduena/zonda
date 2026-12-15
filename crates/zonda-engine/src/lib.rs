@@ -15,5 +15,7 @@ mod store;
 
 pub use bus::CommandBus;
 pub use error::EngineError;
-pub use history::{HISTORY_SCHEMA_VERSION, HistoryEntry, UNDO_HISTORY_FILE_NAME};
+pub use history::{
+    HISTORY_SCHEMA_VERSION, HistoryEntry, MAX_HISTORY_ENTRIES, UNDO_HISTORY_FILE_NAME,
+};
 pub use store::ProjectEngine;

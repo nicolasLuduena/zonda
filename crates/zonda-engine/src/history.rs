@@ -5,7 +5,7 @@ use zonda_doc::{
     DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_json_depth,
     validate_label, verify_existing_child_within_root, write_atomic,
 };
-use zonda_proto::DiffOp;
+use zonda_proto::{DEFAULT_MAX_COMMANDS_PER_TX, DiffOp};
 
 use crate::error::EngineError;
 
@@ -14,6 +14,9 @@ pub const UNDO_HISTORY_FILE_NAME: &str = "undo_history.json";
 
 /// Current schema version for `.zonda/undo_history.json`.
 pub const HISTORY_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of persisted undo/redo entries accepted when loading `.zonda/undo_history.json`.
+pub const MAX_HISTORY_ENTRIES: usize = 4096;
 
 /// One atomic reversible Transaction entry stored on the Undo or Redo stack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +49,11 @@ impl HistoryEntry {
         if forward_ops.len() != inverse_ops.len() {
             return Err(EngineError::CorruptHistory {
                 reason: "forward_ops and inverse_ops lengths must match",
+            });
+        }
+        if forward_ops.len() > DEFAULT_MAX_COMMANDS_PER_TX {
+            return Err(EngineError::CorruptHistory {
+                reason: "history entry exceeds maximum operations per transaction",
             });
         }
         if previous_updated_at.trim().is_empty() || previous_updated_at.contains('\0') {
@@ -121,6 +129,11 @@ impl PersistedHistory {
                 reason: "non-empty undo/redo history cannot have revision 0",
             });
         }
+        if undo_stack.len().saturating_add(redo_stack.len()) > MAX_HISTORY_ENTRIES {
+            return Err(EngineError::CorruptHistory {
+                reason: "persisted undo/redo history exceeds maximum allowed entries",
+            });
+        }
         for entry in undo_stack {
             entry.validate()?;
         }
@@ -193,9 +206,8 @@ pub(crate) fn load_history_file(
     PersistedHistory::from_json_bytes_with_limits(&bytes, limits)
 }
 
-pub(crate) fn save_history_file(
+pub(crate) fn verify_history_write_target(
     canonical_project_dir: &Path,
-    rendered_json: &str,
 ) -> Result<PathBuf, EngineError> {
     let internals_dir = verified_internals_dir(canonical_project_dir)?;
     if let Some(existing) =
@@ -206,6 +218,14 @@ pub(crate) fn save_history_file(
             reason: "undo_history.json is not a regular file",
         });
     }
+    Ok(internals_dir)
+}
+
+pub(crate) fn save_history_file(
+    canonical_project_dir: &Path,
+    rendered_json: &str,
+) -> Result<PathBuf, EngineError> {
+    let internals_dir = verify_history_write_target(canonical_project_dir)?;
     let saved = write_atomic(&internals_dir, UNDO_HISTORY_FILE_NAME, rendered_json.as_bytes())?;
     Ok(saved)
 }

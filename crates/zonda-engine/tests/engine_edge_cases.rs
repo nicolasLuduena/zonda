@@ -319,4 +319,26 @@ fn non_power_of_two_f32_transforms_and_diverged_disk_state_handled_deterministic
     )
     .expect_err("strict max_bytes must fail");
     let _ = strict_err;
+
+    // If undo_history.json is obstructed by a directory before commit, commit fails without touching zonda.json.
+    let mut active = ProjectEngine::open(&canonical_dir).expect("reopen active");
+    let before_doc = fs::read(canonical_dir.join(PROJECT_FILE_NAME)).expect("read zonda.json");
+    fs::remove_file(&history_path).expect("rm history file");
+    fs::create_dir(&history_path).expect("obstruct history with directory");
+    let blocked_tx = Transaction::single(
+        "Blocked commit",
+        Command::RenameDeliverable {
+            deliverable_id: "d1".to_string(),
+            name: "Should Not Write".to_string(),
+        },
+    )
+    .expect("tx");
+    assert!(matches!(
+        active.commit(blocked_tx, "2026-12-15T10:05:00Z"),
+        Err(EngineError::CorruptHistory { .. })
+    ));
+    assert_eq!(
+        fs::read(canonical_dir.join(PROJECT_FILE_NAME)).expect("zonda.json untouched"),
+        before_doc
+    );
 }

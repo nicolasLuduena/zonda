@@ -177,4 +177,30 @@ fn custom_max_commands_limit_is_enforced_during_json_decode() {
         err,
         ProtoError::TooManyCommands { actual: 3, max: 2 }
     ));
+
+    // DocumentDiff also enforces custom max_commands on decode and validate_with_limits.
+    let diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: DiffKind::Commit,
+        label: "Three ops".to_string(),
+        ops: vec![
+            DiffOp::DeliverableRemoved {
+                deliverable_id: "d1".to_string(),
+            },
+            DiffOp::DeliverableRemoved {
+                deliverable_id: "d2".to_string(),
+            },
+            DiffOp::DeliverableRemoved {
+                deliverable_id: "d3".to_string(),
+            },
+        ],
+    };
+    let diff_raw = diff.to_json_pretty().expect("serialize diff");
+    let diff_err = DocumentDiff::from_json_bytes_with_limits(diff_raw.as_bytes(), strict)
+        .expect_err("DocumentDiff must enforce custom max_commands");
+    assert!(matches!(
+        diff_err,
+        ProtoError::TooManyCommands { actual: 3, max: 2 }
+    ));
 }
