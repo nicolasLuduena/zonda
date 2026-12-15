@@ -18,13 +18,19 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use zonda_doc::{
-    ExportFormat, eval_deliverable_pages, format_export_page_rel_path, import_image_copy,
-    init_project_in_dir, init_project_in_root, load_project_dir, resolve_export_path_in_dir,
-    resolve_project_export_path, save_project_dir,
+    ExportFormat, ParseLimits, eval_deliverable_pages, format_export_page_rel_path,
+    import_image_copy, init_project_in_dir, init_project_in_root, load_project_dir,
+    read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path, save_project_dir,
+    validate_no_traversal,
 };
+use zonda_engine::ProjectEngine;
+use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use zonda_render::{OffscreenGpu, SceneRenderer};
 
-use crate::cli::{Cli, ExportArgs, ImportArgs, ProjectArgs, ProjectCommand, TopCommand};
+use crate::cli::{
+    Cli, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs, ProjectCommand, TopCommand, TxApplyArgs,
+    TxArgs, TxCommand,
+};
 use crate::registry::{CliError, ProjectRegistry, RegistryEntry};
 use crate::time::now_rfc3339;
 
@@ -244,6 +250,74 @@ fn run(cli: Cli) -> Result<(), CliError> {
                         img.height
                     );
                 }
+            }
+            Ok(())
+        }
+        TopCommand::Tx(TxArgs { command }) => match command {
+            TxCommand::Apply(TxApplyArgs {
+                project,
+                file,
+                inline,
+                json,
+            }) => {
+                let tx = match (file, inline) {
+                    (Some(path), None) => {
+                        validate_no_traversal(&path)?;
+                        let bytes = read_bounded_file(
+                            &path,
+                            ParseLimits {
+                                max_bytes: DEFAULT_MAX_PROTO_JSON_BYTES,
+                                max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
+                            },
+                        )?;
+                        Transaction::from_json_bytes(&bytes)?
+                    }
+                    (None, Some(raw)) => Transaction::from_json_bytes(raw.as_bytes())?,
+                    _ => return Err(CliError::MissingTransactionInput),
+                };
+
+                let mut engine = ProjectEngine::open(&project)?;
+                let diff = engine.commit(tx, now_rfc3339())?;
+                if json {
+                    print!("{}", diff.to_json_pretty()?);
+                } else {
+                    println!(
+                        "Committed `{}` -> revision {} ({} op(s))",
+                        diff.label,
+                        diff.revision,
+                        diff.ops.len()
+                    );
+                }
+                Ok(())
+            }
+        },
+        TopCommand::Undo(HistoryArgs { project, json }) => {
+            let mut engine = ProjectEngine::open(&project)?;
+            let diff = engine.undo()?;
+            if json {
+                print!("{}", diff.to_json_pretty()?);
+            } else {
+                println!(
+                    "Undid `{}` -> revision {} ({} op(s))",
+                    diff.label,
+                    diff.revision,
+                    diff.ops.len()
+                );
+            }
+            Ok(())
+        }
+        TopCommand::Redo(HistoryArgs { project, json }) => {
+            let mut engine = ProjectEngine::open(&project)?;
+            let diff = engine.redo()?;
+            if json {
+                print!("{}", diff.to_json_pretty()?);
+            } else {
+                println!(
+                    "Redid `{}` -> revision {} ({} op(s))",
+                    diff.label,
+                    diff.revision,
+                    diff.ops.len()
+                );
             }
             Ok(())
         }

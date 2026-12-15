@@ -187,6 +187,7 @@ fn eval_page_inner(
             id: layer_id,
             name: _,
             visible,
+            locked: _,
             opacity,
             transform,
             content,

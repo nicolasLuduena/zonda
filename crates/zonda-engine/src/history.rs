@@ -1,0 +1,211 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zonda_doc::{
+    DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_json_depth,
+    validate_label, verify_existing_child_within_root, write_atomic,
+};
+use zonda_proto::DiffOp;
+
+use crate::error::EngineError;
+
+/// Local undo/redo history filename stored inside gitignored `<project>/.zonda/`.
+pub const UNDO_HISTORY_FILE_NAME: &str = "undo_history.json";
+
+/// Current schema version for `.zonda/undo_history.json`.
+pub const HISTORY_SCHEMA_VERSION: u32 = 1;
+
+/// One atomic reversible Transaction entry stored on the Undo or Redo stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryEntry {
+    pub label: String,
+    pub forward_ops: Vec<DiffOp>,
+    pub inverse_ops: Vec<DiffOp>,
+    pub previous_updated_at: String,
+    pub next_updated_at: String,
+}
+
+impl HistoryEntry {
+    /// Validates all fields of this [`HistoryEntry`] exhaustively.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        let Self {
+            label,
+            forward_ops,
+            inverse_ops,
+            previous_updated_at,
+            next_updated_at,
+        } = self;
+
+        validate_label(label, "history.entry.label")?;
+        if forward_ops.is_empty() || inverse_ops.is_empty() {
+            return Err(EngineError::CorruptHistory {
+                reason: "history entry must contain at least one forward and inverse op",
+            });
+        }
+        if forward_ops.len() != inverse_ops.len() {
+            return Err(EngineError::CorruptHistory {
+                reason: "forward_ops and inverse_ops lengths must match",
+            });
+        }
+        if previous_updated_at.trim().is_empty() || previous_updated_at.contains('\0') {
+            return Err(EngineError::CorruptHistory {
+                reason: "previous_updated_at timestamp is invalid",
+            });
+        }
+        if next_updated_at.trim().is_empty() || next_updated_at.contains('\0') {
+            return Err(EngineError::CorruptHistory {
+                reason: "next_updated_at timestamp is invalid",
+            });
+        }
+        for op in forward_ops {
+            op.validate()?;
+        }
+        for op in inverse_ops {
+            op.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedHistory {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub undo_stack: Vec<HistoryEntry>,
+    pub redo_stack: Vec<HistoryEntry>,
+}
+
+impl PersistedHistory {
+    pub(crate) fn empty() -> Self {
+        Self {
+            schema_version: HISTORY_SCHEMA_VERSION,
+            revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new(
+        revision: u64,
+        undo_stack: Vec<HistoryEntry>,
+        redo_stack: Vec<HistoryEntry>,
+    ) -> Result<Self, EngineError> {
+        let history = Self {
+            schema_version: HISTORY_SCHEMA_VERSION,
+            revision,
+            undo_stack,
+            redo_stack,
+        };
+        history.validate()?;
+        Ok(history)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), EngineError> {
+        let Self {
+            schema_version,
+            revision,
+            undo_stack,
+            redo_stack,
+        } = self;
+
+        if *schema_version != HISTORY_SCHEMA_VERSION {
+            return Err(EngineError::UnsupportedHistoryVersion {
+                found: *schema_version,
+                expected: HISTORY_SCHEMA_VERSION,
+            });
+        }
+        if (!undo_stack.is_empty() || !redo_stack.is_empty()) && *revision == 0 {
+            return Err(EngineError::CorruptHistory {
+                reason: "non-empty undo/redo history cannot have revision 0",
+            });
+        }
+        for entry in undo_stack {
+            entry.validate()?;
+        }
+        for entry in redo_stack {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_json_pretty(&self) -> Result<String, EngineError> {
+        self.validate()?;
+        let mut rendered = serde_json::to_string_pretty(self)
+            .map_err(|source| EngineError::MalformedHistoryJson { source })?;
+        rendered.push('\n');
+        Ok(rendered)
+    }
+
+    pub(crate) fn from_json_bytes_with_limits(
+        bytes: &[u8],
+        limits: ParseLimits,
+    ) -> Result<Self, EngineError> {
+        if bytes.len() > limits.max_bytes {
+            return Err(EngineError::Doc(DocError::FileTooLarge {
+                actual: bytes.len() as u64,
+                max: limits.max_bytes,
+            }));
+        }
+        validate_json_depth(bytes, limits.max_depth)?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|source| EngineError::InvalidHistoryUtf8 { source })?;
+        let history: Self = serde_json::from_str(text)
+            .map_err(|source| EngineError::MalformedHistoryJson { source })?;
+        history.validate()?;
+        Ok(history)
+    }
+}
+
+pub(crate) fn verified_internals_dir(canonical_project_dir: &Path) -> Result<PathBuf, EngineError> {
+    let Some(internals_dir) =
+        verify_existing_child_within_root(canonical_project_dir, INTERNALS_DIR_NAME)?
+    else {
+        return Err(EngineError::Doc(DocError::NotADirectory {
+            path: canonical_project_dir.join(INTERNALS_DIR_NAME),
+        }));
+    };
+    if !internals_dir.is_dir() {
+        return Err(EngineError::Doc(DocError::NotADirectory {
+            path: internals_dir,
+        }));
+    }
+    Ok(internals_dir)
+}
+
+pub(crate) fn load_history_file(
+    canonical_project_dir: &Path,
+    limits: ParseLimits,
+) -> Result<PersistedHistory, EngineError> {
+    let internals_dir = verified_internals_dir(canonical_project_dir)?;
+    let Some(history_path) =
+        verify_existing_child_within_root(&internals_dir, UNDO_HISTORY_FILE_NAME)?
+    else {
+        return Ok(PersistedHistory::empty());
+    };
+    if !history_path.is_file() {
+        return Err(EngineError::CorruptHistory {
+            reason: "undo_history.json is not a regular file",
+        });
+    }
+    let bytes = read_bounded_file(&history_path, limits)?;
+    PersistedHistory::from_json_bytes_with_limits(&bytes, limits)
+}
+
+pub(crate) fn save_history_file(
+    canonical_project_dir: &Path,
+    rendered_json: &str,
+) -> Result<PathBuf, EngineError> {
+    let internals_dir = verified_internals_dir(canonical_project_dir)?;
+    if let Some(existing) =
+        verify_existing_child_within_root(&internals_dir, UNDO_HISTORY_FILE_NAME)?
+        && !existing.is_file()
+    {
+        return Err(EngineError::CorruptHistory {
+            reason: "undo_history.json is not a regular file",
+        });
+    }
+    let saved = write_atomic(&internals_dir, UNDO_HISTORY_FILE_NAME, rendered_json.as_bytes())?;
+    Ok(saved)
+}

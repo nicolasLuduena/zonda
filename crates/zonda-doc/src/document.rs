@@ -177,6 +177,8 @@ pub struct Layer {
     pub id: String,
     pub name: String,
     pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub opacity: f32,
     pub transform: Transform2D,
     pub content: LayerKind,
@@ -188,12 +190,13 @@ impl Layer {
             id,
             name,
             visible,
+            locked,
             opacity,
             transform,
             content,
         } = self;
 
-        let _ = visible;
+        let _ = (visible, locked);
         validate_identifier(id, "layer.id")?;
         validate_label(name, "layer.name")?;
         if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
@@ -492,7 +495,7 @@ impl Deliverable {
     }
 }
 
-pub(crate) fn validate_identifier(id: &str, field: &'static str) -> Result<(), DocError> {
+pub fn validate_identifier(id: &str, field: &'static str) -> Result<(), DocError> {
     if id.trim().is_empty() {
         return Err(DocError::InvalidField {
             field,
@@ -514,7 +517,7 @@ pub(crate) fn validate_identifier(id: &str, field: &'static str) -> Result<(), D
     Ok(())
 }
 
-fn validate_label(name: &str, field: &'static str) -> Result<(), DocError> {
+pub fn validate_label(name: &str, field: &'static str) -> Result<(), DocError> {
     if name.trim().is_empty() {
         return Err(DocError::InvalidField {
             field,

@@ -11,11 +11,13 @@ ael.Decision("downward_crate_dag") {
     governs = [
         ref.component("zonda_non_ui")
         ref.component("zonda_doc")
+        ref.component("zonda_proto")
+        ref.component("zonda_engine")
         ref.component("zonda_render")
         ref.component("zonda_cli")
     ]
     rejected_alternatives = {
-        shared_rune_in_core = "Importing rune outside zonda-ui couples headless CLI, render, and document crates to desktop UI and winit."
+        shared_rune_in_core = "Importing rune outside zonda-ui couples headless CLI, render, engine, proto, and document crates to desktop UI and winit."
         marketing_concepts_in_doc = "Modeling Brand Kits or platform presets directly in zonda-doc violates general-purpose Core boundaries."
     }
 }
@@ -25,10 +27,12 @@ ael.Decision("downward_crate_dag") {
 ael.Invariant("strict_layer_firewall") {
     category = "safety"
     title = "Strict layer firewall"
-    statement = "No crate outside zonda-ui may import rune, and zonda-doc must never import upward layers (zonda-cli, zonda-engine, zonda-render, zonda-media, zonda-proto, zonda-plugin, zonda-acp, zondad, zonda-ui, SQLite, wgpu, FFmpeg) or marketing/Brand Kit crates."
+    statement = "No crate outside zonda-ui may import rune; zonda-doc never imports upward layers or marketing/Brand Kit crates; zonda-proto never imports zonda-engine or heavy substrates; zonda-engine never imports render, media, UI, or ACP."
     scope = [
         ref.component("zonda_non_ui")
         ref.component("zonda_doc")
+        ref.component("zonda_proto")
+        ref.component("zonda_engine")
         ref.component("zonda_render")
         ref.component("zonda_cli")
     ]
@@ -37,9 +41,11 @@ ael.Invariant("strict_layer_firewall") {
 ael.Invariant("bounded_untrusted_parsing") {
     category = "security"
     title = "Pre-decode size and nesting-depth bounds"
-    statement = "Untrusted zonda.json and projects.json inputs enforce pre-decode byte-size and JSON nesting-depth limits before deserialization and return structured errors without panicking."
+    statement = "Untrusted zonda.json, projects.json, zonda-proto payloads, and undo_history.json inputs enforce pre-decode byte-size and JSON nesting-depth limits before deserialization and return structured errors without panicking."
     scope = [
         ref.component("zonda_doc")
+        ref.component("zonda_proto")
+        ref.component("zonda_engine")
         ref.component("zonda_cli")
     ]
 }
@@ -47,9 +53,10 @@ ael.Invariant("bounded_untrusted_parsing") {
 ael.Invariant("canonical_path_boundaries") {
     category = "security"
     title = "Canonical path-traversal and symlink-escape guards"
-    statement = "Project creation, opening, saving, and registry I/O reject parent-directory traversal (..) and symlink escapes outside the canonical root directory."
+    statement = "Project creation, opening, saving, undo history persistence, and registry I/O reject parent-directory traversal (..) and symlink escapes outside the canonical root directory."
     scope = [
         ref.component("zonda_doc")
+        ref.component("zonda_engine")
         ref.component("zonda_cli")
     ]
 }
@@ -59,6 +66,17 @@ ael.Invariant("deterministic_project_persistence") {
     title = "Deterministic zonda.json serialization"
     statement = "zonda.json serializes pretty-printed with stable key order and a trailing newline so loading and re-saving an unmodified Project is byte-identical, while .zonda/ internals remain gitignored."
     scope = [ref.component("zonda_doc")]
+}
+
+ael.Invariant("atomic_transactions_and_undo_redo") {
+    category = "consistency"
+    title = "Atomic Transactions, monotonic revisions, and deterministic Undo/Redo"
+    statement = "Multi-command Transactions validate all Commands and either commit all edits with a monotonic revision increment or roll back with zero partial mutation to zonda-doc, persisted zonda.json, or Undo/Redo history."
+    scope = [
+        ref.component("zonda_proto")
+        ref.component("zonda_engine")
+        ref.component("zonda_cli")
+    ]
 }
 
 # --- External forbidden boundaries ---
@@ -72,7 +90,7 @@ ael.Component("rune") {
 ael.Component("zonda_upward_layers") {
     external = True
     title = "Upward Zonda layers and heavy runtime substrates"
-    statement = "Higher-layer Zonda crates (L2-L6) and heavy substrates (SQLite, wgpu, FFmpeg) forbidden inside L1 zonda-doc."
+    statement = "Higher-layer Zonda crates and heavy substrates (SQLite, wgpu, FFmpeg) forbidden inside L1 zonda-doc."
 }
 
 ael.Component("marketing_brand_kit") {
@@ -84,7 +102,19 @@ ael.Component("marketing_brand_kit") {
 ael.Component("zonda_render_forbidden") {
     external = True
     title = "Substrates and upward layers forbidden inside L3 zonda-render"
-    statement = "zonda-engine, SQLite, zondad, zonda-acp, zonda-ui, and FFmpeg are forbidden inside pure-wgpu zonda-render (ADR-0001)."
+    statement = "SQLite, zondad, zonda-acp, zonda-ui, and FFmpeg are forbidden inside pure-wgpu zonda-render (ADR-0001)."
+}
+
+ael.Component("zonda_proto_forbidden") {
+    external = True
+    title = "Substrates and upward layers forbidden inside L4 zonda-proto"
+    statement = "zonda-media, zonda-plugin, zonda-acp, zondad, zonda-ui, SQLite, wgpu, and FFmpeg are forbidden inside zonda-proto (ADR-0001)."
+}
+
+ael.Component("zonda_engine_forbidden") {
+    external = True
+    title = "Substrates and upward layers forbidden inside L2 zonda-engine"
+    statement = "zonda-media, zonda-plugin, zonda-acp, zondad, zonda-ui, wgpu, and FFmpeg are forbidden inside zonda-engine (ADR-0001)."
 }
 
 # --- Internal workspace components ---
@@ -105,11 +135,19 @@ ael.Component("zonda_doc") {
     parent = ref.component("zonda_non_ui")
     runtime = "in_process_rust_crate"
     title = "zonda-doc (L1 Core document model)"
-    statement = "Owns Project metadata, bounded pre-decode JSON validation, path-traversal guards, and canonical zonda.json + .zonda/ persistence."
+    statement = "Owns Project metadata, static Compositions, bounded pre-decode JSON validation, path-traversal guards, and canonical zonda.json + .zonda/ persistence."
     forbids = [
         ael.Forbid(ref.component("zonda_cli")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L1 zonda-doc must not depend upward on the zonda CLI crate."
+        }
+        ael.Forbid(ref.component("zonda_proto")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L1 zonda-doc must not depend upward on L4 zonda-proto."
+        }
+        ael.Forbid(ref.component("zonda_engine")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L1 zonda-doc must not depend upward on L2 zonda-engine."
         }
         ael.Forbid(ref.component("zonda_render")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
@@ -117,7 +155,7 @@ ael.Component("zonda_doc") {
         }
         ael.Forbid(ref.component("zonda_upward_layers")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
-            reason = "L1 zonda-doc must contain zero UI, Engine/SQLite, Render, Media, Proto, Plugin, ACP, or daemon imports."
+            reason = "L1 zonda-doc must contain zero UI, SQLite, Render, Media, Plugin, ACP, or daemon imports."
         }
         ael.Forbid(ref.component("marketing_brand_kit")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
@@ -129,6 +167,76 @@ ael.Component("zonda_doc") {
         ref.invariant("bounded_untrusted_parsing")
         ref.invariant("canonical_path_boundaries")
         ref.invariant("deterministic_project_persistence")
+    ]
+}
+
+ael.Component("zonda_proto") {
+    parent = ref.component("zonda_non_ui")
+    runtime = "in_process_rust_crate"
+    title = "zonda-proto (L4 typed protocol crate)"
+    statement = "Defines typed Command, Transaction, DocumentDiff, and bounded pre-decode JSON parsers without engine internals or Rune."
+    uses = [
+        ael.Use(ref.component("zonda_doc")) {
+            purpose = "Reference core document types and reuse bounded JSON depth and identifier validators."
+        }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("zonda_cli")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L4 zonda-proto must not depend on the zonda CLI crate."
+        }
+        ael.Forbid(ref.component("zonda_engine")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L4 zonda-proto must contain zero zonda-engine internals."
+        }
+        ael.Forbid(ref.component("zonda_render")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L4 zonda-proto must not depend on L3 zonda-render."
+        }
+        ael.Forbid(ref.component("zonda_proto_forbidden")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L4 zonda-proto must contain zero media, plugin, ACP, daemon, UI, SQLite, wgpu, or FFmpeg imports."
+        }
+    ]
+    preserves = [
+        ref.invariant("strict_layer_firewall")
+        ref.invariant("bounded_untrusted_parsing")
+        ref.invariant("atomic_transactions_and_undo_redo")
+    ]
+}
+
+ael.Component("zonda_engine") {
+    parent = ref.component("zonda_non_ui")
+    runtime = "in_process_rust_crate"
+    title = "zonda-engine (L2 Command Bus and Undo/Redo engine)"
+    statement = "Owns atomic Transaction execution, monotonic revision tracking, and deterministic Undo/Redo persistence."
+    uses = [
+        ael.Use(ref.component("zonda_doc")) {
+            purpose = "Validate, transform, and atomically persist Project documents and .zonda/ history."
+        }
+        ael.Use(ref.component("zonda_proto")) {
+            purpose = "Execute typed Commands and Transactions and emit versioned DocumentDiffs."
+        }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("zonda_cli")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L2 zonda-engine must not depend upward on the zonda CLI crate."
+        }
+        ael.Forbid(ref.component("zonda_render")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L2 zonda-engine must not depend on L3 zonda-render."
+        }
+        ael.Forbid(ref.component("zonda_engine_forbidden")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L2 zonda-engine must contain zero UI, Render, Media, Network, Plugin, ACP, or daemon imports."
+        }
+    ]
+    preserves = [
+        ref.invariant("strict_layer_firewall")
+        ref.invariant("bounded_untrusted_parsing")
+        ref.invariant("canonical_path_boundaries")
+        ref.invariant("atomic_transactions_and_undo_redo")
     ]
 }
 
@@ -147,9 +255,17 @@ ael.Component("zonda_render") {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L3 zonda-render must not depend upward on the zonda CLI crate."
         }
+        ael.Forbid(ref.component("zonda_engine")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-render must not depend on L2 zonda-engine."
+        }
+        ael.Forbid(ref.component("zonda_proto")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-render must not depend on L4 zonda-proto."
+        }
         ael.Forbid(ref.component("zonda_render_forbidden")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
-            reason = "L3 zonda-render must contain zero zonda-engine/SQLite, zondad, ACP, UI, or FFmpeg imports."
+            reason = "L3 zonda-render must contain zero SQLite, zondad, ACP, UI, or FFmpeg imports."
         }
     ]
     preserves = [
@@ -162,10 +278,16 @@ ael.Component("zonda_cli") {
     parent = ref.component("zonda_non_ui")
     runtime = "cli_binary"
     title = "zonda CLI"
-    statement = "Provides zonda project new/open/ls, zonda import, and zonda export --png commands plus the Hybrid Project registry."
+    statement = "Provides zonda project new/open/ls, zonda import, zonda export --png, zonda tx apply, and zonda undo/redo commands plus the Hybrid Project registry."
     uses = [
         ael.Use(ref.component("zonda_doc")) {
             purpose = "Initialize, validate, load, import Smart Media, evaluate scenes, and atomically persist Project folders."
+        }
+        ael.Use(ref.component("zonda_proto")) {
+            purpose = "Decode bounded Transaction payloads and serialize resulting DocumentDiffs."
+        }
+        ael.Use(ref.component("zonda_engine")) {
+            purpose = "Commit atomic Transactions and replay deterministic Undo/Redo steps."
         }
         ael.Use(ref.component("zonda_render")) {
             purpose = "Render evaluated static Compositions offscreen via wgpu and export deterministic PNGs."
@@ -175,6 +297,7 @@ ael.Component("zonda_cli") {
         ref.invariant("strict_layer_firewall")
         ref.invariant("bounded_untrusted_parsing")
         ref.invariant("canonical_path_boundaries")
+        ref.invariant("atomic_transactions_and_undo_redo")
     ]
 }
 
@@ -186,9 +309,7 @@ impl.Bind(ref.component("rune")) {
 
 impl.Bind(ref.component("zonda_upward_layers")) {
     packages = [
-        "zonda_engine"
         "zonda_media"
-        "zonda_proto"
         "zonda_plugin"
         "zonda_acp"
         "zondad"
@@ -210,11 +331,35 @@ impl.Bind(ref.component("marketing_brand_kit")) {
 
 impl.Bind(ref.component("zonda_render_forbidden")) {
     packages = [
-        "zonda_engine"
         "rusqlite"
         "zondad"
         "zonda_acp"
         "zonda_ui"
+        "ffmpeg_next"
+    ]
+}
+
+impl.Bind(ref.component("zonda_proto_forbidden")) {
+    packages = [
+        "zonda_media"
+        "zonda_plugin"
+        "zonda_acp"
+        "zondad"
+        "zonda_ui"
+        "rusqlite"
+        "wgpu"
+        "ffmpeg_next"
+    ]
+}
+
+impl.Bind(ref.component("zonda_engine_forbidden")) {
+    packages = [
+        "zonda_media"
+        "zonda_plugin"
+        "zonda_acp"
+        "zondad"
+        "zonda_ui"
+        "wgpu"
         "ffmpeg_next"
     ]
 }
@@ -227,6 +372,23 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("media::import_image_copy")
         impl.symbol("bounds::validate_json_depth")
         impl.symbol("paths::validate_no_traversal")
+    ]
+}
+
+impl.Bind(ref.component("zonda_proto")) {
+    owns = [impl.glob("crates/zonda-proto/src/**")]
+    code = [
+        impl.symbol("command::Command")
+        impl.symbol("command::Transaction")
+        impl.symbol("diff::DocumentDiff")
+    ]
+}
+
+impl.Bind(ref.component("zonda_engine")) {
+    owns = [impl.glob("crates/zonda-engine/src/**")]
+    code = [
+        impl.symbol("bus::CommandBus")
+        impl.symbol("store::ProjectEngine")
     ]
 }
 
@@ -257,6 +419,8 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+        impl.file("crates/zonda-proto/tests/acceptance_proto_and_bounds.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
     ]
 }
@@ -265,8 +429,10 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
     ]
 }
 
@@ -274,5 +440,12 @@ impl.Bind(ref.invariant("deterministic_project_persistence")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+    ]
+}
+
+impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
+    verified_by = [
+        impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
+        impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
     ]
 }
