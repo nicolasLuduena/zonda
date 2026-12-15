@@ -41,6 +41,7 @@ fn make_image_layer(id: &str, media_id: &str, x: f32, y: f32, visible: bool) -> 
         id: id.to_string(),
         name: format!("Layer {id}"),
         visible,
+        locked: false,
         opacity: 1.0,
         transform: Transform2D {
             x,

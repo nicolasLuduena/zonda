@@ -107,6 +107,7 @@ fn setup_three_page_cli_project(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
                             id: "l1".to_string(),
                             name: "Quad 1".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 1.0,
                             transform: Transform2D {
                                 x: 64.0,
@@ -130,6 +131,7 @@ fn setup_three_page_cli_project(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
                             id: "l2".to_string(),
                             name: "Quad 2".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 0.85,
                             transform: Transform2D {
                                 x: 88.0,
@@ -153,6 +155,7 @@ fn setup_three_page_cli_project(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
                             id: "l3".to_string(),
                             name: "Quad 3".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 0.9,
                             transform: Transform2D {
                                 x: 48.0,

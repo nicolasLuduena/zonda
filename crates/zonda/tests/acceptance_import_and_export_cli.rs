@@ -125,6 +125,7 @@ fn cli_import_and_export_png_matches_golden_pixel_for_pixel() {
                         id: "layer-quad".to_string(),
                         name: "Quad".to_string(),
                         visible: true,
+                        locked: false,
                         opacity: 0.8,
                         transform: Transform2D {
                             x: 72.0,

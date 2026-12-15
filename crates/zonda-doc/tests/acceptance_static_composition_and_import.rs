@@ -60,6 +60,7 @@ fn static_composition_deliverable_layer_smart_media_roundtrip_and_pure_eval_at_z
                             id: "layer-visible".to_string(),
                             name: "Hero Image".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 0.8,
                             transform: Transform2D {
                                 x: 72.0,
@@ -76,6 +77,7 @@ fn static_composition_deliverable_layer_smart_media_roundtrip_and_pure_eval_at_z
                             id: "layer-hidden".to_string(),
                             name: "Hidden Draft".to_string(),
                             visible: false,
+                            locked: false,
                             opacity: 1.0,
                             transform: Transform2D {
                                 x: 10.0,
@@ -395,6 +397,7 @@ fn adversarial_document_validation_rejects_broken_references_and_invalid_values(
                         id: "l1".to_string(),
                         name: "Bad Layer".to_string(),
                         visible: true,
+                        locked: false,
                         opacity: 1.5,
                         transform: Transform2D {
                             x: f32::NAN,
