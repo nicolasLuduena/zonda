@@ -786,6 +786,7 @@ fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp)
             if layer.locked {
                 return Err(EngineError::LayerLocked { layer_id });
             }
+            property.validate_target_layer(layer)?;
 
             if let Some(ref target_var_id) = variable_id {
                 let variable = project.variables.get(target_var_id).ok_or_else(|| {

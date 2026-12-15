@@ -319,6 +319,37 @@ impl LayerProperty {
         }
     }
 
+    /// Validates that `layer` supports `self` (independent of any bound value).
+    pub fn validate_target_layer(self, layer: &Layer) -> Result<(), DocError> {
+        match (self, &layer.content) {
+            (
+                Self::TextColor | Self::TextFontFamily | Self::TextFontSize | Self::TextContent,
+                LayerKind::Text {
+                    text: _,
+                    language: _,
+                    style: _,
+                },
+            ) => Ok(()),
+            (
+                Self::TextColor | Self::TextFontFamily | Self::TextFontSize | Self::TextContent,
+                LayerKind::Image { media_id: _ },
+            ) => Err(DocError::UnsupportedBindingTarget {
+                layer_id: layer.id.clone(),
+                property: self,
+                reason: "text property binding requires a text layer",
+            }),
+            (
+                Self::Opacity,
+                LayerKind::Image { media_id: _ }
+                | LayerKind::Text {
+                    text: _,
+                    language: _,
+                    style: _,
+                },
+            ) => Ok(()),
+        }
+    }
+
     /// Validates that `layer` supports `self` and that `value` matches both `expected_type()`
     /// and property-specific domain constraints.
     pub fn validate_for_layer(
@@ -338,66 +369,89 @@ impl LayerProperty {
         }
 
         value.validate()?;
+        self.validate_target_layer(layer)?;
 
-        match (self, &layer.content) {
-            (
-                Self::TextColor | Self::TextFontFamily | Self::TextFontSize | Self::TextContent,
-                LayerKind::Text { .. },
-            ) => {}
-            (
-                Self::TextColor | Self::TextFontFamily | Self::TextFontSize | Self::TextContent,
-                LayerKind::Image { .. },
-            ) => {
-                return Err(DocError::UnsupportedBindingTarget {
-                    layer_id: layer.id.clone(),
-                    property: self,
-                    reason: "text property binding requires a text layer",
-                });
-            }
-            (Self::Opacity, LayerKind::Image { .. } | LayerKind::Text { .. }) => {}
-        }
-
-        match (self, value) {
-            (Self::TextColor, VariableValue::Color(color)) => color.validate(),
-            (Self::TextFontFamily, VariableValue::Font(_)) => Ok(()),
-            (Self::TextFontSize, VariableValue::Scalar(size)) => {
-                if !size.is_finite() || *size < MIN_FONT_SIZE || *size > MAX_FONT_SIZE {
-                    return Err(DocError::InvalidField {
-                        field: "layer.content.style.font_size",
-                        reason: "bound font size variable must be finite and within [1.0, 1024.0]",
-                    });
+        match self {
+            Self::TextColor => match value {
+                VariableValue::Color(color) => color.validate(),
+                VariableValue::String(_) | VariableValue::Scalar(_) | VariableValue::Font(_) => {
+                    Err(DocError::VariableTypeMismatch {
+                        variable_id: variable_id.as_str().to_string(),
+                        expected,
+                        actual,
+                    })
                 }
-                Ok(())
-            }
-            (Self::TextContent, VariableValue::String(text)) => {
-                if text.len() > MAX_TEXT_LAYER_BYTES {
-                    return Err(DocError::TextTooLong {
-                        actual: text.len(),
-                        max: MAX_TEXT_LAYER_BYTES,
-                    });
+            },
+            Self::TextFontFamily => match value {
+                VariableValue::Font(_) => Ok(()),
+                VariableValue::Color(_) | VariableValue::String(_) | VariableValue::Scalar(_) => {
+                    Err(DocError::VariableTypeMismatch {
+                        variable_id: variable_id.as_str().to_string(),
+                        expected,
+                        actual,
+                    })
                 }
-                if text.contains('\0') {
-                    return Err(DocError::InvalidField {
-                        field: "layer.content.text",
-                        reason: "bound text content variable cannot contain NUL bytes",
-                    });
+            },
+            Self::TextFontSize => match value {
+                VariableValue::Scalar(size) => {
+                    if !size.is_finite() || *size < MIN_FONT_SIZE || *size > MAX_FONT_SIZE {
+                        return Err(DocError::InvalidField {
+                            field: "layer.content.style.font_size",
+                            reason: "bound font size variable must be finite and within [1.0, 1024.0]",
+                        });
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            (Self::Opacity, VariableValue::Scalar(opacity)) => {
-                if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
-                    return Err(DocError::InvalidField {
-                        field: "layer.opacity",
-                        reason: "bound opacity variable must be finite and within [0.0, 1.0]",
-                    });
+                VariableValue::Color(_) | VariableValue::String(_) | VariableValue::Font(_) => {
+                    Err(DocError::VariableTypeMismatch {
+                        variable_id: variable_id.as_str().to_string(),
+                        expected,
+                        actual,
+                    })
                 }
-                Ok(())
-            }
-            _ => Err(DocError::VariableTypeMismatch {
-                variable_id: variable_id.as_str().to_string(),
-                expected,
-                actual,
-            }),
+            },
+            Self::TextContent => match value {
+                VariableValue::String(text) => {
+                    if text.len() > MAX_TEXT_LAYER_BYTES {
+                        return Err(DocError::TextTooLong {
+                            actual: text.len(),
+                            max: MAX_TEXT_LAYER_BYTES,
+                        });
+                    }
+                    if text.contains('\0') {
+                        return Err(DocError::InvalidField {
+                            field: "layer.content.text",
+                            reason: "bound text content variable cannot contain NUL bytes",
+                        });
+                    }
+                    Ok(())
+                }
+                VariableValue::Color(_) | VariableValue::Scalar(_) | VariableValue::Font(_) => {
+                    Err(DocError::VariableTypeMismatch {
+                        variable_id: variable_id.as_str().to_string(),
+                        expected,
+                        actual,
+                    })
+                }
+            },
+            Self::Opacity => match value {
+                VariableValue::Scalar(opacity) => {
+                    if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+                        return Err(DocError::InvalidField {
+                            field: "layer.opacity",
+                            reason: "bound opacity variable must be finite and within [0.0, 1.0]",
+                        });
+                    }
+                    Ok(())
+                }
+                VariableValue::Color(_) | VariableValue::String(_) | VariableValue::Font(_) => {
+                    Err(DocError::VariableTypeMismatch {
+                        variable_id: variable_id.as_str().to_string(),
+                        expected,
+                        actual,
+                    })
+                }
+            },
         }
     }
 }
