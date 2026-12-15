@@ -2,13 +2,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zonda_doc::{
-    DocError, EXPORTS_DIR_NAME, EvaluatedScene, MAX_CANVAS_DIMENSION, resolve_project_export_path,
+    DocError, EXPORTS_DIR_NAME, EvaluatedScene, ExportFormat, MAX_CANVAS_DIMENSION,
+    format_export_page_rel_path, resolve_export_path_in_dir, resolve_project_export_path,
     validate_no_traversal, write_atomic,
 };
 
 use crate::error::RenderError;
-use crate::image_io::{RgbaImageBuffer, encode_png_bytes, f16_to_f32, linear_to_srgb_channel};
+use crate::image_io::{
+    DEFAULT_JPG_QUALITY, RgbaImageBuffer, encode_jpg_bytes, encode_png_bytes, encode_webp_bytes,
+    f16_to_f32, linear_to_srgb_channel,
+};
+use crate::pdf::encode_pdf_bytes;
 use crate::renderer::{DeviceKey, SceneRenderer, ViewportDrawParams};
+
+/// Summary returned by multi-page offscreen export operations.
+#[derive(Debug, Clone)]
+pub struct ExportReport {
+    pub format: ExportFormat,
+    pub output_paths: Vec<PathBuf>,
+    pub rendered_pages: Vec<RgbaImageBuffer>,
+}
 
 static NEXT_DEVICE_KEY: AtomicU64 = AtomicU64::new(1);
 
@@ -232,6 +245,171 @@ impl OffscreenGpu {
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;
         Ok(rendered)
     }
+
+    /// Renders every ordered page in `scenes` through the `zonda-render` offscreen pipeline and
+    /// writes deterministic PNG, JPG, WebP, or multi-page PDF output(s) strictly inside
+    /// `<project>/exports/`.
+    ///
+    /// All output paths are validated before rendering or creating any directories/files.
+    pub fn export_scenes(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        scenes: &[EvaluatedScene],
+        format: ExportFormat,
+        base_rel_out: &str,
+    ) -> Result<ExportReport, RenderError> {
+        validate_no_traversal(project_dir)?;
+        let canonical_project = std::fs::canonicalize(project_dir).map_err(|source| {
+            RenderError::Doc(DocError::Io {
+                path: project_dir.to_path_buf(),
+                source,
+            })
+        })?;
+        self.export_scenes_inner(
+            renderer,
+            &canonical_project,
+            scenes,
+            format,
+            base_rel_out,
+            ExportTargetRoot::ProjectExports(&canonical_project),
+        )
+    }
+
+    /// Renders every ordered page in `scenes` through the `zonda-render` offscreen pipeline and
+    /// writes deterministic PNG, JPG, WebP, or multi-page PDF output(s) strictly inside an
+    /// explicit validated `output_dir`.
+    ///
+    /// All output paths are validated before rendering or creating any directories/files.
+    pub fn export_scenes_to_dir(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        output_dir: &Path,
+        scenes: &[EvaluatedScene],
+        format: ExportFormat,
+        base_rel_out: &str,
+    ) -> Result<ExportReport, RenderError> {
+        validate_no_traversal(project_dir)?;
+        validate_no_traversal(output_dir)?;
+        let canonical_project = std::fs::canonicalize(project_dir).map_err(|source| {
+            RenderError::Doc(DocError::Io {
+                path: project_dir.to_path_buf(),
+                source,
+            })
+        })?;
+        self.export_scenes_inner(
+            renderer,
+            &canonical_project,
+            scenes,
+            format,
+            base_rel_out,
+            ExportTargetRoot::ExplicitDir(output_dir),
+        )
+    }
+
+    fn export_scenes_inner(
+        &self,
+        renderer: &mut SceneRenderer,
+        canonical_project: &Path,
+        scenes: &[EvaluatedScene],
+        format: ExportFormat,
+        base_rel_out: &str,
+        target_root: ExportTargetRoot<'_>,
+    ) -> Result<ExportReport, RenderError> {
+        if scenes.is_empty() {
+            return Err(RenderError::Doc(DocError::InvalidField {
+                field: "composition.pages",
+                reason: "cannot export 0 pages",
+            }));
+        }
+
+        let page_count = scenes.len();
+        let planned_file_count = if format == ExportFormat::Pdf {
+            1
+        } else {
+            page_count
+        };
+
+        // 1. Resolve and validate EVERY target path up front before rendering or creating dirs.
+        let mut output_paths: Vec<PathBuf> = Vec::with_capacity(planned_file_count);
+        for file_idx in 0..planned_file_count {
+            let rel = format_export_page_rel_path(base_rel_out, format, file_idx, page_count)?;
+            let resolved = match target_root {
+                ExportTargetRoot::ProjectExports(proj) => resolve_project_export_path(proj, &rel)?,
+                ExportTargetRoot::ExplicitDir(dir) => resolve_export_path_in_dir(dir, &rel)?,
+            };
+            output_paths.push(resolved);
+        }
+
+        // 2. Render every page through the shared offscreen `SceneRenderer` pipeline.
+        let mut rendered_pages: Vec<RgbaImageBuffer> = Vec::with_capacity(page_count);
+        for scene in scenes {
+            let params = ViewportDrawParams::full_target(
+                scene.output_width,
+                scene.output_height,
+                wgpu::TextureFormat::Bgra8Unorm,
+                true,
+            );
+            let rendered =
+                self.render_scene_offscreen(renderer, canonical_project, scene, &params)?;
+            rendered_pages.push(rendered);
+        }
+
+        // 3. Encode all output payloads in memory before touching the filesystem.
+        let payloads: Vec<Vec<u8>> = match format {
+            ExportFormat::Png => rendered_pages
+                .iter()
+                .map(encode_png_bytes)
+                .collect::<Result<Vec<_>, _>>()?,
+            ExportFormat::Jpg => rendered_pages
+                .iter()
+                .map(|img| encode_jpg_bytes(img, DEFAULT_JPG_QUALITY))
+                .collect::<Result<Vec<_>, _>>()?,
+            ExportFormat::Webp => rendered_pages
+                .iter()
+                .map(encode_webp_bytes)
+                .collect::<Result<Vec<_>, _>>()?,
+            ExportFormat::Pdf => vec![encode_pdf_bytes(&rendered_pages)?],
+        };
+
+        // 4. Create validated parent directories and write every output atomically.
+        for (target_path, bytes) in output_paths.iter().zip(payloads.iter()) {
+            let parent_dir = target_path.parent().ok_or_else(|| {
+                RenderError::Doc(DocError::PathTraversal {
+                    path: target_path.clone(),
+                })
+            })?;
+            let file_name = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    RenderError::Doc(DocError::PathTraversal {
+                        path: target_path.clone(),
+                    })
+                })?;
+
+            match target_root {
+                ExportTargetRoot::ProjectExports(proj) => ensure_export_parent_dirs(proj, parent_dir)?,
+                ExportTargetRoot::ExplicitDir(dir) => {
+                    ensure_explicit_export_parent_dirs(dir, parent_dir)?;
+                }
+            }
+            let _ = write_atomic(parent_dir, file_name, bytes)?;
+        }
+
+        Ok(ExportReport {
+            format,
+            output_paths,
+            rendered_pages,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExportTargetRoot<'a> {
+    ProjectExports(&'a Path),
+    ExplicitDir(&'a Path),
 }
 
 async fn request_adapter_with_fallback(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
@@ -344,6 +522,48 @@ fn ensure_export_parent_dirs(project_dir: &Path, parent_dir: &Path) -> Result<()
     if !canonical_exports.starts_with(&canonical_project)
         || !canonical_parent.starts_with(&canonical_exports)
     {
+        return Err(RenderError::Doc(DocError::PathTraversal {
+            path: parent_dir.to_path_buf(),
+        }));
+    }
+    Ok(())
+}
+
+fn ensure_explicit_export_parent_dirs(
+    output_dir: &Path,
+    parent_dir: &Path,
+) -> Result<(), RenderError> {
+    validate_no_traversal(output_dir)?;
+    std::fs::create_dir_all(output_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: output_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let canonical_base = std::fs::canonicalize(output_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: output_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    if !parent_dir.starts_with(&canonical_base) {
+        return Err(RenderError::Doc(DocError::PathTraversal {
+            path: parent_dir.to_path_buf(),
+        }));
+    }
+    std::fs::create_dir_all(parent_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: parent_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let canonical_parent = std::fs::canonicalize(parent_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: parent_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    if !canonical_parent.starts_with(&canonical_base) {
         return Err(RenderError::Doc(DocError::PathTraversal {
             path: parent_dir.to_path_buf(),
         }));

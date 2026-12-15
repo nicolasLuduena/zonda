@@ -20,8 +20,11 @@ pub enum CliError {
     #[error(transparent)]
     Render(#[from] RenderError),
 
-    #[error("missing export format flag; pass --png")]
+    #[error("missing export format flag; pass one of --png, --jpg, --webp, or --pdf")]
     MissingExportFormat,
+
+    #[error("multiple export format flags specified; pass exactly one of --png, --jpg, --webp, or --pdf")]
+    MultipleExportFormats,
 
     #[error("project defines no deliverables to export")]
     NoDeliverables,

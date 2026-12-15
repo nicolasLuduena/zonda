@@ -38,7 +38,7 @@ pub enum RenderError {
     #[error("failed to decode image: {message}")]
     ImageDecode { message: String },
 
-    #[error("failed to encode PNG image: {message}")]
+    #[error("failed to encode export output: {message}")]
     ImageEncode { message: String },
 
     #[error("I/O error at {}: {source}", path.display())]

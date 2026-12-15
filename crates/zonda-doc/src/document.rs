@@ -8,6 +8,9 @@ use crate::media::{MAX_COPY_IMPORT_BYTES, validate_relative_asset_path};
 /// Maximum canvas or image pixel dimension accepted by `zonda-doc`.
 pub const MAX_CANVAS_DIMENSION: u32 = 16_384;
 
+/// Maximum number of ordered [`Page`]s accepted inside a single static [`Composition`].
+pub const MAX_STATIC_PAGES: usize = 1_024;
+
 /// Straight (non-premultiplied) sRGB RGBA color with components in `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,7 +183,7 @@ pub struct Layer {
 }
 
 impl Layer {
-    pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
+    pub(crate) fn validate_structure(&self) -> Result<(), DocError> {
         let Self {
             id,
             name,
@@ -203,6 +206,15 @@ impl Layer {
         match content {
             LayerKind::Image { media_id } => {
                 validate_identifier(media_id, "layer.content.media_id")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
+        self.validate_structure()?;
+        match &self.content {
+            LayerKind::Image { media_id } => {
                 if !media.contains_key(media_id) {
                     return Err(DocError::MissingReference {
                         kind: "smart_media",
@@ -229,7 +241,7 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
+    pub(crate) fn validate_structure(&self) -> Result<(), DocError> {
         let Self {
             id,
             name,
@@ -246,7 +258,7 @@ impl Page {
 
         let mut seen_layer_ids = BTreeSet::new();
         for layer in layers {
-            layer.validate(media)?;
+            layer.validate_structure()?;
             if !seen_layer_ids.insert(layer.id.as_str()) {
                 return Err(DocError::InvalidField {
                     field: "page.layers",
@@ -256,9 +268,17 @@ impl Page {
         }
         Ok(())
     }
+
+    pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
+        self.validate_structure()?;
+        for layer in &self.layers {
+            layer.validate(media)?;
+        }
+        Ok(())
+    }
 }
 
-/// Composition structural variant (static Page-based in A2; timed Timeline lands in V1).
+/// Composition structural variant (ordered static Pages; timed Timeline lands in V1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompositionKind {
@@ -275,6 +295,102 @@ pub struct Composition {
 }
 
 impl Composition {
+    /// Returns the ordered [`Page`] slice for a static [`Composition`].
+    pub fn pages(&self) -> &[Page] {
+        match &self.body {
+            CompositionKind::Static { pages } => pages.as_slice(),
+        }
+    }
+
+    /// Returns the number of ordered [`Page`]s in this static [`Composition`].
+    pub fn page_count(&self) -> usize {
+        self.pages().len()
+    }
+
+    /// Looks up a [`Page`] by its unique identifier within this [`Composition`].
+    pub fn page(&self, page_id: &str) -> Option<&Page> {
+        self.pages().iter().find(|page| page.id == page_id)
+    }
+
+    /// Inserts a validated [`Page`] at `index` (or appends to the end when `index` is `None`).
+    pub fn add_page(&mut self, page: Page, index: Option<usize>) -> Result<(), DocError> {
+        page.validate_structure()?;
+        match &mut self.body {
+            CompositionKind::Static { pages } => {
+                if pages.len() >= MAX_STATIC_PAGES {
+                    return Err(DocError::InvalidField {
+                        field: "composition.pages",
+                        reason: "static composition exceeds maximum supported page count",
+                    });
+                }
+                if pages.iter().any(|existing| existing.id == page.id) {
+                    return Err(DocError::InvalidField {
+                        field: "composition.pages",
+                        reason: "duplicate page id within composition",
+                    });
+                }
+                let insert_at = match index {
+                    Some(i) if i <= pages.len() => i,
+                    Some(_) => {
+                        return Err(DocError::InvalidField {
+                            field: "composition.pages",
+                            reason: "page insert index out of bounds",
+                        });
+                    }
+                    None => pages.len(),
+                };
+                pages.insert(insert_at, page);
+                Ok(())
+            }
+        }
+    }
+
+    /// Moves the [`Page`] with `page_id` to `new_index`, preserving the relative order of other pages.
+    pub fn reorder_page(&mut self, page_id: &str, new_index: usize) -> Result<(), DocError> {
+        match &mut self.body {
+            CompositionKind::Static { pages } => {
+                let Some(old_index) = pages.iter().position(|page| page.id == page_id) else {
+                    return Err(DocError::MissingReference {
+                        kind: "page",
+                        id: page_id.to_string(),
+                    });
+                };
+                if new_index >= pages.len() {
+                    return Err(DocError::InvalidField {
+                        field: "composition.pages",
+                        reason: "page reorder target index out of bounds",
+                    });
+                }
+                if old_index != new_index {
+                    let page = pages.remove(old_index);
+                    pages.insert(new_index, page);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes and returns the [`Page`] with `page_id`, refusing to remove the last remaining page.
+    pub fn remove_page(&mut self, page_id: &str) -> Result<Page, DocError> {
+        match &mut self.body {
+            CompositionKind::Static { pages } => {
+                let Some(index) = pages.iter().position(|page| page.id == page_id) else {
+                    return Err(DocError::MissingReference {
+                        kind: "page",
+                        id: page_id.to_string(),
+                    });
+                };
+                if pages.len() <= 1 {
+                    return Err(DocError::InvalidField {
+                        field: "composition.pages",
+                        reason: "cannot remove the last remaining page from a static composition",
+                    });
+                }
+                Ok(pages.remove(index))
+            }
+        }
+    }
+
     pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
         let Self { id, name, body } = self;
 
@@ -283,14 +399,27 @@ impl Composition {
 
         match body {
             CompositionKind::Static { pages } => {
-                if pages.len() != 1 {
+                if pages.is_empty() {
                     return Err(DocError::InvalidField {
                         field: "composition.pages",
-                        reason: "static composition must contain exactly 1 page in A2",
+                        reason: "static composition must contain at least 1 page",
                     });
                 }
+                if pages.len() > MAX_STATIC_PAGES {
+                    return Err(DocError::InvalidField {
+                        field: "composition.pages",
+                        reason: "static composition exceeds maximum supported page count",
+                    });
+                }
+                let mut seen_page_ids = BTreeSet::new();
                 for page in pages {
                     page.validate(media)?;
+                    if !seen_page_ids.insert(page.id.as_str()) {
+                        return Err(DocError::InvalidField {
+                            field: "composition.pages",
+                            reason: "duplicate page id within composition",
+                        });
+                    }
                 }
             }
         }
@@ -303,6 +432,21 @@ impl Composition {
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     Png,
+    Jpg,
+    Webp,
+    Pdf,
+}
+
+impl ExportFormat {
+    /// Returns the canonical lowercase file extension for this export format (without leading dot).
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpg => "jpg",
+            Self::Webp => "webp",
+            Self::Pdf => "pdf",
+        }
+    }
 }
 
 /// Concrete exportable output unit binding target format and dimensions to a [`Composition`].
@@ -341,7 +485,7 @@ impl Deliverable {
             });
         }
         match format {
-            ExportFormat::Png => {}
+            ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => {}
         }
         validate_dimensions(*width, *height, "deliverable.dimensions")?;
         Ok(())
@@ -440,5 +584,44 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn add_page_rejects_invalid_page_structure_without_mutating() {
+        let mut comp = Composition {
+            id: "c1".to_string(),
+            name: "Deck".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![Page {
+                    id: "p1".to_string(),
+                    name: "Page 1".to_string(),
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    layers: vec![],
+                }],
+            },
+        };
+
+        let zero_dim = Page {
+            id: "p2".to_string(),
+            name: "Bad".to_string(),
+            width: 0,
+            height: 64,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![],
+        };
+        assert!(comp.add_page(zero_dim, None).is_err());
+
+        let bad_id = Page {
+            id: "../escape".to_string(),
+            name: "Bad".to_string(),
+            width: 64,
+            height: 64,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![],
+        };
+        assert!(comp.add_page(bad_id, None).is_err());
+        assert_eq!(comp.page_count(), 1);
     }
 }

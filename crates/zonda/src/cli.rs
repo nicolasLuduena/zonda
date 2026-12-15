@@ -50,9 +50,21 @@ pub struct ImportArgs {
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Export the evaluated static Composition as a PNG file.
+    /// Export the evaluated static Composition as PNG file(s).
     #[arg(long)]
     pub png: bool,
+
+    /// Export the evaluated static Composition as JPG file(s).
+    #[arg(long)]
+    pub jpg: bool,
+
+    /// Export the evaluated static Composition as WebP file(s).
+    #[arg(long)]
+    pub webp: bool,
+
+    /// Export the evaluated static Composition as a single (multi-page) PDF file.
+    #[arg(long)]
+    pub pdf: bool,
 
     /// Path to the Zonda Project directory (defaults to current directory).
     #[arg(long, default_value = ".")]
@@ -62,9 +74,13 @@ pub struct ExportArgs {
     #[arg(long)]
     pub deliverable: Option<String>,
 
-    /// Relative output filename strictly inside `<project>/exports/` (defaults to `<deliverable>.png`).
+    /// Relative output filename or prefix strictly inside `<project>/exports/` (or `--out-dir`).
     #[arg(long)]
     pub out: Option<String>,
+
+    /// Optional explicit validated output directory (defaults to `<project>/exports/`).
+    #[arg(long)]
+    pub out_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

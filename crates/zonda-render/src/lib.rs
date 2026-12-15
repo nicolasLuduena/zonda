@@ -11,11 +11,14 @@
 mod error;
 mod image_io;
 mod offscreen;
+mod pdf;
 mod renderer;
 
 pub use error::RenderError;
 pub use image_io::{
-    ParityMetrics, RgbaImageBuffer, compare_rgba_images, decode_png_bytes, encode_png_bytes,
+    DEFAULT_JPG_QUALITY, ParityMetrics, RgbaImageBuffer, compare_rgba_images, decode_image_bytes,
+    decode_png_bytes, encode_jpg_bytes, encode_png_bytes, encode_webp_bytes,
 };
-pub use offscreen::OffscreenGpu;
+pub use offscreen::{ExportReport, OffscreenGpu};
+pub use pdf::{PdfInspection, PdfPageInfo, encode_pdf_bytes, inspect_pdf_bytes};
 pub use renderer::{DeviceKey, SceneRenderer, ViewportDrawParams, clamp_scissor};

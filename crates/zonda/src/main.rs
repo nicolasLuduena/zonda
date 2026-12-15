@@ -18,8 +18,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use zonda_doc::{
-    eval_deliverable, import_image_copy, init_project_in_dir, init_project_in_root,
-    load_project_dir, resolve_project_export_path, save_project_dir,
+    ExportFormat, eval_deliverable_pages, format_export_page_rel_path, import_image_copy,
+    init_project_in_dir, init_project_in_root, load_project_dir, resolve_export_path_in_dir,
+    resolve_project_export_path, save_project_dir,
 };
 use zonda_render::{OffscreenGpu, SceneRenderer};
 
@@ -134,13 +135,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
         }
         TopCommand::Export(ExportArgs {
             png,
+            jpg,
+            webp,
+            pdf,
             project,
             deliverable,
             out,
+            out_dir,
         }) => {
-            if !png {
-                return Err(CliError::MissingExportFormat);
-            }
+            let format = select_export_format(png, jpg, webp, pdf)?;
 
             let (canonical_dir, doc) = load_project_dir(&project)?;
             let deliverable_id = match deliverable {
@@ -157,24 +160,117 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 },
             };
 
-            let scene = eval_deliverable(&doc, &deliverable_id)?;
-            let rel_out = out.unwrap_or_else(|| format!("{deliverable_id}.png"));
-            let output_path = resolve_project_export_path(&canonical_dir, &rel_out)?;
+            let scenes = eval_deliverable_pages(&doc, &deliverable_id)?;
+            let page_count = scenes.len();
+            let base_rel_out = match out {
+                Some(explicit) => explicit,
+                None => {
+                    if format == ExportFormat::Pdf || page_count == 1 {
+                        format!("{deliverable_id}.{}", format.extension())
+                    } else {
+                        deliverable_id.clone()
+                    }
+                }
+            };
+
+            // Pre-validate every output path strictly before initializing GPU or creating dirs.
+            let planned_count = if format == ExportFormat::Pdf {
+                1
+            } else {
+                page_count
+            };
+            for idx in 0..planned_count {
+                let rel = format_export_page_rel_path(&base_rel_out, format, idx, page_count)?;
+                match out_dir.as_deref() {
+                    Some(dir) => {
+                        let _ = resolve_export_path_in_dir(dir, &rel)?;
+                    }
+                    None => {
+                        let _ = resolve_project_export_path(&canonical_dir, &rel)?;
+                    }
+                }
+            }
 
             let gpu = OffscreenGpu::new()?;
             let mut renderer = SceneRenderer::new();
-            let rendered =
-                gpu.export_scene_png(&mut renderer, &canonical_dir, &scene, &output_path)?;
+            let report = match out_dir.as_deref() {
+                Some(dir) => gpu.export_scenes_to_dir(
+                    &mut renderer,
+                    &canonical_dir,
+                    dir,
+                    &scenes,
+                    format,
+                    &base_rel_out,
+                )?,
+                None => gpu.export_scenes(
+                    &mut renderer,
+                    &canonical_dir,
+                    &scenes,
+                    format,
+                    &base_rel_out,
+                )?,
+            };
 
-            println!(
-                "Exported deliverable `{deliverable_id}` to {} ({}x{})",
-                output_path.display(),
-                rendered.width,
-                rendered.height
-            );
+            if report.output_paths.len() == 1
+                && let Some(only_path) = report.output_paths.first()
+                && let Some(first_img) = report.rendered_pages.first()
+            {
+                if report.rendered_pages.len() == 1 {
+                    println!(
+                        "Exported deliverable `{deliverable_id}` to {} ({}x{})",
+                        only_path.display(),
+                        first_img.width,
+                        first_img.height
+                    );
+                } else {
+                    println!(
+                        "Exported deliverable `{deliverable_id}` ({} pages) to {}",
+                        report.rendered_pages.len(),
+                        only_path.display()
+                    );
+                }
+            } else {
+                for (idx, (path, img)) in report
+                    .output_paths
+                    .iter()
+                    .zip(report.rendered_pages.iter())
+                    .enumerate()
+                {
+                    println!(
+                        "Exported deliverable `{deliverable_id}` page {} to {} ({}x{})",
+                        idx.saturating_add(1),
+                        path.display(),
+                        img.width,
+                        img.height
+                    );
+                }
+            }
             Ok(())
         }
     }
+}
+
+fn select_export_format(
+    png: bool,
+    jpg: bool,
+    webp: bool,
+    pdf: bool,
+) -> Result<ExportFormat, CliError> {
+    let mut selected: Option<ExportFormat> = None;
+    for (enabled, fmt) in [
+        (png, ExportFormat::Png),
+        (jpg, ExportFormat::Jpg),
+        (webp, ExportFormat::Webp),
+        (pdf, ExportFormat::Pdf),
+    ] {
+        if enabled {
+            if selected.is_some() {
+                return Err(CliError::MultipleExportFormats);
+            }
+            selected = Some(fmt);
+        }
+    }
+    selected.ok_or(CliError::MissingExportFormat)
 }
 
 fn derive_media_id(
