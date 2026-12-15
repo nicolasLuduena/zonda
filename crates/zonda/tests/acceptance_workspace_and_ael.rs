@@ -138,11 +138,14 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         cargo_toml.contains("crates/zonda"),
         "root Cargo.toml must register crates/zonda"
     );
+    assert!(
+        cargo_toml.contains("crates/zondad"),
+        "root Cargo.toml must register crates/zondad"
+    );
 
     for unintroduced_crate in [
         "zonda-plugin",
         "zonda-acp",
-        "zondad",
         "zonda-ui",
     ] {
         assert!(
@@ -172,8 +175,9 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
             "zonda-proto".to_string(),
             "zonda-render".to_string(),
             "zonda-time".to_string(),
+            "zondad".to_string(),
         ],
-        "crates/ must contain only zonda, zonda-doc, zonda-engine, zonda-media, zonda-proto, zonda-render, and zonda-time in V1+A3"
+        "crates/ must contain only zonda, zonda-doc, zonda-engine, zonda-media, zonda-proto, zonda-render, zonda-time, and zondad in V1+A9"
     );
 }
 
@@ -392,6 +396,31 @@ fn ael_check_rejects_simulated_forbidden_imports() {
             "crates/zonda-engine/src/forbidden_acp_probe.rs",
             "use zonda_acp::Client;\n",
             "zonda_acp import inside zonda-engine",
+        ),
+        (
+            "crates/zondad/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zondad",
+        ),
+        (
+            "crates/zonda-doc/src/forbidden_zondad_probe.rs",
+            "use zondad::DaemonConfig;\n",
+            "zondad import inside zonda-doc",
+        ),
+        (
+            "crates/zonda-proto/src/forbidden_zondad_probe.rs",
+            "use zondad::DaemonConfig;\n",
+            "zondad import inside zonda-proto",
+        ),
+        (
+            "crates/zonda-engine/src/forbidden_zondad_probe.rs",
+            "use zondad::DaemonConfig;\n",
+            "zondad import inside zonda-engine",
+        ),
+        (
+            "crates/zonda-render/src/forbidden_zondad_probe.rs",
+            "use zondad::DaemonConfig;\n",
+            "zondad import inside zonda-render",
         ),
     ];
 

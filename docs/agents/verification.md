@@ -26,8 +26,11 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_multipage_export_cli.rs`
 - `crates/zonda/tests/acceptance_render_frame_cli.rs`
 - `crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs`
+- `crates/zonda/tests/acceptance_daemon_cli.rs`
 - `crates/zonda/tests/acceptance_workspace_and_ael.rs`
 - `crates/zonda/tests/acceptance_ci_workflow.rs`
+- `crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs`
+- `crates/zondad/tests/acceptance_daemon_security.rs`
 
 ## Threat model and adversarial checks
 
