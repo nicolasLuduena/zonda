@@ -1631,3 +1631,83 @@ fn keep_spans_trimming_only_trailing_timeline_silence_commits_and_undoes_cleanly
         ms(900)
     );
 }
+
+#[test]
+fn restoring_metadata_only_transcript_checkpoint_after_file_appears_preserves_file_and_undo() {
+    let tmp = TempDir::new().expect("tempdir");
+    let seeded = seed_av_caption_project(
+        &tmp,
+        "metadata-only-checkpoint-project",
+        "en",
+        "tr-meta",
+        make_words(&[
+            ("Hello", 0, 200),
+            ("world", 200, 450),
+        ]),
+        600,
+        Ticks::ZERO,
+    );
+    let tr_path = seeded.project_dir.join(&seeded.transcript_rel_path);
+    let saved_tr_bytes = fs::read(&tr_path).expect("read initial transcript");
+
+    // 1. Remove the on-disk transcript file so the checkpoint captures a metadata-only T.
+    fs::remove_file(&tr_path).expect("remove transcript file");
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("open metadata-only");
+    assert!(engine.transcript_doc("tr-meta").is_none());
+    let meta_snap = engine
+        .create_named_snapshot("Metadata-only transcript checkpoint", "2026-12-15T12:40:00Z")
+        .expect("create metadata-only snapshot");
+    drop(engine);
+
+    // 2. Make T's matching file available on disk and reopen.
+    fs::write(&tr_path, &saved_tr_bytes).expect("restore matching transcript file");
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("reopen with file");
+    assert_eq!(
+        engine.transcript_doc("tr-meta"),
+        Some(&seeded.initial_transcript)
+    );
+
+    // 3. Commit an unrelated edit, then restore the metadata-only checkpoint.
+    let edit_tx = Transaction::single(
+        "Set note",
+        Command::SetProjectExt {
+            namespace: "studio.notes".to_string(),
+            value: Some(serde_json::json!({ "step": "after-file" })),
+        },
+    )
+    .expect("edit tx");
+    let _ = engine
+        .commit(edit_tx, "2026-12-15T12:41:00Z")
+        .expect("commit edit");
+    let post_edit_project = engine.project().clone();
+
+    let _ = engine
+        .restore_snapshot(&meta_snap.snapshot_id)
+        .expect("restore metadata-only checkpoint");
+    assert_eq!(engine.project(), &seeded.initial_project);
+    assert_eq!(
+        engine.transcript_doc("tr-meta"),
+        Some(&seeded.initial_transcript),
+        "matching transcript doc must remain loaded rather than emitting a conflicting unload"
+    );
+    assert!(
+        tr_path.exists(),
+        "restoring a metadata-only checkpoint must not delete a matching user transcript file"
+    );
+
+    // 4. Reopen and verify single Undo cleanly restores the post-edit state without CorruptHistory.
+    drop(engine);
+    let mut reopened = ProjectEngine::open(&seeded.project_dir).expect("reopen after restore");
+    assert_eq!(
+        reopened.transcript_doc("tr-meta"),
+        Some(&seeded.initial_transcript)
+    );
+    let _ = reopened
+        .undo()
+        .expect("undoing metadata-only checkpoint restore must succeed after reopen");
+    assert_eq!(reopened.project(), &post_edit_project);
+    assert_eq!(
+        reopened.transcript_doc("tr-meta"),
+        Some(&seeded.initial_transcript)
+    );
+}
