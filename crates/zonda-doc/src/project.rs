@@ -13,6 +13,7 @@ use crate::bounds::{
 };
 use crate::document::{Composition, CompositionKind, Deliverable, SmartMedia};
 use crate::error::DocError;
+use crate::media::{MissingMedia, inspect_missing_media};
 use crate::paths::{
     validate_no_traversal, validate_project_name, verify_existing_child_within_root,
 };
@@ -513,6 +514,12 @@ impl Project {
     pub fn from_json_str_with_limits(input: &str, limits: ParseLimits) -> Result<Self, DocError> {
         Self::from_json_bytes_with_limits(input.as_bytes(), limits)
     }
+
+    /// Inspects every [`SmartMedia`] record against `project_dir` without panicking or mutating
+    /// disk state, returning structured [`MissingMedia`] diagnostics for any missing or unsafe file.
+    pub fn inspect_missing_media(&self, project_dir: &Path) -> Result<Vec<MissingMedia>, DocError> {
+        inspect_missing_media(project_dir, self)
+    }
 }
 
 /// Initializes a new Zonda Project inside `dir` (creating `dir`, `zonda.json`, `.zonda/`, and `.gitignore`).
@@ -594,6 +601,25 @@ pub fn init_project_in_root(
 /// using [`ParseLimits::default`].
 pub fn load_project_dir(dir: &Path) -> Result<(PathBuf, Project), DocError> {
     load_project_dir_with_limits(dir, ParseLimits::default())
+}
+
+/// Validates, loads, and inspects missing Smart Media for an existing project folder using
+/// [`ParseLimits::default`], succeeding without panicking even when path-referenced media is missing.
+pub fn load_project_dir_with_diagnostics(
+    dir: &Path,
+) -> Result<(PathBuf, Project, Vec<MissingMedia>), DocError> {
+    load_project_dir_with_limits_and_diagnostics(dir, ParseLimits::default())
+}
+
+/// Validates, loads, and inspects missing Smart Media for an existing project folder using
+/// explicit [`ParseLimits`].
+pub fn load_project_dir_with_limits_and_diagnostics(
+    dir: &Path,
+    limits: ParseLimits,
+) -> Result<(PathBuf, Project, Vec<MissingMedia>), DocError> {
+    let (canonical_dir, project) = load_project_dir_with_limits(dir, limits)?;
+    let missing = inspect_missing_media(&canonical_dir, &project)?;
+    Ok((canonical_dir, project, missing))
 }
 
 /// Validates, loads, and returns `(canonical_dir, Project)` from an existing project folder

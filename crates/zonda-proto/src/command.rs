@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind,
     LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Page, Project, Track, TranscriptAsset,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Track,
+    TranscriptAsset,
     Transform2D, Variable, VariableId, VariableValue, validate_bcp47_language_tag,
     validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
     validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
@@ -249,6 +250,10 @@ pub enum Command {
         composition_id: String,
         target: RippleDeleteTarget,
     },
+
+    /// Updates an existing [`SmartMedia`] record in `Project.media` (preserving its `id` and
+    /// `MediaKind`) — used by Relink Missing Media and Consolidate Media Into Project workflows.
+    UpdateSmartMedia { media: SmartMedia },
 }
 
 impl Command {
@@ -541,6 +546,10 @@ impl Command {
             } => {
                 validate_identifier(composition_id, "command.composition_id")?;
                 target.validate()?;
+                Ok(())
+            }
+            Self::UpdateSmartMedia { media } => {
+                media.validate()?;
                 Ok(())
             }
         }

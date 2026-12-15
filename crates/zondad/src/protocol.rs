@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
-use zonda_doc::{Project, TranscriptAsset};
+use zonda_doc::{MissingMedia, Project, TranscriptAsset};
 use zonda_engine::SnapshotMetadata;
+use zonda_media::{ConsolidateEntry, RelinkOutcome};
 use zonda_plugin::{
     CopyGuideEvaluation, LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit,
     ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool, ResolvedPlatformPreset,
@@ -79,6 +80,8 @@ pub struct ProjectInfoResponse {
     pub title: String,
     pub revision: u64,
     pub project: Project,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_media: Vec<MissingMedia>,
 }
 
 /// Full-state snapshot response returned by `GET/POST /v1/projects/snapshot`.
@@ -92,6 +95,8 @@ pub struct ProjectSnapshot {
     pub project: Project,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub copy_docs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_media: Vec<MissingMedia>,
 }
 
 /// Response returned by `POST /v1/projects/tx`, `POST /v1/projects/undo`, and `POST /v1/projects/redo`.
@@ -460,4 +465,70 @@ pub struct SnapshotListResponse {
 pub struct SnapshotCreateResponse {
     pub project_dir: String,
     pub snapshot: SnapshotMetadata,
+}
+
+/// Response returned by `POST /v1/projects/media/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaStatusResponse {
+    pub project_dir: String,
+    pub total_media: usize,
+    pub missing_media: Vec<MissingMedia>,
+}
+
+/// Request payload for `POST /v1/projects/media/relink`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelinkMediaRequest {
+    pub project_dir: String,
+    /// Target SmartMedia ID to relink. Required when `candidate_path` is provided;
+    /// optional when `search_dir` is provided (when omitted, scans all missing media).
+    #[serde(default)]
+    pub media_id: Option<String>,
+    /// Direct candidate file path for relinking a specific `media_id`.
+    #[serde(default)]
+    pub candidate_path: Option<String>,
+    /// Directory to scan for relocated missing media by exact SHA-256 checksum or filename.
+    #[serde(default)]
+    pub search_dir: Option<String>,
+    /// When `true`, require the candidate file's SHA-256 checksum to match `SmartMedia.sha256`.
+    #[serde(default)]
+    pub require_checksum_match: bool,
+}
+
+/// Response returned by `POST /v1/projects/media/relink`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelinkMediaResponse {
+    pub project_dir: String,
+    pub relinked: Vec<RelinkOutcome>,
+    pub missing_media: Vec<MissingMedia>,
+    pub base_revision: u64,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DocumentDiff>,
+}
+
+/// Request payload for `POST /v1/projects/media/consolidate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidateMediaRequest {
+    pub project_dir: String,
+    /// Optional subset of SmartMedia IDs to consolidate; when empty, consolidates all external
+    /// `PathReference` assets in the Project.
+    #[serde(default)]
+    pub media_ids: Vec<String>,
+}
+
+/// Response returned by `POST /v1/projects/media/consolidate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidateMediaResponse {
+    pub project_dir: String,
+    pub consolidated: Vec<ConsolidateEntry>,
+    pub already_local_count: usize,
+    pub base_revision: u64,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DocumentDiff>,
 }

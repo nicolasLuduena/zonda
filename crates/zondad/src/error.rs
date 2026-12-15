@@ -55,6 +55,9 @@ pub enum DaemonError {
     #[error("copy doc `{target}` not found")]
     CopyDocNotFound { target: String },
 
+    #[error("invalid media request: {reason}")]
+    InvalidMediaRequest { reason: &'static str },
+
     #[error("chat thread `{thread_id}` already exists")]
     ChatThreadExists { thread_id: String },
 

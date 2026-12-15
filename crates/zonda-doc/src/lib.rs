@@ -49,15 +49,17 @@ pub use eval::{
     eval_static_composition, eval_static_composition_pages,
 };
 pub use media::{
-    ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, format_export_page_rel_path,
-    import_image_copy, resolve_export_path_in_dir, resolve_project_asset_path,
-    resolve_project_export_path, resolve_smart_media_path, sha256_bytes, sha256_file,
-    validate_asset_file_name, validate_path_reference,
+    ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, MissingMedia, MissingMediaReason,
+    format_export_page_rel_path, import_image_copy, inspect_missing_media, probe_image_file,
+    resolve_export_path_in_dir, resolve_project_asset_path, resolve_project_export_path,
+    resolve_smart_media_path, sha256_bytes, sha256_file, validate_asset_file_name,
+    validate_path_reference,
 };
 pub use paths::{validate_no_traversal, validate_project_name, verify_existing_child_within_root};
 pub use project::{
     INTERNALS_DIR_NAME, PROJECT_FILE_NAME, Project, SCHEMA_VERSION, init_project_in_dir,
-    init_project_in_root, load_project_dir, load_project_dir_with_limits, save_project_dir,
+    init_project_in_root, load_project_dir, load_project_dir_with_diagnostics,
+    load_project_dir_with_limits, load_project_dir_with_limits_and_diagnostics, save_project_dir,
     write_atomic,
 };
 pub use transcript::{

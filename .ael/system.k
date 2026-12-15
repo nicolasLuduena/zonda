@@ -937,6 +937,9 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("audio::AudioTrack")
         impl.symbol("audio::AudioClip")
         impl.symbol("media::import_image_copy")
+        impl.symbol("media::inspect_missing_media")
+        impl.symbol("media::MissingMedia")
+        impl.symbol("media::probe_image_file")
         impl.symbol("media::resolve_smart_media_path")
         impl.symbol("bounds::validate_json_depth")
         impl.symbol("paths::validate_no_traversal")
@@ -1023,6 +1026,9 @@ impl.Bind(ref.component("zonda_media")) {
     code = [
         impl.symbol("audio::extract_audio_to_wav")
         impl.symbol("import::smart_media_import")
+        impl.symbol("relink::relink_smart_media")
+        impl.symbol("relink::relink_missing_media_from_dir")
+        impl.symbol("relink::consolidate_project_media")
         impl.symbol("audio::probe_audio")
         impl.symbol("audio::decode_audio_pcm_48k_stereo")
         impl.symbol("audio::mix_pcm_clips")
@@ -1172,14 +1178,23 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
         impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_audio_export_cli.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_missing_media.rs")
+        impl.file("crates/zonda-media/tests/acceptance_relink_and_consolidate.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
+        impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda-media/tests/acceptance_h264_mp4_encode.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_missing_media.rs")
+        impl.file("crates/zonda-media/tests/acceptance_relink_and_consolidate.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
+        impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
     ]
@@ -1204,6 +1219,9 @@ impl.Bind(ref.invariant("exact_rational_time")) {
         impl.file("crates/zonda-proto/tests/acceptance_timeline_edit_proto.rs")
         impl.file("crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs")
         impl.file("crates/zonda/tests/acceptance_timeline_edit_render_cli.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_smart_media_transactions.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
+        impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
     ]
 }
 
@@ -1216,6 +1234,10 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_audio_export_cli.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_missing_media.rs")
+        impl.file("crates/zonda-media/tests/acceptance_relink_and_consolidate.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
+        impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
     ]
 }
 
@@ -1239,6 +1261,9 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda/tests/acceptance_variables_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_timeline_edit_render_cli.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_smart_media_transactions.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
+        impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
     ]
 }
 
@@ -1254,6 +1279,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
         impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zondad/tests/acceptance_skills_reload_and_toggle.rs")
+        impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")

@@ -1337,6 +1337,34 @@ fn apply_command(
             composition_id,
             target,
         } => apply_ripple_delete(project, composition_id, target),
+        Command::UpdateSmartMedia { media } => {
+            media.validate()?;
+            let existing = project
+                .media
+                .get(&media.id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "smart_media",
+                    id: media.id.clone(),
+                })?
+                .clone();
+            if existing.kind != media.kind {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "media.kind",
+                    reason: "cannot change MediaKind of an existing SmartMedia record",
+                }));
+            }
+            project.media.insert(media.id.clone(), media.clone());
+            Ok((
+                DiffOp::SmartMediaUpdated {
+                    old_media: existing.clone(),
+                    new_media: media.clone(),
+                },
+                DiffOp::SmartMediaUpdated {
+                    old_media: media,
+                    new_media: existing,
+                },
+            ))
+        }
     }
 }
 
@@ -2134,6 +2162,24 @@ fn apply_diff_op(
             track_transitions,
             audio_track_transitions,
         ),
+        DiffOp::SmartMediaUpdated {
+            old_media,
+            new_media,
+        } => {
+            let existing = project
+                .media
+                .get_mut(&old_media.id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay SmartMediaUpdated: smart media record not found",
+                })?;
+            if existing != old_media {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay SmartMediaUpdated: current smart media record diverged",
+                });
+            }
+            *existing = new_media.clone();
+            Ok(())
+        }
     }
 }
 

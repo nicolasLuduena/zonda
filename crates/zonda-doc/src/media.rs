@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::document::{
@@ -76,6 +77,355 @@ pub fn validate_path_reference(path_ref: &str) -> Result<PathBuf, DocError> {
     }
     validate_no_traversal(path)?;
     Ok(path.to_path_buf())
+}
+
+/// Reason why a [`SmartMedia`] asset's backing file could not be resolved on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingMediaReason {
+    /// Backing file does not exist at the expected path (deleted or moved).
+    NotFound,
+    /// Target path is a symlink or escapes canonical bounds (forbidden for Smart Media).
+    UnsafePath,
+    /// Target path exists but is not a regular file (for example, replaced by a directory).
+    NotAFile,
+    /// Target file could not be opened for reading (for example, permission denied or I/O error).
+    Unreadable,
+}
+
+/// Structured diagnostic reporting a missing or inaccessible [`SmartMedia`] backing file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingMedia {
+    /// Identifier of the affected [`SmartMedia`] record in `Project.media`.
+    pub media_id: String,
+    /// Media classification (`image`, `video`, or `audio`).
+    pub kind: MediaKind,
+    /// Storage mode recorded in `zonda.json` (`copied_asset`, `reflinked_asset`, or `path_reference`).
+    pub storage: MediaStorage,
+    /// Expected path stored on the [`SmartMedia`] record (canonical absolute path for
+    /// `PathReference`, or project-relative `assets/...` path for copied/reflinked assets).
+    pub expected_path: String,
+    /// Last known lowercase 64-character SHA-256 checksum recorded in `zonda.json`.
+    pub last_known_sha256: String,
+    /// Last known byte size recorded in `zonda.json`.
+    pub last_known_size_bytes: u64,
+    /// Classification of why the backing file could not be resolved.
+    pub reason: MissingMediaReason,
+}
+
+/// Inspects every [`SmartMedia`] record in `project` (in deterministic `media_id` order) without
+/// panicking or mutating any files on disk, returning structured [`MissingMedia`] diagnostics for
+/// any missing, moved, symlinked, non-file, or unreadable backing asset.
+pub fn inspect_missing_media(
+    project_dir: &Path,
+    project: &crate::project::Project,
+) -> Result<Vec<MissingMedia>, DocError> {
+    validate_no_traversal(project_dir)?;
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_project,
+        });
+    }
+
+    let mut missing = Vec::new();
+    for media in project.media.values() {
+        if let Some(diag) = inspect_single_smart_media(&canonical_project, media) {
+            missing.push(diag);
+        }
+    }
+    Ok(missing)
+}
+
+fn inspect_single_smart_media(
+    canonical_project: &Path,
+    media: &SmartMedia,
+) -> Option<MissingMedia> {
+    let make_diag = |reason: MissingMediaReason| MissingMedia {
+        media_id: media.id.clone(),
+        kind: media.kind,
+        storage: media.storage,
+        expected_path: media.asset_path.clone(),
+        last_known_sha256: media.sha256.clone(),
+        last_known_size_bytes: media.size_bytes,
+        reason,
+    };
+
+    let resolved = match media.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            let Ok(rel) = validate_relative_asset_path(&media.asset_path) else {
+                return Some(make_diag(MissingMediaReason::UnsafePath));
+            };
+            let assets_candidate = canonical_project.join(ASSETS_DIR_NAME);
+            let assets_lstat = match fs::symlink_metadata(&assets_candidate) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(make_diag(MissingMediaReason::NotFound));
+                }
+                Err(_) => return Some(make_diag(MissingMediaReason::Unreadable)),
+            };
+            if assets_lstat.file_type().is_symlink() {
+                return Some(make_diag(MissingMediaReason::UnsafePath));
+            }
+            if !assets_lstat.is_dir() {
+                return Some(make_diag(MissingMediaReason::NotAFile));
+            }
+            let Ok(canonical_assets) = fs::canonicalize(&assets_candidate) else {
+                return Some(make_diag(MissingMediaReason::Unreadable));
+            };
+            if !canonical_assets.starts_with(canonical_project) {
+                return Some(make_diag(MissingMediaReason::UnsafePath));
+            }
+
+            let mut current = canonical_assets.clone();
+            let rest: Vec<_> = rel.components().skip(1).collect();
+            let last_idx = rest.len().saturating_sub(1);
+            for (idx, component) in rest.into_iter().enumerate() {
+                let Component::Normal(seg) = component else {
+                    return Some(make_diag(MissingMediaReason::UnsafePath));
+                };
+                let next_candidate = current.join(seg);
+                let lstat = match fs::symlink_metadata(&next_candidate) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Some(make_diag(MissingMediaReason::NotFound));
+                    }
+                    Err(_) => return Some(make_diag(MissingMediaReason::Unreadable)),
+                };
+                if lstat.file_type().is_symlink() {
+                    return Some(make_diag(MissingMediaReason::UnsafePath));
+                }
+                if idx < last_idx {
+                    if !lstat.is_dir() {
+                        return Some(make_diag(MissingMediaReason::NotFound));
+                    }
+                } else if !lstat.is_file() {
+                    return Some(make_diag(MissingMediaReason::NotAFile));
+                }
+                let Ok(canonical_next) = fs::canonicalize(&next_candidate) else {
+                    return Some(make_diag(MissingMediaReason::Unreadable));
+                };
+                if !canonical_next.starts_with(&canonical_assets) {
+                    return Some(make_diag(MissingMediaReason::UnsafePath));
+                }
+                current = canonical_next;
+            }
+            current
+        }
+        MediaStorage::PathReference => {
+            let Ok(path) = validate_path_reference(&media.asset_path) else {
+                return Some(make_diag(MissingMediaReason::UnsafePath));
+            };
+            let lstat = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(make_diag(MissingMediaReason::NotFound));
+                }
+                Err(_) => return Some(make_diag(MissingMediaReason::Unreadable)),
+            };
+            if lstat.file_type().is_symlink() {
+                return Some(make_diag(MissingMediaReason::UnsafePath));
+            }
+            if !lstat.is_file() {
+                return Some(make_diag(MissingMediaReason::NotAFile));
+            }
+            match fs::canonicalize(&path) {
+                Ok(canon) => canon,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(make_diag(MissingMediaReason::NotFound));
+                }
+                Err(_) => return Some(make_diag(MissingMediaReason::Unreadable)),
+            }
+        }
+    };
+
+    match File::open(&resolved) {
+        Ok(_) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Some(make_diag(MissingMediaReason::NotFound))
+        }
+        Err(_) => Some(make_diag(MissingMediaReason::Unreadable)),
+    }
+}
+
+/// Opens an image file read-only (rejecting traversal, symlinks, non-files, and files > 25 MiB),
+/// probes its `(width, height)`, and returns `(width, height, size_bytes, sha256)` without
+/// mutating the source file on disk.
+pub fn probe_image_file(source_path: &Path) -> Result<(u32, u32, u64, String), DocError> {
+    validate_no_traversal(source_path)?;
+    let sym_meta = fs::symlink_metadata(source_path).map_err(|source| DocError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(DocError::PathTraversal {
+            path: source_path.to_path_buf(),
+        });
+    }
+    if !sym_meta.is_file() {
+        return Err(DocError::InvalidImage {
+            path: source_path.to_path_buf(),
+            reason: "source asset must be a regular file",
+        });
+    }
+    if sym_meta.len() > MAX_COPY_IMPORT_BYTES {
+        return Err(DocError::AssetTooLarge {
+            actual: sym_meta.len(),
+            max: MAX_COPY_IMPORT_BYTES,
+        });
+    }
+
+    let source_file = File::open(source_path).map_err(|source| DocError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    let initial_cap = usize::try_from(sym_meta.len())
+        .unwrap_or(0)
+        .min(MAX_COPY_IMPORT_BYTES as usize);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    source_file
+        .take(MAX_COPY_IMPORT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| DocError::Io {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+    let size_bytes = bytes.len() as u64;
+    if size_bytes == 0 {
+        return Err(DocError::InvalidImage {
+            path: source_path.to_path_buf(),
+            reason: "image file is empty",
+        });
+    }
+    if size_bytes > MAX_COPY_IMPORT_BYTES {
+        return Err(DocError::AssetTooLarge {
+            actual: size_bytes,
+            max: MAX_COPY_IMPORT_BYTES,
+        });
+    }
+
+    let (width, height) = probe_image_dimensions(&bytes, source_path)?;
+    validate_complete_image_structure(&bytes, source_path)?;
+    let sha256 = sha256_bytes(&bytes);
+    Ok((width, height, size_bytes, sha256))
+}
+
+fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), DocError> {
+    let invalid = |reason: &'static str| DocError::InvalidImage {
+        path: path.to_path_buf(),
+        reason,
+    };
+
+    if bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice()) {
+        // Walk PNG chunks strictly within bounds: require IHDR first, >=1 non-empty IDAT, and IEND.
+        let mut offset: usize = 8;
+        let mut saw_ihdr = false;
+        let mut saw_idat = false;
+        let mut saw_iend = false;
+        while offset < bytes.len() {
+            let Some(len_bytes) = bytes.get(offset..offset.saturating_add(4)) else {
+                return Err(invalid("truncated PNG chunk length"));
+            };
+            let chunk_len = usize::try_from(u32::from_be_bytes(
+                len_bytes.try_into().map_err(|_| invalid("invalid PNG chunk length"))?,
+            ))
+            .map_err(|_| invalid("PNG chunk length overflow"))?;
+            let Some(chunk_type) = bytes.get(offset.saturating_add(4)..offset.saturating_add(8))
+            else {
+                return Err(invalid("truncated PNG chunk type"));
+            };
+            let data_start = offset
+                .checked_add(8)
+                .ok_or_else(|| invalid("PNG chunk offset overflow"))?;
+            let data_end = data_start
+                .checked_add(chunk_len)
+                .ok_or_else(|| invalid("PNG chunk size overflow"))?;
+            let crc_end = data_end
+                .checked_add(4)
+                .ok_or_else(|| invalid("PNG chunk CRC overflow"))?;
+            if crc_end > bytes.len() {
+                return Err(invalid("truncated PNG chunk payload or CRC"));
+            }
+            if !saw_ihdr {
+                if chunk_type != b"IHDR" || chunk_len != 13 {
+                    return Err(invalid("PNG must begin with valid 13-byte IHDR chunk"));
+                }
+                saw_ihdr = true;
+            } else if chunk_type == b"IDAT" {
+                if chunk_len > 0 {
+                    saw_idat = true;
+                }
+            } else if chunk_type == b"IEND" {
+                if chunk_len != 0 {
+                    return Err(invalid("PNG IEND chunk must be empty"));
+                }
+                saw_iend = true;
+                break;
+            }
+            offset = crc_end;
+        }
+        if !saw_ihdr || !saw_idat || !saw_iend {
+            return Err(invalid("incomplete or truncated PNG image data"));
+        }
+        return Ok(());
+    }
+
+    if bytes.get(..2) == Some([0xFF, 0xD8].as_slice()) {
+        // Require an EOI marker (0xFF 0xD9) terminating the JPEG bitstream.
+        let has_eoi = bytes.windows(2).any(|w| w == [0xFF, 0xD9]);
+        if !has_eoi {
+            return Err(invalid("truncated JPEG missing EOI marker"));
+        }
+        return Ok(());
+    }
+
+    if bytes.get(..4) == Some(b"RIFF".as_slice()) && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        let Some(riff_len_bytes) = bytes.get(4..8) else {
+            return Err(invalid("truncated WebP RIFF header"));
+        };
+        let riff_len = usize::try_from(u32::from_le_bytes(
+            riff_len_bytes
+                .try_into()
+                .map_err(|_| invalid("invalid WebP RIFF size"))?,
+        ))
+        .map_err(|_| invalid("WebP RIFF size overflow"))?;
+        let total_expected = riff_len
+            .checked_add(8)
+            .ok_or_else(|| invalid("WebP total size overflow"))?;
+        if total_expected < 16 || bytes.len() < total_expected {
+            return Err(invalid("truncated WebP payload"));
+        }
+        return Ok(());
+    }
+
+    if bytes.get(..2) == Some(b"BM".as_slice()) {
+        let Some(offset_bytes) = bytes.get(10..14) else {
+            return Err(invalid("truncated BMP header"));
+        };
+        let pixel_offset = usize::try_from(u32::from_le_bytes(
+            offset_bytes
+                .try_into()
+                .map_err(|_| invalid("invalid BMP pixel offset"))?,
+        ))
+        .map_err(|_| invalid("BMP pixel offset overflow"))?;
+        if pixel_offset < 54 || bytes.len() <= pixel_offset {
+            return Err(invalid("truncated BMP pixel payload"));
+        }
+        return Ok(());
+    }
+
+    if matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+        if bytes.len() < 14 || !bytes.get(13..).is_some_and(|tail| tail.contains(&0x3B)) {
+            return Err(invalid("truncated GIF missing trailer byte"));
+        }
+        return Ok(());
+    }
+
+    Err(invalid("unsupported or incomplete image format"))
 }
 
 /// Validates and resolves any [`SmartMedia`] record to an existing regular file path on disk.

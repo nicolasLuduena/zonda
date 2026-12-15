@@ -280,6 +280,8 @@ pub struct ProjectInfo {
     pub title: String,
     pub revision: u64,
     pub project: Project,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_media: Vec<zonda_doc::MissingMedia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +294,8 @@ pub struct ProjectSnapshot {
     pub project: Project,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub copy_docs: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_media: Vec<zonda_doc::MissingMedia>,
 }
 
 /// Response returned by `POST /v1/projects/tx`.
@@ -1780,6 +1784,25 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                         audio_track.clips = transition.new_clips.clone();
                     }
                 }
+            }
+            DiffOp::SmartMediaUpdated {
+                old_media,
+                new_media,
+            } => {
+                op.validate().map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+                let existing = project.media.get_mut(&old_media.id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("smart media `{}` not found in mirror", old_media.id),
+                    }
+                })?;
+                if existing != old_media {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("smart media `{}` state diverged in mirror", old_media.id),
+                    });
+                }
+                *existing = new_media.clone();
             }
         }
     }

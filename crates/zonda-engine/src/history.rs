@@ -243,6 +243,10 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             removed_range: _,
             track_transitions: _,
             audio_track_transitions: _,
+        }
+        | DiffOp::SmartMediaUpdated {
+            old_media: _,
+            new_media: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::PageRemoved {
@@ -592,6 +596,13 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
                     new_clips: t.old_clips.clone(),
                 })
                 .collect(),
+        }),
+        DiffOp::SmartMediaUpdated {
+            old_media,
+            new_media,
+        } => Some(DiffOp::SmartMediaUpdated {
+            old_media: new_media.clone(),
+            new_media: old_media.clone(),
         }),
     }
 }

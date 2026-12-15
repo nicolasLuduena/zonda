@@ -149,7 +149,7 @@ pub fn smart_media_import(
 
     let (storage, asset_path) = if should_copy {
         let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
-        let final_name = stream_copy_into_assets(
+        let (final_name, _created) = stream_copy_into_assets(
             &canonical_assets,
             source_path,
             &requested_name,
@@ -176,7 +176,7 @@ pub fn smart_media_import(
                 options.asset_file_name.is_some(),
                 &sha256,
             )? {
-                Some(final_name) => (
+                Some((final_name, _created)) => (
                     MediaStorage::ReflinkedAsset,
                     format!("{ASSETS_DIR_NAME}/{final_name}"),
                 ),
@@ -208,7 +208,15 @@ pub fn smart_media_import(
     Ok(media)
 }
 
-fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {
+pub(crate) fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {
+    let assets_candidate = canonical_project.join(ASSETS_DIR_NAME);
+    if let Ok(lstat) = fs::symlink_metadata(&assets_candidate)
+        && lstat.file_type().is_symlink()
+    {
+        return Err(MediaError::Doc(DocError::PathTraversal {
+            path: assets_candidate,
+        }));
+    }
     match verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)? {
         Some(existing) => {
             if !existing.is_dir() {
@@ -231,25 +239,24 @@ fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, Medi
     }
 }
 
-fn stream_copy_into_assets(
+pub(crate) fn stream_copy_into_assets(
     canonical_assets: &Path,
     source_path: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
-) -> Result<String, MediaError> {
+) -> Result<(String, bool), MediaError> {
     let target_name =
         resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
-    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)?
-        && existing.is_file()
-        && sha256_file(&existing)? == sha256
-    {
-        return Ok(target_name);
+    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)? {
+        reject_symlink_child(canonical_assets, &target_name)?;
+        if existing.is_file() && sha256_file(&existing)? == sha256 {
+            return Ok((target_name, false));
+        }
     }
 
     let tmp_name = unique_temp_name(&target_name);
     let tmp_path = canonical_assets.join(&tmp_name);
-    let dst_path = canonical_assets.join(&target_name);
 
     let copy_res = (|| -> Result<(), std::io::Error> {
         let mut src = File::open(source_path)?;
@@ -279,47 +286,48 @@ fn stream_copy_into_assets(
         });
     }
 
-    if let Err(source) = fs::rename(&tmp_path, &dst_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(MediaError::Io {
-            path: dst_path,
-            source,
-        });
-    }
-
-    Ok(target_name)
+    verify_staged_digest(&tmp_path, requested_name, sha256)?;
+    publish_staged_file_no_replace(
+        canonical_assets,
+        &tmp_path,
+        requested_name,
+        &target_name,
+        explicit_name,
+        sha256,
+    )
 }
 
-fn try_reflink_into_assets(
+pub(crate) fn try_reflink_into_assets(
     canonical_assets: &Path,
     canonical_source: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
-) -> Result<Option<String>, MediaError> {
+) -> Result<Option<(String, bool)>, MediaError> {
     let target_name =
         resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
-    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)?
-        && existing.is_file()
-        && sha256_file(&existing)? == sha256
-    {
-        return Ok(Some(target_name));
+    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)? {
+        reject_symlink_child(canonical_assets, &target_name)?;
+        if existing.is_file() && sha256_file(&existing)? == sha256 {
+            return Ok(Some((target_name, false)));
+        }
     }
 
     let tmp_name = unique_temp_name(&target_name);
     let tmp_path = canonical_assets.join(&tmp_name);
-    let dst_path = canonical_assets.join(&target_name);
 
     match os_reflink_file(canonical_source, &tmp_path) {
         ReflinkResult::Success => {
-            if let Err(source) = fs::rename(&tmp_path, &dst_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(MediaError::Io {
-                    path: dst_path,
-                    source,
-                });
-            }
-            Ok(Some(target_name))
+            verify_staged_digest(&tmp_path, requested_name, sha256)?;
+            let published = publish_staged_file_no_replace(
+                canonical_assets,
+                &tmp_path,
+                requested_name,
+                &target_name,
+                explicit_name,
+                sha256,
+            )?;
+            Ok(Some(published))
         }
         ReflinkResult::Unsupported => {
             let _ = fs::remove_file(&tmp_path);
@@ -335,12 +343,146 @@ fn try_reflink_into_assets(
     }
 }
 
+fn verify_staged_digest(
+    tmp_path: &Path,
+    requested_name: &str,
+    expected_sha256: &str,
+) -> Result<(), MediaError> {
+    let actual_sha = match sha256_file(tmp_path) {
+        Ok(hash) => hash,
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(MediaError::Doc(err));
+        }
+    };
+    if actual_sha != expected_sha256 {
+        let _ = fs::remove_file(tmp_path);
+        return Err(MediaError::ChecksumMismatch {
+            media_id: requested_name.to_string(),
+            expected: expected_sha256.to_string(),
+            actual: actual_sha,
+        });
+    }
+    Ok(())
+}
+
+/// Publishes a newly staged temp file strictly inside `canonical_assets` without replacing any
+/// concurrently created destination file (`link` + unlink temp file, falling back to disambiguation
+/// or deduplication on `AlreadyExists`). Never links to external source files.
+fn publish_staged_file_no_replace(
+    canonical_assets: &Path,
+    tmp_path: &Path,
+    requested_name: &str,
+    initial_target: &str,
+    explicit_name: bool,
+    expected_sha256: &str,
+) -> Result<(String, bool), MediaError> {
+    let mut candidates = Vec::with_capacity(6);
+    candidates.push(initial_target.to_string());
+    if !explicit_name {
+        let disambiguated = disambiguate_file_name(requested_name, expected_sha256);
+        if disambiguated != initial_target {
+            candidates.push(disambiguated);
+        }
+        for suffix in 2u32..=5u32 {
+            let numbered = disambiguate_file_name(
+                requested_name,
+                &format!("{}-{suffix}", expected_sha256.get(..8).unwrap_or("copy")),
+            );
+            candidates.push(numbered);
+        }
+    }
+
+    for candidate in candidates {
+        reject_symlink_child(canonical_assets, &candidate).inspect_err(|_| {
+            let _ = fs::remove_file(tmp_path);
+        })?;
+        let dst_path = canonical_assets.join(&candidate);
+        match fs::hard_link(tmp_path, &dst_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp_path);
+                return Ok((candidate, true));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                reject_symlink_child(canonical_assets, &candidate).inspect_err(|_| {
+                    let _ = fs::remove_file(tmp_path);
+                })?;
+                if let Some(existing) =
+                    verify_existing_child_within_root(canonical_assets, &candidate).inspect_err(
+                        |_| {
+                            let _ = fs::remove_file(tmp_path);
+                        },
+                    )?
+                    && existing.is_file()
+                    && sha256_file(&existing).inspect_err(|_| {
+                        let _ = fs::remove_file(tmp_path);
+                    })? == expected_sha256
+                {
+                    let _ = fs::remove_file(tmp_path);
+                    return Ok((candidate, false));
+                }
+                if explicit_name {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(MediaError::Doc(DocError::InvalidField {
+                        field: "asset_file_name",
+                        reason: "asset name already in use with different content",
+                    }));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                if dst_path.exists() {
+                    if explicit_name {
+                        let _ = fs::remove_file(tmp_path);
+                        return Err(MediaError::Doc(DocError::InvalidField {
+                            field: "asset_file_name",
+                            reason: "asset name already in use with different content",
+                        }));
+                    }
+                    continue;
+                }
+                if let Err(source) = fs::rename(tmp_path, &dst_path) {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(MediaError::Io {
+                        path: dst_path,
+                        source,
+                    });
+                }
+                return Ok((candidate, true));
+            }
+            Err(source) => {
+                let _ = fs::remove_file(tmp_path);
+                return Err(MediaError::Io {
+                    path: dst_path,
+                    source,
+                });
+            }
+        }
+    }
+
+    let _ = fs::remove_file(tmp_path);
+    Err(MediaError::Doc(DocError::InvalidField {
+        field: "asset_file_name",
+        reason: "disambiguated asset name already in use with different content",
+    }))
+}
+
+fn reject_symlink_child(canonical_assets: &Path, child_name: &str) -> Result<(), MediaError> {
+    let candidate = canonical_assets.join(child_name);
+    if let Ok(lstat) = fs::symlink_metadata(&candidate)
+        && lstat.file_type().is_symlink()
+    {
+        return Err(MediaError::Doc(DocError::PathTraversal { path: candidate }));
+    }
+    Ok(())
+}
+
 fn resolve_destination_asset_name(
     canonical_assets: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
 ) -> Result<String, MediaError> {
+    reject_symlink_child(canonical_assets, requested_name)?;
     match verify_existing_child_within_root(canonical_assets, requested_name)? {
         Some(existing_path) => {
             if !existing_path.is_file() {
@@ -358,6 +500,7 @@ fn resolve_destination_asset_name(
                 }))
             } else {
                 let disambiguated = disambiguate_file_name(requested_name, sha256);
+                reject_symlink_child(canonical_assets, &disambiguated)?;
                 if let Some(existing_disambig) =
                     verify_existing_child_within_root(canonical_assets, &disambiguated)?
                     && (!existing_disambig.is_file() || sha256_file(&existing_disambig)? != sha256)
@@ -390,7 +533,7 @@ fn unique_temp_name(target_name: &str) -> String {
     format!(".{target_name}.tmp.{pid}.{seq}")
 }
 
-fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
+pub(crate) fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
     path.to_str()
         .map(ToOwned::to_owned)
         .ok_or(MediaError::Doc(DocError::InvalidField {
@@ -399,7 +542,7 @@ fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
         }))
 }
 
-fn is_known_image_magic(bytes: &[u8]) -> bool {
+pub(crate) fn is_known_image_magic(bytes: &[u8]) -> bool {
     let is_png = bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice());
     let is_jpeg = bytes.get(..2) == Some([0xFF, 0xD8].as_slice());
     let is_bmp = bytes.get(..2) == Some(b"BM".as_slice());
@@ -411,7 +554,7 @@ fn is_known_image_magic(bytes: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn is_same_filesystem(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_filesystem(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (fs::metadata(a), fs::metadata(b)) {
         (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
@@ -420,7 +563,7 @@ fn is_same_filesystem(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_same_filesystem(_a: &Path, _b: &Path) -> bool {
+pub(crate) fn is_same_filesystem(_a: &Path, _b: &Path) -> bool {
     false
 }
 

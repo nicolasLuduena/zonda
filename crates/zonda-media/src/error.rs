@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use zonda_doc::DocError;
+use zonda_doc::{DocError, MediaKind};
 use zonda_time::{Ticks, TimeError};
 
 /// Structured errors returned by `zonda-media` import, probing, and async FFmpeg decoding.
@@ -44,6 +44,47 @@ pub enum MediaError {
 
     #[error("unsupported media format at {}: {reason}", path.display())]
     UnsupportedFormat { path: PathBuf, reason: &'static str },
+
+    #[error("smart media `{media_id}` was not found in project")]
+    MediaNotFound { media_id: String },
+
+    #[error(
+        "relink candidate for `{media_id}` has media kind {found:?}, expected {expected:?}"
+    )]
+    KindMismatch {
+        media_id: String,
+        expected: MediaKind,
+        found: MediaKind,
+    },
+
+    #[error(
+        "checksum mismatch for smart media `{media_id}`: expected {expected}, got {actual}"
+    )]
+    ChecksumMismatch {
+        media_id: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error(
+        "cannot consolidate missing smart media `{media_id}` (expected source at {expected_path})"
+    )]
+    MissingSource {
+        media_id: String,
+        expected_path: String,
+    },
+
+    #[error(
+        "no matching relink candidate found for `{media_id}` in {}",
+        search_dir.display()
+    )]
+    RelinkCandidateNotFound {
+        media_id: String,
+        search_dir: PathBuf,
+    },
+
+    #[error("bulk media operation exceeds maximum batch limit ({actual} > {max})")]
+    BatchLimitExceeded { actual: usize, max: usize },
 
     #[error("I/O error at {}: {source}", path.display())]
     Io {
