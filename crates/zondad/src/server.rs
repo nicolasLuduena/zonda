@@ -148,15 +148,16 @@ impl ProjectSession {
         })
     }
 
-    fn reload_if_modified_on_disk(&mut self) -> Result<(), DaemonError> {
+    fn reload_if_modified_on_disk(&mut self) -> Result<bool, DaemonError> {
         let dir = self.engine.project_dir().to_path_buf();
         let (doc_hash, hist_hash) = compute_project_hashes(&dir)?;
         if doc_hash != self.last_doc_sha256 || hist_hash != self.last_history_sha256 {
             self.engine = ProjectEngine::open(&dir)?;
             self.last_doc_sha256 = doc_hash;
             self.last_history_sha256 = hist_hash;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn refresh_hashes(&mut self) -> Result<(), DaemonError> {
@@ -252,6 +253,20 @@ impl AppState {
         let handle = Arc::new(Mutex::new(session));
         map.insert(canonical.clone(), Arc::clone(&handle));
         Ok((canonical, handle))
+    }
+
+    fn reload_session_and_notify(
+        &self,
+        canonical_dir: &Path,
+        session: &mut ProjectSession,
+    ) -> Result<(), DaemonError> {
+        if session.reload_if_modified_on_disk()? {
+            let _ = self.ws_tx.send(WsServerMessage::ResyncRequired {
+                project_dir: canonical_dir.to_string_lossy().into_owned(),
+                latest_revision: session.engine.revision(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -558,7 +573,7 @@ async fn handle_open_project(
 
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.path).await?;
     let mut session = session_lock.lock().await;
-    session.reload_if_modified_on_disk()?;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
     let project = session.engine.project().clone();
     let revision = session.engine.revision();
     drop(session);
@@ -596,7 +611,7 @@ async fn build_snapshot(
 ) -> Result<Json<ProjectSnapshot>, ApiError> {
     let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
     let mut session = session_lock.lock().await;
-    session.reload_if_modified_on_disk()?;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     Ok(Json(ProjectSnapshot {
         project_dir: canonical_dir.to_string_lossy().into_owned(),
@@ -616,7 +631,7 @@ async fn handle_tx(
 
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    session.reload_if_modified_on_disk()?;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let diff = session.engine.commit(req.transaction, now_rfc3339())?;
     session.refresh_hashes()?;
@@ -649,7 +664,7 @@ async fn handle_undo(
     let req: ProjectDirRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    session.reload_if_modified_on_disk()?;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let diff = session.engine.undo()?;
     session.refresh_hashes()?;
@@ -681,7 +696,7 @@ async fn handle_redo(
     let req: ProjectDirRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    session.reload_if_modified_on_disk()?;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let diff = session.engine.redo()?;
     session.refresh_hashes()?;

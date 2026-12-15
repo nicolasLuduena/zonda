@@ -5,6 +5,7 @@ use zonda_proto::{DiffOp, DocumentDiff};
 
 use crate::client::DaemonClient;
 use crate::error::DaemonError;
+use crate::protocol::WsServerMessage;
 
 /// Result of reconciling an incoming WebSocket diff against a local [`DocumentMirror`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +96,42 @@ impl DocumentMirror {
             observed_base_revision: base_revision,
             revision: self.revision,
         })
+    }
+
+    /// Reconciles any incoming [`WsServerMessage`] (`Diff`, `ResyncRequired`, or `Hello`).
+    pub async fn apply_ws_message(
+        &mut self,
+        client: &DaemonClient,
+        message: &WsServerMessage,
+    ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
+        match message {
+            WsServerMessage::Hello { .. } => Ok(None),
+            WsServerMessage::Diff {
+                project_dir: _,
+                base_revision,
+                revision,
+                diff,
+            } => {
+                let outcome = self
+                    .apply_ws_diff(client, *base_revision, *revision, diff)
+                    .await?;
+                Ok(Some(outcome))
+            }
+            WsServerMessage::ResyncRequired {
+                project_dir: _,
+                latest_revision,
+            } => {
+                let local_revision = self.revision;
+                let snapshot = client.snapshot(&self.project_dir).await?;
+                self.project = snapshot.project;
+                self.revision = snapshot.revision;
+                Ok(Some(MirrorSyncOutcome::Resynced {
+                    expected_base_revision: local_revision,
+                    observed_base_revision: *latest_revision,
+                    revision: self.revision,
+                }))
+            }
+        }
     }
 }
 

@@ -421,3 +421,184 @@ async fn symlink_runtime_dir_and_post_open_zonda_json_symlink_escape_are_rejecte
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn external_disk_edit_broadcasts_resync_required_before_tx_and_mirror_resyncs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let project_dir = tmp.path().join("external-edit-resync");
+    let created = client
+        .new_project("External Edit Resync", Some(&project_dir), None, None)
+        .await
+        .expect("create project");
+    let canonical = PathBuf::from(&created.project_dir);
+
+    // Seed an initial composition + deliverable, then baseline mirror and open WS stream.
+    let (_, mut doc) = load_project_dir(&canonical).expect("load");
+    doc.compositions.insert(
+        "c1".to_string(),
+        Composition {
+            id: "c1".to_string(),
+            name: "Main".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![Page {
+                    id: "p1".to_string(),
+                    name: "Slide 1".to_string(),
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    layers: vec![],
+                }],
+            },
+        },
+    );
+    doc.deliverables.insert(
+        "d1".to_string(),
+        Deliverable {
+            id: "d1".to_string(),
+            name: "Initial Poster".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: 64,
+            height: 64,
+        },
+    );
+    save_project_dir(&canonical, &doc).expect("save seeded doc");
+
+    let mut mirror = DocumentMirror::baseline(&client, &canonical)
+        .await
+        .expect("baseline mirror");
+    assert_eq!(mirror.revision(), 0);
+    assert!(!mirror.project().media.contains_key("media-external"));
+
+    let mut ws = client.connect_ws(Some(&canonical)).await.expect("ws");
+    let _ = ws.next_message().await; // Hello
+
+    // Simulate an out-of-band edit to zonda.json (e.g., `zonda import` or `git checkout`)
+    // that does not change undo_history.json's revision (still 0).
+    let (_, mut external_doc) = load_project_dir(&canonical).expect("load external");
+    external_doc.media.insert(
+        "media-external".to_string(),
+        SmartMedia {
+            id: "media-external".to_string(),
+            kind: MediaKind::Image,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: "assets/external.png".to_string(),
+            sha256: "c".repeat(64),
+            size_bytes: 256,
+            width: 64,
+            height: 64,
+        },
+    );
+    save_project_dir(&canonical, &external_doc).expect("save external edit");
+
+    // Dispatch a tx: daemon reloads from disk, broadcasts ResyncRequired BEFORE committing, then Diff.
+    let tx = Transaction::single(
+        "Rename after external edit",
+        ProtoCommand::RenameDeliverable {
+            deliverable_id: "d1".to_string(),
+            name: "After External Edit".to_string(),
+        },
+    )
+    .expect("tx");
+    let tx_resp = client.dispatch_tx(&canonical, tx).await.expect("dispatch tx");
+    assert_eq!((tx_resp.base_revision, tx_resp.revision), (0, 1));
+
+    let msg1 = tokio::time::timeout(Duration::from_millis(100), ws.next_message())
+        .await
+        .expect("timeout waiting for ResyncRequired")
+        .expect("ws open")
+        .expect("valid ws msg1");
+    assert!(
+        matches!(
+            &msg1,
+            WsServerMessage::ResyncRequired {
+                project_dir: ev_dir,
+                latest_revision: 0,
+            } if ev_dir == &created.project_dir
+        ),
+        "expected ResyncRequired before Diff after external edit, got {msg1:?}"
+    );
+
+    let msg2 = tokio::time::timeout(Duration::from_millis(100), ws.next_message())
+        .await
+        .expect("timeout waiting for Diff")
+        .expect("ws open")
+        .expect("valid ws msg2");
+    assert!(
+        matches!(
+            &msg2,
+            WsServerMessage::Diff {
+                base_revision: 0,
+                revision: 1,
+                ..
+            }
+        ),
+        "expected Diff (0 -> 1) after ResyncRequired, got {msg2:?}"
+    );
+
+    // Reconcile both WS messages through DocumentMirror and confirm full parity including imported media.
+    let outcome1 = mirror
+        .apply_ws_message(&client, &msg1)
+        .await
+        .expect("apply ResyncRequired");
+    assert!(matches!(outcome1, Some(MirrorSyncOutcome::Resynced { .. })));
+
+    let _ = mirror
+        .apply_ws_message(&client, &msg2)
+        .await
+        .expect("apply Diff");
+
+    let server_snap = client.snapshot(&canonical).await.expect("server snapshot");
+    assert_eq!(mirror.revision(), 1);
+    assert!(
+        mirror.project().media.contains_key("media-external"),
+        "mirror must reflect externally edited SmartMedia after ResyncRequired"
+    );
+    assert_eq!(
+        mirror.project().deliverables["d1"].name,
+        "After External Edit"
+    );
+    assert_eq!(mirror.project(), &server_snap.project);
+
+    // Also verify an external edit observed during snapshot triggers ResyncRequired without any tx.
+    let (_, mut external_doc2) = load_project_dir(&canonical).expect("load external 2");
+    external_doc2.title = "Retitled On Disk".to_string();
+    save_project_dir(&canonical, &external_doc2).expect("save external edit 2");
+
+    let snap2 = client.snapshot(&canonical).await.expect("snapshot 2");
+    assert_eq!(snap2.project.title, "Retitled On Disk");
+
+    let msg3 = tokio::time::timeout(Duration::from_millis(100), ws.next_message())
+        .await
+        .expect("timeout waiting for snapshot ResyncRequired")
+        .expect("ws open")
+        .expect("valid ws msg3");
+    assert!(
+        matches!(
+            &msg3,
+            WsServerMessage::ResyncRequired {
+                latest_revision: 1,
+                ..
+            }
+        ),
+        "expected ResyncRequired when snapshot reloads external edit, got {msg3:?}"
+    );
+    let _ = mirror
+        .apply_ws_message(&client, &msg3)
+        .await
+        .expect("resync after snapshot reload");
+    assert_eq!(mirror.project().title, "Retitled On Disk");
+    assert_eq!(mirror.project(), &snap2.project);
+
+    daemon.shutdown().await.expect("shutdown");
+}
