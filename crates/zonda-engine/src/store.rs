@@ -85,7 +85,7 @@ impl ProjectEngine {
     ) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
         let diff = staged.commit(tx, timestamp)?;
-        self.persist_and_swap(staged)?;
+        self.persist_and_swap(staged, 1)?;
         Ok(diff)
     }
 
@@ -93,7 +93,7 @@ impl ProjectEngine {
     pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
         let diff = staged.undo()?;
-        self.persist_and_swap(staged)?;
+        self.persist_and_swap(staged, 0)?;
         Ok(diff)
     }
 
@@ -101,7 +101,7 @@ impl ProjectEngine {
     pub fn redo(&mut self) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
         let diff = staged.redo()?;
-        self.persist_and_swap(staged)?;
+        self.persist_and_swap(staged, 1)?;
         Ok(diff)
     }
 
@@ -176,7 +176,11 @@ impl ProjectEngine {
         self.commit(tx, restored_updated_at)
     }
 
-    fn persist_and_swap(&mut self, mut staged: CommandBus) -> Result<(), EngineError> {
+    fn persist_and_swap(
+        &mut self,
+        mut staged: CommandBus,
+        min_undo_entries: usize,
+    ) -> Result<(), EngineError> {
         // Validate and serialize both payloads completely in memory before touching disk,
         // enforcing the same ParseLimits that open_with_limits enforces on reload.
         let project_json = staged.project().to_json_pretty()?;
@@ -199,7 +203,8 @@ impl ProjectEngine {
                 validate_json_depth(rendered.as_bytes(), self.limits.max_depth)?;
                 break rendered;
             }
-            if staged.undo_stack().is_empty() {
+            let evictable_len = staged.undo_stack().len().saturating_sub(min_undo_entries);
+            if evictable_len == 0 {
                 return Err(EngineError::Doc(DocError::FileTooLarge {
                     actual: rendered.len() as u64,
                     max: self.limits.max_bytes,
@@ -209,14 +214,14 @@ impl ProjectEngine {
             let overflow = rendered.len().saturating_sub(self.limits.max_bytes);
             let mut reclaimed: usize = 0;
             let mut drop_count: usize = 0;
-            for entry in staged.undo_stack() {
+            for entry in staged.undo_stack().iter().take(evictable_len) {
                 reclaimed = reclaimed.saturating_add(estimated_undo_entry_json_bytes(entry)?);
                 drop_count = drop_count.saturating_add(1);
                 if reclaimed >= overflow {
                     break;
                 }
             }
-            let dropped = staged.drop_oldest_undo_entries(drop_count.max(1));
+            let dropped = staged.drop_oldest_undo_entries(drop_count.max(1).min(evictable_len));
             if dropped == 0 {
                 return Err(EngineError::Doc(DocError::FileTooLarge {
                     actual: rendered.len() as u64,

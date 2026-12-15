@@ -2,7 +2,7 @@ use zonda_doc::{Composition, CompositionKind, Layer, Page, Project, validate_lab
 use zonda_proto::{Command, DiffKind, DiffOp, DocumentDiff, Transaction};
 
 use crate::error::EngineError;
-use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES};
+use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
 
 /// In-memory typed Command Bus owning a [`Project`], monotonic `revision: u64`,
 /// and deterministic Undo/Redo stacks.
@@ -149,10 +149,15 @@ impl CommandBus {
         };
         diff.validate()?;
 
+        let stored_inverse_ops = match derive_inverse_ops(&forward_ops) {
+            Some(derived) if derived == inverse_ops => Vec::new(),
+            _ => inverse_ops,
+        };
+
         let entry = HistoryEntry {
             label,
             forward_ops,
-            inverse_ops,
+            inverse_ops: stored_inverse_ops,
             previous_updated_at,
             next_updated_at,
         };
@@ -182,8 +187,9 @@ impl CommandBus {
             .checked_add(1)
             .ok_or(EngineError::RevisionOverflow)?;
 
+        let inverse_ops = entry.resolved_inverse_ops()?;
         let mut candidate = self.project.clone();
-        for op in &entry.inverse_ops {
+        for op in &inverse_ops {
             apply_diff_op(&mut candidate, op)?;
         }
         candidate.updated_at = entry.previous_updated_at.clone();
@@ -194,7 +200,7 @@ impl CommandBus {
             revision: next_revision,
             kind: DiffKind::Undo,
             label: entry.label.clone(),
-            ops: entry.inverse_ops.clone(),
+            ops: inverse_ops,
         };
         diff.validate()?;
 

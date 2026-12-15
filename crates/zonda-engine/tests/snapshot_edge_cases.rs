@@ -473,3 +473,203 @@ fn oversized_blob_and_excessive_row_count_in_tampered_db_fail_bounded() {
         .expect_err("list_snapshots must reject > MAX_SNAPSHOTS rows");
     assert!(matches!(list_err, EngineError::CorruptSnapshot { .. }));
 }
+
+#[test]
+fn restore_refuses_file_too_large_without_mutating_doc_or_wiping_undo_history_and_uses_2x_not_4x() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (canonical_dir, mut project) = make_empty_project(&tmp, "restore-undo-budget");
+
+    // Build a medium project (~4 KiB JSON) so 2x fits in 12 KiB while 4x would exceed 16 KiB.
+    project.media.insert(
+        "m1".to_string(),
+        SmartMedia {
+            id: "m1".to_string(),
+            kind: MediaKind::Image,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: "assets/m1.png".to_string(),
+            sha256: "c".repeat(64),
+            size_bytes: 256,
+            width: 64,
+            height: 64,
+        },
+    );
+    let mut layers = Vec::new();
+    for idx in 0..12 {
+        layers.push(zonda_doc::Layer {
+            id: format!("layer-{idx:02}"),
+            name: format!("Layer {idx:02} {}", "k".repeat(40)),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: idx as f32 * 10.0,
+                y: idx as f32 * 5.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: zonda_doc::LayerKind::Image {
+                media_id: "m1".to_string(),
+            },
+        });
+    }
+    project.compositions.insert(
+        "c1".to_string(),
+        Composition {
+            id: "c1".to_string(),
+            name: "Main".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![Page {
+                    id: "p1".to_string(),
+                    name: "Page 1".to_string(),
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba::from_u8(10, 20, 30, 255),
+                    layers,
+                }],
+            },
+        },
+    );
+    project.deliverables.insert(
+        "d1".to_string(),
+        Deliverable {
+            id: "d1".to_string(),
+            name: "Original Poster".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: 64,
+            height: 64,
+        },
+    );
+    save_project_dir(&canonical_dir, &project).expect("save seeded");
+
+    let doc_path = canonical_dir.join(PROJECT_FILE_NAME);
+    let history_path = canonical_dir
+        .join(INTERNALS_DIR_NAME)
+        .join(zonda_engine::UNDO_HISTORY_FILE_NAME);
+    let doc_len = fs::metadata(&doc_path).expect("doc meta").len() as usize;
+
+    // 1. Tight limit: fits zonda.json and small edits, but cannot fit even a single 2x restore entry.
+    let too_tight_limits = ParseLimits {
+        max_bytes: doc_len + (doc_len / 2),
+        max_depth: 64,
+    };
+    let mut engine =
+        ProjectEngine::open_with_limits(&canonical_dir, too_tight_limits).expect("open tight");
+    let snap = engine
+        .create_named_snapshot("Clean S0", "2026-12-15T17:00:00Z")
+        .expect("create snap");
+
+    let tx = Transaction::single(
+        "Small rename",
+        Command::RenameDeliverable {
+            deliverable_id: "d1".to_string(),
+            name: "Edited Poster".to_string(),
+        },
+    )
+    .expect("tx");
+    let _ = engine
+        .commit(tx, "2026-12-15T17:01:00Z")
+        .expect("commit small rename");
+    assert_eq!(engine.undo_len(), 1);
+
+    let pre_project = engine.project().clone();
+    let pre_rev = engine.revision();
+    let pre_doc = fs::read(&doc_path).expect("read pre doc");
+    let pre_hist = fs::read(&history_path).expect("read pre hist");
+
+    // Restoring when the restore entry alone exceeds max_bytes MUST fail with FileTooLarge
+    // without mutating zonda.json or silently wiping existing undo history.
+    let err = engine
+        .restore_snapshot(&snap.snapshot_id)
+        .expect_err("oversized restore entry must fail");
+    assert!(
+        matches!(err, EngineError::Doc(DocError::FileTooLarge { .. })),
+        "expected FileTooLarge, got: {err:?}"
+    );
+    assert_eq!(engine.project(), &pre_project);
+    assert_eq!(engine.revision(), pre_rev);
+    assert_eq!(engine.undo_len(), 1, "existing undo history must not be wiped");
+    assert_eq!(fs::read(&doc_path).expect("doc intact"), pre_doc);
+    assert_eq!(fs::read(&history_path).expect("hist intact"), pre_hist);
+
+    // 2. Budget allowing ~3x doc_len (fits 2x restore entry cleanly, would have failed under 4x!).
+    let two_x_limits = ParseLimits {
+        max_bytes: doc_len * 3,
+        max_depth: 64,
+    };
+    let mut engine_2x =
+        ProjectEngine::open_with_limits(&canonical_dir, two_x_limits).expect("open 2x");
+    let restore_diff = engine_2x
+        .restore_snapshot(&snap.snapshot_id)
+        .expect("2x restore entry must fit within 3x doc_len budget");
+    assert_eq!(restore_diff.revision, 2);
+    assert!(engine_2x.can_undo(), "restore must remain undoable");
+
+    let persisted_hist = fs::read_to_string(&history_path).expect("read persisted history");
+    assert!(
+        !persisted_hist.contains("\"inverse_ops\""),
+        "derivable inverse_ops should be omitted from undo_history.json"
+    );
+    assert!(
+        persisted_hist.len() <= two_x_limits.max_bytes,
+        "persisted history ({}) must fit under 3x doc_len ({})",
+        persisted_hist.len(),
+        two_x_limits.max_bytes
+    );
+
+    // Reopen from disk and verify undo -> Edited Poster, redo -> Original Poster.
+    drop(engine_2x);
+    let mut reopened =
+        ProjectEngine::open_with_limits(&canonical_dir, two_x_limits).expect("reopen 2x");
+    let _ = reopened.undo().expect("undo restore");
+    assert_eq!(reopened.project().deliverables["d1"].name, "Edited Poster");
+    let _ = reopened.redo().expect("redo restore");
+    assert_eq!(reopened.project().deliverables["d1"].name, "Original Poster");
+}
+
+#[test]
+fn history_entry_supports_legacy_explicit_inverse_ops_and_rejects_omitted_non_invertible_ops() {
+    let legacy_json = serde_json::json!({
+        "label": "Legacy rename",
+        "forward_ops": [{
+            "op": "deliverable_renamed",
+            "deliverable_id": "d1",
+            "old_name": "Old",
+            "new_name": "New"
+        }],
+        "inverse_ops": [{
+            "op": "deliverable_renamed",
+            "deliverable_id": "d1",
+            "old_name": "New",
+            "new_name": "Old"
+        }],
+        "previous_updated_at": "2026-12-15T10:00:00Z",
+        "next_updated_at": "2026-12-15T10:01:00Z"
+    });
+    let legacy_entry: zonda_engine::HistoryEntry =
+        serde_json::from_value(legacy_json).expect("deserialize legacy entry");
+    legacy_entry.validate().expect("legacy entry with explicit inverse_ops must validate");
+    assert_eq!(
+        legacy_entry
+            .resolved_inverse_ops()
+            .expect("resolve legacy inverse")
+            .len(),
+        1
+    );
+
+    // Omitting inverse_ops for a non-invertible op (DeliverableRemoved) must fail validation.
+    let invalid_omitted = zonda_engine::HistoryEntry {
+        label: "Missing inverse".to_string(),
+        forward_ops: vec![zonda_proto::DiffOp::DeliverableRemoved {
+            deliverable_id: "d1".to_string(),
+        }],
+        inverse_ops: Vec::new(),
+        previous_updated_at: "2026-12-15T10:00:00Z".to_string(),
+        next_updated_at: "2026-12-15T10:01:00Z".to_string(),
+    };
+    assert!(matches!(
+        invalid_omitted.validate(),
+        Err(EngineError::CorruptHistory { .. })
+    ));
+}
