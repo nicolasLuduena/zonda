@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    DocError, ParseLimits, Project, read_bounded_file, validate_json_depth, validate_no_traversal,
+    DocError, PROJECT_FILE_NAME, ParseLimits, Project, load_project_dir_with_limits,
+    read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_proto::{Command, Transaction};
@@ -15,11 +16,16 @@ use crate::brand_kit::{
 };
 use crate::builtin::{
     BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
-    builtin_platform_presets_manifest, builtin_whisper_media_tool_manifest,
+    builtin_platform_presets_manifest, builtin_starter_skills,
+    builtin_whisper_media_tool_manifest,
 };
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
 use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
+use crate::skill::{
+    GlobalSkillsState, MarkdownSkill, ProjectSkillsExt, ResolvedSkill, SKILLS_DIR_NAME,
+    SKILLS_STATE_FILE_NAME, SkillSource, read_project_skills_ext,
+};
 
 /// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
 pub const PLUGINS_DIR_NAME: &str = "plugins";
@@ -36,7 +42,7 @@ pub enum PluginSource {
     ProjectLocal,
 }
 
-/// Machine-readable classification for non-fatal untrusted plugin manifest warnings.
+/// Machine-readable classification for non-fatal untrusted plugin manifest or skill warnings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginWarningCode {
@@ -44,6 +50,9 @@ pub enum PluginWarningCode {
     NestingTooDeep,
     MalformedManifest,
     InvalidManifest,
+    SkillTooLarge,
+    MalformedSkill,
+    InvalidSkill,
     PathTraversal,
     TooManyFiles,
     IoError,
@@ -98,13 +107,14 @@ pub struct ResolvedBrandKit {
     pub manifest_path: Option<String>,
 }
 
-/// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs and warnings.
+/// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs, skills, and warnings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginRegistry {
     plugins: BTreeMap<String, LoadedPlugin>,
     platform_presets: BTreeMap<String, ResolvedPlatformPreset>,
     brand_kits: BTreeMap<String, ResolvedBrandKit>,
     media_tools: BTreeMap<String, ResolvedMediaTool>,
+    skills: BTreeMap<String, ResolvedSkill>,
     warnings: Vec<PluginWarning>,
 }
 
@@ -144,10 +154,11 @@ impl PluginRegistry {
             platform_presets: BTreeMap::new(),
             brand_kits: BTreeMap::new(),
             media_tools: BTreeMap::new(),
+            skills: BTreeMap::new(),
             warnings: Vec::new(),
         };
 
-        // 1. Built-in packs (lowest precedence).
+        // 1. Built-in packs and starter skills (lowest precedence).
         let builtin_manifest = builtin_platform_presets_manifest();
         builtin_manifest.validate()?;
         registry.register_manifest(builtin_manifest, PluginSource::BuiltIn, None);
@@ -170,19 +181,36 @@ impl PluginRegistry {
             PluginSource::BuiltIn,
         );
 
-        // 2. Global user plugins (`~/.config/zonda/plugins/`).
-        if let Some(cfg_dir) = global_config_dir {
-            registry.scan_parent_plugins_dir(cfg_dir, PluginSource::Global, limits);
+        for skill in builtin_starter_skills()? {
+            registry.register_skill(skill, SkillSource::Builtin, None);
         }
 
-        // 3. Project-local plugins (`<project>/plugins/`, highest precedence).
+        // 2. Global user plugins (`~/.config/zonda/plugins/`) and skills (`~/.config/zonda/skills/`).
+        if let Some(cfg_dir) = global_config_dir {
+            registry.scan_parent_plugins_dir(cfg_dir, PluginSource::Global, limits);
+            registry.scan_global_skills_dir(cfg_dir, limits);
+        }
+
+        // 3. Project-local plugins (`<project>/plugins/`) and skills (`<project>/plugins/skills/`, highest precedence).
         if let Some(proj_dir) = project_dir {
             registry.scan_parent_plugins_dir(proj_dir, PluginSource::ProjectLocal, limits);
+            registry.scan_project_skills_dir(proj_dir, limits);
         }
 
         // Rebuild resolved presets from the settled winning plugins in ascending tier order so
         // replacing a plugin never deletes a lower-tier preset it had been shadowing.
         registry.rebuild_platform_presets();
+
+        // 4. Apply persisted per-user (`skills-state.json`) and optional per-project (`ext["zonda.skills"]`) disable flags.
+        let global_state = match global_config_dir {
+            Some(cfg_dir) => registry.load_global_skills_state_nonfatal(cfg_dir, limits),
+            None => GlobalSkillsState::empty(),
+        };
+        let project_ext = match project_dir {
+            Some(proj_dir) => registry.load_project_skills_ext_nonfatal(proj_dir),
+            None => None,
+        };
+        registry.apply_disable_state(&global_state, project_ext.as_ref());
 
         Ok(registry)
     }
@@ -225,6 +253,75 @@ impl PluginRegistry {
     /// Looks up an active external-process Media Tool by ID.
     pub fn media_tool(&self, id: &str) -> Option<&ResolvedMediaTool> {
         self.media_tools.get(id)
+    }
+
+    /// Returns all discovered Markdown Skills (enabled and disabled) sorted deterministically by ID.
+    pub fn skills(&self) -> Vec<&ResolvedSkill> {
+        self.skills.values().collect()
+    }
+
+    /// Returns only active (non-disabled) Markdown Skills sorted deterministically by ID.
+    pub fn active_skills(&self) -> Vec<&ResolvedSkill> {
+        self.skills
+            .values()
+            .filter(|skill| skill.enabled)
+            .collect()
+    }
+
+    /// Looks up a discovered Markdown Skill by ID regardless of enabled/disabled status.
+    pub fn skill(&self, id: &str) -> Option<&ResolvedSkill> {
+        self.skills.get(id)
+    }
+
+    /// Looks up an active (enabled) Markdown Skill by ID; returns `None` when disabled or absent.
+    pub fn active_skill(&self, id: &str) -> Option<&ResolvedSkill> {
+        self.skills.get(id).filter(|skill| skill.enabled)
+    }
+
+    /// Recomputes effective `enabled` status across all discovered skills from persisted global and
+    /// optional per-project state without rescanning `.md` files on disk.
+    pub fn apply_disable_state(
+        &mut self,
+        global: &GlobalSkillsState,
+        project: Option<&ProjectSkillsExt>,
+    ) {
+        for (id, resolved) in &mut self.skills {
+            let disabled_by_global = global.is_disabled(id);
+            let disabled_by_project = project.and_then(|ext| ext.disabled_override(id));
+            resolved.disabled_by_global = disabled_by_global;
+            resolved.disabled_by_project = disabled_by_project;
+            resolved.enabled = match disabled_by_project {
+                Some(true) => false,
+                Some(false) => true,
+                None => !disabled_by_global,
+            };
+        }
+    }
+
+    /// Updates global disable flags in-place while preserving each skill's existing per-project override.
+    pub fn apply_global_disable_state(&mut self, global: &GlobalSkillsState) {
+        for (id, resolved) in &mut self.skills {
+            let disabled_by_global = global.is_disabled(id);
+            resolved.disabled_by_global = disabled_by_global;
+            resolved.enabled = match resolved.disabled_by_project {
+                Some(true) => false,
+                Some(false) => true,
+                None => !disabled_by_global,
+            };
+        }
+    }
+
+    /// Updates per-project disable overrides in-place while preserving each skill's existing global flag.
+    pub fn apply_project_disable_state(&mut self, project: Option<&ProjectSkillsExt>) {
+        for (id, resolved) in &mut self.skills {
+            let disabled_by_project = project.and_then(|ext| ext.disabled_override(id));
+            resolved.disabled_by_project = disabled_by_project;
+            resolved.enabled = match disabled_by_project {
+                Some(true) => false,
+                Some(false) => true,
+                None => !resolved.disabled_by_global,
+            };
+        }
     }
 
     /// Returns structured warnings emitted while loading untrusted global or project-local manifests.
@@ -362,6 +459,31 @@ impl PluginRegistry {
                     plugin_id,
                     source,
                     manifest_path,
+                },
+            );
+        }
+    }
+
+    fn register_skill(
+        &mut self,
+        skill: MarkdownSkill,
+        source: SkillSource,
+        path: Option<String>,
+    ) {
+        let should_insert = match self.skills.get(&skill.id) {
+            Some(existing) => source >= existing.source,
+            None => true,
+        };
+        if should_insert {
+            self.skills.insert(
+                skill.id.clone(),
+                ResolvedSkill {
+                    skill,
+                    source,
+                    enabled: true,
+                    path,
+                    disabled_by_global: false,
+                    disabled_by_project: None,
                 },
             );
         }
@@ -559,6 +681,10 @@ impl PluginRegistry {
                     self.load_manifest_file(&canonical_entry, project_root, source, limits);
                 }
             } else if canonical_entry.is_dir() {
+                if source == PluginSource::ProjectLocal && entry_name == SKILLS_DIR_NAME {
+                    // Handled by `scan_project_skills_dir` (`<project>/plugins/skills/*.md`).
+                    continue;
+                }
                 for manifest_file_name in [
                     PLUGIN_MANIFEST_FILE_NAME,
                     MEDIA_TOOL_MANIFEST_FILE_NAME,
@@ -857,8 +983,11 @@ impl PluginRegistry {
             | PluginError::BrandKitNotFound { .. }
             | PluginError::VariableTypeMismatch { .. }
             | PluginError::ToolNotFound { .. }
+            | PluginError::SkillNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
+            PluginError::SkillTooLarge { .. } => PluginWarningCode::SkillTooLarge,
+            PluginError::MalformedSkill { .. } => PluginWarningCode::MalformedSkill,
             PluginError::PathTraversal { .. } => PluginWarningCode::PathTraversal,
             PluginError::Doc(DocError::PathTraversal { .. }) => PluginWarningCode::PathTraversal,
             PluginError::Doc(DocError::NestingTooDeep { .. }) => PluginWarningCode::NestingTooDeep,
@@ -872,6 +1001,435 @@ impl PluginRegistry {
         self.warnings.push(PluginWarning {
             source,
             path: manifest_path.to_string_lossy().into_owned(),
+            code,
+            message: err.to_string(),
+        });
+    }
+
+    fn scan_global_skills_dir(&mut self, cfg_dir: &Path, limits: PluginParseLimits) {
+        let canonical_cfg = match fs::canonicalize(cfg_dir) {
+            Ok(path) => path,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::Global,
+                    path: cfg_dir.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: format!("failed to canonicalize global config directory: {err}"),
+                });
+                return;
+            }
+        };
+        if !canonical_cfg.is_dir() {
+            return;
+        }
+
+        let skills_root =
+            match verify_existing_child_within_root(&canonical_cfg, SKILLS_DIR_NAME) {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(DocError::PathTraversal { path }) => {
+                    self.warnings.push(PluginWarning {
+                        source: PluginSource::Global,
+                        path: path.to_string_lossy().into_owned(),
+                        code: PluginWarningCode::PathTraversal,
+                        message: "global skills directory escapes config root via symlink"
+                            .to_string(),
+                    });
+                    return;
+                }
+                Err(err) => {
+                    self.warnings.push(PluginWarning {
+                        source: PluginSource::Global,
+                        path: canonical_cfg
+                            .join(SKILLS_DIR_NAME)
+                            .to_string_lossy()
+                            .into_owned(),
+                        code: PluginWarningCode::IoError,
+                        message: err.to_string(),
+                    });
+                    return;
+                }
+            };
+
+        if !skills_root.is_dir() {
+            self.warnings.push(PluginWarning {
+                source: PluginSource::Global,
+                path: skills_root.to_string_lossy().into_owned(),
+                code: PluginWarningCode::InvalidSkill,
+                message: "global skills path exists but is not a directory".to_string(),
+            });
+            return;
+        }
+
+        self.scan_skills_root(&skills_root, SkillSource::Global, limits);
+    }
+
+    fn scan_project_skills_dir(&mut self, project_dir: &Path, limits: PluginParseLimits) {
+        let canonical_proj = match fs::canonicalize(project_dir) {
+            Ok(path) => path,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::ProjectLocal,
+                    path: project_dir.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: format!("failed to canonicalize project directory: {err}"),
+                });
+                return;
+            }
+        };
+        if !canonical_proj.is_dir() {
+            return;
+        }
+
+        let plugins_root =
+            match verify_existing_child_within_root(&canonical_proj, PLUGINS_DIR_NAME) {
+                Ok(Some(path)) if path.is_dir() => path,
+                Ok(_) => return,
+                Err(_) => {
+                    // Already warned by `scan_parent_plugins_dir`.
+                    return;
+                }
+            };
+
+        let skills_root =
+            match verify_existing_child_within_root(&plugins_root, SKILLS_DIR_NAME) {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(DocError::PathTraversal { path }) => {
+                    self.warnings.push(PluginWarning {
+                        source: PluginSource::ProjectLocal,
+                        path: path.to_string_lossy().into_owned(),
+                        code: PluginWarningCode::PathTraversal,
+                        message: "project skills directory escapes plugins root via symlink"
+                            .to_string(),
+                    });
+                    return;
+                }
+                Err(err) => {
+                    self.warnings.push(PluginWarning {
+                        source: PluginSource::ProjectLocal,
+                        path: plugins_root
+                            .join(SKILLS_DIR_NAME)
+                            .to_string_lossy()
+                            .into_owned(),
+                        code: PluginWarningCode::IoError,
+                        message: err.to_string(),
+                    });
+                    return;
+                }
+            };
+
+        if !skills_root.starts_with(&canonical_proj) {
+            self.warnings.push(PluginWarning {
+                source: PluginSource::ProjectLocal,
+                path: skills_root.to_string_lossy().into_owned(),
+                code: PluginWarningCode::PathTraversal,
+                message: "project skills directory escapes project root via symlink".to_string(),
+            });
+            return;
+        }
+
+        if !skills_root.is_dir() {
+            self.warnings.push(PluginWarning {
+                source: PluginSource::ProjectLocal,
+                path: skills_root.to_string_lossy().into_owned(),
+                code: PluginWarningCode::InvalidSkill,
+                message: "project skills path exists but is not a directory".to_string(),
+            });
+            return;
+        }
+
+        self.scan_skills_root(&skills_root, SkillSource::Project, limits);
+    }
+
+    fn scan_skills_root(
+        &mut self,
+        skills_root: &Path,
+        skill_source: SkillSource,
+        limits: PluginParseLimits,
+    ) {
+        let warn_source = PluginSource::from(skill_source);
+        let read_dir = match fs::read_dir(skills_root) {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: warn_source,
+                    path: skills_root.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: format!("failed to read skills directory: {err}"),
+                });
+                return;
+            }
+        };
+
+        let read_cap = limits.max_files.saturating_mul(4).max(1);
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut dir_truncated = false;
+        for item in read_dir {
+            if entries.len() >= read_cap {
+                dir_truncated = true;
+                break;
+            }
+            match item {
+                Ok(entry) => {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    entries.push((name, entry.path()));
+                }
+                Err(err) => {
+                    self.warnings.push(PluginWarning {
+                        source: warn_source,
+                        path: skills_root.to_string_lossy().into_owned(),
+                        code: PluginWarningCode::IoError,
+                        message: format!("failed to read skills directory entry: {err}"),
+                    });
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut scanned: usize = 0;
+        let mut emitted_too_many = false;
+        for (entry_name, entry_path) in entries {
+            if scanned >= limits.max_files {
+                self.warnings.push(PluginWarning {
+                    source: warn_source,
+                    path: skills_root.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::TooManyFiles,
+                    message: format!(
+                        "skills directory exceeded maximum scanned entry limit ({})",
+                        limits.max_files
+                    ),
+                });
+                emitted_too_many = true;
+                break;
+            }
+            scanned = scanned.saturating_add(1);
+
+            let canonical_entry = match fs::canonicalize(&entry_path) {
+                Ok(path) => path,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.warnings.push(PluginWarning {
+                        source: warn_source,
+                        path: entry_path.to_string_lossy().into_owned(),
+                        code: PluginWarningCode::PathTraversal,
+                        message: "dangling symlink or unreadable skill entry rejected".to_string(),
+                    });
+                    continue;
+                }
+                Err(err) => {
+                    self.warnings.push(PluginWarning {
+                        source: warn_source,
+                        path: entry_path.to_string_lossy().into_owned(),
+                        code: PluginWarningCode::IoError,
+                        message: format!("failed to resolve skill entry `{entry_name}`: {err}"),
+                    });
+                    continue;
+                }
+            };
+
+            if !canonical_entry.starts_with(skills_root) {
+                self.warnings.push(PluginWarning {
+                    source: warn_source,
+                    path: entry_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::PathTraversal,
+                    message: "skill entry escapes skills root via symlink".to_string(),
+                });
+                continue;
+            }
+
+            if !canonical_entry.is_file() {
+                continue;
+            }
+
+            let is_md = entry_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            if !is_md {
+                continue;
+            }
+
+            let fallback_id = entry_path.file_stem().and_then(|s| s.to_str());
+            self.load_skill_file(&canonical_entry, fallback_id, skill_source, limits);
+        }
+
+        if dir_truncated && !emitted_too_many {
+            self.warnings.push(PluginWarning {
+                source: warn_source,
+                path: skills_root.to_string_lossy().into_owned(),
+                code: PluginWarningCode::TooManyFiles,
+                message: format!(
+                    "skills directory exceeded maximum scanned entry limit ({})",
+                    limits.max_files
+                ),
+            });
+        }
+    }
+
+    fn load_skill_file(
+        &mut self,
+        skill_path: &Path,
+        fallback_id: Option<&str>,
+        skill_source: SkillSource,
+        limits: PluginParseLimits,
+    ) {
+        let warn_source = PluginSource::from(skill_source);
+        let doc_limits = ParseLimits {
+            max_bytes: limits.max_skill_bytes,
+            max_depth: limits.max_depth,
+        };
+        let bytes = match read_bounded_file(skill_path, doc_limits) {
+            Ok(bytes) => bytes,
+            Err(DocError::FileTooLarge { actual, max }) => {
+                self.warnings.push(PluginWarning {
+                    source: warn_source,
+                    path: skill_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::SkillTooLarge,
+                    message: format!(
+                        "skill markdown exceeds size limit ({actual} bytes > {max} bytes)"
+                    ),
+                });
+                return;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: warn_source,
+                    path: skill_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        match MarkdownSkill::parse_bytes(&bytes, fallback_id, limits.max_skill_bytes) {
+            Ok(skill) => {
+                self.register_skill(
+                    skill,
+                    skill_source,
+                    Some(skill_path.to_string_lossy().into_owned()),
+                );
+            }
+            Err(err) => {
+                self.push_skill_warning(skill_path, warn_source, err);
+            }
+        }
+    }
+
+    fn load_global_skills_state_nonfatal(
+        &mut self,
+        cfg_dir: &Path,
+        limits: PluginParseLimits,
+    ) -> GlobalSkillsState {
+        match GlobalSkillsState::load_with_limits(cfg_dir, limits) {
+            Ok(state) => state,
+            Err(err) => {
+                let state_path = cfg_dir.join(SKILLS_STATE_FILE_NAME);
+                self.push_skill_warning(&state_path, PluginSource::Global, err);
+                GlobalSkillsState::empty()
+            }
+        }
+    }
+
+    fn load_project_skills_ext_nonfatal(&mut self, project_dir: &Path) -> Option<ProjectSkillsExt> {
+        let canonical_proj = match fs::canonicalize(project_dir) {
+            Ok(path) if path.is_dir() => path,
+            _ => return None,
+        };
+
+        match verify_existing_child_within_root(&canonical_proj, PROJECT_FILE_NAME) {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(DocError::PathTraversal { path }) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::ProjectLocal,
+                    path: path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::PathTraversal,
+                    message: "zonda.json escapes project root via symlink".to_string(),
+                });
+                return None;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::ProjectLocal,
+                    path: canonical_proj
+                        .join(PROJECT_FILE_NAME)
+                        .to_string_lossy()
+                        .into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return None;
+            }
+        }
+
+        let project = match load_project_dir_with_limits(&canonical_proj, ParseLimits::default()) {
+            Ok((_dir, project)) => project,
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source: PluginSource::ProjectLocal,
+                    path: canonical_proj
+                        .join(PROJECT_FILE_NAME)
+                        .to_string_lossy()
+                        .into_owned(),
+                    code: PluginWarningCode::InvalidSkill,
+                    message: format!("failed to read project skill overrides from zonda.json: {err}"),
+                });
+                return None;
+            }
+        };
+
+        match read_project_skills_ext(&project) {
+            Ok(ext) => ext,
+            Err(err) => {
+                self.push_skill_warning(
+                    &canonical_proj.join(PROJECT_FILE_NAME),
+                    PluginSource::ProjectLocal,
+                    err,
+                );
+                None
+            }
+        }
+    }
+
+    fn push_skill_warning(
+        &mut self,
+        skill_path: &Path,
+        source: PluginSource,
+        err: PluginError,
+    ) {
+        let code = match &err {
+            PluginError::SkillTooLarge { .. }
+            | PluginError::ManifestTooLarge { .. }
+            | PluginError::OutputTooLarge { .. }
+            | PluginError::Doc(DocError::FileTooLarge { .. }) => PluginWarningCode::SkillTooLarge,
+            PluginError::NestingTooDeep { .. }
+            | PluginError::Doc(DocError::NestingTooDeep { .. }) => PluginWarningCode::NestingTooDeep,
+            PluginError::MalformedSkill { .. }
+            | PluginError::MalformedJson { .. }
+            | PluginError::InvalidUtf8 { .. } => PluginWarningCode::MalformedSkill,
+            PluginError::PathTraversal { .. }
+            | PluginError::Doc(DocError::PathTraversal { .. }) => PluginWarningCode::PathTraversal,
+            PluginError::UnsupportedSchemaVersion { .. }
+            | PluginError::InvalidField { .. }
+            | PluginError::PresetNotFound { .. }
+            | PluginError::BrandKitNotFound { .. }
+            | PluginError::VariableTypeMismatch { .. }
+            | PluginError::ToolNotFound { .. }
+            | PluginError::SkillNotFound { .. }
+            | PluginError::MockBinaryNotFound
+            | PluginError::Proto(_)
+            | PluginError::Doc(DocError::InvalidField { .. })
+            | PluginError::Doc(DocError::InvalidProjectName { .. }) => {
+                PluginWarningCode::InvalidSkill
+            }
+            PluginError::Doc(_) | PluginError::Io { .. } => PluginWarningCode::IoError,
+        };
+        self.warnings.push(PluginWarning {
+            source,
+            path: skill_path.to_string_lossy().into_owned(),
             code,
             message: err.to_string(),
         });

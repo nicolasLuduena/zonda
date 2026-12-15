@@ -9,6 +9,7 @@ use zonda_proto::Command;
 use zonda_time::FrameRate;
 
 use crate::error::PluginError;
+use crate::skill::DEFAULT_MAX_SKILL_BYTES;
 
 /// Current declarative plugin manifest schema version.
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -31,12 +32,13 @@ pub const PLATFORM_PRESET_EXT_NAMESPACE: &str = "zonda.platform_preset";
 const MAX_PLATFORMS_PER_PRESET: usize = 32;
 const RECT_EPSILON: f32 = 1e-5;
 
-/// Pre-decode resource bounds enforced when parsing untrusted plugin manifests and scanning directories.
+/// Pre-decode resource bounds enforced when parsing untrusted plugin manifests, skills, and scanning directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PluginParseLimits {
     pub max_bytes: usize,
     pub max_depth: usize,
     pub max_files: usize,
+    pub max_skill_bytes: usize,
 }
 
 impl Default for PluginParseLimits {
@@ -45,6 +47,7 @@ impl Default for PluginParseLimits {
             max_bytes: DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
             max_depth: DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
             max_files: DEFAULT_MAX_PLUGIN_FILES,
+            max_skill_bytes: DEFAULT_MAX_SKILL_BYTES,
         }
     }
 }

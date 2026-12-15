@@ -37,9 +37,10 @@ pub use protocol::{
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
+    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
+    TranscribeMediaRequest, TranscribeMediaResponse, TxDispatchRequest, TxResponse,
+    WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
 pub use security::{RequestAuth, SecurityState, validate_loopback_bind};
