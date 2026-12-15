@@ -221,6 +221,7 @@ impl OffscreenGpu {
         );
         let rendered = self.render_scene_offscreen(renderer, project_dir, scene, &params)?;
         let png_bytes = encode_png_bytes(&rendered)?;
+        ensure_export_parent_dirs(project_dir, parent_dir)?;
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;
         Ok(rendered)
     }
@@ -267,12 +268,16 @@ fn validate_export_target_path(
     })?;
 
     let rel_str = if output_path.is_absolute() {
-        let exports_root = canonical_project.join(EXPORTS_DIR_NAME);
-        let stripped = output_path.strip_prefix(&exports_root).map_err(|_| {
-            RenderError::Doc(DocError::PathTraversal {
-                path: output_path.to_path_buf(),
-            })
-        })?;
+        let canonical_exports_root = canonical_project.join(EXPORTS_DIR_NAME);
+        let raw_exports_root = project_dir.join(EXPORTS_DIR_NAME);
+        let stripped = output_path
+            .strip_prefix(&canonical_exports_root)
+            .or_else(|_| output_path.strip_prefix(&raw_exports_root))
+            .map_err(|_| {
+                RenderError::Doc(DocError::PathTraversal {
+                    path: output_path.to_path_buf(),
+                })
+            })?;
         stripped
             .to_str()
             .ok_or_else(|| {
@@ -294,6 +299,49 @@ fn validate_export_target_path(
 
     let resolved = resolve_project_export_path(&canonical_project, &rel_str)?;
     Ok(resolved)
+}
+
+/// Safely creates `<canonical_project>/exports/...` parent directories right before writing,
+/// verifying the resulting canonical directory remains strictly inside `<canonical_project>/exports`.
+fn ensure_export_parent_dirs(project_dir: &Path, parent_dir: &Path) -> Result<(), RenderError> {
+    let canonical_project = std::fs::canonicalize(project_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: project_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let expected_exports = canonical_project.join(EXPORTS_DIR_NAME);
+    if !parent_dir.starts_with(&expected_exports) {
+        return Err(RenderError::Doc(DocError::PathTraversal {
+            path: parent_dir.to_path_buf(),
+        }));
+    }
+    std::fs::create_dir_all(parent_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: parent_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let canonical_parent = std::fs::canonicalize(parent_dir).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: parent_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let canonical_exports = std::fs::canonicalize(&expected_exports).map_err(|source| {
+        RenderError::Doc(DocError::Io {
+            path: expected_exports,
+            source,
+        })
+    })?;
+    if !canonical_exports.starts_with(&canonical_project)
+        || !canonical_parent.starts_with(&canonical_exports)
+    {
+        return Err(RenderError::Doc(DocError::PathTraversal {
+            path: parent_dir.to_path_buf(),
+        }));
+    }
+    Ok(())
 }
 
 fn bytes_per_pixel(format: wgpu::TextureFormat) -> Result<u32, RenderError> {

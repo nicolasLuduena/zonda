@@ -1,0 +1,294 @@
+use std::fs;
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+use zonda_doc::{
+    ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind, Page,
+    Transform2D, eval_deliverable, import_image_copy, init_project_in_dir,
+};
+use zonda_render::{
+    OffscreenGpu, RgbaImageBuffer, SceneRenderer, ViewportDrawParams, compare_rgba_images,
+    encode_png_bytes,
+};
+
+fn solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        pixels.extend_from_slice(&rgba);
+    }
+    let img = RgbaImageBuffer::new(width, height, pixels).expect("valid buffer");
+    encode_png_bytes(&img).expect("encode solid png")
+}
+
+fn make_single_image_project(
+    dir: &std::path::Path,
+    image_bytes: &[u8],
+    rotation_deg: f32,
+) -> (PathBuf, zonda_doc::EvaluatedScene) {
+    let src = dir.with_extension("src.png");
+    fs::write(&src, image_bytes).expect("write src png");
+    let (canonical_dir, mut project) =
+        init_project_in_dir(dir, "Edge Case", "2026-12-15T10:00:00Z").expect("init project");
+    let media = import_image_copy(&canonical_dir, &src, "shared-id", None).expect("import");
+    project.media.insert(media.id.clone(), media);
+    project.compositions.insert(
+        "c1".to_string(),
+        Composition {
+            id: "c1".to_string(),
+            name: "C1".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![Page {
+                    id: "p1".to_string(),
+                    name: "P1".to_string(),
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba::from_u8(25, 35, 50, 255),
+                    layers: vec![Layer {
+                        id: "l1".to_string(),
+                        name: "L1".to_string(),
+                        visible: true,
+                        opacity: 1.0,
+                        transform: Transform2D {
+                            x: 32.0,
+                            y: 32.0,
+                            scale_x: 1.0,
+                            scale_y: 1.0,
+                            rotation_deg,
+                        },
+                        content: LayerKind::Image {
+                            media_id: "shared-id".to_string(),
+                        },
+                    }],
+                }],
+            },
+        },
+    );
+    project.deliverables.insert(
+        "d1".to_string(),
+        Deliverable {
+            id: "d1".to_string(),
+            name: "D1".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: 64,
+            height: 64,
+        },
+    );
+    let scene = eval_deliverable(&project, "d1").expect("eval");
+    (canonical_dir, scene)
+}
+
+#[test]
+fn linear_rgba16float_and_bgra8unormsrgb_parity_match_bgra8unorm() {
+    let tmp = TempDir::new().expect("tempdir");
+    let img_bytes = solid_png_bytes(32, 32, [180, 90, 210, 255]);
+    let (project_dir, scene) = make_single_image_project(&tmp.path().join("p"), &img_bytes, 19.0);
+
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let mut renderer = SceneRenderer::new();
+
+    let bgra = gpu
+        .render_scene_offscreen(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &ViewportDrawParams::full_target(64, 64, wgpu::TextureFormat::Bgra8Unorm, true),
+        )
+        .expect("bgra8unorm");
+
+    let f16_linear = gpu
+        .render_scene_offscreen(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &ViewportDrawParams::full_target(64, 64, wgpu::TextureFormat::Rgba16Float, false),
+        )
+        .expect("rgba16float linear");
+
+    let bgra_srgb = gpu
+        .render_scene_offscreen(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &ViewportDrawParams::full_target(64, 64, wgpu::TextureFormat::Bgra8UnormSrgb, false),
+        )
+        .expect("bgra8unormsrgb");
+
+    let m_f16 = compare_rgba_images(&bgra, &f16_linear).expect("compare f16 linear");
+    assert!(
+        m_f16.max_channel_delta <= 2 || m_f16.psnr_db >= 45.0,
+        "linear Rgba16Float parity failed: {m_f16:?}"
+    );
+
+    let m_srgb = compare_rgba_images(&bgra, &bgra_srgb).expect("compare bgra8srgb");
+    assert!(
+        m_srgb.max_channel_delta <= 2 || m_srgb.psnr_db >= 45.0,
+        "Bgra8UnormSrgb parity failed: {m_srgb:?}"
+    );
+}
+
+#[test]
+fn multi_viewport_single_render_pass_uses_distinct_dynamic_uniforms() {
+    let tmp = TempDir::new().expect("tempdir");
+    let red_bytes = solid_png_bytes(16, 16, [220, 30, 30, 255]);
+    let blue_bytes = solid_png_bytes(16, 16, [30, 80, 230, 255]);
+    let (red_dir, red_scene) = make_single_image_project(&tmp.path().join("red"), &red_bytes, 0.0);
+    let (blue_dir, blue_scene) =
+        make_single_image_project(&tmp.path().join("blue"), &blue_bytes, 0.0);
+
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let mut renderer = SceneRenderer::new();
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+    renderer.begin_frame();
+
+    // Upload two distinct media IDs into the same renderer.
+    let mut blue_scene_distinct = blue_scene.clone();
+    blue_scene_distinct.layers[0].media_id = "blue-id".to_string();
+    renderer
+        .prepare_scene_from_project(gpu.device(), gpu.queue(), &red_dir, &red_scene)
+        .expect("prep red");
+    renderer
+        .prepare_scene_from_project(gpu.device(), gpu.queue(), &blue_dir, &blue_scene_distinct)
+        .expect("prep blue");
+
+    let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("multi-viewport target"),
+        size: wgpu::Extent3d {
+            width: 128,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("multi-viewport readback"),
+        size: 512 * 64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = gpu
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("multi-viewport pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        let left_slot = ViewportDrawParams {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            origin: [0.0, 0.0],
+            size: [128, 64],
+            scissor: [0, 0, 64, 64],
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            srgb_blend: true,
+            opacity: 1.0,
+        };
+        let right_slot = ViewportDrawParams {
+            rect: [64.0, 0.0, 64.0, 64.0],
+            origin: [0.0, 0.0],
+            size: [128, 64],
+            scissor: [64, 0, 64, 64],
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            srgb_blend: true,
+            opacity: 1.0,
+        };
+
+        renderer
+            .render_into_pass(gpu.device(), gpu.queue(), &mut pass, &red_scene, &left_slot)
+            .expect("render left viewport");
+        renderer
+            .render_into_pass(
+                gpu.device(),
+                gpu.queue(),
+                &mut pass,
+                &blue_scene_distinct,
+                &right_slot,
+            )
+            .expect("render right viewport");
+    }
+
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(512),
+                rows_per_image: Some(64),
+            },
+        },
+        wgpu::Extent3d {
+            width: 128,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue().submit(Some(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = gpu.device().poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().expect("recv").expect("map");
+    let mapped = slice.get_mapped_range().expect("mapped");
+
+    // Center of left viewport (32, 32) must be red; center of right viewport (96, 32) must be blue.
+    let left_off = 32 * 512 + 32 * 4;
+    let right_off = 32 * 512 + 96 * 4;
+    assert_eq!(&mapped[left_off..left_off + 4], &[220, 30, 30, 255]);
+    assert_eq!(&mapped[right_off..right_off + 4], &[30, 80, 230, 255]);
+}
+
+#[test]
+fn reusing_renderer_across_projects_does_not_alias_same_media_id_and_dimensions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let red_bytes = solid_png_bytes(16, 16, [220, 20, 20, 255]);
+    let green_bytes = solid_png_bytes(16, 16, [20, 220, 20, 255]);
+
+    // Both projects use identical media_id "shared-id" and identical dimensions 16x16.
+    let (red_dir, red_scene) = make_single_image_project(&tmp.path().join("p_red"), &red_bytes, 0.0);
+    let (green_dir, green_scene) =
+        make_single_image_project(&tmp.path().join("p_green"), &green_bytes, 0.0);
+
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let mut renderer = SceneRenderer::new();
+    let params = ViewportDrawParams::full_target(64, 64, wgpu::TextureFormat::Bgra8Unorm, true);
+
+    let first = gpu
+        .render_scene_offscreen(&mut renderer, &red_dir, &red_scene, &params)
+        .expect("render red");
+    let second = gpu
+        .render_scene_offscreen(&mut renderer, &green_dir, &green_scene, &params)
+        .expect("render green");
+
+    let center = (32 * 64 + 32) * 4;
+    assert_eq!(&first.pixels[center..center + 4], &[220, 20, 20, 255]);
+    assert_eq!(&second.pixels[center..center + 4], &[20, 220, 20, 255]);
+}

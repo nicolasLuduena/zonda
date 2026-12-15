@@ -235,37 +235,30 @@ pub fn resolve_project_export_path(
         });
     }
 
-    // Verify `<project>/exports` does not symlink outside `<project>` (creating it if absent).
-    let canonical_exports = match verify_existing_child_within_root(
-        &canonical_project,
-        EXPORTS_DIR_NAME,
-    )? {
+    // Verify `<project>/exports` does not symlink outside `<project>` without creating directories yet.
+    let mut current = match verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
+    {
         Some(existing) => {
             if !existing.is_dir() {
                 return Err(DocError::NotADirectory { path: existing });
             }
             existing
         }
-        None => {
-            let exports_dir = canonical_project.join(EXPORTS_DIR_NAME);
-            fs::create_dir(&exports_dir).map_err(|source| DocError::Io {
-                path: exports_dir.clone(),
-                source,
-            })?;
-            fs::canonicalize(&exports_dir).map_err(|source| DocError::Io {
-                path: exports_dir,
-                source,
-            })?
-        }
+        None => canonical_project.join(EXPORTS_DIR_NAME),
     };
+    let exports_root = current.clone();
 
     // Walk existing prefixes/file inside `exports/` to ensure zero symlink escapes.
-    let mut current = canonical_exports.clone();
     let last_idx = segments.len().saturating_sub(1);
+    let mut missing_ancestor = !exports_root.exists();
     for (idx, seg) in segments.iter().enumerate() {
+        if missing_ancestor {
+            current = current.join(seg);
+            continue;
+        }
         match verify_existing_child_within_root(&current, seg)? {
             Some(existing) => {
-                if !existing.starts_with(&canonical_exports) {
+                if !existing.starts_with(&exports_root) {
                     return Err(DocError::PathTraversal {
                         path: rel.to_path_buf(),
                     });
@@ -276,27 +269,8 @@ pub fn resolve_project_export_path(
                 current = existing;
             }
             None => {
-                if idx < last_idx {
-                    let next_dir = current.join(seg);
-                    fs::create_dir(&next_dir).map_err(|source| DocError::Io {
-                        path: next_dir.clone(),
-                        source,
-                    })?;
-                    let canonical_next = fs::canonicalize(&next_dir).map_err(|source| {
-                        DocError::Io {
-                            path: next_dir,
-                            source,
-                        }
-                    })?;
-                    if !canonical_next.starts_with(&canonical_exports) {
-                        return Err(DocError::PathTraversal {
-                            path: rel.to_path_buf(),
-                        });
-                    }
-                    current = canonical_next;
-                } else {
-                    current = current.join(seg);
-                }
+                missing_ancestor = true;
+                current = current.join(seg);
             }
         }
     }
@@ -433,7 +407,15 @@ pub fn import_image_copy(
                 requested_name
             } else {
                 let disambiguated = disambiguate_file_name(&requested_name, &sha256);
-                let _ = verify_existing_child_within_root(&canonical_assets, &disambiguated)?;
+                if let Some(existing_disambig) =
+                    verify_existing_child_within_root(&canonical_assets, &disambiguated)?
+                    && !existing_disambig.is_file()
+                {
+                    return Err(DocError::InvalidImage {
+                        path: existing_disambig,
+                        reason: "existing disambiguated asset path is not a regular file",
+                    });
+                }
                 let _ = write_atomic(&canonical_assets, &disambiguated, &bytes)?;
                 disambiguated
             }
@@ -567,7 +549,8 @@ fn probe_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
         if marker == 0xD9 || marker == 0xDA {
             return None;
         }
-        let seg_len = usize::from(u16::from_be_bytes(bytes.get(i..i + 2)?.try_into().ok()?));
+        let len_end = i.checked_add(2)?;
+        let seg_len = usize::from(u16::from_be_bytes(bytes.get(i..len_end)?.try_into().ok()?));
         if seg_len < 2 {
             return None;
         }
@@ -576,8 +559,14 @@ fn probe_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
         );
         if is_sof {
-            let height = u32::from(u16::from_be_bytes(bytes.get(i + 3..i + 5)?.try_into().ok()?));
-            let width = u32::from(u16::from_be_bytes(bytes.get(i + 5..i + 7)?.try_into().ok()?));
+            if seg_len < 7 {
+                return None;
+            }
+            let h_start = i.checked_add(3)?;
+            let h_end = i.checked_add(5)?;
+            let w_end = i.checked_add(7)?;
+            let height = u32::from(u16::from_be_bytes(bytes.get(h_start..h_end)?.try_into().ok()?));
+            let width = u32::from(u16::from_be_bytes(bytes.get(h_end..w_end)?.try_into().ok()?));
             return Some((width, height));
         }
         i = i.checked_add(seg_len)?;

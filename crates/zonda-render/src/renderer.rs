@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
@@ -82,6 +82,7 @@ struct LayerUniforms {
 struct CachedTexture {
     width: u32,
     height: u32,
+    source_path: Option<PathBuf>,
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
@@ -98,7 +99,8 @@ struct GpuState {
     uniform_stride: u32,
     uniform_capacity: u32,
     next_uniform_slot: u32,
-    _white_texture: wgpu::Texture,
+    white_texture: wgpu::Texture,
+    white_uploaded: bool,
     white_bind_group: wgpu::BindGroup,
     textures: HashMap<String, CachedTexture>,
 }
@@ -181,6 +183,25 @@ impl SceneRenderer {
         height: u32,
         rgba8_srgb: &[u8],
     ) -> Result<(), RenderError> {
+        self.upload_image_with_source(
+            device,
+            queue,
+            media_id,
+            None,
+            (width, height),
+            rgba8_srgb,
+        )
+    }
+
+    fn upload_image_with_source(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        media_id: &str,
+        source_path: Option<PathBuf>,
+        (width, height): (u32, u32),
+        rgba8_srgb: &[u8],
+    ) -> Result<(), RenderError> {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
         if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION
         {
@@ -253,6 +274,7 @@ impl SceneRenderer {
             CachedTexture {
                 width,
                 height,
+                source_path,
                 _texture: texture,
                 bind_group,
             },
@@ -269,34 +291,30 @@ impl SceneRenderer {
         project_dir: &Path,
         scene: &EvaluatedScene,
     ) -> Result<(), RenderError> {
-        let Some(gpu) = self.gpu.as_ref() else {
+        if self.gpu.is_none() {
             return Err(RenderError::DeviceNotInitialized);
-        };
-
-        // Ensure white texture is uploaded (always lazily written once on first prepare/render).
-        let _ = gpu;
+        }
 
         for layer in &scene.layers {
+            let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
             let already_loaded = self.gpu.as_ref().is_some_and(|state| {
-                state
-                    .textures
-                    .get(&layer.media_id)
-                    .is_some_and(|tex| {
-                        tex.width == layer.source_width && tex.height == layer.source_height
-                    })
+                state.textures.get(&layer.media_id).is_some_and(|tex| {
+                    tex.width == layer.source_width
+                        && tex.height == layer.source_height
+                        && tex.source_path.as_deref() == Some(resolved.as_path())
+                })
             });
             if already_loaded {
                 continue;
             }
 
-            let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
             let decoded = decode_image_file_bounded(&resolved)?;
-            self.upload_image(
+            self.upload_image_with_source(
                 device,
                 queue,
                 &layer.media_id,
-                decoded.width,
-                decoded.height,
+                Some(resolved),
+                (decoded.width, decoded.height),
                 &decoded.pixels,
             )?;
         }
@@ -329,29 +347,45 @@ impl SceneRenderer {
             return Ok(());
         };
 
-        // Upload 1x1 white texel for solid background quad.
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &gpu._white_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
+        // Upload 1x1 white texel once per GPU device lifecycle for solid background quads.
+        if !gpu.white_uploaded {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &gpu.white_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255u8, 255, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            gpu.white_uploaded = true;
+        }
 
-        let draws_needed = (scene.layers.len() as u32).saturating_add(1);
-        gpu.ensure_uniform_slots(device, gpu.next_uniform_slot.saturating_add(draws_needed));
+        let draws_needed = u32::try_from(scene.layers.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(RenderError::InvalidDimensions {
+                width: scene.canvas_width,
+                height: scene.canvas_height,
+            })?;
+        let required_slots = gpu
+            .next_uniform_slot
+            .checked_add(draws_needed)
+            .ok_or(RenderError::InvalidDimensions {
+                width: scene.canvas_width,
+                height: scene.canvas_height,
+            })?;
+        gpu.ensure_uniform_slots(device, required_slots)?;
         let pipeline = gpu.pipeline_for_format(device, params.format);
 
         pass.set_scissor_rect(sx, sy, sw, sh);
@@ -523,19 +557,38 @@ impl GpuState {
             uniform_stride,
             uniform_capacity: INITIAL_UNIFORM_SLOTS,
             next_uniform_slot: 0,
-            _white_texture: white_texture,
+            white_texture,
+            white_uploaded: false,
             white_bind_group,
             textures: HashMap::new(),
         }
     }
 
-    fn ensure_uniform_slots(&mut self, device: &wgpu::Device, required_slots: u32) {
+    fn ensure_uniform_slots(
+        &mut self,
+        device: &wgpu::Device,
+        required_slots: u32,
+    ) -> Result<(), RenderError> {
         if required_slots <= self.uniform_capacity {
-            return;
+            return Ok(());
         }
         let mut new_cap = self.uniform_capacity.max(1);
         while new_cap < required_slots {
-            new_cap = new_cap.saturating_mul(2);
+            new_cap = new_cap
+                .checked_mul(2)
+                .unwrap_or(required_slots);
+        }
+        let total_size = u64::from(self.uniform_stride)
+            .checked_mul(u64::from(new_cap))
+            .ok_or(RenderError::InvalidBufferLength {
+                expected: usize::MAX,
+                actual: 0,
+            })?;
+        if total_size > device.limits().max_buffer_size {
+            return Err(RenderError::InvalidBufferLength {
+                expected: device.limits().max_buffer_size as usize,
+                actual: total_size as usize,
+            });
         }
         let (buffer, bind_group) =
             create_uniform_buffer(device, &self.uniform_bgl, self.uniform_stride, new_cap);
@@ -543,6 +596,7 @@ impl GpuState {
         self.uniform_bind_group = bind_group;
         self.uniform_capacity = new_cap;
         self.next_uniform_slot = 0;
+        Ok(())
     }
 
     fn write_uniform_slot(&mut self, queue: &wgpu::Queue, uniforms: &LayerUniforms) -> u32 {
