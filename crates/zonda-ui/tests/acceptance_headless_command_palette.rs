@@ -193,6 +193,7 @@ fn prepare_undoable_project(
         "rename-to-edited",
         vec![DocCommand::RestoreDocument {
             document: Box::new(edited_doc),
+            copy_docs: std::collections::BTreeMap::new(),
         }],
     )
     .expect("construct valid tx");
