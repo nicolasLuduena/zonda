@@ -333,20 +333,19 @@ fn rune_is_strictly_isolated_to_zonda_ui_and_ui_never_imports_engine() {
         if let Some(node) = resolve_nodes
             .iter()
             .find(|n| n["id"].as_str() == Some(curr.as_str()))
+            && let Some(deps) = node["deps"].as_array()
         {
-            if let Some(deps) = node["deps"].as_array() {
-                for dep in deps {
-                    let is_normal = dep["dep_kinds"]
-                        .as_array()
-                        .map(|kinds| kinds.iter().any(|k| k["kind"].is_null()))
-                        .unwrap_or(true);
-                    if is_normal && let Some(dep_pkg) = dep["pkg"].as_str() {
-                        assert!(
-                            !dep_pkg.contains("zonda-engine"),
-                            "zonda-ui normal dependency graph must never pull zonda-engine transitively: {dep_pkg}"
-                        );
-                        stack.push(dep_pkg.to_string());
-                    }
+            for dep in deps {
+                let is_normal = dep["dep_kinds"]
+                    .as_array()
+                    .map(|kinds| kinds.iter().any(|k| k["kind"].is_null()))
+                    .unwrap_or(true);
+                if is_normal && let Some(dep_pkg) = dep["pkg"].as_str() {
+                    assert!(
+                        !dep_pkg.contains("zonda-engine"),
+                        "zonda-ui normal dependency graph must never pull zonda-engine transitively: {dep_pkg}"
+                    );
+                    stack.push(dep_pkg.to_string());
                 }
             }
         }
