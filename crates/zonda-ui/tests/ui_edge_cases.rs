@@ -1,13 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use fluent_bundle::FluentArgs;
 use tempfile::TempDir;
 use zonda_doc::{Project, init_project_in_dir};
 use zonda_proto::{DiffKind, DiffOp, DocumentDiff};
 use zonda_ui::daemon::{
-    DAEMON_PROTOCOL_VERSION, DaemonConnection, DaemonPaths, DiscoveryRecord, ReadOnlyMirror,
-    WsEvent,
+    BridgeCommand, BridgeEvent, DAEMON_PROTOCOL_VERSION, DaemonBridge, DaemonConnection,
+    DaemonPaths, DiscoveryRecord, ReadOnlyMirror, WsEvent,
 };
 use zonda_ui::i18n::I18nCatalog;
 use zonda_ui::shell::LaunchConfig;
@@ -187,4 +188,201 @@ async fn read_only_mirror_resyncs_over_http_on_ws_revision_gap() {
     assert_eq!(mirror.revision(), 0);
 
     conn.shutdown().await.expect("shutdown daemon");
+}
+
+fn locate_zondad_binary() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let target_profile = current.parent().and_then(|p| {
+        if p.file_name().and_then(|n| n.to_str()) == Some("deps") {
+            p.parent()
+        } else {
+            Some(p)
+        }
+    })?;
+    let bin = target_profile.join(if cfg!(windows) { "zondad.exe" } else { "zondad" });
+    bin.is_file().then_some(bin)
+}
+
+#[tokio::test]
+async fn daemon_bridge_lazy_reconnect_emits_connected_before_command_result() {
+    let Some(real_zondad) = locate_zondad_binary() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("rt");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+    let delayed_bin = tmp.path().join("delayed-zondad");
+
+    // Initial startup fails because `delayed_bin` does not exist yet and no daemon is running.
+    let paths = DaemonPaths {
+        runtime_dir: runtime_dir.clone(),
+        config_dir: config_dir.clone(),
+        projects_dir: projects_dir.clone(),
+        daemon_bin_override: Some(delayed_bin.clone()),
+    };
+    let (bridge, initial) = DaemonBridge::start(paths, None, Duration::from_secs(3));
+    assert!(
+        matches!(initial, Some(BridgeEvent::Disconnected { .. })),
+        "expected initial Disconnected event when daemon binary is absent, got {initial:?}"
+    );
+
+    // Now start a real zondad in `runtime_dir` (simulating daemon becoming available later).
+    let live_conn = DaemonConnection::connect_or_spawn(&DaemonPaths {
+        runtime_dir: runtime_dir.clone(),
+        config_dir: config_dir.clone(),
+        projects_dir: projects_dir.clone(),
+        daemon_bin_override: Some(real_zondad),
+    })
+    .await
+    .expect("spawn zondad");
+    let expected_pid = live_conn.discovery().pid;
+
+    // Issue a command through the previously disconnected bridge.
+    bridge.send_async(BridgeCommand::NewDefaultProject {
+        name: "Recovered Project".to_string(),
+    });
+
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        events.extend(bridge.drain_events());
+        let saw_connected = events
+            .iter()
+            .any(|e| matches!(e, BridgeEvent::Connected { pid, .. } if *pid == expected_pid));
+        let saw_updated = events
+            .iter()
+            .any(|e| matches!(e, BridgeEvent::ProjectsUpdated { .. }));
+        if saw_connected && saw_updated {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let connected_pos = events
+        .iter()
+        .position(|e| matches!(e, BridgeEvent::Connected { pid, ws_live: true, .. } if *pid == expected_pid));
+    let updated_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            BridgeEvent::ProjectsUpdated {
+                active_mirror: Some(m),
+                ws_live: true,
+                ..
+            } if m.project().title == "Recovered Project"
+        )
+    });
+    assert!(
+        connected_pos.is_some(),
+        "lazy reconnect must emit BridgeEvent::Connected with live PID, got {events:?}"
+    );
+    assert!(
+        updated_pos.is_some(),
+        "command after lazy reconnect must emit ProjectsUpdated, got {events:?}"
+    );
+    assert!(
+        connected_pos < updated_pos,
+        "Connected must arrive before ProjectsUpdated: {events:?}"
+    );
+
+    live_conn.shutdown().await.expect("shutdown test daemon");
+}
+
+#[tokio::test]
+async fn daemon_bridge_detects_daemon_shutdown_emits_disconnected_and_recovers() {
+    let Some(real_zondad) = locate_zondad_binary() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("rt");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+
+    let paths = DaemonPaths {
+        runtime_dir: runtime_dir.clone(),
+        config_dir: config_dir.clone(),
+        projects_dir: projects_dir.clone(),
+        daemon_bin_override: Some(real_zondad),
+    };
+    let (bridge, initial) = DaemonBridge::start(paths, None, Duration::from_secs(5));
+    let first_pid = match initial {
+        Some(BridgeEvent::Connected { pid, ws_live: true, .. }) => pid,
+        other => panic!("expected initial Connected with ws_live=true, got {other:?}"),
+    };
+
+    // Shut down the running daemon externally so the WebSocket stream closes.
+    let existing = DaemonConnection::connect_existing(&runtime_dir)
+        .await
+        .expect("connect existing");
+    existing.shutdown().await.expect("shutdown first daemon");
+
+    // Bridge must detect WS close, probe health, clear `conn`, and push Disconnected.
+    let mut saw_disconnected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in bridge.drain_events() {
+            if matches!(ev, BridgeEvent::Disconnected { .. }) {
+                saw_disconnected = true;
+                break;
+            }
+        }
+        if saw_disconnected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_disconnected,
+        "bridge must emit BridgeEvent::Disconnected when zondad shuts down"
+    );
+
+    // Next user command must auto-spawn a fresh zondad, emit Connected with a new PID, and succeed.
+    bridge.send_async(BridgeCommand::NewDefaultProject {
+        name: "Post Recovery".to_string(),
+    });
+
+    let mut recovery_events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        recovery_events.extend(bridge.drain_events());
+        let saw_reconnected = recovery_events
+            .iter()
+            .any(|e| matches!(e, BridgeEvent::Connected { pid, ws_live: true, .. } if *pid != first_pid));
+        let saw_project = recovery_events.iter().any(|e| {
+            matches!(
+                e,
+                BridgeEvent::ProjectsUpdated {
+                    active_mirror: Some(m),
+                    ws_live: true,
+                    ..
+                } if m.project().title == "Post Recovery"
+            )
+        });
+        if saw_reconnected && saw_project {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        recovery_events.iter().any(
+            |e| matches!(e, BridgeEvent::Connected { pid, ws_live: true, .. } if *pid != first_pid)
+        ),
+        "expected fresh Connected event with new PID after daemon recovery, got {recovery_events:?}"
+    );
+    assert!(
+        recovery_events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::ProjectsUpdated {
+                active_mirror: Some(m),
+                ws_live: true,
+                ..
+            } if m.project().title == "Post Recovery"
+        )),
+        "expected ProjectsUpdated for Post Recovery after daemon recovery, got {recovery_events:?}"
+    );
+
+    if let Ok(respawned) = DaemonConnection::connect_existing(&runtime_dir).await {
+        let _ = respawned.shutdown().await;
+    }
 }

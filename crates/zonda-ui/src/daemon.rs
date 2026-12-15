@@ -1193,17 +1193,48 @@ impl DaemonBridge {
                                 let Some(req) = maybe_req else {
                                     break;
                                 };
-                                if conn.is_none() {
-                                    conn = DaemonConnection::connect_or_spawn(&paths).await.ok();
+                                if conn.is_none()
+                                    && let Ok(reconnected) = DaemonConnection::connect_or_spawn(&paths).await
+                                {
+                                    let recent_projects = reconnected
+                                        .list_projects(Some(&paths.config_dir))
+                                        .await
+                                        .map(|r| r.projects)
+                                        .unwrap_or_default();
+                                    let ws_target =
+                                        active_mirror.as_ref().map(|m| m.project_dir());
+                                    ws_stream = reconnected.connect_ws(ws_target).await.ok();
+                                    let disc = reconnected.discovery();
+                                    push_event(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        BridgeEvent::Connected {
+                                            pid: disc.pid,
+                                            port: disc.port,
+                                            recent_projects,
+                                            active_mirror: active_mirror.clone(),
+                                            ws_live: ws_stream.is_some(),
+                                        },
+                                    );
+                                    conn = Some(reconnected);
                                 }
-                                let response_ev = handle_bridge_command(
-                                    conn.as_ref(),
+                                let (response_ev, transport_lost) = handle_bridge_command(
+                                    &mut conn,
                                     &paths,
                                     req.cmd,
                                     &mut active_mirror,
                                     &mut ws_stream,
                                 )
                                 .await;
+                                if let Some(disconnected_reason) = transport_lost {
+                                    push_event(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        BridgeEvent::Disconnected {
+                                            reason: disconnected_reason,
+                                        },
+                                    );
+                                }
                                 if let Some(reply_tx) = req.reply {
                                     match reply_tx.try_send(response_ev) {
                                         Ok(()) => {}
@@ -1219,21 +1250,59 @@ impl DaemonBridge {
                             maybe_ws = next_ws_event(&mut ws_stream) => {
                                 match maybe_ws {
                                     Some(Ok(ws_ev)) => {
-                                        if let (Some(c), Some(mirror)) = (conn.as_ref(), active_mirror.as_mut())
-                                            && let Ok(true) = mirror.reconcile_ws_event(c, &ws_ev).await
-                                        {
-                                            push_event(
-                                                &inbox_bg,
-                                                &waker_bg,
-                                                BridgeEvent::MirrorSynced {
-                                                    mirror: mirror.clone(),
-                                                    ws_live: true,
-                                                },
-                                            );
+                                        if let (Some(c), Some(mirror)) = (conn.as_ref(), active_mirror.as_mut()) {
+                                            match mirror.reconcile_ws_event(c, &ws_ev).await {
+                                                Ok(true) => {
+                                                    push_event(
+                                                        &inbox_bg,
+                                                        &waker_bg,
+                                                        BridgeEvent::MirrorSynced {
+                                                            mirror: mirror.clone(),
+                                                            ws_live: true,
+                                                        },
+                                                    );
+                                                }
+                                                Ok(false) => {}
+                                                Err(err @ DaemonError::Transport { .. }) => {
+                                                    conn = None;
+                                                    ws_stream = None;
+                                                    push_event(
+                                                        &inbox_bg,
+                                                        &waker_bg,
+                                                        BridgeEvent::Disconnected {
+                                                            reason: err.to_string(),
+                                                        },
+                                                    );
+                                                }
+                                                Err(_) => {}
+                                            }
                                         }
                                     }
-                                    Some(Err(_)) | None => {
+                                    Some(Err(ws_err)) => {
                                         ws_stream = None;
+                                        handle_ws_disconnect(
+                                            &mut conn,
+                                            &paths,
+                                            &mut active_mirror,
+                                            &mut ws_stream,
+                                            &inbox_bg,
+                                            &waker_bg,
+                                            ws_err.to_string(),
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        ws_stream = None;
+                                        handle_ws_disconnect(
+                                            &mut conn,
+                                            &paths,
+                                            &mut active_mirror,
+                                            &mut ws_stream,
+                                            &inbox_bg,
+                                            &waker_bg,
+                                            "zondad WebSocket stream closed".to_string(),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -1289,17 +1358,116 @@ async fn next_ws_event(
     }
 }
 
+async fn handle_ws_disconnect(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+    inbox: &Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: &SharedWaker,
+    disconnect_reason: String,
+) {
+    let Some(c) = conn.as_ref() else {
+        push_event(
+            inbox,
+            waker,
+            BridgeEvent::Disconnected {
+                reason: disconnect_reason,
+            },
+        );
+        return;
+    };
+
+    let healthy = match c.health().await {
+        Ok(h) => h.status == "ok" && h.protocol_version == DAEMON_PROTOCOL_VERSION,
+        Err(_) => false,
+    };
+
+    if !healthy {
+        *conn = None;
+        *ws_stream = None;
+        push_event(
+            inbox,
+            waker,
+            BridgeEvent::Disconnected {
+                reason: disconnect_reason,
+            },
+        );
+        return;
+    }
+
+    let ws_target = active_mirror.as_ref().map(|m| m.project_dir());
+    *ws_stream = c.connect_ws(ws_target).await.ok();
+    let ws_live = ws_stream.is_some();
+
+    if let Some(mirror) = active_mirror.as_ref() {
+        let project_dir = mirror.project_dir().to_path_buf();
+        match ReadOnlyMirror::baseline(c, &project_dir).await {
+            Ok(fresh) => {
+                *active_mirror = Some(fresh.clone());
+                push_event(
+                    inbox,
+                    waker,
+                    BridgeEvent::MirrorSynced {
+                        mirror: fresh,
+                        ws_live,
+                    },
+                );
+            }
+            Err(err @ DaemonError::Transport { .. }) => {
+                *conn = None;
+                *ws_stream = None;
+                push_event(
+                    inbox,
+                    waker,
+                    BridgeEvent::Disconnected {
+                        reason: err.to_string(),
+                    },
+                );
+            }
+            Err(_) => {
+                push_event(
+                    inbox,
+                    waker,
+                    BridgeEvent::MirrorSynced {
+                        mirror: mirror.clone(),
+                        ws_live,
+                    },
+                );
+            }
+        }
+    } else {
+        let recent_projects = c
+            .list_projects(Some(&paths.config_dir))
+            .await
+            .map(|r| r.projects)
+            .unwrap_or_default();
+        push_event(
+            inbox,
+            waker,
+            BridgeEvent::ProjectsUpdated {
+                recent_projects,
+                active_mirror: None,
+                ws_live,
+            },
+        );
+    }
+}
+
 async fn handle_bridge_command(
-    conn: Option<&DaemonConnection>,
+    conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
     cmd: BridgeCommand,
     active_mirror: &mut Option<ReadOnlyMirror>,
     ws_stream: &mut Option<WsEventStream>,
-) -> BridgeEvent {
-    let Some(c) = conn else {
-        return BridgeEvent::Disconnected {
-            reason: "zondad is not connected".to_string(),
-        };
+) -> (BridgeEvent, Option<String>) {
+    let Some(c) = conn.as_ref() else {
+        return (
+            BridgeEvent::Disconnected {
+                reason: "zondad is not connected".to_string(),
+            },
+            None,
+        );
     };
 
     match cmd {
@@ -1321,16 +1489,32 @@ async fn handle_bridge_command(
                         .await
                         .map(|r| r.projects)
                         .unwrap_or_default();
-                    BridgeEvent::ProjectsUpdated {
-                        recent_projects,
-                        active_mirror: active_mirror.clone(),
-                        ws_live: ws_stream.is_some(),
-                    }
+                    (
+                        BridgeEvent::ProjectsUpdated {
+                            recent_projects,
+                            active_mirror: active_mirror.clone(),
+                            ws_live: ws_stream.is_some(),
+                        },
+                        None,
+                    )
                 }
-                Err(err) => BridgeEvent::ActionError {
-                    kind: BridgeActionErrorKind::CreateProject,
-                    reason: err.to_string(),
-                },
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::CreateProject,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
             }
         }
         BridgeCommand::OpenFolder { path } | BridgeCommand::SwitchProject { path } => {
@@ -1348,27 +1532,55 @@ async fn handle_bridge_command(
                         .await
                         .map(|r| r.projects)
                         .unwrap_or_default();
-                    BridgeEvent::ProjectsUpdated {
-                        recent_projects,
-                        active_mirror: active_mirror.clone(),
-                        ws_live: ws_stream.is_some(),
-                    }
+                    (
+                        BridgeEvent::ProjectsUpdated {
+                            recent_projects,
+                            active_mirror: active_mirror.clone(),
+                            ws_live: ws_stream.is_some(),
+                        },
+                        None,
+                    )
                 }
-                Err(err) => BridgeEvent::ActionError {
-                    kind: BridgeActionErrorKind::OpenProject,
-                    reason: err.to_string(),
-                },
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::OpenProject,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
             }
         }
         BridgeCommand::RefreshProjects => match c.list_projects(Some(&paths.config_dir)).await {
-            Ok(reg) => BridgeEvent::ProjectsUpdated {
-                recent_projects: reg.projects,
-                active_mirror: active_mirror.clone(),
-                ws_live: ws_stream.is_some(),
-            },
-            Err(err) => BridgeEvent::Disconnected {
-                reason: err.to_string(),
-            },
+            Ok(reg) => (
+                BridgeEvent::ProjectsUpdated {
+                    recent_projects: reg.projects,
+                    active_mirror: active_mirror.clone(),
+                    ws_live: ws_stream.is_some(),
+                },
+                None,
+            ),
+            Err(err) => {
+                if matches!(err, DaemonError::Transport { .. }) {
+                    *conn = None;
+                    *ws_stream = None;
+                }
+                (
+                    BridgeEvent::Disconnected {
+                        reason: err.to_string(),
+                    },
+                    None,
+                )
+            }
         },
     }
 }
@@ -1461,9 +1673,11 @@ fn find_zondad_binary(explicit_override: Option<&Path>) -> Result<PathBuf, Daemo
 
     if let Some(path) = explicit_override {
         validate_no_traversal(path)?;
-        if path.is_file() {
-            return Ok(path.to_path_buf());
-        }
+        return if path.is_file() {
+            Ok(path.to_path_buf())
+        } else {
+            Err(DaemonError::DaemonBinaryNotFound)
+        };
     }
 
     if let Some(explicit) = env::var_os("ZONDA_DAEMON_BIN")
