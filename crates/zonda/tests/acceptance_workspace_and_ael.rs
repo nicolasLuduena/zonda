@@ -97,18 +97,13 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         sorted_patch_keys,
         vec![
             "naga".to_string(),
+            "parley_engine".to_string(),
             "wgpu".to_string(),
             "wgpu-hal".to_string(),
+            "winit".to_string(),
         ],
-        "root Cargo.toml [patch.crates-io] must contain ONLY wgpu, wgpu-hal, and naga in A2"
+        "root Cargo.toml [patch.crates-io] must contain all 5 Rune lockstep overrides (wgpu, wgpu-hal, naga, winit, parley_engine) in U1"
     );
-
-    for forbidden_early_crate in ["winit", "parley_engine"] {
-        assert!(
-            !cargo_toml.contains(forbidden_early_crate),
-            "root Cargo.toml must not introduce {forbidden_early_crate} before U1"
-        );
-    }
 
     assert!(
         cargo_toml.contains("crates/zonda-time"),
@@ -150,10 +145,9 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         cargo_toml.contains("crates/zonda-acp"),
         "root Cargo.toml must register crates/zonda-acp"
     );
-
     assert!(
-        !cargo_toml.contains("zonda-ui"),
-        "root Cargo.toml must not scaffold unintroduced crate zonda-ui"
+        cargo_toml.contains("crates/zonda-ui"),
+        "root Cargo.toml must register crates/zonda-ui"
     );
 
     let mut crate_dirs: Vec<String> = fs::read_dir(root.join("crates"))
@@ -179,15 +173,17 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
             "zonda-proto".to_string(),
             "zonda-render".to_string(),
             "zonda-time".to_string(),
+            "zonda-ui".to_string(),
             "zondad".to_string(),
         ],
-        "crates/ must contain only zonda, zonda-acp, zonda-doc, zonda-engine, zonda-media, zonda-plugin, zonda-proto, zonda-render, zonda-time, and zondad in P1+AI1"
+        "crates/ must contain all 11 workspace crates (zonda, zonda-acp, zonda-doc, zonda-engine, zonda-media, zonda-plugin, zonda-proto, zonda-render, zonda-time, zonda-ui, zondad) in U1"
     );
 }
 
 #[test]
-fn workspace_contains_zero_rune_imports_in_a2() {
+fn rune_is_strictly_isolated_to_zonda_ui_and_ui_never_imports_engine() {
     let root = repo_root();
+    let ui_crate_dir = root.join("crates").join("zonda-ui");
     fn visit_rs_files(dir: &Path, found: &mut Vec<PathBuf>) {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -208,21 +204,150 @@ fn workspace_contains_zero_rune_imports_in_a2() {
     visit_rs_files(&root.join("crates"), &mut rs_files);
     assert!(!rs_files.is_empty());
 
+    let mut ui_imports_rune = false;
     for path in rs_files {
         // Skip this acceptance test file itself (which contains simulated probe strings).
         if path.ends_with("acceptance_workspace_and_ael.rs") {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read rs file");
+        let in_ui_crate = path.starts_with(&ui_crate_dir);
         for line in content.lines() {
             let trimmed = line.trim();
-            assert!(
-                !trimmed.starts_with("use rune")
-                    && !trimmed.starts_with("extern crate rune")
-                    && !trimmed.contains("rune::"),
-                "forbidden rune reference in {}: {trimmed}",
-                path.display()
-            );
+            if in_ui_crate {
+                if trimmed.starts_with("use rune") || trimmed.contains("rune::") {
+                    ui_imports_rune = true;
+                }
+                if path.starts_with(ui_crate_dir.join("src")) {
+                    assert!(
+                        !trimmed.starts_with("use zonda_engine")
+                            && !trimmed.contains("zonda_engine::"),
+                        "forbidden zonda_engine reference in {}: {trimmed}",
+                        path.display()
+                    );
+                }
+            } else {
+                assert!(
+                    !trimmed.starts_with("use rune")
+                        && !trimmed.starts_with("extern crate rune")
+                        && !trimmed.contains("rune::"),
+                    "forbidden rune reference outside zonda-ui in {}: {trimmed}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    assert!(
+        ui_imports_rune,
+        "zonda-ui must actively import anomalyco/rune in U1"
+    );
+
+    let ui_manifest =
+        fs::read_to_string(ui_crate_dir.join("Cargo.toml")).expect("read zonda-ui Cargo.toml");
+    assert!(
+        ui_manifest.contains("rune"),
+        "zonda-ui Cargo.toml must depend on rune"
+    );
+    assert!(
+        !ui_manifest.contains("zonda-engine"),
+        "zonda-ui Cargo.toml must never depend on zonda-engine (ADR-0001)"
+    );
+
+    // Ensure no other workspace crate manifest depends on `rune`.
+    for entry in fs::read_dir(root.join("crates")).expect("read crates/") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "zonda-ui" {
+            continue;
+        }
+        let manifest_path = entry.path().join("Cargo.toml");
+        if manifest_path.is_file() {
+            let manifest = fs::read_to_string(&manifest_path).expect("read crate Cargo.toml");
+            for line in manifest.lines() {
+                let trimmed = line.trim();
+                assert!(
+                    !trimmed.starts_with("rune ") && !trimmed.starts_with("rune.") && !trimmed.starts_with("rune="),
+                    "forbidden rune dependency in {}: {trimmed}",
+                    manifest_path.display()
+                );
+            }
+        }
+    }
+
+    // Verify `cargo metadata` resolves cleanly with zero unused-patch warnings and
+    // confirms `zonda-ui` has zero dependency on `zonda-engine` or `zondad`.
+    let meta_out = Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(&root)
+        .output()
+        .expect("run cargo metadata");
+    let stderr = String::from_utf8_lossy(&meta_out.stderr);
+    assert!(
+        meta_out.status.success(),
+        "cargo metadata must succeed:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("was not used in the crate graph"),
+        "cargo must emit zero unused-patch warnings:\n{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&meta_out.stdout);
+    let meta_json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("parse cargo metadata json");
+    let packages = meta_json["packages"]
+        .as_array()
+        .expect("cargo metadata packages array");
+    let ui_pkg = packages
+        .iter()
+        .find(|p| p["name"].as_str() == Some("zonda-ui"))
+        .expect("zonda-ui package in cargo metadata");
+    let normal_deps: Vec<&str> = ui_pkg["dependencies"]
+        .as_array()
+        .expect("zonda-ui dependencies")
+        .iter()
+        .filter(|d| d["kind"].is_null())
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(
+        normal_deps.contains(&"rune"),
+        "zonda-ui must depend on rune in normal dependencies, got {normal_deps:?}"
+    );
+    assert!(
+        !normal_deps.contains(&"zonda-engine"),
+        "zonda-ui must never depend on zonda-engine (ADR-0001), got {normal_deps:?}"
+    );
+    assert!(
+        !normal_deps.contains(&"zondad"),
+        "zonda-ui must never link zondad directly (ADR-0001), got {normal_deps:?}"
+    );
+    let resolve_nodes = meta_json["resolve"]["nodes"]
+        .as_array()
+        .expect("cargo metadata resolve nodes");
+    let ui_id = ui_pkg["id"].as_str().expect("zonda-ui package id");
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![ui_id.to_string()];
+    while let Some(curr) = stack.pop() {
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(node) = resolve_nodes
+            .iter()
+            .find(|n| n["id"].as_str() == Some(curr.as_str()))
+            && let Some(deps) = node["deps"].as_array()
+        {
+            for dep in deps {
+                let is_normal = dep["dep_kinds"]
+                    .as_array()
+                    .map(|kinds| kinds.iter().any(|k| k["kind"].is_null()))
+                    .unwrap_or(true);
+                if is_normal && let Some(dep_pkg) = dep["pkg"].as_str() {
+                    assert!(
+                        !dep_pkg.contains("zonda-engine"),
+                        "zonda-ui normal dependency graph must never pull zonda-engine transitively: {dep_pkg}"
+                    );
+                    stack.push(dep_pkg.to_string());
+                }
+            }
         }
     }
 }
@@ -520,6 +645,21 @@ fn ael_check_rejects_simulated_forbidden_imports() {
             "crates/zonda-acp/src/forbidden_sqlite_probe.rs",
             "use rusqlite::Connection;\n",
             "rusqlite import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-ui/src/forbidden_engine_probe.rs",
+            "use zonda_engine::CommandBus;\n",
+            "zonda_engine import inside zonda-ui",
+        ),
+        (
+            "crates/zonda-ui/src/forbidden_zondad_probe.rs",
+            "use zondad::DaemonConfig;\n",
+            "zondad import inside zonda-ui",
+        ),
+        (
+            "crates/zondad/src/forbidden_ui_probe.rs",
+            "use zonda_ui::i18n::I18nCatalog;\n",
+            "zonda_ui import inside zondad",
         ),
     ];
 

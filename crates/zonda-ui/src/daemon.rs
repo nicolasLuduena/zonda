@@ -1,0 +1,1878 @@
+use std::env;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use zonda_doc::{
+    CompositionKind, DocError, Page, ParseLimits, Project, read_bounded_file, validate_json_depth,
+    validate_no_traversal, verify_existing_child_within_root,
+};
+use zonda_proto::{CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff};
+
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
+
+const DISCOVERY_MAX_BYTES: usize = 16 * 1024;
+const DISCOVERY_MAX_DEPTH: usize = 16;
+const MIN_TOKEN_HEX_CHARS: usize = 64;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("document/path validation error: {0}")]
+    Doc(#[from] DocError),
+
+    #[error("I/O error at `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid UTF-8 response: {source}")]
+    InvalidUtf8 {
+        #[source]
+        source: std::str::Utf8Error,
+    },
+
+    #[error("malformed JSON payload: {source}")]
+    MalformedJson {
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("expected regular file at `{path}`")]
+    NotAFile { path: PathBuf },
+
+    #[error("discovery file `{path}` has insecure permissions {mode:04o} (must be owner-only 0600)")]
+    InsecureDiscoveryPermissions { path: PathBuf, mode: u32 },
+
+    #[error("invalid discovery metadata field `{field}`: {reason}")]
+    InvalidDiscovery {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("unsupported zondad protocol_version {found} (expected {expected})")]
+    UnsupportedProtocolVersion { found: u32, expected: u32 },
+
+    #[error("could not locate zondad executable in ZONDA_DAEMON_BIN, sibling directory, or PATH")]
+    DaemonBinaryNotFound,
+
+    #[error("could not determine user home directory (HOME/USERPROFILE unset)")]
+    MissingHomeDir,
+
+    #[error("timed out waiting for auto-spawned zondad in `{runtime_dir}`")]
+    StartupTimeout { runtime_dir: PathBuf },
+
+    #[error("response payload size {actual} exceeds maximum {max} bytes")]
+    PayloadTooLarge { actual: usize, max: usize },
+
+    #[error("zondad returned HTTP {status}: {message}")]
+    HttpStatus { status: u16, message: String },
+
+    #[error("loopback transport error: {reason}")]
+    Transport { reason: String },
+
+    #[error("mirror diff application error: {reason}")]
+    MirrorApply { reason: String },
+}
+
+/// Resolved directories and optional binary override used to connect to or auto-spawn `zondad`.
+#[derive(Clone, Debug)]
+pub struct DaemonPaths {
+    pub runtime_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub projects_dir: PathBuf,
+    pub daemon_bin_override: Option<PathBuf>,
+}
+
+impl DaemonPaths {
+    /// Resolves runtime, config, and default projects directories per ADR-0002.
+    pub fn resolve(
+        runtime_override: Option<PathBuf>,
+        config_override: Option<PathBuf>,
+        projects_override: Option<PathBuf>,
+    ) -> Result<Self, DaemonError> {
+        let config_dir = resolve_config_dir(config_override)?;
+        let runtime_dir = resolve_runtime_dir(runtime_override, &config_dir)?;
+        let projects_dir = resolve_projects_dir(projects_override)?;
+        Ok(Self {
+            runtime_dir,
+            config_dir,
+            projects_dir,
+            daemon_bin_override: None,
+        })
+    }
+}
+
+/// Runtime discovery metadata read from `<runtime_dir>/daemon.json` (`0600`, ADR-0002).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryRecord {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+    pub protocol_version: u32,
+}
+
+impl fmt::Debug for DiscoveryRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryRecord")
+            .field("pid", &self.pid)
+            .field("port", &self.port)
+            .field("token", &"[REDACTED]")
+            .field("protocol_version", &self.protocol_version)
+            .finish()
+    }
+}
+
+impl DiscoveryRecord {
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        if self.protocol_version != DAEMON_PROTOCOL_VERSION {
+            return Err(DaemonError::UnsupportedProtocolVersion {
+                found: self.protocol_version,
+                expected: DAEMON_PROTOCOL_VERSION,
+            });
+        }
+        if self.pid == 0 {
+            return Err(DaemonError::InvalidDiscovery {
+                field: "pid",
+                reason: "pid must be non-zero",
+            });
+        }
+        if self.port == 0 {
+            return Err(DaemonError::InvalidDiscovery {
+                field: "port",
+                reason: "port must be non-zero",
+            });
+        }
+        if self.token.len() < MIN_TOKEN_HEX_CHARS
+            || !self.token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(DaemonError::InvalidDiscovery {
+                field: "token",
+                reason: "token must encode at least 256 bits of hex entropy",
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads and validates `<runtime_dir>/daemon.json` with traversal, symlink, permission, and size bounds.
+    pub fn read_from_dir(runtime_dir: &Path) -> Result<Self, DaemonError> {
+        validate_no_traversal(runtime_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(runtime_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DaemonError::Doc(DocError::PathTraversal {
+                path: runtime_dir.to_path_buf(),
+            }));
+        }
+        let canonical_rt = fs::canonicalize(runtime_dir).map_err(|source| DaemonError::Io {
+            path: runtime_dir.to_path_buf(),
+            source,
+        })?;
+        if !canonical_rt.is_dir() {
+            return Err(DaemonError::Doc(DocError::NotADirectory {
+                path: canonical_rt,
+            }));
+        }
+
+        let discovery_path =
+            verify_existing_child_within_root(&canonical_rt, DISCOVERY_FILE_NAME)?.ok_or_else(
+                || DaemonError::Io {
+                    path: canonical_rt.join(DISCOVERY_FILE_NAME),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "daemon.json not found",
+                    ),
+                },
+            )?;
+        if !discovery_path.is_file() {
+            return Err(DaemonError::NotAFile {
+                path: discovery_path,
+            });
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&discovery_path)
+                .map_err(|source| DaemonError::Io {
+                    path: discovery_path.clone(),
+                    source,
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(DaemonError::InsecureDiscoveryPermissions {
+                    path: discovery_path,
+                    mode,
+                });
+            }
+        }
+
+        let limits = ParseLimits {
+            max_bytes: DISCOVERY_MAX_BYTES,
+            max_depth: DISCOVERY_MAX_DEPTH,
+        };
+        let bytes = read_bounded_file(&discovery_path, limits)?;
+        validate_json_depth(&bytes, limits.max_depth)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|source| DaemonError::InvalidUtf8 { source })?;
+        let record: Self =
+            serde_json::from_str(text).map_err(|source| DaemonError::MalformedJson { source })?;
+        record.validate()?;
+        Ok(record)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthInfo {
+    pub status: String,
+    pub pid: u32,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryEntry {
+    pub path: String,
+    pub title: String,
+    pub last_opened: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRegistry {
+    pub schema_version: u32,
+    pub projects: Vec<RegistryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectInfo {
+    pub project_dir: String,
+    pub title: String,
+    pub revision: u64,
+    pub project: Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectSnapshot {
+    pub project_dir: String,
+    pub revision: u64,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub project: Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WsEvent {
+    Hello {
+        protocol_version: u32,
+        subscribed_project: Option<String>,
+    },
+    Diff {
+        project_dir: String,
+        base_revision: u64,
+        revision: u64,
+        diff: DocumentDiff,
+    },
+    ResyncRequired {
+        project_dir: String,
+        latest_revision: u64,
+    },
+    AgentEvent {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        sequence: u64,
+        event: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorBody {
+    error: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShutdownAck {
+    #[allow(dead_code)]
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectNewBody {
+    name: String,
+    dir: Option<String>,
+    config_dir: Option<String>,
+    projects_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectOpenBody {
+    path: String,
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectDirBody {
+    project_dir: String,
+}
+
+/// Authenticated WebSocket stream receiving [`WsEvent`] frames from `zondad`.
+pub struct WsEventStream {
+    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl fmt::Debug for WsEventStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsEventStream").finish_non_exhaustive()
+    }
+}
+
+impl WsEventStream {
+    pub async fn next_event(&mut self) -> Option<Result<WsEvent, DaemonError>> {
+        loop {
+            let frame = self.inner.next().await?;
+            match frame {
+                Ok(WsMessage::Text(text)) => {
+                    let bytes = text.as_bytes();
+                    if bytes.len() > MAX_RESPONSE_BYTES {
+                        return Some(Err(DaemonError::PayloadTooLarge {
+                            actual: bytes.len(),
+                            max: MAX_RESPONSE_BYTES,
+                        }));
+                    }
+                    if let Err(err) = validate_json_depth(bytes, DEFAULT_MAX_PROTO_JSON_DEPTH) {
+                        return Some(Err(DaemonError::Doc(err)));
+                    }
+                    let parsed = serde_json::from_str::<WsEvent>(text.as_str())
+                        .map_err(|source| DaemonError::MalformedJson { source });
+                    return Some(parsed);
+                }
+                Ok(WsMessage::Ping(payload)) => {
+                    if let Err(err) = self.inner.send(WsMessage::Pong(payload)).await {
+                        return Some(Err(DaemonError::Transport {
+                            reason: err.to_string(),
+                        }));
+                    }
+                }
+                Ok(WsMessage::Pong(_)) | Ok(WsMessage::Frame(_)) => continue,
+                Ok(WsMessage::Close(_)) => return None,
+                Ok(WsMessage::Binary(_)) => {
+                    return Some(Err(DaemonError::Transport {
+                        reason: "unexpected binary WebSocket frame".to_string(),
+                    }));
+                }
+                Err(err) => {
+                    return Some(Err(DaemonError::Transport {
+                        reason: err.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    pub async fn close(mut self) -> Result<(), DaemonError> {
+        let _ = self.inner.close(None).await;
+        Ok(())
+    }
+}
+
+/// Authenticated loopback HTTP + WebSocket connection to `zondad` (ADR-0002).
+#[derive(Clone)]
+pub struct DaemonConnection {
+    discovery: DiscoveryRecord,
+}
+
+impl fmt::Debug for DaemonConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonConnection")
+            .field("discovery", &self.discovery)
+            .finish()
+    }
+}
+
+impl DaemonConnection {
+    pub fn from_discovery(discovery: DiscoveryRecord) -> Self {
+        Self { discovery }
+    }
+
+    pub fn discovery(&self) -> &DiscoveryRecord {
+        &self.discovery
+    }
+
+    /// Probes the `0600` runtime discovery file; if no healthy `zondad` responds, auto-spawns
+    /// `zondad` as a detached local process and waits for health (ADR-0002).
+    pub async fn connect_or_spawn(paths: &DaemonPaths) -> Result<Self, DaemonError> {
+        validate_no_traversal(&paths.runtime_dir)?;
+        validate_no_traversal(&paths.config_dir)?;
+        validate_no_traversal(&paths.projects_dir)?;
+        if let Some(bin) = &paths.daemon_bin_override {
+            validate_no_traversal(bin)?;
+        }
+
+        if let Some(conn) = try_connect_healthy(&paths.runtime_dir).await {
+            return Ok(conn);
+        }
+
+        spawn_detached_zondad(paths)?;
+
+        let deadline = Instant::now() + AUTO_SPAWN_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(conn) = try_connect_healthy(&paths.runtime_dir).await {
+                return Ok(conn);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        Err(DaemonError::StartupTimeout {
+            runtime_dir: paths.runtime_dir.clone(),
+        })
+    }
+
+    /// Connects to an already-running healthy `zondad` without spawning one.
+    pub async fn connect_existing(runtime_dir: &Path) -> Result<Self, DaemonError> {
+        let record = DiscoveryRecord::read_from_dir(runtime_dir)?;
+        let conn = Self::from_discovery(record);
+        let health = conn.health().await?;
+        if health.status != "ok" || health.protocol_version != DAEMON_PROTOCOL_VERSION {
+            return Err(DaemonError::Transport {
+                reason: "daemon health probe returned unexpected status or protocol_version"
+                    .to_string(),
+            });
+        }
+        Ok(conn)
+    }
+
+    pub async fn health(&self) -> Result<HealthInfo, DaemonError> {
+        self.request_no_body(Method::GET, "/v1/health").await
+    }
+
+    pub async fn list_projects(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<ProjectRegistry, DaemonError> {
+        let uri = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/projects?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/projects".to_string(),
+        };
+        self.request_no_body(Method::GET, &uri).await
+    }
+
+    pub async fn new_project(
+        &self,
+        name: &str,
+        dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        projects_dir: Option<&Path>,
+    ) -> Result<ProjectInfo, DaemonError> {
+        if let Some(d) = dir {
+            validate_no_traversal(d)?;
+        }
+        if let Some(c) = config_dir {
+            validate_no_traversal(c)?;
+        }
+        if let Some(p) = projects_dir {
+            validate_no_traversal(p)?;
+        }
+        let body = ProjectNewBody {
+            name: name.to_string(),
+            dir: dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+            projects_dir: projects_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/projects/new", &body)
+            .await
+    }
+
+    pub async fn open_project(
+        &self,
+        path: &Path,
+        config_dir: Option<&Path>,
+    ) -> Result<ProjectInfo, DaemonError> {
+        validate_no_traversal(path)?;
+        if let Some(c) = config_dir {
+            validate_no_traversal(c)?;
+        }
+        let body = ProjectOpenBody {
+            path: path.to_string_lossy().into_owned(),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/projects/open", &body)
+            .await
+    }
+
+    pub async fn snapshot(&self, project_dir: &Path) -> Result<ProjectSnapshot, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshot", &body)
+            .await
+    }
+
+    pub async fn shutdown(&self) -> Result<(), DaemonError> {
+        let _: ShutdownAck = self.request_no_body(Method::POST, "/v1/shutdown").await?;
+        Ok(())
+    }
+
+    pub async fn connect_ws(
+        &self,
+        project_dir: Option<&Path>,
+    ) -> Result<WsEventStream, DaemonError> {
+        let query = match project_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "?project={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => String::new(),
+        };
+
+        let (_, host_str) = connect_loopback_stream(self.discovery.port).await?;
+        let url = format!("ws://{host_str}/v1/ws{query}");
+
+        let mut request = url
+            .into_client_request()
+            .map_err(|err| DaemonError::Transport {
+                reason: err.to_string(),
+            })?;
+        let host_val = host_str.parse().map_err(|_| DaemonError::Transport {
+            reason: "invalid loopback Host header".to_string(),
+        })?;
+        let auth_val = format!("Bearer {}", self.discovery.token)
+            .parse()
+            .map_err(|_| DaemonError::Transport {
+                reason: "invalid bearer token header".to_string(),
+            })?;
+        request.headers_mut().insert(HOST, host_val);
+        request.headers_mut().insert(AUTHORIZATION, auth_val);
+
+        let (ws_stream, _resp) =
+            tokio_tungstenite::connect_async(request)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("WebSocket connection failed: {err}"),
+                })?;
+
+        Ok(WsEventStream { inner: ws_stream })
+    }
+
+    async fn request_no_body<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+    ) -> Result<R, DaemonError> {
+        self.send_raw(method, path_and_query, Bytes::new(), false)
+            .await
+    }
+
+    async fn request_json<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: &T,
+    ) -> Result<R, DaemonError> {
+        let payload =
+            serde_json::to_vec(body).map_err(|source| DaemonError::MalformedJson { source })?;
+        self.send_raw(method, path_and_query, Bytes::from(payload), true)
+            .await
+    }
+
+    async fn send_raw<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Bytes,
+        has_json_body: bool,
+    ) -> Result<R, DaemonError> {
+        let (stream, host_value) = connect_loopback_stream(self.discovery.port).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("HTTP handshake failed: {err}"),
+                })?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let auth_value = format!("Bearer {}", self.discovery.token);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header(HOST, host_value)
+            .header(AUTHORIZATION, auth_value);
+        if has_json_body {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+
+        let req = builder
+            .body(Full::new(body))
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("failed to construct HTTP request: {err}"),
+            })?;
+
+        let response = sender
+            .send_request(req)
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("HTTP request failed: {err}"),
+            })?;
+
+        let status = response.status();
+        let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("failed to read HTTP response body: {err}"),
+            })?;
+        let bytes = collected.to_bytes();
+
+        if status != StatusCode::OK {
+            let message = serde_json::from_slice::<ErrorBody>(&bytes)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_string());
+            return Err(DaemonError::HttpStatus {
+                status: status.as_u16(),
+                message,
+            });
+        }
+
+        validate_json_depth(&bytes, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|source| DaemonError::InvalidUtf8 { source })?;
+        serde_json::from_str(text).map_err(|source| DaemonError::MalformedJson { source })
+    }
+}
+
+/// Client-side read-only `zonda-doc` mirror kept in sync with `zondad` WebSocket diffs and
+/// automatic HTTP full-state snapshot resync on any revision gap (ADR-0001, ADR-0002).
+#[derive(Debug, Clone)]
+pub struct ReadOnlyMirror {
+    project_dir: PathBuf,
+    revision: u64,
+    project: Project,
+}
+
+impl ReadOnlyMirror {
+    pub async fn baseline(
+        conn: &DaemonConnection,
+        project_dir: &Path,
+    ) -> Result<Self, DaemonError> {
+        let snapshot = conn.snapshot(project_dir).await?;
+        Ok(Self {
+            project_dir: PathBuf::from(snapshot.project_dir),
+            revision: snapshot.revision,
+            project: snapshot.project,
+        })
+    }
+
+    pub fn from_parts(project_dir: PathBuf, revision: u64, project: Project) -> Self {
+        Self {
+            project_dir,
+            revision,
+            project,
+        }
+    }
+
+    pub fn project_dir(&self) -> &Path {
+        &self.project_dir
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// Reconciles an incoming [`WsEvent`], returning `Ok(true)` if the local mirror changed.
+    pub async fn reconcile_ws_event(
+        &mut self,
+        conn: &DaemonConnection,
+        event: &WsEvent,
+    ) -> Result<bool, DaemonError> {
+        match event {
+            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } => Ok(false),
+            WsEvent::Diff {
+                project_dir,
+                base_revision,
+                revision,
+                diff,
+            } => {
+                if Path::new(project_dir) != self.project_dir.as_path() {
+                    return Ok(false);
+                }
+                let contiguous = *base_revision == self.revision
+                    && diff.base_revision == *base_revision
+                    && diff.revision == *revision
+                    && *revision == base_revision.saturating_add(1)
+                    && diff.validate().is_ok();
+                if contiguous {
+                    let mut staged = self.project.clone();
+                    if apply_diff_ops(&mut staged, &diff.ops).is_ok() {
+                        self.project = staged;
+                        self.revision = *revision;
+                        return Ok(true);
+                    }
+                }
+                let snapshot = conn.snapshot(&self.project_dir).await?;
+                self.project = snapshot.project;
+                self.revision = snapshot.revision;
+                Ok(true)
+            }
+            WsEvent::ResyncRequired { project_dir, .. } => {
+                if !project_dir.is_empty() && Path::new(project_dir) != self.project_dir.as_path() {
+                    return Ok(false);
+                }
+                let snapshot = conn.snapshot(&self.project_dir).await?;
+                self.project = snapshot.project;
+                self.revision = snapshot.revision;
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn find_page_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a mut Page, DaemonError> {
+    let comp =
+        project
+            .compositions
+            .get_mut(composition_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("composition `{composition_id}` not found"),
+            })?;
+    match &mut comp.body {
+        CompositionKind::Static { pages } => pages
+            .iter_mut()
+            .find(|p| p.id == page_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("page `{page_id}` not found in composition `{composition_id}`"),
+            }),
+        CompositionKind::Timed { timeline: _ } => Err(DaemonError::MirrorApply {
+            reason: format!("composition `{composition_id}` is timed"),
+        }),
+    }
+}
+
+fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
+    for op in ops {
+        match op {
+            DiffOp::DeliverableCreated { deliverable } => {
+                project
+                    .deliverables
+                    .insert(deliverable.id.clone(), deliverable.clone());
+            }
+            DiffOp::DeliverableRemoved { deliverable_id } => {
+                let _ = project.deliverables.remove(deliverable_id);
+            }
+            DiffOp::DeliverableRenamed {
+                deliverable_id,
+                old_name: _,
+                new_name,
+            } => {
+                let deliv =
+                    project
+                        .deliverables
+                        .get_mut(deliverable_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("deliverable `{deliverable_id}` not found"),
+                        })?;
+                deliv.name = new_name.clone();
+            }
+            DiffOp::PageRenamed {
+                composition_id,
+                page_id,
+                old_name: _,
+                new_name,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                page.name = new_name.clone();
+            }
+            DiffOp::LayerAdded {
+                composition_id,
+                page_id,
+                index,
+                layer,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                if *index > page.layers.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer insert index {index} out of bounds"),
+                    });
+                }
+                page.layers.insert(*index, layer.clone());
+            }
+            DiffOp::LayerRemoved {
+                composition_id,
+                page_id,
+                index,
+                layer_id,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                let Some(existing) = page.layers.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer remove index {index} out of bounds"),
+                    });
+                };
+                if existing.id != *layer_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer id mismatch at index {index}"),
+                    });
+                }
+                let _ = page.layers.remove(*index);
+            }
+            DiffOp::LayerTransformed {
+                composition_id,
+                page_id,
+                layer_id,
+                old_transform: _,
+                new_transform,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                let layer = page
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id == *layer_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("layer `{layer_id}` not found"),
+                    })?;
+                layer.transform = *new_transform;
+            }
+            DiffOp::LayerReordered {
+                composition_id,
+                page_id,
+                layer_id,
+                from_index,
+                to_index,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                if *from_index >= page.layers.len() || *to_index >= page.layers.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer reorder {from_index} -> {to_index} out of bounds"),
+                    });
+                }
+                let Some(existing) = page.layers.get(*from_index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer reorder source {from_index} out of bounds"),
+                    });
+                };
+                if existing.id != *layer_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer id mismatch at reorder {from_index}"),
+                    });
+                }
+                let layer = page.layers.remove(*from_index);
+                page.layers.insert(*to_index, layer);
+            }
+            DiffOp::LayerVisibilityChanged {
+                composition_id,
+                page_id,
+                layer_id,
+                old_visible: _,
+                new_visible,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                let layer = page
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id == *layer_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("layer `{layer_id}` not found"),
+                    })?;
+                layer.visible = *new_visible;
+            }
+            DiffOp::LayerLockChanged {
+                composition_id,
+                page_id,
+                layer_id,
+                old_locked: _,
+                new_locked,
+            } => {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                let layer = page
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id == *layer_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("layer `{layer_id}` not found"),
+                    })?;
+                layer.locked = *new_locked;
+            }
+            DiffOp::DocumentReplaced { previous: _, next } => {
+                *project = (**next).clone();
+            }
+            DiffOp::CompositionResized {
+                composition_id,
+                old_dimensions: _,
+                new_dimensions,
+            } => {
+                let comp =
+                    project
+                        .compositions
+                        .get_mut(composition_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("composition `{composition_id}` not found"),
+                        })?;
+                match (&mut comp.body, new_dimensions) {
+                    (
+                        CompositionKind::Static { pages },
+                        CompositionDimensions::Static { pages: new_pages },
+                    ) => {
+                        if pages.len() != new_pages.len() {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` page count mismatch during resize"
+                                ),
+                            });
+                        }
+                        for (page, new_p) in pages.iter_mut().zip(new_pages.iter()) {
+                            if page.id != new_p.page_id {
+                                return Err(DaemonError::MirrorApply {
+                                    reason: format!(
+                                        "composition `{composition_id}` page id mismatch during resize"
+                                    ),
+                                });
+                            }
+                            page.width = new_p.width;
+                            page.height = new_p.height;
+                        }
+                    }
+                    (
+                        CompositionKind::Timed { timeline },
+                        CompositionDimensions::Timed { width, height },
+                    ) => {
+                        timeline.width = *width;
+                        timeline.height = *height;
+                    }
+                    (CompositionKind::Static { .. }, CompositionDimensions::Timed { .. })
+                    | (CompositionKind::Timed { .. }, CompositionDimensions::Static { .. }) => {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` kind mismatch during resize"
+                            ),
+                        });
+                    }
+                }
+            }
+            DiffOp::ProjectExtUpdated {
+                namespace,
+                old_value: _,
+                new_value,
+            } => match new_value {
+                Some(val) => {
+                    project.ext.insert(namespace.clone(), val.clone());
+                }
+                None => {
+                    let _ = project.ext.remove(namespace);
+                }
+            },
+            DiffOp::VariableDefined { variable } => {
+                if project.variables.contains_key(&variable.id) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("variable `{}` already exists in mirror", variable.id),
+                    });
+                }
+                project
+                    .variables
+                    .insert(variable.id.clone(), variable.clone());
+            }
+            DiffOp::VariableRemoved { variable_id } => {
+                if project.variables.remove(variable_id).is_none() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` not found"),
+                    });
+                }
+            }
+            DiffOp::VariableUpdated {
+                variable_id,
+                old_value,
+                new_value,
+                old_ext,
+                new_ext,
+            } => {
+                let existing = project.variables.get_mut(variable_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` not found"),
+                    }
+                })?;
+                if existing.value != *old_value || existing.ext != *old_ext {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` state diverged in mirror"),
+                    });
+                }
+                existing.value = new_value.clone();
+                existing.ext = new_ext.clone();
+            }
+            DiffOp::LayerVariableBound {
+                composition_id,
+                page_id,
+                layer_id,
+                property,
+                old_variable_id,
+                new_variable_id,
+            } => {
+                let current = project.layer_binding(composition_id, page_id, layer_id, *property);
+                if current != old_variable_id.as_ref() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "layer variable binding `{composition_id}/{page_id}/{layer_id}:{property}` diverged in mirror"
+                        ),
+                    });
+                }
+                let _ = project.set_layer_binding(
+                    composition_id.clone(),
+                    page_id.clone(),
+                    layer_id.clone(),
+                    *property,
+                    new_variable_id.clone(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Commands dispatched from the UI shell to the background `zondad` bridge thread.
+#[derive(Debug)]
+pub enum BridgeCommand {
+    NewDefaultProject { name: String },
+    OpenFolder { path: PathBuf },
+    SwitchProject { path: PathBuf },
+    RefreshProjects,
+}
+
+/// State updates pushed from the background `zondad` bridge thread back to the UI shell.
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    Connected {
+        pid: u32,
+        port: u16,
+        recent_projects: Vec<RegistryEntry>,
+        active_mirror: Option<ReadOnlyMirror>,
+        ws_live: bool,
+    },
+    Disconnected {
+        reason: String,
+    },
+    ProjectsUpdated {
+        recent_projects: Vec<RegistryEntry>,
+        active_mirror: Option<ReadOnlyMirror>,
+        ws_live: bool,
+    },
+    MirrorSynced {
+        mirror: ReadOnlyMirror,
+        ws_live: bool,
+    },
+    ActionError {
+        kind: BridgeActionErrorKind,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeActionErrorKind {
+    CreateProject,
+    OpenProject,
+}
+
+struct BridgeRequest {
+    cmd: BridgeCommand,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+}
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+type SharedWaker = Arc<Mutex<Option<WakeCallback>>>;
+
+/// Rune-free asynchronous bridge managing `zondad` auto-spawn, HTTP commands, and live WebSocket
+/// mirror synchronization on a background Tokio runtime thread.
+pub struct DaemonBridge {
+    tx: tokio_mpsc::UnboundedSender<BridgeRequest>,
+    inbox: Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: SharedWaker,
+}
+
+impl DaemonBridge {
+    /// Creates an inert disconnected bridge without spawning any background thread or daemon.
+    pub fn disconnected() -> Self {
+        let (tx, _rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        Self {
+            tx,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            waker: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Starts the background `zondad` bridge thread.
+    ///
+    /// Performs an initial bounded bootstrap wait (`bootstrap_timeout`) when non-zero so headless
+    /// snapshots display the connected emerald status chip deterministically without duplicating
+    /// events into the live inbox.
+    pub fn start(
+        paths: DaemonPaths,
+        initial_project: Option<PathBuf>,
+        bootstrap_timeout: Duration,
+    ) -> (Self, Option<BridgeEvent>) {
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        let inbox: Arc<Mutex<Vec<BridgeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let (mut boot_tx, boot_rx) = if bootstrap_timeout.is_zero() {
+            (None, None)
+        } else {
+            let (btx, brx) = mpsc::sync_channel::<BridgeEvent>(1);
+            (Some(btx), Some(brx))
+        };
+
+        let inbox_bg = Arc::clone(&inbox);
+        let waker_bg = Arc::clone(&waker);
+
+        let _ = std::thread::Builder::new()
+            .name("zonda-ui-daemon-bridge".to_string())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    deliver_boot_event(
+                        &mut boot_tx,
+                        &inbox_bg,
+                        &waker_bg,
+                        BridgeEvent::Disconnected {
+                            reason: "failed to start tokio runtime".to_string(),
+                        },
+                    );
+                    return;
+                };
+
+                rt.block_on(async move {
+                    let mut conn = match DaemonConnection::connect_or_spawn(&paths).await {
+                        Ok(c) => Some(c),
+                        Err(err) => {
+                            deliver_boot_event(
+                                &mut boot_tx,
+                                &inbox_bg,
+                                &waker_bg,
+                                BridgeEvent::Disconnected {
+                                    reason: err.to_string(),
+                                },
+                            );
+                            None
+                        }
+                    };
+
+                    let mut active_mirror: Option<ReadOnlyMirror> = None;
+                    let mut ws_stream: Option<WsEventStream> = None;
+
+                    if let Some(c) = conn.as_ref() {
+                        let mut recent_projects = c
+                            .list_projects(Some(&paths.config_dir))
+                            .await
+                            .map(|r| r.projects)
+                            .unwrap_or_default();
+
+                        let target_project = initial_project.or_else(|| {
+                            recent_projects.first().map(|entry| PathBuf::from(&entry.path))
+                        });
+
+                        if let Some(proj_path) = target_project
+                            && let Ok(info) = c.open_project(&proj_path, Some(&paths.config_dir)).await
+                        {
+                            active_mirror = Some(ReadOnlyMirror::from_parts(
+                                PathBuf::from(&info.project_dir),
+                                info.revision,
+                                info.project,
+                            ));
+                            if let Ok(reg) = c.list_projects(Some(&paths.config_dir)).await {
+                                recent_projects = reg.projects;
+                            }
+                            if let Ok(ws) = c.connect_ws(Some(Path::new(&info.project_dir))).await {
+                                ws_stream = Some(ws);
+                            }
+                        } else if let Ok(ws) = c.connect_ws(None).await {
+                            ws_stream = Some(ws);
+                        }
+
+                        let disc = c.discovery();
+                        let boot_ev = BridgeEvent::Connected {
+                            pid: disc.pid,
+                            port: disc.port,
+                            recent_projects,
+                            active_mirror: active_mirror.clone(),
+                            ws_live: ws_stream.is_some(),
+                        };
+                        deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
+                    }
+
+                    loop {
+                        tokio::select! {
+                            maybe_req = rx.recv() => {
+                                let Some(req) = maybe_req else {
+                                    break;
+                                };
+                                if conn.is_none()
+                                    && let Ok(reconnected) = DaemonConnection::connect_or_spawn(&paths).await
+                                {
+                                    let recent_projects = reconnected
+                                        .list_projects(Some(&paths.config_dir))
+                                        .await
+                                        .map(|r| r.projects)
+                                        .unwrap_or_default();
+                                    let ws_target =
+                                        active_mirror.as_ref().map(|m| m.project_dir());
+                                    ws_stream = reconnected.connect_ws(ws_target).await.ok();
+                                    let disc = reconnected.discovery();
+                                    push_event(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        BridgeEvent::Connected {
+                                            pid: disc.pid,
+                                            port: disc.port,
+                                            recent_projects,
+                                            active_mirror: active_mirror.clone(),
+                                            ws_live: ws_stream.is_some(),
+                                        },
+                                    );
+                                    conn = Some(reconnected);
+                                }
+                                let (response_ev, transport_lost) = handle_bridge_command(
+                                    &mut conn,
+                                    &paths,
+                                    req.cmd,
+                                    &mut active_mirror,
+                                    &mut ws_stream,
+                                )
+                                .await;
+                                if let Some(disconnected_reason) = transport_lost {
+                                    push_event(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        BridgeEvent::Disconnected {
+                                            reason: disconnected_reason,
+                                        },
+                                    );
+                                }
+                                if let Some(reply_tx) = req.reply {
+                                    match reply_tx.try_send(response_ev) {
+                                        Ok(()) => {}
+                                        Err(mpsc::TrySendError::Full(unsent))
+                                        | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                                            push_event(&inbox_bg, &waker_bg, unsent);
+                                        }
+                                    }
+                                } else {
+                                    push_event(&inbox_bg, &waker_bg, response_ev);
+                                }
+                            }
+                            maybe_ws = next_ws_event(&mut ws_stream) => {
+                                match maybe_ws {
+                                    Some(Ok(ws_ev)) => {
+                                        if let (Some(c), Some(mirror)) = (conn.as_ref(), active_mirror.as_mut()) {
+                                            match mirror.reconcile_ws_event(c, &ws_ev).await {
+                                                Ok(true) => {
+                                                    push_event(
+                                                        &inbox_bg,
+                                                        &waker_bg,
+                                                        BridgeEvent::MirrorSynced {
+                                                            mirror: mirror.clone(),
+                                                            ws_live: true,
+                                                        },
+                                                    );
+                                                }
+                                                Ok(false) => {}
+                                                Err(err @ DaemonError::Transport { .. }) => {
+                                                    conn = None;
+                                                    ws_stream = None;
+                                                    push_event(
+                                                        &inbox_bg,
+                                                        &waker_bg,
+                                                        BridgeEvent::Disconnected {
+                                                            reason: err.to_string(),
+                                                        },
+                                                    );
+                                                }
+                                                Err(_) => {}
+                                            }
+                                        }
+                                    }
+                                    Some(Err(ws_err)) => {
+                                        ws_stream = None;
+                                        handle_ws_disconnect(
+                                            &mut conn,
+                                            &paths,
+                                            &mut active_mirror,
+                                            &mut ws_stream,
+                                            &inbox_bg,
+                                            &waker_bg,
+                                            ws_err.to_string(),
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        ws_stream = None;
+                                        handle_ws_disconnect(
+                                            &mut conn,
+                                            &paths,
+                                            &mut active_mirror,
+                                            &mut ws_stream,
+                                            &inbox_bg,
+                                            &waker_bg,
+                                            "zondad WebSocket stream closed".to_string(),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+        let initial_event = boot_rx.and_then(|brx| brx.recv_timeout(bootstrap_timeout).ok());
+        (Self { tx, inbox, waker }, initial_event)
+    }
+
+    /// Registers an opaque UI wake callback (wrapping `rune::Waker` inside `shell.rs`).
+    pub fn set_waker(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Dispatches a command asynchronously without blocking the UI thread.
+    pub fn send_async(&self, cmd: BridgeCommand) {
+        let _ = self.tx.send(BridgeRequest { cmd, reply: None });
+    }
+
+    /// Dispatches a command and waits up to `timeout` for the completion event (used in deterministic
+    /// headless `--script` verification so virtual frames observe state immediately).
+    pub fn send_blocking(&self, cmd: BridgeCommand, timeout: Duration) -> Option<BridgeEvent> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(BridgeRequest {
+                cmd,
+                reply: Some(reply_tx),
+            })
+            .ok()?;
+        reply_rx.recv_timeout(timeout).ok()
+    }
+
+    /// Drains all pending [`BridgeEvent`] updates from the background thread.
+    pub fn drain_events(&self) -> Vec<BridgeEvent> {
+        match self.inbox.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+}
+
+async fn next_ws_event(
+    ws_stream: &mut Option<WsEventStream>,
+) -> Option<Result<WsEvent, DaemonError>> {
+    match ws_stream.as_mut() {
+        Some(stream) => stream.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_ws_disconnect(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+    inbox: &Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: &SharedWaker,
+    disconnect_reason: String,
+) {
+    let Some(c) = conn.as_ref() else {
+        push_event(
+            inbox,
+            waker,
+            BridgeEvent::Disconnected {
+                reason: disconnect_reason,
+            },
+        );
+        return;
+    };
+
+    let healthy = match c.health().await {
+        Ok(h) => h.status == "ok" && h.protocol_version == DAEMON_PROTOCOL_VERSION,
+        Err(_) => false,
+    };
+
+    if !healthy {
+        *conn = None;
+        *ws_stream = None;
+        push_event(
+            inbox,
+            waker,
+            BridgeEvent::Disconnected {
+                reason: disconnect_reason,
+            },
+        );
+        return;
+    }
+
+    let ws_target = active_mirror.as_ref().map(|m| m.project_dir());
+    *ws_stream = c.connect_ws(ws_target).await.ok();
+    let ws_live = ws_stream.is_some();
+
+    if let Some(mirror) = active_mirror.as_ref() {
+        let project_dir = mirror.project_dir().to_path_buf();
+        match ReadOnlyMirror::baseline(c, &project_dir).await {
+            Ok(fresh) => {
+                *active_mirror = Some(fresh.clone());
+                push_event(
+                    inbox,
+                    waker,
+                    BridgeEvent::MirrorSynced {
+                        mirror: fresh,
+                        ws_live,
+                    },
+                );
+            }
+            Err(err @ DaemonError::Transport { .. }) => {
+                *conn = None;
+                *ws_stream = None;
+                push_event(
+                    inbox,
+                    waker,
+                    BridgeEvent::Disconnected {
+                        reason: err.to_string(),
+                    },
+                );
+            }
+            Err(_) => {
+                push_event(
+                    inbox,
+                    waker,
+                    BridgeEvent::MirrorSynced {
+                        mirror: mirror.clone(),
+                        ws_live,
+                    },
+                );
+            }
+        }
+    } else {
+        let recent_projects = c
+            .list_projects(Some(&paths.config_dir))
+            .await
+            .map(|r| r.projects)
+            .unwrap_or_default();
+        push_event(
+            inbox,
+            waker,
+            BridgeEvent::ProjectsUpdated {
+                recent_projects,
+                active_mirror: None,
+                ws_live,
+            },
+        );
+    }
+}
+
+async fn handle_bridge_command(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    cmd: BridgeCommand,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+) -> (BridgeEvent, Option<String>) {
+    let Some(c) = conn.as_ref() else {
+        return (
+            BridgeEvent::Disconnected {
+                reason: "zondad is not connected".to_string(),
+            },
+            None,
+        );
+    };
+
+    match cmd {
+        BridgeCommand::NewDefaultProject { name } => {
+            match c
+                .new_project(&name, None, Some(&paths.config_dir), Some(&paths.projects_dir))
+                .await
+            {
+                Ok(info) => {
+                    let mirror = ReadOnlyMirror::from_parts(
+                        PathBuf::from(&info.project_dir),
+                        info.revision,
+                        info.project,
+                    );
+                    *active_mirror = Some(mirror.clone());
+                    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
+                    let recent_projects = c
+                        .list_projects(Some(&paths.config_dir))
+                        .await
+                        .map(|r| r.projects)
+                        .unwrap_or_default();
+                    (
+                        BridgeEvent::ProjectsUpdated {
+                            recent_projects,
+                            active_mirror: active_mirror.clone(),
+                            ws_live: ws_stream.is_some(),
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::CreateProject,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::OpenFolder { path } | BridgeCommand::SwitchProject { path } => {
+            match c.open_project(&path, Some(&paths.config_dir)).await {
+                Ok(info) => {
+                    let mirror = ReadOnlyMirror::from_parts(
+                        PathBuf::from(&info.project_dir),
+                        info.revision,
+                        info.project,
+                    );
+                    *active_mirror = Some(mirror.clone());
+                    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
+                    let recent_projects = c
+                        .list_projects(Some(&paths.config_dir))
+                        .await
+                        .map(|r| r.projects)
+                        .unwrap_or_default();
+                    (
+                        BridgeEvent::ProjectsUpdated {
+                            recent_projects,
+                            active_mirror: active_mirror.clone(),
+                            ws_live: ws_stream.is_some(),
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::OpenProject,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::RefreshProjects => match c.list_projects(Some(&paths.config_dir)).await {
+            Ok(reg) => (
+                BridgeEvent::ProjectsUpdated {
+                    recent_projects: reg.projects,
+                    active_mirror: active_mirror.clone(),
+                    ws_live: ws_stream.is_some(),
+                },
+                None,
+            ),
+            Err(err) => {
+                if matches!(err, DaemonError::Transport { .. }) {
+                    *conn = None;
+                    *ws_stream = None;
+                }
+                (
+                    BridgeEvent::Disconnected {
+                        reason: err.to_string(),
+                    },
+                    None,
+                )
+            }
+        },
+    }
+}
+
+fn deliver_boot_event(
+    slot: &mut Option<mpsc::SyncSender<BridgeEvent>>,
+    inbox: &Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: &SharedWaker,
+    ev: BridgeEvent,
+) {
+    if let Some(btx) = slot.take() {
+        match btx.try_send(ev) {
+            Ok(()) => return,
+            Err(mpsc::TrySendError::Full(unsent))
+            | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                push_event(inbox, waker, unsent);
+                return;
+            }
+        }
+    }
+    push_event(inbox, waker, ev);
+}
+
+fn push_event(inbox: &Arc<Mutex<Vec<BridgeEvent>>>, waker: &SharedWaker, ev: BridgeEvent) {
+    if let Ok(mut guard) = inbox.lock() {
+        guard.push(ev);
+    }
+    if let Ok(guard) = waker.lock()
+        && let Some(cb) = guard.as_ref()
+    {
+        cb();
+    }
+}
+
+async fn connect_loopback_stream(port: u16) -> Result<(TcpStream, String), DaemonError> {
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(stream) => Ok((stream, format!("127.0.0.1:{port}"))),
+        Err(v4_err) => match TcpStream::connect(("::1", port)).await {
+            Ok(stream) => Ok((stream, format!("[::1]:{port}"))),
+            Err(_) => Err(DaemonError::Transport {
+                reason: format!("failed to connect to loopback zondad: {v4_err}"),
+            }),
+        },
+    }
+}
+
+async fn try_connect_healthy(runtime_dir: &Path) -> Option<DaemonConnection> {
+    let record = DiscoveryRecord::read_from_dir(runtime_dir).ok()?;
+    let conn = DaemonConnection::from_discovery(record);
+    let health = conn.health().await.ok()?;
+    if health.status == "ok" && health.protocol_version == DAEMON_PROTOCOL_VERSION {
+        Some(conn)
+    } else {
+        None
+    }
+}
+
+fn spawn_detached_zondad(paths: &DaemonPaths) -> Result<(), DaemonError> {
+    let bin = find_zondad_binary(paths.daemon_bin_override.as_deref())?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--runtime-dir")
+        .arg(&paths.runtime_dir)
+        .arg("--config-dir")
+        .arg(&paths.config_dir)
+        .arg("--projects-dir")
+        .arg(&paths.projects_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let _child = cmd.spawn().map_err(|source| DaemonError::Io {
+        path: bin,
+        source,
+    })?;
+    Ok(())
+}
+
+fn find_zondad_binary(explicit_override: Option<&Path>) -> Result<PathBuf, DaemonError> {
+    let exe_name = if cfg!(windows) {
+        "zondad.exe"
+    } else {
+        "zondad"
+    };
+
+    if let Some(path) = explicit_override {
+        validate_no_traversal(path)?;
+        return if path.is_file() {
+            Ok(path.to_path_buf())
+        } else {
+            Err(DaemonError::DaemonBinaryNotFound)
+        };
+    }
+
+    if let Some(explicit) = env::var_os("ZONDA_DAEMON_BIN")
+        && !explicit.is_empty()
+    {
+        let path = PathBuf::from(explicit);
+        validate_no_traversal(&path)?;
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    if let Ok(current) = env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        let sibling = parent.join(exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        if parent.file_name().and_then(|n| n.to_str()) == Some("deps")
+            && let Some(profile_dir) = parent.parent()
+        {
+            let target_sibling = profile_dir.join(exe_name);
+            if target_sibling.is_file() {
+                return Ok(target_sibling);
+            }
+        }
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(DaemonError::DaemonBinaryNotFound)
+}
+
+fn resolve_runtime_dir(
+    override_dir: Option<PathBuf>,
+    config_dir: &Path,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(dir) = override_dir {
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    if let Some(env_rt) = env::var_os("ZONDA_RUNTIME_DIR")
+        && !env_rt.is_empty()
+    {
+        let dir = PathBuf::from(env_rt);
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    if let Some(xdg_rt) = env::var_os("XDG_RUNTIME_DIR")
+        && !xdg_rt.is_empty()
+    {
+        let dir = PathBuf::from(xdg_rt).join("zonda");
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    Ok(config_dir.to_path_buf())
+}
+
+fn resolve_config_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, DaemonError> {
+    if let Some(dir) = override_dir {
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    if let Some(env_cfg) = env::var_os("ZONDA_CONFIG_DIR")
+        && !env_cfg.is_empty()
+    {
+        let dir = PathBuf::from(env_cfg);
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let dir = PathBuf::from(xdg).join("zonda");
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    Ok(home_dir()?.join(".config").join("zonda"))
+}
+
+fn resolve_projects_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, DaemonError> {
+    if let Some(dir) = override_dir {
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    if let Some(env_proj) = env::var_os("ZONDA_PROJECTS_DIR")
+        && !env_proj.is_empty()
+    {
+        let dir = PathBuf::from(env_proj);
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+    Ok(home_dir()?.join("ZondaProjects"))
+}
+
+fn home_dir() -> Result<PathBuf, DaemonError> {
+    if let Some(home) = env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home));
+    }
+    if let Some(profile) = env::var_os("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return Ok(PathBuf::from(profile));
+    }
+    Err(DaemonError::MissingHomeDir)
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            let hi = usize::from(b >> 4);
+            let lo = usize::from(b & 0x0f);
+            if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+                out.push(char::from(c1));
+                out.push(char::from(c2));
+            }
+        }
+    }
+    out
+}
