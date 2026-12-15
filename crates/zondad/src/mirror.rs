@@ -406,5 +406,52 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
             }
             Ok(())
         }
+        DiffOp::VariableDefined { variable } => {
+            project
+                .variables
+                .insert(variable.id.clone(), variable.clone());
+            Ok(())
+        }
+        DiffOp::VariableRemoved { variable_id } => {
+            if project.variables.remove(variable_id).is_none() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("variable `{variable_id}` not found"),
+                });
+            }
+            Ok(())
+        }
+        DiffOp::VariableUpdated {
+            variable_id,
+            old_value: _,
+            new_value,
+            old_ext: _,
+            new_ext,
+        } => {
+            let existing = project.variables.get_mut(variable_id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!("variable `{variable_id}` not found"),
+                }
+            })?;
+            existing.value = new_value.clone();
+            existing.ext = new_ext.clone();
+            Ok(())
+        }
+        DiffOp::LayerVariableBound {
+            composition_id,
+            page_id,
+            layer_id,
+            property,
+            old_variable_id: _,
+            new_variable_id,
+        } => {
+            let _ = project.set_layer_binding(
+                composition_id.clone(),
+                page_id.clone(),
+                layer_id.clone(),
+                *property,
+                new_variable_id.clone(),
+            );
+            Ok(())
+        }
     }
 }

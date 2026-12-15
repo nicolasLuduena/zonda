@@ -6,6 +6,7 @@ use crate::document::{
 };
 use crate::error::DocError;
 use crate::project::Project;
+use crate::variables::{LayerProperty, VariableType, VariableValue};
 
 /// Pure evaluated image draw call emitted by static Composition evaluation at `t = 0`.
 #[derive(Debug, Clone, PartialEq)]
@@ -476,6 +477,15 @@ fn eval_page_inner(
             continue;
         }
 
+        let resolved_opacity = resolve_bound_scalar(
+            project,
+            composition_id,
+            page_id,
+            layer_id,
+            LayerProperty::Opacity,
+        )?
+        .unwrap_or(*opacity);
+
         match content {
             LayerKind::Image { media_id } => {
                 let media: &SmartMedia =
@@ -493,7 +503,7 @@ fn eval_page_inner(
                     source_width: media.width,
                     source_height: media.height,
                     transform: *transform,
-                    opacity: *opacity,
+                    opacity: resolved_opacity,
                 }));
             }
             LayerKind::Text {
@@ -501,13 +511,52 @@ fn eval_page_inner(
                 language,
                 style,
             } => {
+                let resolved_text = resolve_bound_string(
+                    project,
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    LayerProperty::TextContent,
+                )?
+                .unwrap_or_else(|| text.clone());
+
+                let mut resolved_style = style.clone();
+                if let Some(bound_color) = resolve_bound_color(
+                    project,
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    LayerProperty::TextColor,
+                )? {
+                    resolved_style.color = bound_color;
+                }
+                if let Some(bound_font) = resolve_bound_font(
+                    project,
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    LayerProperty::TextFontFamily,
+                )? {
+                    resolved_style.font_family = bound_font;
+                }
+                if let Some(bound_size) = resolve_bound_scalar(
+                    project,
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    LayerProperty::TextFontSize,
+                )? {
+                    resolved_style.font_size = bound_size;
+                }
+                resolved_style.validate()?;
+
                 evaluated_layers.push(EvaluatedLayer::Text(EvaluatedTextLayer {
                     layer_id: layer_id.clone(),
-                    text: text.clone(),
+                    text: resolved_text,
                     language: language.clone(),
-                    style: style.clone(),
+                    style: resolved_style,
                     transform: *transform,
-                    opacity: *opacity,
+                    opacity: resolved_opacity,
                 }));
             }
         }
@@ -524,4 +573,111 @@ fn eval_page_inner(
         background: *background,
         layers: evaluated_layers,
     })
+}
+
+fn resolve_bound_value<'a>(
+    project: &'a Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Result<Option<(&'a str, &'a VariableValue)>, DocError> {
+    let Some(var_id) = project.layer_binding(composition_id, page_id, layer_id, property) else {
+        return Ok(None);
+    };
+    let Some(variable) = project.variables.get(var_id) else {
+        return Err(DocError::MissingReference {
+            kind: "variable",
+            id: var_id.as_str().to_string(),
+        });
+    };
+    Ok(Some((var_id.as_str(), &variable.value)))
+}
+
+fn resolve_bound_color(
+    project: &Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Result<Option<ColorRgba>, DocError> {
+    let Some((var_id, value)) =
+        resolve_bound_value(project, composition_id, page_id, layer_id, property)?
+    else {
+        return Ok(None);
+    };
+    match value {
+        VariableValue::Color(color) => Ok(Some(*color)),
+        other => Err(DocError::VariableTypeMismatch {
+            variable_id: var_id.to_string(),
+            expected: VariableType::Color,
+            actual: other.value_type(),
+        }),
+    }
+}
+
+fn resolve_bound_font(
+    project: &Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Result<Option<String>, DocError> {
+    let Some((var_id, value)) =
+        resolve_bound_value(project, composition_id, page_id, layer_id, property)?
+    else {
+        return Ok(None);
+    };
+    match value {
+        VariableValue::Font(family) => Ok(Some(family.clone())),
+        other => Err(DocError::VariableTypeMismatch {
+            variable_id: var_id.to_string(),
+            expected: VariableType::Font,
+            actual: other.value_type(),
+        }),
+    }
+}
+
+fn resolve_bound_string(
+    project: &Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Result<Option<String>, DocError> {
+    let Some((var_id, value)) =
+        resolve_bound_value(project, composition_id, page_id, layer_id, property)?
+    else {
+        return Ok(None);
+    };
+    match value {
+        VariableValue::String(text) => Ok(Some(text.clone())),
+        other => Err(DocError::VariableTypeMismatch {
+            variable_id: var_id.to_string(),
+            expected: VariableType::String,
+            actual: other.value_type(),
+        }),
+    }
+}
+
+fn resolve_bound_scalar(
+    project: &Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Result<Option<f32>, DocError> {
+    let Some((var_id, value)) =
+        resolve_bound_value(project, composition_id, page_id, layer_id, property)?
+    else {
+        return Ok(None);
+    };
+    match value {
+        VariableValue::Scalar(scalar) => Ok(Some(*scalar)),
+        other => Err(DocError::VariableTypeMismatch {
+            variable_id: var_id.to_string(),
+            expected: VariableType::Scalar,
+            actual: other.value_type(),
+        }),
+    }
 }

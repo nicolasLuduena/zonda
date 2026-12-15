@@ -1,14 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, Layer, MAX_STATIC_PAGES, Project, Transform2D, validate_identifier, validate_label,
+    Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Transform2D, Variable,
+    VariableId, VariableValue, validate_identifier, validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_canvas_dimensions, validate_deliverable_static, validate_ext_namespace,
-    validate_json_value_depth, validate_layer_static,
+    validate_canvas_dimensions, validate_deliverable_static, validate_ext_map_proto,
+    validate_ext_namespace, validate_json_value_depth, validate_layer_static,
+    validate_variable_proto,
 };
 use crate::error::ProtoError;
 
@@ -156,6 +158,31 @@ pub enum DiffOp {
         old_value: Option<serde_json::Value>,
         #[serde(default)]
         new_value: Option<serde_json::Value>,
+    },
+    VariableDefined {
+        variable: Variable,
+    },
+    VariableRemoved {
+        variable_id: VariableId,
+    },
+    VariableUpdated {
+        variable_id: VariableId,
+        old_value: VariableValue,
+        new_value: VariableValue,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        old_ext: BTreeMap<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        new_ext: BTreeMap<String, serde_json::Value>,
+    },
+    LayerVariableBound {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        property: LayerProperty,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_variable_id: Option<VariableId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_variable_id: Option<VariableId>,
     },
 }
 
@@ -328,6 +355,57 @@ impl DiffOp {
                 }
                 if let Some(val) = new_value {
                     validate_json_value_depth(val, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+                }
+                Ok(())
+            }
+            Self::VariableDefined { variable } => validate_variable_proto(variable),
+            Self::VariableRemoved { variable_id } => {
+                variable_id.validate("diff.variable_id")?;
+                Ok(())
+            }
+            Self::VariableUpdated {
+                variable_id,
+                old_value,
+                new_value,
+                old_ext,
+                new_ext,
+            } => {
+                variable_id.validate("diff.variable_id")?;
+                old_value.validate()?;
+                new_value.validate()?;
+                if old_value.value_type() != new_value.value_type() {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.variable_value",
+                        reason: "old_value and new_value must have matching variable types",
+                    });
+                }
+                validate_ext_map_proto(old_ext, "diff.old_ext")?;
+                validate_ext_map_proto(new_ext, "diff.new_ext")?;
+                Ok(())
+            }
+            Self::LayerVariableBound {
+                composition_id,
+                page_id,
+                layer_id,
+                property,
+                old_variable_id,
+                new_variable_id,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(page_id, "diff.page_id")?;
+                validate_identifier(layer_id, "diff.layer_id")?;
+                match property {
+                    LayerProperty::TextColor
+                    | LayerProperty::TextFontFamily
+                    | LayerProperty::TextFontSize
+                    | LayerProperty::TextContent
+                    | LayerProperty::Opacity => {}
+                }
+                if let Some(var_id) = old_variable_id {
+                    var_id.validate("diff.old_variable_id")?;
+                }
+                if let Some(var_id) = new_variable_id {
+                    var_id.validate("diff.new_variable_id")?;
                 }
                 Ok(())
             }

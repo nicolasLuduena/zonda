@@ -1,4 +1,4 @@
-use zonda_doc::DocError;
+use zonda_doc::{DocError, VariableType};
 use zonda_proto::ProtoError;
 
 /// Structured errors returned by `zonda-engine` Command Bus, Transactions, and persisted Undo/Redo.
@@ -15,6 +15,13 @@ pub enum EngineError {
 
     #[error("{kind} `{id}` already exists")]
     DuplicateId { kind: &'static str, id: String },
+
+    #[error("variable `{variable_id}` has type `{actual}` (expected `{expected}`)")]
+    VariableTypeMismatch {
+        variable_id: String,
+        expected: VariableType,
+        actual: VariableType,
+    },
 
     #[error("layer index {index} is out of bounds for length {len}")]
     IndexOutOfBounds { index: usize, len: usize },

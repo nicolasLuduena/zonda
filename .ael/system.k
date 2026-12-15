@@ -857,6 +857,10 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("media::resolve_smart_media_path")
         impl.symbol("bounds::validate_json_depth")
         impl.symbol("paths::validate_no_traversal")
+        impl.symbol("variables::Variable")
+        impl.symbol("variables::VariableId")
+        impl.symbol("variables::VariableValue")
+        impl.symbol("variables::LayerVariableBinding")
     ]
 }
 
@@ -949,6 +953,7 @@ impl.Bind(ref.component("zonda_cli")) {
 impl.Bind(ref.invariant("strict_layer_firewall")) {
     verified_by = [
         impl.file("crates/zonda/tests/acceptance_workspace_and_ael.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
     ]
 }
 
@@ -956,6 +961,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
         impl.file("crates/zonda-proto/tests/acceptance_proto_and_bounds.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
@@ -995,6 +1001,7 @@ impl.Bind(ref.invariant("deterministic_project_persistence")) {
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
     ]
 }
 
@@ -1017,10 +1024,13 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
     verified_by = [
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
+        impl.file("crates/zondad/tests/acceptance_variables_mirror_sync.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_variables_export_cli.rs")
     ]
 }
 
