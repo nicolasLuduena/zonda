@@ -134,7 +134,8 @@ fn mp4_encoder_rejects_out_of_order_frames_zero_frame_finish_and_supports_explic
 }
 
 #[test]
-fn video_decoder_session_matches_decode_frame_at_and_caches_repeated_ticks() {
+fn video_decoder_session_streams_sequentially_buffers_overshoot_and_seeks_only_on_backward_or_large_jumps()
+{
     let mp4 = fixture_bt709_mp4();
     let mut session = VideoDecoderSession::open(&mp4).expect("open session");
     assert_eq!(session.probe().codec_name, "h264");
@@ -142,14 +143,118 @@ fn video_decoder_session_matches_decode_frame_at_and_caches_repeated_ticks() {
 
     assert!(session.decode_at(Ticks::new(-1)).is_err());
 
-    for ticks in [0_i64, 352_800_000_i64, 352_800_000_i64, 588_000_000_i64] {
-        let from_session = session.decode_at(Ticks::new(ticks)).expect("session decode");
-        let from_one_shot = decode_frame_at(&mp4, Ticks::new(ticks)).expect("one-shot decode");
-        assert_eq!(from_session.pts, from_one_shot.pts);
-        assert_eq!(from_session.y_plane, from_one_shot.y_plane);
-        assert_eq!(from_session.u_plane, from_one_shot.u_plane);
-        assert_eq!(from_session.v_plane, from_one_shot.v_plane);
+    // 1. Sequential 30-frame forward decode must perform ZERO seeks and decode each frame once.
+    for frame_idx in 0..30_i64 {
+        let t = FrameRate::FPS_30.frame_to_ticks(frame_idx).expect("tick");
+        let from_session = session.decode_at(t).expect("session sequential decode");
+        if matches!(frame_idx, 0 | 15 | 25 | 29) {
+            let from_one_shot = decode_frame_at(&mp4, t).expect("one-shot decode");
+            assert_eq!(from_session.pts, from_one_shot.pts);
+            assert_eq!(from_session.y_plane, from_one_shot.y_plane);
+            assert_eq!(from_session.u_plane, from_one_shot.u_plane);
+            assert_eq!(from_session.v_plane, from_one_shot.v_plane);
+        }
     }
+    assert_eq!(
+        session.seek_count(),
+        0,
+        "sequential forward decode must not seek or flush between consecutive frames"
+    );
+    assert_eq!(
+        session.decoded_frame_count(),
+        30,
+        "sequential 30-frame decode must decode each frame exactly once"
+    );
+
+    // 2. Repeated request at or past EOF hits cache with zero extra decodes or seeks.
+    let past_eof = Ticks::from_seconds(2).expect("2s");
+    let held = session.decode_at(past_eof).expect("hold last frame at EOF");
+    assert_eq!(
+        held.pts,
+        FrameRate::FPS_30.frame_to_ticks(29).expect("frame 29")
+    );
+    assert_eq!(session.seek_count(), 0);
+    assert_eq!(session.decoded_frame_count(), 30);
+
+    // 3. Backward jump seeks once and still matches one-shot decode pixel-for-pixel.
+    let t_f5 = FrameRate::FPS_30.frame_to_ticks(5).expect("f5");
+    let back = session.decode_at(t_f5).expect("backward seek");
+    let one_shot_f5 = decode_frame_at(&mp4, t_f5).expect("one-shot f5");
+    assert_eq!(back.pts, one_shot_f5.pts);
+    assert_eq!(back.y_plane, one_shot_f5.y_plane);
+    assert_eq!(session.seek_count(), 1);
+
+    // 4. Overshoot buffering: requesting mid-frame timestamps (between frame 0 and 1, then exact
+    //    frame 1, then between frame 1 and 2, then exact frame 2) must hold the overshoot frame
+    //    and reuse it with zero extra decodes or seeks.
+    let mut sub_session = VideoDecoderSession::open(&mp4).expect("open sub-frame session");
+    let step = FrameRate::FPS_30
+        .ticks_per_frame()
+        .expect("step")
+        .as_i64();
+    let mid_0 = sub_session
+        .decode_at(Ticks::new(step / 2))
+        .expect("mid 0..1");
+    assert_eq!(mid_0.pts, Ticks::ZERO);
+    // Decoded frame 0 + overshot frame 1 (buffered).
+    assert_eq!(sub_session.decoded_frame_count(), 2);
+    assert_eq!(sub_session.seek_count(), 0);
+
+    // Requesting frame 1 must return the buffered overshoot frame with ZERO extra decodes.
+    let exact_1 = sub_session
+        .decode_at(Ticks::new(step))
+        .expect("exact frame 1 from buffer");
+    assert_eq!(exact_1.pts, Ticks::new(step));
+    assert_eq!(sub_session.decoded_frame_count(), 2);
+    assert_eq!(sub_session.seek_count(), 0);
+
+    // Requesting 1.5 * step decodes only frame 2 (buffered as overshoot), returning frame 1.
+    let mid_1 = sub_session
+        .decode_at(Ticks::new(step + step / 2))
+        .expect("mid 1..2");
+    assert_eq!(mid_1.pts, Ticks::new(step));
+    assert_eq!(sub_session.decoded_frame_count(), 3);
+
+    // Requesting exact frame 2 reuses buffered frame 2 with zero extra decodes.
+    let exact_2 = sub_session
+        .decode_at(Ticks::new(step * 2))
+        .expect("exact frame 2 from buffer");
+    assert_eq!(exact_2.pts, Ticks::new(step * 2));
+    assert_eq!(sub_session.decoded_frame_count(), 3);
+    assert_eq!(sub_session.seek_count(), 0);
+
+    // 5. Large forward jump (> 5s forward window) on a 7-second MP4 triggers a seek instead of
+    //    linearly decoding 200+ intermediate frames.
+    let tmp = TempDir::new().expect("tempdir");
+    let (proj, _) =
+        init_project_in_dir(&tmp.path().join("long-clip"), "Long Clip", "2026-12-15T10:00:00Z")
+            .expect("init");
+    let long_cfg = Mp4EncodeConfig::new(64, 64, FrameRate::FPS_30, 210);
+    let mut enc =
+        open_project_h264_mp4_encoder(&proj, "long-7s.mp4", long_cfg, None).expect("open enc");
+    for idx in 0..210_u64 {
+        enc.encode_rgba_frame(&make_gradient_rgba(64, 64, idx), idx)
+            .expect("encode");
+    }
+    let report = enc.finish().expect("finish 7s clip");
+
+    let mut long_session = VideoDecoderSession::open(&report.output_path).expect("open 7s");
+    let f0 = long_session.decode_at(Ticks::ZERO).expect("f0");
+    assert_eq!(f0.pts, Ticks::ZERO);
+    assert_eq!(long_session.seek_count(), 0);
+
+    // Jump straight to 6.5s (frame 195 > 5s forward window) -> seeks directly instead of decoding 195 frames.
+    let t_6_5s = FrameRate::FPS_30.frame_to_ticks(195).expect("f195");
+    let f195 = long_session.decode_at(t_6_5s).expect("jump to 6.5s");
+    let one_shot_195 = decode_frame_at(&report.output_path, t_6_5s).expect("one-shot 195");
+    assert_eq!(f195.pts, one_shot_195.pts);
+    assert_eq!(f195.y_plane, one_shot_195.y_plane);
+    assert_eq!(long_session.seek_count(), 1);
+    assert!(
+        long_session.decoded_frame_count() < 100,
+        "large forward jump should seek rather than decoding all 195 intermediate frames (decoded {})",
+        long_session.decoded_frame_count()
+    );
 }
 
 #[test]

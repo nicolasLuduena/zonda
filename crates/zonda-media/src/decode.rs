@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -184,8 +185,16 @@ fn count_video_packets(
     0
 }
 
+/// Maximum forward timestamp gap serviced by decoding sequentially from the current decoder
+/// position without seeking or flushing (5 seconds).
+const FORWARD_DECODE_WINDOW_SECS: i64 = 5;
+
 /// Reusable synchronous FFmpeg video decoder session for deterministic frame-by-frame offline
 /// export without spawning a background thread per frame.
+///
+/// Keeps demuxer and decoder state between calls so monotonic forward playback decodes each frame
+/// once without repeated GOP-prefix re-decoding, buffers any decoded overshoot frame(s) for
+/// subsequent calls, and only seeks/flushes on backward jumps or large forward gaps.
 pub struct VideoDecoderSession {
     probe: VideoProbe,
     ictx: ffmpeg::format::context::Input,
@@ -194,11 +203,16 @@ pub struct VideoDecoderSession {
     stream_start_ticks: Ticks,
     decoder: ffmpeg::decoder::Video,
     scaler: Option<CachedScaler>,
-    cached: Option<VideoFrame>,
+    current: Option<VideoFrame>,
+    buffered_ahead: VecDeque<VideoFrame>,
+    last_decoded_pts: Option<Ticks>,
+    at_eof: bool,
+    seek_count: u64,
+    decoded_frame_count: u64,
 }
 
 impl VideoDecoderSession {
-    /// Opens `path` read-only and prepares the FFmpeg video decoder for repeated timestamp seeks.
+    /// Opens `path` read-only and prepares the FFmpeg video decoder for repeated timestamp queries.
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         let probe = probe_video(path)?;
         let ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
@@ -236,7 +250,12 @@ impl VideoDecoderSession {
             stream_start_ticks,
             decoder,
             scaler: None,
-            cached: None,
+            current: None,
+            buffered_ahead: VecDeque::new(),
+            last_decoded_pts: None,
+            at_eof: false,
+            seek_count: 0,
+            decoded_frame_count: 0,
         })
     }
 
@@ -244,8 +263,19 @@ impl VideoDecoderSession {
         &self.probe
     }
 
+    /// Total number of FFmpeg container seeks performed by this session.
+    pub fn seek_count(&self) -> u64 {
+        self.seek_count
+    }
+
+    /// Total number of video frames decoded from FFmpeg by this session.
+    pub fn decoded_frame_count(&self) -> u64 {
+        self.decoded_frame_count
+    }
+
     /// Decodes the exact planar `YUV420P` video frame active at `target` ticks using the identical
-    /// seek/PTS selection logic as [`decode_frame_at`].
+    /// frame selection semantics as [`decode_frame_at`], while streaming forward sequentially
+    /// without seeking or flushing across consecutive frames.
     pub fn decode_at(&mut self, target: Ticks) -> Result<VideoFrame, MediaError> {
         if target < Ticks::ZERO {
             return Err(MediaError::SeekFailed {
@@ -253,35 +283,251 @@ impl VideoDecoderSession {
                 message: "seek timestamp cannot be negative".to_string(),
             });
         }
-        if let Some(prev) = self.cached.as_ref()
-            && prev.pts == target
-        {
-            return Ok(prev.clone());
+
+        let forward_window = Ticks::from_seconds(FORWARD_DECODE_WINDOW_SECS)?;
+
+        // 1. Check whether `current` and/or `buffered_ahead` already satisfy `target`, or whether
+        //    we need to seek+flush (backward jump or forward gap beyond the bounded window).
+        let needs_seek = if let Some(cur) = self.current.as_ref() {
+            if target < cur.pts {
+                true
+            } else {
+                // Consume any already-decoded lookahead frames whose PTS <= target.
+                while self
+                    .buffered_ahead
+                    .front()
+                    .is_some_and(|next| next.pts <= target)
+                {
+                    if let Some(next) = self.buffered_ahead.pop_front() {
+                        self.current = Some(next);
+                    }
+                }
+                if let Some(cur) = self.current.as_ref() {
+                    if cur.pts == target {
+                        return Ok(cur.clone());
+                    }
+                    // If the next decoded frame overshoots `target`, `cur` is exact (cur.pts <= target < next.pts).
+                    if self
+                        .buffered_ahead
+                        .front()
+                        .is_some_and(|next| next.pts > target)
+                    {
+                        return Ok(cur.clone());
+                    }
+                    // At EOF with no buffered frames ahead, hold the final frame of the stream.
+                    if self.at_eof {
+                        return Ok(cur.clone());
+                    }
+                    let delta = target.as_i64().saturating_sub(cur.pts.as_i64());
+                    delta > forward_window.as_i64()
+                } else {
+                    true
+                }
+            }
+        } else {
+            // Initial call on a fresh session: decode straight from the beginning when target is
+            // within the forward window; otherwise seek directly near target.
+            target > forward_window
+        };
+
+        if needs_seek {
+            self.seek_and_reset(target)?;
         }
-        let mut frame = self.cached.take().unwrap_or_else(VideoFrame::empty);
-        let outcome = seek_and_decode_target_with_preempt(
-            &mut self.ictx,
-            self.video_stream_idx,
+
+        self.decode_forward_to(target)?;
+
+        if let Some(cur) = self.current.as_ref() {
+            Ok(cur.clone())
+        } else if let Some(first) = self.buffered_ahead.pop_front() {
+            // If every frame in the stream had PTS > target (e.g., stream starts after target),
+            // match `decode_frame_at` by returning the first decodable frame.
+            let out = first.clone();
+            self.current = Some(first);
+            Ok(out)
+        } else {
+            Err(MediaError::DecodeFailed {
+                message: "stream produced no decodable video frames".to_string(),
+            })
+        }
+    }
+
+    fn seek_and_reset(&mut self, target: Ticks) -> Result<(), MediaError> {
+        let clamped_target = target.max(Ticks::ZERO);
+        let av_tb_den = i64::from(ffmpeg::ffi::AV_TIME_BASE);
+        let abs_target = self.stream_start_ticks.checked_add(clamped_target)?;
+        let seek_us = abs_target.to_time_base(1, av_tb_den)?;
+        let start_us = self.stream_start_ticks.to_time_base(1, av_tb_den)?;
+        if self.ictx.seek(seek_us, ..seek_us).is_err()
+            && self.ictx.seek(start_us, ..start_us).is_err()
+            && self.ictx.seek(start_us, ..).is_err()
+        {
+            let _ = self.ictx.seek(0, ..);
+        }
+        self.decoder.flush();
+        self.current = None;
+        self.buffered_ahead.clear();
+        self.last_decoded_pts = None;
+        self.at_eof = false;
+        self.seek_count = self.seek_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn decode_forward_to(&mut self, target: Ticks) -> Result<(), MediaError> {
+        let tb_num = i64::from(self.time_base.numerator());
+        let tb_den = i64::from(self.time_base.denominator());
+        let frame_step = self
+            .probe
+            .frame_rate
+            .ticks_per_frame()
+            .unwrap_or_else(|_| Ticks::from_millis(33).unwrap_or(Ticks::ZERO));
+
+        let mut decoded = FfVideoFrame::empty();
+
+        // Drain any frames already queued in FFmpeg's decoder before pulling new packets.
+        if drain_session_frames(
             &mut self.decoder,
-            self.time_base,
+            &mut decoded,
+            tb_num,
+            tb_den,
             self.stream_start_ticks,
+            frame_step,
             &self.probe,
             &mut self.scaler,
             target,
-            &mut frame,
-            || false,
-        )?;
-        match outcome {
-            SeekOutcome::Decoded => {
-                let result = frame.clone();
-                self.cached = Some(frame);
-                Ok(result)
+            &mut self.current,
+            &mut self.buffered_ahead,
+            &mut self.last_decoded_pts,
+            &mut self.decoded_frame_count,
+            false,
+        )? {
+            return Ok(());
+        }
+
+        let mut reached_target = false;
+        for (stream, packet) in self.ictx.packets() {
+            if stream.index() != self.video_stream_idx {
+                continue;
             }
-            SeekOutcome::Preempted => Err(MediaError::DecodeFailed {
-                message: "synchronous decode unexpectedly preempted".to_string(),
-            }),
+            if self.decoder.send_packet(&packet).is_err() {
+                continue;
+            }
+            if drain_session_frames(
+                &mut self.decoder,
+                &mut decoded,
+                tb_num,
+                tb_den,
+                self.stream_start_ticks,
+                frame_step,
+                &self.probe,
+                &mut self.scaler,
+                target,
+                &mut self.current,
+                &mut self.buffered_ahead,
+                &mut self.last_decoded_pts,
+                &mut self.decoded_frame_count,
+                false,
+            )? {
+                reached_target = true;
+                break;
+            }
+        }
+
+        if !reached_target && !self.at_eof {
+            let _ = self.decoder.send_eof();
+            self.at_eof = true;
+            let _ = drain_session_frames(
+                &mut self.decoder,
+                &mut decoded,
+                tb_num,
+                tb_den,
+                self.stream_start_ticks,
+                frame_step,
+                &self.probe,
+                &mut self.scaler,
+                target,
+                &mut self.current,
+                &mut self.buffered_ahead,
+                &mut self.last_decoded_pts,
+                &mut self.decoded_frame_count,
+                true,
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_session_frames(
+    decoder: &mut ffmpeg::decoder::Video,
+    decoded: &mut FfVideoFrame,
+    tb_num: i64,
+    tb_den: i64,
+    stream_start_ticks: Ticks,
+    frame_step: Ticks,
+    probe: &VideoProbe,
+    scaler: &mut Option<CachedScaler>,
+    target: Ticks,
+    current: &mut Option<VideoFrame>,
+    buffered_ahead: &mut VecDeque<VideoFrame>,
+    last_decoded_pts: &mut Option<Ticks>,
+    decoded_frame_count: &mut u64,
+    draining_eof: bool,
+) -> Result<bool, MediaError> {
+    let mut reached_target = false;
+    while decoder.receive_frame(decoded).is_ok() {
+        let pts_ticks = compute_frame_pts_ticks(
+            decoded,
+            tb_num,
+            tb_den,
+            stream_start_ticks,
+            last_decoded_pts.is_some(),
+            last_decoded_pts.unwrap_or(Ticks::ZERO),
+            frame_step,
+        )?;
+        *last_decoded_pts = Some(pts_ticks);
+        *decoded_frame_count = decoded_frame_count.saturating_add(1);
+
+        if current.is_none() || pts_ticks <= target {
+            let mut slot = current.take().unwrap_or_else(VideoFrame::empty);
+            copy_av_frame_to_yuv420p(
+                decoded,
+                &mut slot,
+                scaler,
+                probe.color_space,
+                probe.color_range,
+                pts_ticks,
+            )?;
+            let first_overshot = pts_ticks > target;
+            *current = Some(slot);
+            if pts_ticks == target || first_overshot {
+                reached_target = true;
+                if !draining_eof {
+                    // Stop pulling further frames once target is matched; any remaining decoder
+                    // frames will be drained first on the next `decode_at` call.
+                    break;
+                }
+            }
+        } else {
+            // Frame overshot `target`: hold it in `buffered_ahead` so the next forward call can
+            // reuse it without re-decoding.
+            let mut overshoot = VideoFrame::empty();
+            copy_av_frame_to_yuv420p(
+                decoded,
+                &mut overshoot,
+                scaler,
+                probe.color_space,
+                probe.color_range,
+                pts_ticks,
+            )?;
+            buffered_ahead.push_back(overshoot);
+            reached_target = true;
+            if !draining_eof {
+                break;
+            }
         }
     }
+    Ok(reached_target)
 }
 
 struct MailboxState {
