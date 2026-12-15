@@ -173,3 +173,122 @@ fn rejects_env_wrapper_binary_and_does_not_misclassify_plugin_manifest_mentionin
     );
     assert!(registry.plugin("user.notes.preset").is_some());
 }
+
+#[test]
+fn builtin_whisper_manifest_uses_output_prefix_and_renders_output_placeholders() {
+    let builtin = zonda_plugin::builtin_whisper_media_tool_manifest();
+    assert!(
+        builtin.uses_output_file(),
+        "built-in whisper-cli manifest must write JSON via an output file placeholder"
+    );
+    assert!(builtin.args_template.iter().any(|a| a == "-of"));
+    assert!(builtin.args_template.iter().any(|a| a == "{output_prefix}"));
+
+    assert!(
+        matches!(
+            builtin.render_argv(
+                Path::new("/tmp/a.wav"),
+                "en",
+                Some(Path::new("/models/ggml-base.bin")),
+            ),
+            Err(PluginError::InvalidField {
+                field: "output_prefix",
+                ..
+            })
+        ),
+        "calling render_argv without output_prefix on an output-file tool must fail"
+    );
+
+    let argv = builtin
+        .render_argv_with_output(
+            Path::new("/tmp/a.wav"),
+            "es",
+            Some(Path::new("/models/ggml-base.bin")),
+            Some(Path::new("/tmp/cache/out-123")),
+        )
+        .expect("render builtin whisper argv with output_prefix");
+    assert_eq!(
+        argv,
+        vec![
+            OsString::from("-m"),
+            OsString::from("/models/ggml-base.bin"),
+            OsString::from("-l"),
+            OsString::from("es"),
+            OsString::from("-f"),
+            OsString::from("/tmp/a.wav"),
+            OsString::from("-of"),
+            OsString::from("/tmp/cache/out-123"),
+            OsString::from("--output-json-full"),
+            OsString::from("--split-on-word"),
+        ]
+    );
+
+    // Direct `{output_path}` and inline placeholders.
+    let out_path_tool = manifest_with_args(
+        vec!["-f", "{audio_path}", "--out={output_path}", "{output_path}"],
+        None,
+    );
+    assert!(out_path_tool.uses_output_file());
+    let out_argv = out_path_tool
+        .render_argv_with_output(
+            Path::new("/tmp/a.wav"),
+            "en",
+            None,
+            Some(Path::new("/tmp/cache/out-99")),
+        )
+        .expect("render {output_path}");
+    assert_eq!(
+        out_argv,
+        vec![
+            OsString::from("-f"),
+            OsString::from("/tmp/a.wav"),
+            OsString::from("--out=/tmp/cache/out-99.json"),
+            OsString::from("/tmp/cache/out-99.json"),
+        ]
+    );
+    assert!(out_path_tool.render_argv(Path::new("/tmp/a.wav"), "en", None).is_err());
+
+    // Inline `{output_prefix}` and traversal rejection on output_prefix.
+    let inline_prefix = manifest_with_args(
+        vec!["-f", "{audio_path}", "--prefix={output_prefix}"],
+        None,
+    );
+    assert_eq!(
+        inline_prefix
+            .render_argv_with_output(
+                Path::new("/tmp/a.wav"),
+                "en",
+                None,
+                Some(Path::new("/tmp/cache/stem")),
+            )
+            .expect("render inline {output_prefix}"),
+        vec![
+            OsString::from("-f"),
+            OsString::from("/tmp/a.wav"),
+            OsString::from("--prefix=/tmp/cache/stem"),
+        ]
+    );
+    assert!(matches!(
+        inline_prefix.render_argv_with_output(
+            Path::new("/tmp/a.wav"),
+            "en",
+            None,
+            Some(Path::new("../escape")),
+        ),
+        Err(PluginError::PathTraversal { .. })
+    ));
+
+    // Combining both `{output_prefix}` and `{output_path}` is invalid.
+    let both = manifest_with_args(
+        vec![
+            "-f",
+            "{audio_path}",
+            "-of",
+            "{output_prefix}",
+            "--out",
+            "{output_path}",
+        ],
+        None,
+    );
+    assert!(both.validate().is_err());
+}

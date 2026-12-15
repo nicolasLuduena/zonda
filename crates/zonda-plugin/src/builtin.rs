@@ -122,6 +122,8 @@ pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
             "{language}".to_string(),
             "-f".to_string(),
             "{audio_path}".to_string(),
+            "-of".to_string(),
+            "{output_prefix}".to_string(),
             "--output-json-full".to_string(),
             "--split-on-word".to_string(),
         ],

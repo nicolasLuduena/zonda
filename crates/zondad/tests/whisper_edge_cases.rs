@@ -288,3 +288,290 @@ async fn whisper_cpp_json_mode_defaults_temp_cleanup_and_request_validation() {
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn whisper_output_file_modes_builtin_template_bounds_and_cleanup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("runtime");
+    let config_dir = tmp.path().join("config");
+    let projects_dir = tmp.path().join("projects");
+    fs::create_dir_all(&config_dir).expect("create config");
+    fs::create_dir_all(&projects_dir).expect("create projects");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir,
+        config_dir: Some(config_dir.clone()),
+        projects_dir: Some(projects_dir.clone()),
+    })
+    .await
+    .expect("start zondad");
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+
+    let (project_dir, mut project) = init_project_in_dir(
+        &projects_dir.join("out-file-proj"),
+        "Output File Whisper",
+        "2026-12-15T12:00:00Z",
+    )
+    .expect("init project");
+    let imported = smart_media_import(
+        &project_dir,
+        &fixture_av_mp4(),
+        "media-av",
+        ImportOptions::default(),
+    )
+    .expect("import av");
+    project.media.insert("media-av".to_string(), imported);
+
+    let one_sec = Ticks::from_seconds(1).expect("1s");
+    project.compositions.insert(
+        "comp-timed".to_string(),
+        Composition {
+            id: "comp-timed".to_string(),
+            name: "Timed".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 1280,
+                    height: 720,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: one_sec,
+                    tracks: vec![Track {
+                        id: "v-track".to_string(),
+                        name: "Video".to_string(),
+                        kind: TrackKind::Video,
+                        visible: true,
+                        clips: vec![Clip {
+                            id: "v-clip".to_string(),
+                            name: "Video Clip".to_string(),
+                            media_id: "media-av".to_string(),
+                            timeline_in: Ticks::ZERO,
+                            duration: one_sec,
+                            source_in: Ticks::ZERO,
+                            playback_rate: Rational::ONE,
+                            opacity: 1.0,
+                            transform: Transform2D {
+                                x: 640.0,
+                                y: 360.0,
+                                scale_x: 1.0,
+                                scale_y: 1.0,
+                                rotation_deg: 0.0,
+                            },
+                        }],
+                    }],
+                },
+            },
+        },
+    );
+    let _ = save_project_dir(&project_dir, &project).expect("save project");
+
+    let mock_bin = find_mock_whisper_binary()
+        .expect("mock whisper bin")
+        .to_string_lossy()
+        .into_owned();
+
+    let register_tool = |folder: &str, manifest: &MediaToolManifest| {
+        let tool_path = project_dir
+            .join(PLUGINS_DIR_NAME)
+            .join(folder)
+            .join(MEDIA_TOOL_MANIFEST_FILE_NAME);
+        fs::create_dir_all(tool_path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &tool_path,
+            serde_json::to_string_pretty(manifest).expect("serialize tool manifest"),
+        )
+        .expect("write tool manifest");
+    };
+
+    // Tool 1: Exact built-in `zonda.tool.whisper` args_template (`-m ... -of {output_prefix} --output-json-full --split-on-word`).
+    let mut builtin_mock = zonda_plugin::builtin_whisper_media_tool_manifest();
+    builtin_mock.id = "mock.builtin-whisper-cli".to_string();
+    builtin_mock.binary = mock_bin.clone();
+    register_tool("builtin-mock", &builtin_mock);
+
+    // Tool 2: Direct `{output_path}` placeholder mode.
+    let output_path_tool = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "mock.output-path".to_string(),
+        name: "Mock Output Path".to_string(),
+        version: "0.1.0".to_string(),
+        description: None,
+        kind: MediaToolKind::Transcribe,
+        binary: mock_bin.clone(),
+        args_template: vec![
+            "-f".to_string(),
+            "{audio_path}".to_string(),
+            "-l".to_string(),
+            "{language}".to_string(),
+            "--output-path".to_string(),
+            "{output_path}".to_string(),
+        ],
+        timeout_ms: 10_000,
+        max_output_bytes: 256 * 1024,
+        output_format: MediaToolOutputFormat::WhisperJson,
+        default_model_path: None,
+    };
+    register_tool("output-path-mock", &output_path_tool);
+
+    // Tool 3: Oversized `-of {output_prefix}` JSON file exceeding `max_output_bytes`.
+    let oversized_file_tool = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "mock.oversized-file".to_string(),
+        name: "Mock Oversized File".to_string(),
+        version: "0.1.0".to_string(),
+        description: None,
+        kind: MediaToolKind::Transcribe,
+        binary: mock_bin.clone(),
+        args_template: vec![
+            "-f".to_string(),
+            "{audio_path}".to_string(),
+            "-l".to_string(),
+            "{language}".to_string(),
+            "-of".to_string(),
+            "{output_prefix}".to_string(),
+            "--oversized-bytes".to_string(),
+            "32768".to_string(),
+        ],
+        timeout_ms: 10_000,
+        max_output_bytes: 1024,
+        output_format: MediaToolOutputFormat::WhisperJson,
+        default_model_path: None,
+    };
+    register_tool("oversized-file-mock", &oversized_file_tool);
+
+    // Tool 4: Malformed `-of {output_prefix}` JSON file.
+    let malformed_file_tool = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "mock.malformed-file".to_string(),
+        name: "Mock Malformed File".to_string(),
+        version: "0.1.0".to_string(),
+        description: None,
+        kind: MediaToolKind::Transcribe,
+        binary: mock_bin,
+        args_template: vec![
+            "-f".to_string(),
+            "{audio_path}".to_string(),
+            "-l".to_string(),
+            "{language}".to_string(),
+            "-of".to_string(),
+            "{output_prefix}".to_string(),
+            "--mode".to_string(),
+            "malformed".to_string(),
+        ],
+        timeout_ms: 10_000,
+        max_output_bytes: 65_536,
+        output_format: MediaToolOutputFormat::WhisperJson,
+        default_model_path: None,
+    };
+    register_tool("malformed-file-mock", &malformed_file_tool);
+
+    let _ = client
+        .reload_plugins(Some(&project_dir), Some(&config_dir))
+        .await
+        .expect("reload plugins");
+
+    let audio_cache_dir = project_dir
+        .join(INTERNALS_DIR_NAME)
+        .join("cache")
+        .join("audio");
+    let assert_cache_clean = |stage: &str| {
+        let leftover: Vec<_> = fs::read_dir(&audio_cache_dir)
+            .expect("read audio cache dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "{stage}: temporary WAV and JSON output files must be cleaned up, found: {leftover:?}"
+        );
+    };
+
+    // 1. Exact built-in `whisper-cli` args_template writes `<output_prefix>.json` while printing console lines to stdout.
+    let builtin_resp = client
+        .transcribe_media(&TranscribeMediaRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            composition_id: "comp-timed".to_string(),
+            media_id: Some("media-av".to_string()),
+            source_path: None,
+            language: "es".to_string(),
+            tool_id: Some("mock.builtin-whisper-cli".to_string()),
+            model_path: Some("/models/ggml-base.bin".to_string()),
+            transcript_id: Some("tr-builtin".to_string()),
+            track_id: Some("captions-builtin".to_string()),
+            track_name: Some("Captions Builtin".to_string()),
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("built-in whisper-cli args_template must succeed with -of {output_prefix}");
+    assert_eq!(builtin_resp.clip_count, 3);
+    assert_eq!(builtin_resp.transcript.language, "es");
+    assert_cache_clean("after built-in -of {output_prefix}");
+
+    // 2. Direct `{output_path}` placeholder mode.
+    let out_path_resp = client
+        .transcribe_media(&TranscribeMediaRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            composition_id: "comp-timed".to_string(),
+            media_id: Some("media-av".to_string()),
+            source_path: None,
+            language: "en".to_string(),
+            tool_id: Some("mock.output-path".to_string()),
+            model_path: None,
+            transcript_id: Some("tr-out-path".to_string()),
+            track_id: Some("captions-out-path".to_string()),
+            track_name: Some("Captions Output Path".to_string()),
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("{output_path} mode must succeed");
+    assert_eq!(out_path_resp.clip_count, 4);
+    assert_cache_clean("after {output_path}");
+
+    // 3. Oversized output file must fail with 413 / output-limit error AND clean up the temp file.
+    let oversized_err = client
+        .transcribe_media(&TranscribeMediaRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            composition_id: "comp-timed".to_string(),
+            media_id: Some("media-av".to_string()),
+            source_path: None,
+            language: "en".to_string(),
+            tool_id: Some("mock.oversized-file".to_string()),
+            model_path: None,
+            transcript_id: None,
+            track_id: None,
+            track_name: None,
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect_err("oversized output file must be rejected");
+    let oversized_msg = oversized_err.to_string();
+    assert!(
+        oversized_msg.contains("413") || oversized_msg.contains("maximum limit"),
+        "expected 413/limit error for oversized output file, got: {oversized_msg}"
+    );
+    assert_cache_clean("after oversized output file");
+
+    // 4. Malformed output file must fail AND clean up the temp file.
+    let malformed_err = client
+        .transcribe_media(&TranscribeMediaRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            composition_id: "comp-timed".to_string(),
+            media_id: Some("media-av".to_string()),
+            source_path: None,
+            language: "en".to_string(),
+            tool_id: Some("mock.malformed-file".to_string()),
+            model_path: None,
+            transcript_id: None,
+            track_id: None,
+            track_name: None,
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect_err("malformed output file must be rejected");
+    assert!(
+        !malformed_err.to_string().is_empty(),
+        "malformed output file should return structured error"
+    );
+    assert_cache_clean("after malformed output file");
+
+    daemon.shutdown().await.expect("shutdown");
+}

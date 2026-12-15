@@ -32,7 +32,7 @@ pub enum DaemonError {
     #[error("media tool `{tool_id}` timed out after {timeout_ms} ms")]
     MediaToolTimeout { tool_id: String, timeout_ms: u64 },
 
-    #[error("media tool `{tool_id}` stdout exceeded maximum limit of {max_bytes} bytes")]
+    #[error("media tool `{tool_id}` output exceeded maximum limit of {max_bytes} bytes")]
     MediaToolOutputTooLarge { tool_id: String, max_bytes: usize },
 
     #[error("media tool `{tool_id}` exited with status {exit_code:?}: {stderr}")]

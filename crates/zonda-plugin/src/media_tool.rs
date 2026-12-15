@@ -89,7 +89,8 @@ pub struct MediaToolManifest {
     /// and shell interpreters).
     pub binary: String,
     /// Explicit OS argv template entries passed directly to `Command::new(binary).args(...)`.
-    /// Supported placeholders: `{audio_path}`, `{language}`, `{model_path}`.
+    /// Supported placeholders: `{audio_path}`, `{language}`, `{model_path}`, `{output_prefix}`,
+    /// `{output_path}`.
     pub args_template: Vec<String>,
     /// Bounded subprocess execution timeout in milliseconds (`1..=MAX_MEDIA_TOOL_TIMEOUT_MS`).
     pub timeout_ms: u64,
@@ -202,6 +203,15 @@ impl MediaToolManifest {
         Self::from_json_bytes(input.as_bytes())
     }
 
+    /// Returns `true` when [`Self::args_template`] writes structured output to a file via
+    /// `{output_prefix}` (e.g., `whisper-cli -of {output_prefix}` writing `<prefix>.json`)
+    /// or `{output_path}` rather than stdout.
+    pub fn uses_output_file(&self) -> bool {
+        self.args_template
+            .iter()
+            .any(|arg| arg.contains("{output_prefix}") || arg.contains("{output_path}"))
+    }
+
     /// Renders direct OS argv values from [`Self::args_template`] with zero shell interpolation.
     ///
     /// Accepts any valid BCP-47/ISO `language` tag (no hardcoded language allowlist) and rejects
@@ -211,6 +221,19 @@ impl MediaToolManifest {
         audio_path: &Path,
         language: &str,
         model_path: Option<&Path>,
+    ) -> Result<Vec<OsString>, PluginError> {
+        self.render_argv_with_output(audio_path, language, model_path, None)
+    }
+
+    /// Renders direct OS argv values from [`Self::args_template`] with optional temporary output
+    /// prefix (`{output_prefix}`, where tools like `whisper-cli -of` append `.json`) or exact
+    /// output JSON path (`{output_path}` = `<output_prefix>.json`).
+    pub fn render_argv_with_output(
+        &self,
+        audio_path: &Path,
+        language: &str,
+        model_path: Option<&Path>,
+        output_prefix: Option<&Path>,
     ) -> Result<Vec<OsString>, PluginError> {
         self.validate()?;
         validate_no_traversal(audio_path).map_err(|_| PluginError::PathTraversal {
@@ -228,6 +251,21 @@ impl MediaToolManifest {
             None => self.default_model_path.as_ref().map(PathBuf::from),
         };
 
+        let validated_output_prefix: Option<PathBuf> = match output_prefix {
+            Some(prefix) => {
+                validate_no_traversal(prefix).map_err(|_| PluginError::PathTraversal {
+                    path: prefix.to_path_buf(),
+                })?;
+                Some(prefix.to_path_buf())
+            }
+            None => None,
+        };
+        let validated_output_json: Option<OsString> = validated_output_prefix.as_ref().map(|p| {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".json");
+            s
+        });
+
         let mut rendered = Vec::with_capacity(self.args_template.len());
         for template in &self.args_template {
             if template == "{audio_path}" {
@@ -244,6 +282,22 @@ impl MediaToolManifest {
                     reason: "media tool args_template requires {model_path} but none was configured",
                 })?;
                 rendered.push(model.as_os_str().to_os_string());
+                continue;
+            }
+            if template == "{output_prefix}" {
+                let prefix = validated_output_prefix.as_ref().ok_or(PluginError::InvalidField {
+                    field: "output_prefix",
+                    reason: "media tool args_template requires {output_prefix} but none was provided",
+                })?;
+                rendered.push(prefix.as_os_str().to_os_string());
+                continue;
+            }
+            if template == "{output_path}" {
+                let out_path = validated_output_json.as_ref().ok_or(PluginError::InvalidField {
+                    field: "output_path",
+                    reason: "media tool args_template requires {output_path} but none was provided",
+                })?;
+                rendered.push(out_path.clone());
                 continue;
             }
 
@@ -270,6 +324,26 @@ impl MediaToolManifest {
                             reason: "media tool args_template requires {model_path} but none was configured",
                         })?;
                         arg.push(model.as_os_str());
+                    }
+                    "{output_prefix}" => {
+                        let prefix =
+                            validated_output_prefix
+                                .as_ref()
+                                .ok_or(PluginError::InvalidField {
+                                    field: "output_prefix",
+                                    reason: "media tool args_template requires {output_prefix} but none was provided",
+                                })?;
+                        arg.push(prefix.as_os_str());
+                    }
+                    "{output_path}" => {
+                        let out_path =
+                            validated_output_json
+                                .as_ref()
+                                .ok_or(PluginError::InvalidField {
+                                    field: "output_path",
+                                    reason: "media tool args_template requires {output_path} but none was provided",
+                                })?;
+                        arg.push(out_path);
                     }
                     _ => {
                         return Err(PluginError::InvalidField {
@@ -847,6 +921,8 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
     }
 
     let mut references_audio = false;
+    let mut references_output_prefix = false;
+    let mut references_output_path = false;
     for arg in args_template {
         if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES {
             return Err(PluginError::InvalidField {
@@ -873,11 +949,13 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
             let token = after_open.get(..=close_rel).unwrap_or("");
             match token {
                 "{audio_path}" => references_audio = true,
+                "{output_prefix}" => references_output_prefix = true,
+                "{output_path}" => references_output_path = true,
                 "{language}" | "{model_path}" => {}
                 _ => {
                     return Err(PluginError::InvalidField {
                         field: "media_tool.args_template",
-                        reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {model_path})",
+                        reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {model_path}, {output_prefix}, {output_path})",
                     });
                 }
             }
@@ -895,6 +973,12 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
         return Err(PluginError::InvalidField {
             field: "media_tool.args_template",
             reason: "args_template must reference {audio_path} at least once",
+        });
+    }
+    if references_output_prefix && references_output_path {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template cannot combine both {output_prefix} and {output_path}",
         });
     }
 

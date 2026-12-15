@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +36,92 @@ impl TempWavGuard {
 impl Drop for TempWavGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        // Defensively remove any `<input>.wav.json` sidecar if a custom manifest passed `-ojf`
+        // without `-of`.
+        let mut sidecar = self.path.as_os_str().to_os_string();
+        sidecar.push(".json");
+        let _ = fs::remove_file(PathBuf::from(sidecar));
     }
+}
+
+struct TempOutputFileGuard {
+    json_path: PathBuf,
+}
+
+impl Drop for TempOutputFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.json_path);
+    }
+}
+
+fn allocate_temp_output_prefix(audio_wav_path: &Path) -> Result<(PathBuf, TempOutputFileGuard), DaemonError> {
+    let parent_dir = audio_wav_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let seq = CACHE_WAV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 4];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let suffix = u32::from_le_bytes(rand_bytes);
+
+    let prefix = parent_dir.join(format!("out-{pid}-{seq}-{suffix:08x}"));
+    let mut json_os = prefix.as_os_str().to_os_string();
+    json_os.push(".json");
+    let json_path = PathBuf::from(json_os);
+    validate_no_traversal(&prefix)?;
+    validate_no_traversal(&json_path)?;
+    Ok((prefix, TempOutputFileGuard { json_path }))
+}
+
+fn read_bounded_output_file(
+    path: &Path,
+    tool_id: &str,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, DaemonError> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: path.to_path_buf(),
+        }));
+    }
+    if !sym_meta.is_file() {
+        return Err(DaemonError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if sym_meta.len() > max_output_bytes as u64 {
+        return Err(DaemonError::MediaToolOutputTooLarge {
+            tool_id: tool_id.to_string(),
+            max_bytes: max_output_bytes,
+        });
+    }
+
+    let file = File::open(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let cap = usize::try_from(sym_meta.len())
+        .unwrap_or(0)
+        .min(max_output_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let limit_plus_one = (max_output_bytes as u64).saturating_add(1);
+    file.take(limit_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > max_output_bytes {
+        return Err(DaemonError::MediaToolOutputTooLarge {
+            tool_id: tool_id.to_string(),
+            max_bytes: max_output_bytes,
+        });
+    }
+    Ok(buf)
 }
 
 /// Allocates a validated, symlink-checked temporary WAV destination under
@@ -121,14 +207,27 @@ fn sanitize_single_segment_stem(raw: &str) -> String {
 }
 
 /// Executes an external-process Media Tool directly via OS argv (`Command::new(bin).args(...)`,
-/// NEVER via a shell) enforcing bounded execution timeout and bounded stdout byte limits (ADR-0003).
+/// NEVER via a shell) enforcing bounded execution timeout and bounded output byte limits (ADR-0003).
+///
+/// When `tool.uses_output_file()` is `true` (e.g., built-in `whisper-cli -of {output_prefix} -ojf`
+/// or custom `{output_path}`), drains stdout safely (preventing pipe deadlock on console logs),
+/// reads the bounded `<output_prefix>.json` file up to `tool.max_output_bytes`, and removes the
+/// temporary output file on drop. Otherwise, streams and bounds stdout directly.
 pub async fn run_media_tool_subprocess(
     tool: &MediaToolManifest,
     audio_wav_path: &Path,
     language: &str,
     model_path: Option<&Path>,
 ) -> Result<Vec<u8>, DaemonError> {
-    let argv = tool.render_argv(audio_wav_path, language, model_path)?;
+    let uses_file = tool.uses_output_file();
+    let output_allocation = if uses_file {
+        Some(allocate_temp_output_prefix(audio_wav_path)?)
+    } else {
+        None
+    };
+    let output_prefix_ref = output_allocation.as_ref().map(|(prefix, _)| prefix.as_path());
+
+    let argv = tool.render_argv_with_output(audio_wav_path, language, model_path, output_prefix_ref)?;
     let tool_id = tool.id.clone();
     let timeout_ms = tool.timeout_ms;
     let max_output_bytes = tool.max_output_bytes;
@@ -185,6 +284,10 @@ pub async fn run_media_tool_subprocess(
                 })?;
             if n == 0 {
                 break;
+            }
+            if uses_file {
+                // Drain console logs without buffering unbounded memory; JSON is read from file.
+                continue;
             }
             let next_len = stdout_buf.len().saturating_add(n);
             if next_len > max_output_bytes {
@@ -243,6 +346,19 @@ pub async fn run_media_tool_subprocess(
             exit_code: status.code(),
             stderr: stderr_text,
         });
+    }
+
+    if let Some((_, guard)) = output_allocation {
+        let json_path = guard.json_path.clone();
+        let file_bytes = tokio::task::spawn_blocking(move || {
+            read_bounded_output_file(&json_path, &tool_id, max_output_bytes)
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("media tool output read task failed: {err}"),
+        })??;
+        drop(guard);
+        return Ok(file_bytes);
     }
 
     Ok(stdout_bytes)

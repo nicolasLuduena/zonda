@@ -26,8 +26,10 @@ fn main() -> ExitCode {
 fn run() -> Result<(), (u8, String)> {
     let mut args = env::args_os().skip(1);
     let mut audio_path: Option<PathBuf> = None;
+    let mut output_file_path: Option<PathBuf> = None;
     let mut language: String = "en".to_string();
-    let mut mode: String = "ok".to_string();
+    let mut mode: Option<String> = None;
+    let mut output_json_full = false;
     let mut sleep_ms: u64 = 0;
     let mut oversized_bytes: Option<usize> = None;
 
@@ -53,11 +55,25 @@ fn run() -> Result<(), (u8, String)> {
                     .next()
                     .ok_or_else(|| (2, format!("missing value for {flag}")))?;
             }
+            "--output-file" | "-of" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, format!("missing value for {flag}")))?;
+                let mut out_os = value;
+                out_os.push(".json");
+                output_file_path = Some(PathBuf::from(out_os));
+            }
+            "--output-path" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --output-path".to_string()))?;
+                output_file_path = Some(PathBuf::from(value));
+            }
             "--mode" => {
                 let value = args
                     .next()
                     .ok_or_else(|| (2, "missing value for --mode".to_string()))?;
-                mode = value.to_string_lossy().into_owned();
+                mode = Some(value.to_string_lossy().into_owned());
             }
             "--sleep-ms" => {
                 let value = args
@@ -78,7 +94,10 @@ fn run() -> Result<(), (u8, String)> {
                     .map_err(|_| (2, "invalid --oversized-bytes integer".to_string()))?;
                 oversized_bytes = Some(parsed);
             }
-            "--output-json-full" | "-ojf" | "--split-on-word" => {}
+            "--output-json-full" | "-ojf" => {
+                output_json_full = true;
+            }
+            "--split-on-word" => {}
             other => {
                 return Err((2, format!("unexpected argument: {other}")));
             }
@@ -90,34 +109,50 @@ fn run() -> Result<(), (u8, String)> {
     }
 
     if let Some(target_bytes) = oversized_bytes {
-        let mut stdout = io::stdout().lock();
         let prefix = b"{\"language\":\"en\",\"padding\":\"";
-        let _ = stdout.write_all(prefix);
         let chunk = [b'x'; 4096];
+        let mut writer: Box<dyn Write> = match &output_file_path {
+            Some(path) => {
+                let file = fs::File::create(path)
+                    .map_err(|e| (1, format!("failed to create {}: {e}", path.display())))?;
+                Box::new(io::BufWriter::new(file))
+            }
+            None => Box::new(io::stdout().lock()),
+        };
+        let _ = writer.write_all(prefix);
         let mut written = prefix.len();
         while written < target_bytes {
             let remaining = target_bytes.saturating_sub(written);
             let n = remaining.min(chunk.len());
             if let Some(slice) = chunk.get(..n)
-                && stdout.write_all(slice).is_err()
+                && writer.write_all(slice).is_err()
             {
                 break;
             }
             written = written.saturating_add(n);
         }
-        let _ = stdout.write_all(b"\",\"words\":[]}\n");
-        let _ = stdout.flush();
+        let _ = writer.write_all(b"\",\"words\":[]}\n");
+        let _ = writer.flush();
         return Ok(());
     }
 
-    match mode.as_str() {
+    let effective_mode = mode
+        .as_deref()
+        .unwrap_or(if output_json_full { "whisper-cpp-json" } else { "ok" });
+    match effective_mode {
         "fail" => return Err((42, "mock whisper intentional failure".to_string())),
         "malformed" => {
-            let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(b"{\"language\":\"en\",\"words\":[{\"text\":\"truncated")
-                .map_err(|e| (1, e.to_string()))?;
-            stdout.flush().map_err(|e| (1, e.to_string()))?;
+            let payload = b"{\"language\":\"en\",\"words\":[{\"text\":\"truncated";
+            match &output_file_path {
+                Some(path) => {
+                    fs::write(path, payload).map_err(|e| (1, e.to_string()))?;
+                }
+                None => {
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(payload).map_err(|e| (1, e.to_string()))?;
+                    stdout.flush().map_err(|e| (1, e.to_string()))?;
+                }
+            }
             return Ok(());
         }
         "ok" | "whisper-cpp-json" => {}
@@ -140,7 +175,7 @@ fn run() -> Result<(), (u8, String)> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let payload = if mode == "whisper-cpp-json" {
+    let payload = if effective_mode == "whisper-cpp-json" {
         serde_json::json!({
             "result": { "language": language },
             "transcription": [
@@ -192,8 +227,20 @@ fn run() -> Result<(), (u8, String)> {
     };
 
     let rendered = serde_json::to_string(&payload).map_err(|e| (1, e.to_string()))?;
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{rendered}").map_err(|e| (1, e.to_string()))?;
-    stdout.flush().map_err(|e| (1, e.to_string()))?;
+    match &output_file_path {
+        Some(path) => {
+            // Match real `whisper-cli -of <prefix> -ojf` behavior: emit console segment lines
+            // to stdout and write the structured JSON document to `<prefix>.json`.
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(stdout, "[00:00:00.000 --> 00:00:00.900]  mock console output");
+            let _ = stdout.flush();
+            fs::write(path, format!("{rendered}\n")).map_err(|e| (1, e.to_string()))?;
+        }
+        None => {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{rendered}").map_err(|e| (1, e.to_string()))?;
+            stdout.flush().map_err(|e| (1, e.to_string()))?;
+        }
+    }
     Ok(())
 }
