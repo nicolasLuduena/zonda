@@ -46,6 +46,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match command {
         TopCommand::Project(ProjectArgs { command }) => match command {
             ProjectCommand::New { name, dir } => {
+                let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
                 let now = now_rfc3339();
                 let (canonical_dir, project) = match dir {
                     Some(target_dir) => init_project_in_dir(&target_dir, &name, &now)?,
@@ -55,7 +56,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     }
                 };
 
-                let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
                 reg.record_opened(&canonical_dir, &project.title, &now);
                 let _ = reg.save(&resolved_config_dir)?;
 
@@ -67,10 +67,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 Ok(())
             }
             ProjectCommand::Open { path } => {
+                let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
                 let (canonical_dir, project) = load_project_dir(&path)?;
                 let now = now_rfc3339();
 
-                let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
                 reg.record_opened(&canonical_dir, &project.title, &now);
                 let _ = reg.save(&resolved_config_dir)?;
 

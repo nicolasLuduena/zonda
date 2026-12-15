@@ -100,3 +100,59 @@ fn cli_rejects_directory_named_projects_json() {
     );
     assert!(!stderr.contains("panicked at"));
 }
+
+#[test]
+fn project_new_does_not_write_to_disk_when_registry_fails_to_load() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+    let explicit_dir = tmp.path().join("explicit-dir");
+    fs::create_dir_all(&config_dir).expect("mkdir cfg");
+    fs::write(config_dir.join("projects.json"), b"{malformed").expect("write bad registry");
+
+    // 1. Default projects root: fails without creating project folder or zonda.json.
+    let out_root = Command::new(zonda_bin())
+        .args(["project", "new", "Retryable"])
+        .env("ZONDA_CONFIG_DIR", &config_dir)
+        .env("ZONDA_PROJECTS_DIR", &projects_dir)
+        .output()
+        .expect("run zonda project new");
+    assert!(!out_root.status.success());
+    assert!(
+        !projects_dir.join("Retryable").exists(),
+        "project folder must not be created when registry fails to load"
+    );
+
+    // 2. Explicit `--dir`: fails without creating target directory or zonda.json.
+    let out_dir = Command::new(zonda_bin())
+        .args([
+            "project",
+            "new",
+            "Retryable Explicit",
+            "--dir",
+            explicit_dir.to_string_lossy().as_ref(),
+        ])
+        .env("ZONDA_CONFIG_DIR", &config_dir)
+        .output()
+        .expect("run zonda project new --dir");
+    assert!(!out_dir.status.success());
+    assert!(
+        !explicit_dir.exists(),
+        "--dir target must not be created when registry fails to load"
+    );
+
+    // 3. Once the broken registry is fixed/removed, retrying `project new` succeeds cleanly.
+    fs::remove_file(config_dir.join("projects.json")).expect("remove bad registry");
+    let retry = Command::new(zonda_bin())
+        .args(["project", "new", "Retryable"])
+        .env("ZONDA_CONFIG_DIR", &config_dir)
+        .env("ZONDA_PROJECTS_DIR", &projects_dir)
+        .output()
+        .expect("retry zonda project new");
+    assert!(
+        retry.status.success(),
+        "retry after fixing registry should succeed: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert!(projects_dir.join("Retryable").join("zonda.json").is_file());
+}
