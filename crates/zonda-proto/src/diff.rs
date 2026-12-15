@@ -339,6 +339,13 @@ pub enum DiffOp {
     TranscriptRemoved {
         transcript_id: String,
     },
+    TranscriptDocUpdated {
+        transcript_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_transcript_doc: Option<Box<TranscriptDocument>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_transcript_doc: Option<Box<TranscriptDocument>>,
+    },
     TrackAdded {
         composition_id: String,
         index: usize,
@@ -726,6 +733,32 @@ impl DiffOp {
             }
             Self::TranscriptRemoved { transcript_id } => {
                 validate_identifier(transcript_id, "diff.transcript_id")?;
+                Ok(())
+            }
+            Self::TranscriptDocUpdated {
+                transcript_id,
+                old_transcript_doc,
+                new_transcript_doc,
+            } => {
+                validate_identifier(transcript_id, "diff.transcript_id")?;
+                if let Some(old) = old_transcript_doc {
+                    old.validate()?;
+                    if old.id != *transcript_id {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.old_transcript_doc",
+                            reason: "old_transcript_doc.id must match transcript_id",
+                        });
+                    }
+                }
+                if let Some(new) = new_transcript_doc {
+                    new.validate()?;
+                    if new.id != *transcript_id {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.new_transcript_doc",
+                            reason: "new_transcript_doc.id must match transcript_id",
+                        });
+                    }
+                }
                 Ok(())
             }
             Self::TrackAdded {

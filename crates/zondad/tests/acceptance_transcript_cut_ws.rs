@@ -241,6 +241,12 @@ async fn whisper_transcribe_then_transcript_cut_syncs_ws_mirror_and_reverses_via
         7
     );
 
+    // Capture a pre-cut Time Travel Snapshot via daemon API to verify restore after TranscriptCut.
+    let pre_cut_snap = client
+        .create_time_travel_snapshot(&project_dir, "Pre-cut ES checkpoint")
+        .await
+        .expect("create pre-cut snapshot");
+
     // 2. Dispatch TranscriptCut via `POST /v1/projects/transcript/cut` deleting words 2..=3 ("acción rápida,", [240ms, 480ms)).
     let cut_resp = client
         .transcript_cut(&TranscriptCutRequest {
@@ -330,6 +336,46 @@ async fn whisper_transcribe_then_transcript_cut_syncs_ws_mirror_and_reverses_via
         .expect("load disk transcript");
     assert_eq!(disk_tr.words.len(), 7);
     assert_eq!(disk_tr.words[2].text, "acción");
+
+    // 4b. Redo the cut, then restore the pre-cut Time Travel Snapshot via daemon and verify WS mirror syncs both Timeline & Transcript!
+    let _redo_resp = client.redo(&project_dir).await.expect("redo cut");
+    let ws_redo_msg = ws.next_message().await.expect("ws redo").expect("ok");
+    let redo_outcome = mirror
+        .apply_ws_message(&client, &ws_redo_msg)
+        .await
+        .expect("apply redo diff");
+    assert_eq!(redo_outcome, Some(MirrorSyncOutcome::Applied { revision: 4 }));
+    assert_eq!(
+        mirror.transcript_doc("tr-es").expect("mirror redone").words.len(),
+        5
+    );
+
+    let restore_resp = client
+        .restore_time_travel_snapshot(&project_dir, &pre_cut_snap.snapshot.snapshot_id)
+        .await
+        .expect("restore pre-cut snapshot after transcript cut");
+    assert_eq!(restore_resp.revision, 5);
+    let ws_restore_msg = ws.next_message().await.expect("ws restore").expect("ok");
+    let restore_outcome = mirror
+        .apply_ws_message(&client, &ws_restore_msg)
+        .await
+        .expect("apply restore diff");
+    assert_eq!(
+        restore_outcome,
+        Some(MirrorSyncOutcome::Applied { revision: 5 })
+    );
+    assert_eq!(
+        mirror
+            .transcript_doc("tr-es")
+            .expect("mirror restored tr-es")
+            .words
+            .len(),
+        7
+    );
+    let restored_disk_tr = load_transcript_asset(&project_dir, &tr_resp.transcript.asset_path)
+        .expect("load restored disk transcript");
+    assert_eq!(restored_disk_tr.words.len(), 7);
+    assert_eq!(restored_disk_tr.words[2].text, "acción");
 
     // 5. Security: foreign Origin, invalid Host, and missing token must be rejected on `/v1/projects/transcript/cut`.
     let port = daemon.addr().port();

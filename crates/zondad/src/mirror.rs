@@ -195,13 +195,30 @@ fn apply_diff_ops_with_assets(
     mut transcript_docs: Option<&mut BTreeMap<String, TranscriptDocument>>,
     ops: &[DiffOp],
 ) -> Result<(), DaemonError> {
+    let mut saw_document_replaced = false;
     for op in ops {
+        if matches!(op, DiffOp::DocumentReplaced { .. }) {
+            saw_document_replaced = true;
+        }
         apply_single_op(
             project,
             copy_docs.as_deref_mut(),
             transcript_docs.as_deref_mut(),
             op,
         )?;
+    }
+    if saw_document_replaced
+        && let Some(docs) = transcript_docs
+    {
+        docs.retain(|id, doc| match project.transcripts.get(id) {
+            Some(asset) => {
+                doc.id == *id
+                    && doc.language == asset.language
+                    && doc.words.len() == asset.word_count as usize
+                    && doc.duration() == asset.duration
+            }
+            None => false,
+        });
     }
     Ok(())
 }
@@ -770,6 +787,33 @@ fn apply_single_op(
             let _ = project.transcripts.remove(transcript_id);
             if let Some(docs) = transcript_docs {
                 let _ = docs.remove(transcript_id);
+            }
+            Ok(())
+        }
+        DiffOp::TranscriptDocUpdated {
+            transcript_id,
+            old_transcript_doc,
+            new_transcript_doc,
+        } => {
+            op.validate().map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+            if let Some(docs) = transcript_docs {
+                if docs.get(transcript_id) != old_transcript_doc.as_deref() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "transcript `{transcript_id}` document diverged in mirror"
+                        ),
+                    });
+                }
+                match new_transcript_doc {
+                    Some(doc) => {
+                        docs.insert(transcript_id.clone(), (**doc).clone());
+                    }
+                    None => {
+                        let _ = docs.remove(transcript_id);
+                    }
+                }
             }
             Ok(())
         }

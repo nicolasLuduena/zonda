@@ -5,10 +5,9 @@ use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind,
     LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
     MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Track,
-    TranscriptAsset,
-    Transform2D, Variable, VariableId, VariableValue, validate_bcp47_language_tag,
-    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
-    validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
+    TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
+    validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
+    validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
     validate_json_value_depth as doc_validate_json_value_depth, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
@@ -217,6 +216,14 @@ pub enum Command {
         document: Box<Project>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         copy_docs: BTreeMap<String, String>,
+    },
+
+    /// Replaces (when `Some`) or clears (when `None`) a persisted [`TranscriptDocument`] in memory
+    /// and on disk (used alongside [`Command::RestoreDocument`] during Time Travel Snapshot restore).
+    RestoreTranscriptDoc {
+        transcript_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<Box<TranscriptDocument>>,
     },
 
     /// Creates a new attached Markdown [`CopyDoc`] on an existing [`Deliverable`] and writes its
@@ -458,6 +465,22 @@ impl Command {
             } => {
                 document.validate()?;
                 validate_copy_docs_map(document, copy_docs)?;
+                Ok(())
+            }
+            Self::RestoreTranscriptDoc {
+                transcript_id,
+                transcript,
+            } => {
+                validate_identifier(transcript_id, "command.transcript_id")?;
+                if let Some(doc) = transcript {
+                    doc.validate()?;
+                    if doc.id != *transcript_id {
+                        return Err(ProtoError::InvalidField {
+                            field: "command.transcript_id",
+                            reason: "transcript document id must match transcript_id",
+                        });
+                    }
+                }
                 Ok(())
             }
             Self::CreateCopyDoc {

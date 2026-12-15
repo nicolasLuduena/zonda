@@ -248,6 +248,12 @@ impl CommandBus {
         candidate.updated_at = next_updated_at.clone();
         candidate.validate()?;
         validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
+        if forward_ops
+            .iter()
+            .any(|op| matches!(op, DiffOp::DocumentReplaced { .. }))
+        {
+            reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+        }
         validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
         let diff = DocumentDiff {
@@ -314,6 +320,12 @@ impl CommandBus {
         candidate.updated_at = entry.previous_updated_at.clone();
         candidate.validate()?;
         validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
+        if inverse_ops
+            .iter()
+            .any(|op| matches!(op, DiffOp::DocumentReplaced { .. }))
+        {
+            reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+        }
         validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
         let diff = DocumentDiff {
@@ -364,6 +376,13 @@ impl CommandBus {
         candidate.updated_at = entry.next_updated_at.clone();
         candidate.validate()?;
         validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
+        if entry
+            .forward_ops
+            .iter()
+            .any(|op| matches!(op, DiffOp::DocumentReplaced { .. }))
+        {
+            reconcile_transcript_docs_after_replace(&candidate, &mut candidate_transcript_docs);
+        }
         validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
         let diff = DocumentDiff {
@@ -885,6 +904,37 @@ fn apply_command(
                     next: previous,
                     previous_copy_docs: diff_next_copy_docs,
                     next_copy_docs: diff_prev_copy_docs,
+                },
+            ))
+        }
+        Command::RestoreTranscriptDoc {
+            transcript_id,
+            transcript,
+        } => {
+            if let Some(ref doc) = transcript {
+                doc.validate()?;
+                if doc.id != transcript_id {
+                    return Err(EngineError::InvalidTranscriptCut {
+                        reason: "transcript document id must match transcript_id",
+                    });
+                }
+            }
+            let old_doc = match &transcript {
+                Some(new_doc) => transcript_docs
+                    .insert(transcript_id.clone(), (**new_doc).clone())
+                    .map(Box::new),
+                None => transcript_docs.remove(&transcript_id).map(Box::new),
+            };
+            Ok((
+                DiffOp::TranscriptDocUpdated {
+                    transcript_id: transcript_id.clone(),
+                    old_transcript_doc: old_doc.clone(),
+                    new_transcript_doc: transcript.clone(),
+                },
+                DiffOp::TranscriptDocUpdated {
+                    transcript_id,
+                    old_transcript_doc: transcript,
+                    new_transcript_doc: old_doc,
                 },
             ))
         }
@@ -2103,6 +2153,29 @@ fn apply_diff_op(
             let _ = transcript_docs.remove(transcript_id);
             Ok(())
         }
+        DiffOp::TranscriptDocUpdated {
+            transcript_id,
+            old_transcript_doc,
+            new_transcript_doc,
+        } => {
+            let current = transcript_docs.get(transcript_id);
+            let expected_old = old_transcript_doc.as_deref();
+            if current != expected_old {
+                return Err(EngineError::CorruptHistory {
+                    reason: "transcript document state diverged from undo history",
+                });
+            }
+            match new_transcript_doc {
+                Some(doc) => {
+                    doc.validate()?;
+                    transcript_docs.insert(transcript_id.clone(), (**doc).clone());
+                }
+                None => {
+                    let _ = transcript_docs.remove(transcript_id);
+                }
+            }
+            Ok(())
+        }
         DiffOp::TrackAdded {
             composition_id,
             index,
@@ -2408,4 +2481,22 @@ pub(crate) fn validate_transcript_docs_consistency(
         }
     }
     Ok(())
+}
+
+/// Drops any loaded in-memory transcript document that no longer matches `project.transcripts`
+/// after a full `RestoreDocument` / `DocumentReplaced` replacement (e.g., legacy snapshots or
+/// standalone `RestoreDocument` transactions that did not supply `RestoreTranscriptDoc`).
+fn reconcile_transcript_docs_after_replace(
+    project: &Project,
+    transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
+) {
+    transcript_docs.retain(|id, doc| match project.transcripts.get(id) {
+        Some(asset) => {
+            doc.id == *id
+                && doc.language == asset.language
+                && doc.words.len() == asset.word_count as usize
+                && doc.duration() == asset.duration
+        }
+        None => false,
+    });
 }

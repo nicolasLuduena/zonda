@@ -1464,6 +1464,15 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
             DiffOp::TranscriptRemoved { transcript_id } => {
                 let _ = project.transcripts.remove(transcript_id);
             }
+            DiffOp::TranscriptDocUpdated {
+                transcript_id: _,
+                old_transcript_doc: _,
+                new_transcript_doc: _,
+            } => {
+                op.validate().map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            }
             DiffOp::TrackAdded {
                 composition_id,
                 index,

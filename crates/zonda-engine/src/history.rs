@@ -203,6 +203,11 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             new_content: _,
         }
         | DiffOp::TranscriptRegistered { transcript: _ }
+        | DiffOp::TranscriptDocUpdated {
+            transcript_id: _,
+            old_transcript_doc: _,
+            new_transcript_doc: _,
+        }
         | DiffOp::TrackAdded {
             composition_id: _,
             index: _,
@@ -505,6 +510,15 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             transcript_id: transcript.id.clone(),
         }),
         DiffOp::TranscriptRemoved { transcript_id: _ } => None,
+        DiffOp::TranscriptDocUpdated {
+            transcript_id,
+            old_transcript_doc,
+            new_transcript_doc,
+        } => Some(DiffOp::TranscriptDocUpdated {
+            transcript_id: transcript_id.clone(),
+            old_transcript_doc: new_transcript_doc.clone(),
+            new_transcript_doc: old_transcript_doc.clone(),
+        }),
         DiffOp::TrackAdded {
             composition_id,
             index,

@@ -875,3 +875,164 @@ fn invalid_word_spans_reject_atomically_with_zero_state_or_revision_mutation() {
     assert_eq!(bus.project(), &seeded.initial_project);
     assert_eq!(bus.transcript_doc("tr-inv"), Some(&seeded.initial_transcript));
 }
+
+#[test]
+fn restoring_pre_cut_time_travel_snapshot_restores_timeline_transcript_file_and_supports_undo_redo() {
+    let tmp = TempDir::new().expect("tempdir");
+    let seeded = seed_av_caption_project(
+        &tmp,
+        "snapshot-restore-pre-cut",
+        "en",
+        "tr-snap",
+        make_words(&[
+            ("Hello", 0, 200),
+            ("um", 200, 450),
+            ("Zonda", 450, 680),
+            ("world", 680, 900),
+        ]),
+        1000,
+        Ticks::ZERO,
+    );
+
+    let json_path = seeded.project_dir.join(PROJECT_FILE_NAME);
+    let tr_path = seeded.project_dir.join(&seeded.transcript_rel_path);
+    let pre_cut_json = fs::read(&json_path).expect("read pre-cut zonda.json");
+    let pre_cut_tr_bytes = fs::read(&tr_path).expect("read pre-cut transcript json");
+
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("open");
+
+    // 1. Capture a named Time Travel Snapshot BEFORE cutting the transcript.
+    let pre_cut_snap = engine
+        .create_named_snapshot("Pre-cut checkpoint", "2026-12-15T12:10:00Z")
+        .expect("create pre-cut snapshot");
+
+    // 2. Run a TranscriptCut deleting word 1 ("um", [200ms, 450ms)).
+    let cut_tx = Transaction::single(
+        "Delete filler word",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-snap".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 1,
+                end_index: 1,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("tx");
+    let _ = engine
+        .commit(cut_tx, "2026-12-15T12:11:00Z")
+        .expect("commit cut");
+    assert_eq!(engine.transcript_doc("tr-snap").expect("cut tr").words.len(), 3);
+    let post_cut_json = fs::read(&json_path).expect("read post-cut zonda.json");
+    let post_cut_tr_bytes = fs::read(&tr_path).expect("read post-cut transcript json");
+    assert_ne!(post_cut_tr_bytes, pre_cut_tr_bytes);
+
+    // 3. Restore the pre-cut Time Travel Snapshot: must succeed and restore both zonda.json
+    // and on-disk assets/transcripts/tr-snap.json byte-for-byte!
+    let restore_diff = engine
+        .restore_snapshot(&pre_cut_snap.snapshot_id)
+        .expect("restore pre-cut snapshot must succeed");
+    assert_eq!(restore_diff.revision, 2);
+    assert_eq!(engine.project(), &seeded.initial_project);
+    assert_eq!(
+        engine.transcript_doc("tr-snap"),
+        Some(&seeded.initial_transcript)
+    );
+    assert_eq!(fs::read(&json_path).expect("restored zonda.json"), pre_cut_json);
+    assert_eq!(
+        fs::read(&tr_path).expect("restored tr json"),
+        pre_cut_tr_bytes
+    );
+    assert_eq!(
+        eval_triple(engine.project(), ms(250)),
+        (Some(ms(250)), Some(ms(250)), Some("um".to_string()))
+    );
+
+    // 4. Undo the snapshot restore -> returns cleanly to the post-cut state (both zonda.json and transcript file).
+    let _ = engine.undo().expect("undo snapshot restore");
+    assert_eq!(fs::read(&json_path).expect("undone restore zonda.json"), post_cut_json);
+    assert_eq!(
+        fs::read(&tr_path).expect("undone restore tr json"),
+        post_cut_tr_bytes
+    );
+    assert_eq!(engine.transcript_doc("tr-snap").expect("tr").words.len(), 3);
+
+    // 5. Redo the snapshot restore -> back to pre-cut checkpoint, then reopen from disk and run a fresh cut!
+    let _ = engine.redo().expect("redo snapshot restore");
+    assert_eq!(fs::read(&tr_path).expect("redone restore tr json"), pre_cut_tr_bytes);
+    drop(engine);
+
+    let mut reopened = ProjectEngine::open(&seeded.project_dir).expect("reopen after restore");
+    assert_eq!(
+        reopened.transcript_doc("tr-snap"),
+        Some(&seeded.initial_transcript)
+    );
+    let fresh_cut = Transaction::single(
+        "Cut word 0 after restore",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-snap".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 0,
+                end_index: 0,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("fresh cut tx");
+    let _ = reopened
+        .commit(fresh_cut, "2026-12-15T12:12:00Z")
+        .expect("fresh cut on restored snapshot must succeed");
+    assert_eq!(
+        reopened
+            .transcript_doc("tr-snap")
+            .expect("tr after fresh cut")
+            .words[0]
+            .text,
+        "um"
+    );
+
+    // 6. Standalone RestoreDocument (e.g. legacy snapshot without RestoreTranscriptDoc) reconciles stale in-memory docs instead of returning CorruptHistory.
+    let mut transcripts = std::collections::BTreeMap::new();
+    transcripts.insert("tr-snap".to_string(), seeded.initial_transcript.clone());
+    let mut bus = CommandBus::new_with_assets(
+        seeded.initial_project.clone(),
+        std::collections::BTreeMap::new(),
+        transcripts,
+    )
+    .expect("bus");
+    let cut_in_mem = Transaction::single(
+        "In-memory cut before standalone restore",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-snap".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 1,
+                end_index: 1,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("cut");
+    let _ = bus.commit(cut_in_mem, "2026-12-15T12:13:00Z").expect("commit");
+    let standalone_restore = Transaction::single(
+        "Standalone RestoreDocument",
+        Command::RestoreDocument {
+            document: Box::new(seeded.initial_project.clone()),
+            copy_docs: std::collections::BTreeMap::new(),
+        },
+    )
+    .expect("restore tx");
+    let _ = bus
+        .commit(standalone_restore, seeded.initial_project.updated_at.clone())
+        .expect("standalone RestoreDocument must reconcile stale transcript_docs cleanly");
+    assert_eq!(bus.project(), &seeded.initial_project);
+    assert!(
+        bus.transcript_doc("tr-snap").is_none(),
+        "stale post-cut in-memory transcript doc must be dropped when standalone RestoreDocument reverts TranscriptAsset"
+    );
+}

@@ -142,6 +142,7 @@ impl ProjectEngine {
                 &self.project_dir,
                 self.bus.project(),
                 self.bus.copy_docs(),
+                self.bus.transcript_docs(),
                 self.bus.revision(),
                 label,
                 SnapshotKind::Auto,
@@ -183,6 +184,7 @@ impl ProjectEngine {
             &self.project_dir,
             self.bus.project(),
             self.bus.copy_docs(),
+            self.bus.transcript_docs(),
             self.bus.revision(),
             &label_str,
             kind,
@@ -226,20 +228,44 @@ impl ProjectEngine {
 
     /// Restores a Time Travel Snapshot as a single atomic, undoable [`Transaction`].
     ///
-    /// Reverts `zonda.json` and all captured `docs/*.md` Copy Docs to the exact checkpoint state
-    /// while advancing `revision` and leaving `assets/` and external source media untouched.
+    /// Reverts `zonda.json`, all captured `docs/*.md` Copy Docs, and all captured
+    /// `assets/transcripts/*.json` transcript documents to the exact checkpoint state
+    /// while advancing `revision` and leaving media assets and external source files untouched.
     pub fn restore_snapshot(&mut self, snapshot_id: &str) -> Result<DocumentDiff, EngineError> {
-        let (meta, captured_project, captured_copy_docs) =
+        let (meta, captured_project, captured_copy_docs, captured_transcript_docs) =
             SnapshotStore::load_snapshot(&self.project_dir, snapshot_id, self.limits)?;
         let restored_updated_at = captured_project.updated_at.clone();
         let tx_label = format!("Restore snapshot {} ({})", meta.snapshot_id, meta.label);
-        let tx = Transaction::single(
-            tx_label,
-            Command::RestoreDocument {
-                document: Box::new(captured_project),
-                copy_docs: captured_copy_docs,
-            },
-        )?;
+
+        let mut commands = Vec::with_capacity(
+            1usize
+                .saturating_add(captured_transcript_docs.len())
+                .saturating_add(self.bus.transcript_docs().len()),
+        );
+        commands.push(Command::RestoreDocument {
+            document: Box::new(captured_project),
+            copy_docs: captured_copy_docs,
+        });
+
+        let current_transcripts = self.bus.transcript_docs();
+        for (id, captured_doc) in &captured_transcript_docs {
+            if current_transcripts.get(id) != Some(captured_doc) {
+                commands.push(Command::RestoreTranscriptDoc {
+                    transcript_id: id.clone(),
+                    transcript: Some(Box::new(captured_doc.clone())),
+                });
+            }
+        }
+        for id in current_transcripts.keys() {
+            if !captured_transcript_docs.contains_key(id) {
+                commands.push(Command::RestoreTranscriptDoc {
+                    transcript_id: id.clone(),
+                    transcript: None,
+                });
+            }
+        }
+
+        let tx = Transaction::new(tx_label, commands)?;
         self.commit(tx, restored_updated_at)
     }
 

@@ -10,12 +10,13 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    DocError, MAX_COPY_DOC_BYTES, MAX_COPY_DOCS_PER_PROJECT, ParseLimits, Project, sha256_bytes,
-    validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
-    validate_identifier, validate_json_depth, validate_label, verify_existing_child_within_root,
+    DocError, MAX_COPY_DOC_BYTES, MAX_COPY_DOCS_PER_PROJECT, MAX_TRANSCRIPT_BYTES, ParseLimits,
+    Project, TranscriptDocument, sha256_bytes, validate_copy_doc_content, validate_copy_doc_path,
+    validate_copy_doc_rel_path, validate_identifier, validate_json_depth, validate_label,
+    verify_existing_child_within_root,
 };
 
-use crate::bus::validate_copy_docs_consistency;
+use crate::bus::{validate_copy_docs_consistency, validate_transcript_docs_consistency};
 use crate::error::EngineError;
 use crate::history::verified_internals_dir;
 
@@ -38,6 +39,7 @@ const META_KEY_LAST_SEQ: &str = "last_snapshot_seq";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_DECOMPRESS_CAP_BYTES: usize = 64 * 1024;
 const MAX_METADATA_SQLITE_LENGTH_BYTES: i32 = 64 * 1024;
+const MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT: usize = 256;
 
 const SQLITE_SIDECAR_NAMES: [&str; 3] = [
     "history.db-journal",
@@ -99,13 +101,14 @@ struct SnapshotBundle {
 pub struct SnapshotStore;
 
 impl SnapshotStore {
-    /// Captures and stores a compressed snapshot of `project` and its `copy_docs` in
-    /// `<project>/.zonda/history.db`.
+    /// Captures and stores a compressed snapshot of `project`, its `copy_docs`, and its loaded
+    /// `transcript_docs` in `<project>/.zonda/history.db`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_snapshot(
         canonical_project_dir: &Path,
         project: &Project,
         copy_docs: &BTreeMap<String, String>,
+        transcript_docs: &BTreeMap<String, TranscriptDocument>,
         revision: u64,
         label: &str,
         kind: SnapshotKind,
@@ -116,6 +119,12 @@ impl SnapshotStore {
         validate_snapshot_timestamp(created_at)?;
         project.validate()?;
         validate_copy_docs_consistency(project, copy_docs)?;
+        validate_transcript_docs_consistency(project, transcript_docs)?;
+        if transcript_docs.len() > MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "snapshot transcript count exceeds maximum allowed entries",
+            });
+        }
 
         let mut encoded_docs: Vec<(&str, i64, i64, String, Vec<u8>)> =
             Vec::with_capacity(copy_docs.len());
@@ -150,6 +159,52 @@ impl SnapshotStore {
                 doc_comp_i64,
                 doc_sha,
                 doc_compressed,
+            ));
+        }
+
+        let mut encoded_transcripts: Vec<(&str, i64, i64, String, Vec<u8>)> =
+            Vec::with_capacity(transcript_docs.len());
+        for (transcript_id, tr_doc) in transcript_docs {
+            if !project.transcripts.contains_key(transcript_id) {
+                continue;
+            }
+            let rendered = tr_doc.to_json_pretty()?;
+            let tr_bytes = rendered.as_bytes();
+            if tr_bytes.len() > MAX_TRANSCRIPT_BYTES {
+                return Err(EngineError::Doc(DocError::FileTooLarge {
+                    actual: tr_bytes.len() as u64,
+                    max: MAX_TRANSCRIPT_BYTES,
+                }));
+            }
+            let tr_sha = sha256_bytes(tr_bytes);
+            let tr_compressed = compress_gzip(tr_bytes)?;
+            if tr_compressed.is_empty() {
+                return Err(EngineError::CorruptSnapshot {
+                    reason: "compressed transcript payload cannot be empty",
+                });
+            }
+            if tr_compressed.len() > MAX_TRANSCRIPT_BYTES.saturating_add(1024) {
+                return Err(EngineError::Doc(DocError::FileTooLarge {
+                    actual: tr_compressed.len() as u64,
+                    max: MAX_TRANSCRIPT_BYTES,
+                }));
+            }
+            let tr_uncomp_i64 = i64::try_from(tr_bytes.len()).map_err(|_| {
+                EngineError::CorruptSnapshot {
+                    reason: "transcript uncompressed size exceeds SQLite integer range",
+                }
+            })?;
+            let tr_comp_i64 = i64::try_from(tr_compressed.len()).map_err(|_| {
+                EngineError::CorruptSnapshot {
+                    reason: "transcript compressed size exceeds SQLite integer range",
+                }
+            })?;
+            encoded_transcripts.push((
+                transcript_id.as_str(),
+                tr_uncomp_i64,
+                tr_comp_i64,
+                tr_sha,
+                tr_compressed,
             ));
         }
 
@@ -265,6 +320,31 @@ impl SnapshotStore {
                         doc_comp_i64,
                         doc_sha,
                         doc_compressed.as_slice(),
+                    ],
+                )
+                .map_err(|source| EngineError::SnapshotDb { source })?;
+        }
+
+        for (transcript_id, tr_uncomp_i64, tr_comp_i64, tr_sha, tr_compressed) in
+            &encoded_transcripts
+        {
+            let _ = tx
+                .execute(
+                    "INSERT INTO snapshot_transcript_docs (
+                        snapshot_id,
+                        transcript_id,
+                        uncompressed_bytes,
+                        compressed_bytes,
+                        payload_sha256,
+                        payload_compressed
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        &snapshot_id,
+                        transcript_id,
+                        tr_uncomp_i64,
+                        tr_comp_i64,
+                        tr_sha,
+                        tr_compressed.as_slice(),
                     ],
                 )
                 .map_err(|source| EngineError::SnapshotDb { source })?;
@@ -391,18 +471,28 @@ impl SnapshotStore {
     }
 
     /// Loads, verifies, decompresses (with pre-decode size/depth bounds), and validates a snapshot
-    /// along with all captured `docs/*.md` Copy Docs.
+    /// along with all captured `docs/*.md` Copy Docs and `assets/transcripts/*.json` transcripts.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn load_snapshot(
         canonical_project_dir: &Path,
         snapshot_id: &str,
         limits: ParseLimits,
-    ) -> Result<(SnapshotMetadata, Project, BTreeMap<String, String>), EngineError> {
+    ) -> Result<
+        (
+            SnapshotMetadata,
+            Project,
+            BTreeMap<String, String>,
+            BTreeMap<String, TranscriptDocument>,
+        ),
+        EngineError,
+    > {
         validate_identifier(snapshot_id, "snapshot_id")?;
 
         let sqlite_len_limit = i32::try_from(
             limits
                 .max_bytes
-                .max(MAX_COPY_DOC_BYTES.saturating_add(1024)),
+                .max(MAX_COPY_DOC_BYTES.saturating_add(1024))
+                .max(MAX_TRANSCRIPT_BYTES.saturating_add(1024)),
         )
         .unwrap_or(i32::MAX)
         .max(MAX_METADATA_SQLITE_LENGTH_BYTES);
@@ -519,18 +609,26 @@ impl SnapshotStore {
             });
         }
 
-        let (project, copy_docs) =
+        let (project, copy_docs, transcript_docs) =
             decode_snapshot_payload(&conn, snapshot_id, &decompressed, limits)?;
-        Ok((meta, project, copy_docs))
+        Ok((meta, project, copy_docs, transcript_docs))
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn decode_snapshot_payload(
     conn: &Connection,
     snapshot_id: &str,
     decompressed: &[u8],
     limits: ParseLimits,
-) -> Result<(Project, BTreeMap<String, String>), EngineError> {
+) -> Result<
+    (
+        Project,
+        BTreeMap<String, String>,
+        BTreeMap<String, TranscriptDocument>,
+    ),
+    EngineError,
+> {
     if decompressed.len() > limits.max_bytes {
         return Err(EngineError::Doc(DocError::FileTooLarge {
             actual: decompressed.len() as u64,
@@ -564,11 +662,18 @@ fn decode_snapshot_payload(
                 reason: "snapshot bundle copy_docs do not match attached project copy_docs",
             },
         })?;
-        return Ok((project, copy_docs));
+        let transcript_docs = load_snapshot_transcript_docs(conn, snapshot_id, limits)?;
+        validate_transcript_docs_consistency(&project, &transcript_docs).map_err(|err| match err {
+            EngineError::Doc(doc_err) => EngineError::Doc(doc_err),
+            _ => EngineError::CorruptSnapshot {
+                reason: "snapshot transcript_docs do not match project transcripts",
+            },
+        })?;
+        return Ok((project, copy_docs, transcript_docs));
     }
 
     // Legacy A4 / AI2 snapshot row containing a raw `Project` JSON payload plus optional
-    // `snapshot_copy_docs` rows.
+    // `snapshot_copy_docs` and `snapshot_transcript_docs` rows.
     let project = Project::from_json_bytes_with_limits(decompressed, limits)?;
     let copy_docs = load_snapshot_copy_docs(conn, snapshot_id)?;
     validate_copy_docs_consistency(&project, &copy_docs).map_err(|err| match err {
@@ -577,7 +682,14 @@ fn decode_snapshot_payload(
             reason: "legacy snapshot references attached copy docs without captured content",
         },
     })?;
-    Ok((project, copy_docs))
+    let transcript_docs = load_snapshot_transcript_docs(conn, snapshot_id, limits)?;
+    validate_transcript_docs_consistency(&project, &transcript_docs).map_err(|err| match err {
+        EngineError::Doc(doc_err) => EngineError::Doc(doc_err),
+        _ => EngineError::CorruptSnapshot {
+            reason: "snapshot transcript_docs do not match project transcripts",
+        },
+    })?;
+    Ok((project, copy_docs, transcript_docs))
 }
 
 fn load_snapshot_copy_docs(
@@ -717,6 +829,147 @@ fn load_snapshot_copy_docs(
     }
 
     Ok(copy_docs)
+}
+
+fn load_snapshot_transcript_docs(
+    conn: &Connection,
+    snapshot_id: &str,
+    limits: ParseLimits,
+) -> Result<BTreeMap<String, TranscriptDocument>, EngineError> {
+    if !table_exists(conn, "snapshot_transcript_docs")? {
+        return Ok(BTreeMap::new());
+    }
+    let tr_limits = ParseLimits {
+        max_bytes: limits.max_bytes.min(MAX_TRANSCRIPT_BYTES),
+        max_depth: limits.max_depth,
+    };
+
+    let row_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM snapshot_transcript_docs WHERE snapshot_id = ?1",
+            [snapshot_id],
+            |row| row.get(0),
+        )
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+    if row_count < 0
+        || row_count > i64::try_from(MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT).unwrap_or(i64::MAX)
+    {
+        return Err(EngineError::CorruptSnapshot {
+            reason: "snapshot transcript count exceeds maximum allowed entries",
+        });
+    }
+
+    let mut header_stmt = conn
+        .prepare(
+            "SELECT
+                transcript_id,
+                uncompressed_bytes,
+                compressed_bytes,
+                payload_sha256,
+                LENGTH(payload_compressed)
+             FROM snapshot_transcript_docs
+             WHERE snapshot_id = ?1
+             ORDER BY transcript_id ASC",
+        )
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+
+    let mut headers: Vec<(String, u64, u64, String)> =
+        Vec::with_capacity(usize::try_from(row_count).unwrap_or(0));
+    let mut rows = header_stmt
+        .query([snapshot_id])
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|source| EngineError::SnapshotDb { source })?
+    {
+        let transcript_id: String = row
+            .get(0)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let uncomp_i64: i64 = row
+            .get(1)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let comp_i64: i64 = row
+            .get(2)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let sha: String = row
+            .get(3)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let blob_len_i64: i64 = row
+            .get(4)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+
+        validate_identifier(&transcript_id, "snapshot.transcript_id")?;
+        let uncomp = u64::try_from(uncomp_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative transcript uncompressed_bytes in history.db",
+        })?;
+        let comp = u64::try_from(comp_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative transcript compressed_bytes in history.db",
+        })?;
+        let blob_len = u64::try_from(blob_len_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative transcript blob length in history.db",
+        })?;
+        if uncomp == 0 || comp == 0 || blob_len != comp {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "transcript compressed blob length mismatch in history.db",
+            });
+        }
+        if uncomp > tr_limits.max_bytes as u64
+            || blob_len > (tr_limits.max_bytes as u64).saturating_add(1024)
+        {
+            return Err(EngineError::Doc(DocError::FileTooLarge {
+                actual: uncomp.max(blob_len),
+                max: tr_limits.max_bytes,
+            }));
+        }
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "invalid transcript sha256 checksum in history.db",
+            });
+        }
+        headers.push((transcript_id, uncomp, comp, sha));
+    }
+    drop(rows);
+    drop(header_stmt);
+
+    let mut transcript_docs = BTreeMap::new();
+    let mut blob_stmt = conn
+        .prepare(
+            "SELECT payload_compressed
+             FROM snapshot_transcript_docs
+             WHERE snapshot_id = ?1 AND transcript_id = ?2",
+        )
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+
+    for (transcript_id, uncomp, comp, expected_sha) in headers {
+        let compressed: Vec<u8> = blob_stmt
+            .query_row(params![snapshot_id, &transcript_id], |row| row.get(0))
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        if compressed.len() as u64 != comp {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "transcript compressed blob length does not match metadata",
+            });
+        }
+        let decompressed = decompress_gzip_bounded(&compressed, uncomp, tr_limits.max_bytes)?;
+        if decompressed.len() as u64 != uncomp {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "transcript decompressed length does not match metadata",
+            });
+        }
+        if sha256_bytes(&decompressed) != expected_sha {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "transcript payload sha256 checksum mismatch",
+            });
+        }
+        let doc = TranscriptDocument::from_json_bytes_with_limits(&decompressed, tr_limits)?;
+        if doc.id != transcript_id {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "snapshot transcript document id does not match row key",
+            });
+        }
+        transcript_docs.insert(transcript_id, doc);
+    }
+
+    Ok(transcript_docs)
 }
 
 fn validate_snapshot_label(label: &str) -> Result<(), EngineError> {
@@ -918,6 +1171,16 @@ fn open_or_init(canonical_project_dir: &Path) -> Result<Connection, EngineError>
                     payload_sha256 TEXT NOT NULL,
                     payload_compressed BLOB NOT NULL,
                     PRIMARY KEY (snapshot_id, rel_path)
+                ) STRICT;
+
+                CREATE TABLE snapshot_transcript_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    transcript_id TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes > 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, transcript_id)
                 ) STRICT;",
             )
             .map_err(|source| EngineError::SnapshotDb { source })?;
@@ -949,6 +1212,16 @@ fn open_or_init(canonical_project_dir: &Path) -> Result<Connection, EngineError>
                     payload_sha256 TEXT NOT NULL,
                     payload_compressed BLOB NOT NULL,
                     PRIMARY KEY (snapshot_id, rel_path)
+                ) STRICT;
+
+                CREATE TABLE IF NOT EXISTS snapshot_transcript_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    transcript_id TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes > 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, transcript_id)
                 ) STRICT;",
             )
             .map_err(|source| EngineError::SnapshotDb { source })?;
@@ -1153,10 +1426,12 @@ mod tests {
         let limits = ParseLimits::default();
 
         let empty_docs = BTreeMap::new();
+        let empty_transcripts = BTreeMap::new();
         let s1 = SnapshotStore::create_snapshot(
             &canonical_dir,
             &project,
             &empty_docs,
+            &empty_transcripts,
             0,
             "Auto 1",
             SnapshotKind::Auto,
@@ -1168,6 +1443,7 @@ mod tests {
             &canonical_dir,
             &project,
             &empty_docs,
+            &empty_transcripts,
             1,
             "Named 1",
             SnapshotKind::Named,
@@ -1179,6 +1455,7 @@ mod tests {
             &canonical_dir,
             &project,
             &empty_docs,
+            &empty_transcripts,
             2,
             "Auto 2",
             SnapshotKind::Auto,
@@ -1190,6 +1467,7 @@ mod tests {
             &canonical_dir,
             &project,
             &empty_docs,
+            &empty_transcripts,
             3,
             "Named 2",
             SnapshotKind::Named,
@@ -1228,6 +1506,7 @@ mod tests {
             &canonical_dir,
             &project,
             &empty_docs,
+            &empty_transcripts,
             4,
             "After Eviction",
             SnapshotKind::Named,
