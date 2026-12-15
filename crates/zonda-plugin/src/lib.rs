@@ -14,6 +14,7 @@ mod error;
 mod manifest;
 mod media_tool;
 mod registry;
+mod skill;
 
 pub use brand_kit::{
     AppliedBrandKitMetadata, BRAND_KIT_EXT_NAMESPACE, BRAND_KIT_LOGO_VARIABLE_ID,
@@ -27,7 +28,7 @@ pub use builtin::{
     BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID, BUILTIN_BRAND_KITS_PLUGIN_ID,
     BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, BUILTIN_WHISPER_TOOL_ID,
     PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16, PRESET_ID_16_9, builtin_brand_kit_manifests,
-    builtin_platform_presets_manifest, builtin_whisper_media_tool_manifest,
+    builtin_platform_presets_manifest, builtin_starter_skills, builtin_whisper_media_tool_manifest,
 };
 pub use error::PluginError;
 pub use manifest::{
@@ -46,4 +47,14 @@ pub use media_tool::{
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,
     PluginWarning, PluginWarningCode, ResolvedBrandKit, ResolvedMediaTool, ResolvedPlatformPreset,
+};
+pub use skill::{
+    BUILTIN_STARTER_SKILL_IDS, DEFAULT_MAX_DISABLED_SKILLS, DEFAULT_MAX_SKILL_BYTES,
+    DEFAULT_MAX_SKILL_FRONTMATTER_BYTES, DEFAULT_MAX_SKILL_FRONTMATTER_LINES,
+    DEFAULT_MAX_SKILL_TAGS, GlobalSkillsState, LocalizedSkillVariant, LocalizedSkillView,
+    MarkdownSkill, ProjectSkillsExt, ResolvedSkill, SKILL_ID_AD_VARIANT_MATRIX,
+    SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME,
+    SKILLS_EXT_NAMESPACE, SKILLS_STATE_FILE_NAME, SKILLS_STATE_SCHEMA_VERSION, SkillSource,
+    SkillStateScope, build_set_project_skill_enabled_command,
+    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
 };

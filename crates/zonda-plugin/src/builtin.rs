@@ -4,12 +4,17 @@ use zonda_doc::{ColorRgba, ExportFormat};
 use zonda_time::FrameRate;
 
 use crate::brand_kit::BrandKitManifest;
+use crate::error::PluginError;
 use crate::manifest::{
     ExportDefaults, PLUGIN_MANIFEST_SCHEMA_VERSION, PlatformPreset, PluginManifest, SafeZoneGuides,
 };
 use crate::media_tool::{
     DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES, DEFAULT_MEDIA_TOOL_TIMEOUT_MS, MediaToolKind,
     MediaToolManifest, MediaToolOutputFormat,
+};
+use crate::skill::{
+    LocalizedSkillVariant, MarkdownSkill, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER,
+    SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA,
 };
 
 /// Canonical plugin ID for Zonda's built-in Platform Presets pack.
@@ -208,4 +213,78 @@ pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> {
     };
 
     vec![studio_ember, cobalt_signal]
+}
+
+const STARTER_SKILL_SOURCES: &[(&str, &[(&str, &str)])] = &[
+    (
+        SKILL_ID_HOOK_WRITER,
+        &[
+            ("en", include_str!("../skills/en/hook-writer.md")),
+            ("es", include_str!("../skills/es/hook-writer.md")),
+        ],
+    ),
+    (
+        SKILL_ID_REPURPOSER,
+        &[
+            ("en", include_str!("../skills/en/repurposer.md")),
+            ("es", include_str!("../skills/es/repurposer.md")),
+        ],
+    ),
+    (
+        SKILL_ID_AD_VARIANT_MATRIX,
+        &[
+            ("en", include_str!("../skills/en/ad-variant-matrix.md")),
+            ("es", include_str!("../skills/es/ad-variant-matrix.md")),
+        ],
+    ),
+    (
+        SKILL_ID_VISUAL_BRAND_QA,
+        &[
+            ("en", include_str!("../skills/en/visual-brand-qa.md")),
+            ("es", include_str!("../skills/es/visual-brand-qa.md")),
+        ],
+    ),
+];
+
+/// Constructs Zonda's four bundled Starter Markdown Skills (`hook-writer`, `repurposer`,
+/// `ad-variant-matrix`, `visual-brand-qa`) with generic BCP-47 locale variants (`en`, `es`).
+pub fn builtin_starter_skills() -> Result<Vec<MarkdownSkill>, PluginError> {
+    let mut skills = Vec::with_capacity(STARTER_SKILL_SOURCES.len());
+    for &(expected_id, locale_entries) in STARTER_SKILL_SOURCES {
+        let mut default_skill: Option<MarkdownSkill> = None;
+        let mut localized = BTreeMap::new();
+
+        for &(locale_tag, raw_md) in locale_entries {
+            let parsed = MarkdownSkill::parse_str(raw_md, Some(expected_id))?;
+            if parsed.id != expected_id {
+                return Err(PluginError::InvalidField {
+                    field: "skill.id",
+                    reason: "bundled starter skill id does not match canonical starter id",
+                });
+            }
+            localized.insert(
+                locale_tag.to_string(),
+                LocalizedSkillVariant {
+                    name: parsed.name.clone(),
+                    description: parsed.description.clone(),
+                    body: parsed.body.clone(),
+                    raw_markdown: parsed.raw_markdown.clone(),
+                },
+            );
+            if locale_tag == "en" || default_skill.is_none() {
+                default_skill = Some(parsed);
+            }
+        }
+
+        let Some(mut base) = default_skill else {
+            return Err(PluginError::InvalidField {
+                field: "skill",
+                reason: "bundled starter skill missing default locale entry",
+            });
+        };
+        base.localized = localized;
+        base.validate()?;
+        skills.push(base);
+    }
+    Ok(skills)
 }

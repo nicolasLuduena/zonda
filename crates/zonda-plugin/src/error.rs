@@ -37,6 +37,15 @@ pub enum PluginError {
     #[error("media tool output exceeds maximum size ({actual} bytes > {max} bytes)")]
     OutputTooLarge { actual: u64, max: usize },
 
+    #[error("skill markdown exceeds maximum size ({actual} bytes > {max} bytes)")]
+    SkillTooLarge { actual: u64, max: usize },
+
+    #[error("skill `{skill_id}` not found")]
+    SkillNotFound { skill_id: String },
+
+    #[error("malformed skill markdown: {reason}")]
+    MalformedSkill { reason: String },
+
     #[error("could not locate zonda-mock-whisper binary (set ZONDA_MOCK_WHISPER_BIN or build zonda-plugin)")]
     MockBinaryNotFound,
 

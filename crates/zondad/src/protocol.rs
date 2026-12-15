@@ -6,7 +6,7 @@ use zonda_doc::{Project, TranscriptAsset};
 use zonda_engine::SnapshotMetadata;
 use zonda_plugin::{
     LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit, ResolvedMediaTool,
-    ResolvedPlatformPreset,
+    ResolvedPlatformPreset, ResolvedSkill, SkillStateScope,
 };
 use zonda_proto::{DocumentDiff, Transaction};
 
@@ -144,6 +144,8 @@ pub struct PluginsResponse {
     pub brand_kits: Vec<ResolvedBrandKit>,
     #[serde(default)]
     pub media_tools: Vec<ResolvedMediaTool>,
+    #[serde(default)]
+    pub skills: Vec<ResolvedSkill>,
     pub warnings: Vec<PluginWarning>,
 }
 
@@ -154,9 +156,67 @@ impl From<&PluginRegistry> for PluginsResponse {
             platform_presets: registry.platform_presets().into_iter().cloned().collect(),
             brand_kits: registry.brand_kits().into_iter().cloned().collect(),
             media_tools: registry.media_tools().into_iter().cloned().collect(),
+            skills: registry.skills().into_iter().cloned().collect(),
             warnings: registry.warnings().to_vec(),
         }
     }
+}
+
+/// Response returned by `GET /v1/skills` and `POST /v1/skills/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsResponse {
+    pub skills: Vec<ResolvedSkill>,
+    pub warnings: Vec<PluginWarning>,
+}
+
+impl SkillsResponse {
+    pub fn from_registry(
+        registry: &PluginRegistry,
+        active_only: bool,
+        locale: Option<&str>,
+    ) -> Self {
+        let iter = if active_only {
+            registry.active_skills()
+        } else {
+            registry.skills()
+        };
+        let skills = iter
+            .into_iter()
+            .map(|resolved| match locale {
+                Some(tag) => resolved.with_locale(tag),
+                None => resolved.clone(),
+            })
+            .collect();
+        Self {
+            skills,
+            warnings: registry.warnings().to_vec(),
+        }
+    }
+}
+
+/// Request payload for `POST /v1/skills/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillToggleRequest {
+    pub skill_id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub scope: SkillStateScope,
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/skills/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillToggleResponse {
+    pub skill: ResolvedSkill,
+    pub scope: SkillStateScope,
+    pub skills: Vec<ResolvedSkill>,
+    pub warnings: Vec<PluginWarning>,
 }
 
 /// Request payload for `POST /v1/plugins/tools/transcribe`.

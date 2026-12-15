@@ -27,8 +27,10 @@ use zonda_doc::{
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{MediaError, extract_audio_to_wav};
 use zonda_plugin::{
-    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, MediaToolKind, PluginError, PluginRegistry,
-    build_transcript_caption_transaction, parse_whisper_output_bytes,
+    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, GlobalSkillsState, MediaToolKind, PluginError,
+    PluginRegistry, SkillStateScope, build_set_project_skill_enabled_transaction,
+    build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
+    validate_skill_id,
 };
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
 use zonda_render::{OffscreenGpu, RenderError};
@@ -49,9 +51,10 @@ use crate::protocol::{
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
+    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
+    TranscribeMediaRequest, TranscribeMediaResponse, TxDispatchRequest, TxResponse,
+    WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -247,6 +250,7 @@ pub(crate) struct AppState {
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
+    skills_state_lock: Arc<Mutex<()>>,
     pub(crate) chats: Arc<ChatManager>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
@@ -537,6 +541,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     sessions: Arc::new(Mutex::new(BTreeMap::new())),
                     plugins: Arc::new(Mutex::new(initial_plugins)),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
+                    skills_state_lock: Arc::new(Mutex::new(())),
                     chats,
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
@@ -568,6 +573,9 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/projects/redo", post(handle_redo))
                     .route("/v1/plugins", get(handle_list_plugins))
                     .route("/v1/plugins/reload", post(handle_reload_plugins))
+                    .route("/v1/skills", get(handle_list_skills))
+                    .route("/v1/skills/reload", post(handle_reload_skills))
+                    .route("/v1/skills/toggle", post(handle_toggle_skill))
                     .route(
                         "/v1/plugins/presets/apply",
                         post(handle_apply_platform_preset),
@@ -734,6 +742,15 @@ struct WsQuery {
 struct PluginsQuery {
     project: Option<String>,
     config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillsQuery {
+    project: Option<String>,
+    config_dir: Option<String>,
+    active_only: Option<bool>,
+    locale: Option<String>,
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -1045,6 +1062,171 @@ async fn handle_reload_plugins(
         .reload_plugins(&cfg_dir, project_dir.as_deref())
         .await?;
     Ok(Json(PluginsResponse::from(&registry)))
+}
+
+async fn handle_list_skills(
+    State(state): State<AppState>,
+    Query(query): Query<SkillsQuery>,
+) -> Result<Json<SkillsResponse>, ApiError> {
+    if let Some(locale) = query.locale.as_deref() {
+        validate_bcp47_language_tag(locale)?;
+    }
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let project_dir = AppState::normalize_optional_project_dir(query.project.as_deref())?;
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, project_dir.as_deref())
+        .await?;
+    Ok(Json(SkillsResponse::from_registry(
+        &registry,
+        query.active_only.unwrap_or(false),
+        query.locale.as_deref(),
+    )))
+}
+
+async fn handle_reload_skills(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SkillsResponse>, ApiError> {
+    let req: PluginReloadRequest = read_bounded_optional_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
+    let registry = state
+        .reload_plugins(&cfg_dir, project_dir.as_deref())
+        .await?;
+    Ok(Json(SkillsResponse::from_registry(&registry, false, None)))
+}
+
+async fn handle_toggle_skill(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SkillToggleResponse>, ApiError> {
+    let req: SkillToggleRequest = read_bounded_body_json(body).await?;
+    validate_skill_id(&req.skill_id)?;
+
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
+
+    // Ensure the target registry view is cached and the target skill exists before mutating state.
+    let initial_registry = state
+        .get_or_load_plugins(&cfg_dir, project_dir.as_deref())
+        .await?;
+    if initial_registry.skill(&req.skill_id).is_none() {
+        return Err(PluginError::SkillNotFound {
+            skill_id: req.skill_id,
+        }
+        .into());
+    }
+
+    let cfg_key = AppState::normalize_config_cache_key(&cfg_dir);
+    let updated_registry = match req.scope {
+        SkillStateScope::Global => {
+            let _state_guard = state.skills_state_lock.lock().await;
+            let cfg_clone = cfg_dir.clone();
+            let skill_id = req.skill_id.clone();
+            let enabled = req.enabled;
+            let global_state = tokio::task::spawn_blocking(move || -> Result<GlobalSkillsState, PluginError> {
+                let mut current = GlobalSkillsState::load(&cfg_clone)?;
+                current.set_enabled(&skill_id, enabled)?;
+                let _ = current.save(&cfg_clone)?;
+                Ok(current)
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("global skills state update task failed: {err}"),
+            })??;
+
+            // Update all cached views for this config_dir in-place without rescanning `.md` files.
+            let mut cache = state.plugins.lock().await;
+            for ((cached_cfg, _), reg) in cache.iter_mut() {
+                if cached_cfg == &cfg_key {
+                    reg.apply_global_disable_state(&global_state);
+                }
+            }
+            let view_key = (cfg_key, project_dir.clone());
+            if let Some(existing) = cache.get(&view_key).cloned() {
+                existing
+            } else {
+                let mut updated = initial_registry;
+                updated.apply_global_disable_state(&global_state);
+                AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
+                updated
+            }
+        }
+        SkillStateScope::Project => {
+            let Some(canonical_proj) = project_dir.clone() else {
+                return Err(PluginError::InvalidField {
+                    field: "project_dir",
+                    reason: "project skill toggle scope requires `project_dir`",
+                }
+                .into());
+            };
+
+            let global_disabled = {
+                let _state_guard = state.skills_state_lock.lock().await;
+                let cfg_clone = cfg_dir.clone();
+                let skill_id = req.skill_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    GlobalSkillsState::load(&cfg_clone)
+                        .map(|s| s.is_disabled(&skill_id))
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false)
+            };
+
+            let raw_proj = canonical_proj.to_string_lossy().into_owned();
+            let (canon_dir, session_lock) = state.get_or_open_session(&raw_proj).await?;
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canon_dir, &mut session)?;
+
+            let tx = build_set_project_skill_enabled_transaction(
+                session.engine.project(),
+                &req.skill_id,
+                req.enabled,
+                global_disabled,
+            )?;
+            let diff = session.engine.commit(tx, now_rfc3339())?;
+            session.refresh_hashes()?;
+            let project_ext = read_project_skills_ext(session.engine.project())?;
+
+            let project_dir_str = canon_dir.to_string_lossy().into_owned();
+            let _ = state.ws_tx.send(WsServerMessage::Diff {
+                project_dir: project_dir_str,
+                base_revision: diff.base_revision,
+                revision: diff.revision,
+                diff,
+            });
+            drop(session);
+
+            let view_key = (cfg_key, Some(canon_dir));
+            let mut cache = state.plugins.lock().await;
+            if let Some(existing) = cache.get_mut(&view_key) {
+                existing.apply_project_disable_state(project_ext.as_ref());
+                existing.clone()
+            } else {
+                let mut updated = initial_registry;
+                updated.apply_project_disable_state(project_ext.as_ref());
+                AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
+                updated
+            }
+        }
+    };
+
+    let skill = updated_registry
+        .skill(&req.skill_id)
+        .cloned()
+        .ok_or(PluginError::SkillNotFound {
+            skill_id: req.skill_id,
+        })?;
+    let skills = updated_registry.skills().into_iter().cloned().collect();
+    let warnings = updated_registry.warnings().to_vec();
+
+    Ok(Json(SkillToggleResponse {
+        skill,
+        scope: req.scope,
+        skills,
+        warnings,
+    }))
 }
 
 async fn handle_apply_platform_preset(
@@ -1726,7 +1908,9 @@ impl IntoResponse for ApiError {
             | DaemonError::Doc(DocError::FileTooLarge { .. })
             | DaemonError::Engine(EngineError::Doc(DocError::FileTooLarge { .. }))
             | DaemonError::Plugin(
-                PluginError::ManifestTooLarge { .. } | PluginError::OutputTooLarge { .. },
+                PluginError::ManifestTooLarge { .. }
+                | PluginError::OutputTooLarge { .. }
+                | PluginError::SkillTooLarge { .. },
             )
             | DaemonError::Media(MediaError::AudioLimitExceeded { .. })
             | DaemonError::Render(RenderError::Doc(DocError::FileTooLarge { .. }))
@@ -1737,7 +1921,8 @@ impl IntoResponse for ApiError {
             DaemonError::Plugin(
                 PluginError::PresetNotFound { .. }
                 | PluginError::BrandKitNotFound { .. }
-                | PluginError::ToolNotFound { .. },
+                | PluginError::ToolNotFound { .. }
+                | PluginError::SkillNotFound { .. },
             )
             | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
             | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {

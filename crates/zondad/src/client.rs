@@ -16,7 +16,8 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use zonda_doc::{validate_json_depth, validate_no_traversal};
+use zonda_doc::{validate_bcp47_language_tag, validate_json_depth, validate_no_traversal};
+use zonda_plugin::{SkillStateScope, validate_skill_id};
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
@@ -26,9 +27,10 @@ use crate::protocol::{
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
+    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
+    TranscribeMediaRequest, TranscribeMediaResponse, TxDispatchRequest, TxResponse,
+    WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -341,6 +343,88 @@ impl DaemonClient {
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
         self.request_json(Method::POST, "/v1/plugins/reload", &req)
+            .await
+    }
+
+    pub async fn list_skills(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        active_only: bool,
+        locale: Option<&str>,
+    ) -> Result<SkillsResponse, DaemonError> {
+        let mut params = Vec::new();
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if active_only {
+            params.push("active_only=true".to_string());
+        }
+        if let Some(tag) = locale {
+            validate_bcp47_language_tag(tag)?;
+            params.push(format!("locale={}", percent_encode_query_value(tag)));
+        }
+        let path_and_query = if params.is_empty() {
+            "/v1/skills".to_string()
+        } else {
+            format!("/v1/skills?{}", params.join("&"))
+        };
+        self.request_no_body(Method::GET, &path_and_query).await
+    }
+
+    pub async fn reload_skills(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<SkillsResponse, DaemonError> {
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = PluginReloadRequest {
+            project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/skills/reload", &req)
+            .await
+    }
+
+    pub async fn set_skill_enabled(
+        &self,
+        skill_id: &str,
+        enabled: bool,
+        scope: SkillStateScope,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<SkillToggleResponse, DaemonError> {
+        validate_skill_id(skill_id)?;
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = SkillToggleRequest {
+            skill_id: skill_id.to_string(),
+            enabled,
+            scope,
+            project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/skills/toggle", &req)
             .await
     }
 
