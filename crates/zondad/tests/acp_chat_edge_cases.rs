@@ -422,3 +422,272 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
 
     daemon.shutdown().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_turn() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Idle Respawn", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+
+    let mut ws = client
+        .connect_ws(Some(&proj_path))
+        .await
+        .expect("connect WS");
+    let _ = ws.next_message().await;
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("respawn-thread".to_string()),
+            title: None,
+            program: Some(mock_bin_str),
+            args: None,
+        })
+        .await
+        .expect("start respawn-thread");
+
+    // Turn 1: mock completes normally and immediately exits while idle.
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "respawn-thread".to_string(),
+            prompt: "[exit-after-turn] Turn 1".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("send turn 1");
+
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("turn 1 ws timeout")
+            .expect("ws open")
+            .expect("ws decode");
+        if matches!(
+            msg,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted {
+                    stop_reason: StopReason::EndTurn
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    // Allow the idle child exit + EOF to mark the cached AcpSession closed.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Turn 2 must detect SessionClosed, transparently respawn a fresh ACP subprocess, and succeed.
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "respawn-thread".to_string(),
+            prompt: "Turn 2 after idle crash".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("turn 2 must respawn transparently after idle exit");
+
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("turn 2 ws timeout")
+            .expect("ws open")
+            .expect("ws decode");
+        if matches!(
+            msg,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted {
+                    stop_reason: StopReason::EndTurn
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    // Turn 3: unresponsive agent that ignores session/cancel; closing the thread must kill the
+    // child, wake the turn stream, and persist TurnStatus::Failed (never stuck Running).
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "respawn-thread".to_string(),
+            prompt: "[hang-ignore-cancel]".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("start unresponsive turn 3");
+
+    let initial = tokio::time::timeout(Duration::from_secs(3), ws.next_message())
+        .await
+        .expect("turn 3 initial event timeout")
+        .expect("ws open")
+        .expect("ws decode");
+    assert!(matches!(
+        initial,
+        WsServerMessage::AgentEvent {
+            event: AgentEvent::ToolCall(_),
+            ..
+        }
+    ));
+
+    let closed = client
+        .close_chat_thread(&proj_path, "respawn-thread")
+        .await
+        .expect("close thread during unresponsive turn");
+    assert!(closed.closed);
+
+    let persisted = client
+        .get_chat_thread(&proj_path, "respawn-thread")
+        .await
+        .expect("reload thread after close");
+    assert_eq!(persisted.thread.turns.len(), 3);
+    assert_eq!(persisted.thread.turns[0].status, TurnStatus::Completed);
+    assert_eq!(persisted.thread.turns[1].status, TurnStatus::Completed);
+    assert_eq!(
+        persisted.thread.turns[2].status,
+        TurnStatus::Failed,
+        "turn killed during close_thread must persist as Failed, never stay Running"
+    );
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn remaining_file_budget_counts_step_payloads_and_persists_truncated_failed_turn() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Budget Guard", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+
+    let mut ws = client
+        .connect_ws(Some(&proj_path))
+        .await
+        .expect("connect WS");
+    let _ = ws.next_message().await;
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("budget-thread".to_string()),
+            title: None,
+            program: Some(mock_bin_str),
+            args: None,
+        })
+        .await
+        .expect("start budget-thread");
+
+    // Seed ~3.8 MiB of existing thread history so remaining room under the 4 MiB file cap is
+    // ~200 KiB — enough to start a new Running turn, but NOT enough to store `[huge-step]`'s
+    // 512 KiB of raw_input/raw_output payloads.
+    let store = ChatStore::new(&proj_path).expect("open ChatStore");
+    let mut thread = store.load_thread("budget-thread").expect("load thread");
+    let filler = "A".repeat(380 * 1024);
+    for idx in 1..=10u64 {
+        thread.turns.push(ChatTurn {
+            turn_id: format!("turn-{idx}"),
+            turn_index: idx,
+            prompt: "history".to_string(),
+            assistant_text: filler.clone(),
+            thought_text: None,
+            steps: Vec::new(),
+            status: TurnStatus::Completed,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+            started_at: "2026-12-15T10:00:00Z".to_string(),
+            completed_at: Some("2026-12-15T10:00:01Z".to_string()),
+        });
+    }
+    store.save_thread(&thread).expect("seed ~3.8 MiB thread");
+
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "budget-thread".to_string(),
+            prompt: "[huge-step]".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("start huge-step turn");
+
+    // WS must report TurnFailed (never TurnCompleted when step payloads exceed remaining file room).
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("budget ws timeout")
+            .expect("ws open")
+            .expect("ws decode");
+        match msg {
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnFailed { .. },
+                ..
+            } => break,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted { .. },
+                ..
+            } => panic!("must not broadcast TurnCompleted when remaining file budget is exceeded"),
+            _ => {}
+        }
+    }
+
+    let persisted = client
+        .get_chat_thread(&proj_path, "budget-thread")
+        .await
+        .expect("reload budget-thread");
+    assert_eq!(persisted.thread.turns.len(), 11);
+    let last = persisted.thread.turns.last().expect("turn 11");
+    assert_eq!(
+        last.status,
+        TurnStatus::Failed,
+        "oversized step payload turn must persist as Failed, never stay Running"
+    );
+    assert!(last.error.is_some());
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown daemon");
+}

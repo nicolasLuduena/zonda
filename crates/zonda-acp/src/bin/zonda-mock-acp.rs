@@ -182,6 +182,79 @@ fn main() {
                     continue;
                 }
 
+                if prompt_text.contains("[hang-ignore-cancel]") {
+                    let tc_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": format!("tc-{turn_counter}-hang"),
+                                "title": "Unresponsive step",
+                                "kind": "exec",
+                                "status": "in_progress"
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &tc_notif).is_err() {
+                        break;
+                    }
+                    // Deliberately ignore session/cancel and EOF until killed by the host.
+                    loop {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+
+                if prompt_text.contains("[huge-step]") {
+                    let payload = "B".repeat(256 * 1024);
+                    let tc_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": format!("tc-{turn_counter}-huge"),
+                                "title": "Huge payload step",
+                                "kind": "read",
+                                "status": "in_progress",
+                                "rawInput": { "blob": payload }
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &tc_notif).is_err() {
+                        break;
+                    }
+                    let tc_done = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": format!("tc-{turn_counter}-huge"),
+                                "status": "completed",
+                                "rawOutput": { "blob": payload }
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &tc_done).is_err() {
+                        break;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "stopReason": "end_turn"
+                        }
+                    });
+                    if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
                 let tool_call_id = format!("tc-{turn_counter}-1");
 
                 // 1. Emit structured tool_call step (in_progress).
@@ -357,6 +430,11 @@ fn main() {
                     }
                 });
                 if write_json(&mut out, &resp).is_err() {
+                    break;
+                }
+
+                // Optional deterministic idle crash/exit after completing the turn.
+                if prompt_text.contains("[exit-after-turn]") {
                     break;
                 }
             }

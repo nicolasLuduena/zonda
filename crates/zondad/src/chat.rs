@@ -19,7 +19,6 @@ use crate::protocol::{
 use crate::time::now_rfc3339;
 
 const CLOSE_TASK_GRACE: Duration = Duration::from_secs(2);
-const MAX_TURN_TEXT_BYTES: usize = DEFAULT_MAX_CHAT_FILE_BYTES;
 const MAX_STEPS_PER_TURN: usize = 512;
 
 struct InFlightTurn {
@@ -243,13 +242,17 @@ impl ChatManager {
             completed_at: None,
         };
 
-        {
+        let saved_bytes = {
             let _store_guard = runtime.store_lock.lock().await;
             thread.profile = effective_profile.kind;
             thread.updated_at = now_rfc3339();
             thread.turns.push(initial_turn.clone());
             let _ = store.save_thread(&thread)?;
-        }
+            serde_json::to_string_pretty(&thread)
+                .map(|s| s.len().saturating_add(1))
+                .unwrap_or(DEFAULT_MAX_CHAT_FILE_BYTES)
+        };
+        let turn_byte_budget = DEFAULT_MAX_CHAT_FILE_BYTES.saturating_sub(saved_bytes);
 
         // Ensure live ACP subprocess session and start the prompt; roll back the saved turn if
         // spawning or sending `session/prompt` fails so no dangling Running turn persists.
@@ -309,6 +312,7 @@ impl ChatManager {
                     thread_id_bg,
                     turn_id_bg,
                     initial_turn,
+                    turn_byte_budget,
                     turn_handle,
                     ws_tx,
                 )
@@ -494,10 +498,12 @@ async fn drive_turn_stream(
     thread_id: String,
     turn_id: String,
     mut turn: ChatTurn,
+    turn_byte_budget: usize,
     mut handle: zonda_acp::PromptTurnHandle,
     ws_tx: broadcast::Sender<WsServerMessage>,
 ) {
     let mut sequence: u64 = 0;
+    let mut accumulated_bytes: usize = 0;
     let mut terminal_event: Option<AgentEvent> = None;
     let mut drop_session = false;
 
@@ -505,15 +511,11 @@ async fn drive_turn_stream(
         match item {
             Ok(event) => match &event {
                 AgentEvent::MessageChunk { text } => {
-                    let thought_len = turn.thought_text.as_ref().map_or(0, String::len);
-                    let next_total = turn
-                        .assistant_text
-                        .len()
-                        .saturating_add(thought_len)
-                        .saturating_add(text.len());
-                    if next_total > MAX_TURN_TEXT_BYTES {
+                    let delta = json_value_byte_cost(text);
+                    let next_total = accumulated_bytes.saturating_add(delta);
+                    if next_total > turn_byte_budget {
                         let err_msg = format!(
-                            "ACP turn output exceeded maximum allowed size ({MAX_TURN_TEXT_BYTES} bytes)"
+                            "ACP turn output exceeded remaining chat file budget ({turn_byte_budget} bytes)"
                         );
                         turn.status = TurnStatus::Failed;
                         turn.stop_reason = Some(StopReason::Error);
@@ -523,6 +525,7 @@ async fn drive_turn_stream(
                         drop_session = true;
                         break;
                     }
+                    accumulated_bytes = next_total;
                     turn.assistant_text.push_str(text);
                     sequence = sequence.saturating_add(1);
                     let _ = ws_tx.send(WsServerMessage::AgentEvent {
@@ -534,15 +537,11 @@ async fn drive_turn_stream(
                     });
                 }
                 AgentEvent::ThoughtChunk { text } => {
-                    let thought_len = turn.thought_text.as_ref().map_or(0, String::len);
-                    let next_total = turn
-                        .assistant_text
-                        .len()
-                        .saturating_add(thought_len)
-                        .saturating_add(text.len());
-                    if next_total > MAX_TURN_TEXT_BYTES {
+                    let delta = json_value_byte_cost(text);
+                    let next_total = accumulated_bytes.saturating_add(delta);
+                    if next_total > turn_byte_budget {
                         let err_msg = format!(
-                            "ACP turn output exceeded maximum allowed size ({MAX_TURN_TEXT_BYTES} bytes)"
+                            "ACP turn output exceeded remaining chat file budget ({turn_byte_budget} bytes)"
                         );
                         turn.status = TurnStatus::Failed;
                         turn.stop_reason = Some(StopReason::Error);
@@ -552,6 +551,7 @@ async fn drive_turn_stream(
                         drop_session = true;
                         break;
                     }
+                    accumulated_bytes = next_total;
                     turn.thought_text
                         .get_or_insert_with(String::new)
                         .push_str(text);
@@ -577,14 +577,30 @@ async fn drive_turn_stream(
                         drop_session = true;
                         break;
                     }
-                    turn.steps.push(ToolCallRecord {
+                    let record = ToolCallRecord {
                         tool_call_id: step.tool_call_id.clone(),
                         title: step.title.clone(),
                         kind: step.kind.clone(),
                         status: step.status,
                         raw_input: step.raw_input.clone(),
                         raw_output: None,
-                    });
+                    };
+                    let delta = json_pretty_byte_cost(&record);
+                    let next_total = accumulated_bytes.saturating_add(delta);
+                    if next_total > turn_byte_budget {
+                        let err_msg = format!(
+                            "ACP turn step payload exceeded remaining chat file budget ({turn_byte_budget} bytes)"
+                        );
+                        turn.status = TurnStatus::Failed;
+                        turn.stop_reason = Some(StopReason::Error);
+                        turn.error = Some(err_msg.clone());
+                        turn.completed_at = Some(now_rfc3339());
+                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                        drop_session = true;
+                        break;
+                    }
+                    accumulated_bytes = next_total;
+                    turn.steps.push(record);
                     sequence = sequence.saturating_add(1);
                     let _ = ws_tx.send(WsServerMessage::AgentEvent {
                         project_dir: project_dir.clone(),
@@ -600,15 +616,34 @@ async fn drive_turn_stream(
                         .iter_mut()
                         .find(|s| s.tool_call_id == upd.tool_call_id)
                     {
+                        let old_cost = json_pretty_byte_cost(existing);
+                        let mut updated = existing.clone();
                         if let Some(title) = &upd.title {
-                            existing.title = title.clone();
+                            updated.title = title.clone();
                         }
                         if let Some(status) = upd.status {
-                            existing.status = status;
+                            updated.status = status;
                         }
                         if let Some(raw_output) = &upd.raw_output {
-                            existing.raw_output = Some(raw_output.clone());
+                            updated.raw_output = Some(raw_output.clone());
                         }
+                        let new_cost = json_pretty_byte_cost(&updated);
+                        let delta = new_cost.saturating_sub(old_cost);
+                        let next_total = accumulated_bytes.saturating_add(delta);
+                        if next_total > turn_byte_budget {
+                            let err_msg = format!(
+                                "ACP turn step update exceeded remaining chat file budget ({turn_byte_budget} bytes)"
+                            );
+                            turn.status = TurnStatus::Failed;
+                            turn.stop_reason = Some(StopReason::Error);
+                            turn.error = Some(err_msg.clone());
+                            turn.completed_at = Some(now_rfc3339());
+                            terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                            drop_session = true;
+                            break;
+                        }
+                        accumulated_bytes = next_total;
+                        *existing = updated;
                     } else {
                         if turn.steps.len() >= MAX_STEPS_PER_TURN {
                             let err_msg = format!(
@@ -622,7 +657,7 @@ async fn drive_turn_stream(
                             drop_session = true;
                             break;
                         }
-                        turn.steps.push(ToolCallRecord {
+                        let record = ToolCallRecord {
                             tool_call_id: upd.tool_call_id.clone(),
                             title: upd
                                 .title
@@ -632,7 +667,23 @@ async fn drive_turn_stream(
                             status: upd.status.unwrap_or(ToolCallStatus::InProgress),
                             raw_input: None,
                             raw_output: upd.raw_output.clone(),
-                        });
+                        };
+                        let delta = json_pretty_byte_cost(&record);
+                        let next_total = accumulated_bytes.saturating_add(delta);
+                        if next_total > turn_byte_budget {
+                            let err_msg = format!(
+                                "ACP turn step update exceeded remaining chat file budget ({turn_byte_budget} bytes)"
+                            );
+                            turn.status = TurnStatus::Failed;
+                            turn.stop_reason = Some(StopReason::Error);
+                            turn.error = Some(err_msg.clone());
+                            turn.completed_at = Some(now_rfc3339());
+                            terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                            drop_session = true;
+                            break;
+                        }
+                        accumulated_bytes = next_total;
+                        turn.steps.push(record);
                     }
                     sequence = sequence.saturating_add(1);
                     let _ = ws_tx.send(WsServerMessage::AgentEvent {
@@ -691,21 +742,55 @@ async fn drive_turn_stream(
 
     // Persist the completed/cancelled/failed turn atomically BEFORE broadcasting the terminal
     // WebSocket event so subscribers observe durable `.zonda/chats/` state immediately.
-    {
+    // Never silently drop a save error: fall back to a compact truncated Failed turn so the
+    // thread never remains stuck with a permanent `Running` turn on disk.
+    let persist_error: Option<String> = {
         let _store_guard = runtime.store_lock.lock().await;
-        if let Ok(mut persisted) = store.load_thread(&thread_id) {
-            if let Some(slot) = persisted
-                .turns
-                .iter_mut()
-                .find(|t| t.turn_id == turn.turn_id)
-            {
-                *slot = turn;
-            } else {
-                persisted.turns.push(turn);
+        match store.load_thread(&thread_id) {
+            Ok(mut persisted) => {
+                let mut turn_to_save = turn;
+                upsert_turn(&mut persisted, turn_to_save.clone());
+                persisted.updated_at = now_rfc3339();
+
+                match store.save_thread(&persisted) {
+                    Ok(_) => None,
+                    Err(save_err) => {
+                        let reason = format!("failed to persist turn output: {save_err}");
+                        turn_to_save.status = TurnStatus::Failed;
+                        turn_to_save.stop_reason = Some(StopReason::Error);
+                        turn_to_save.error = Some(reason.clone());
+                        turn_to_save.assistant_text.clear();
+                        turn_to_save.thought_text = None;
+                        turn_to_save.steps.clear();
+                        if turn_to_save.completed_at.is_none() {
+                            turn_to_save.completed_at = Some(now_rfc3339());
+                        }
+                        upsert_turn(&mut persisted, turn_to_save.clone());
+                        persisted.updated_at = now_rfc3339();
+
+                        if store.save_thread(&persisted).is_err() {
+                            // If even the compact error message exceeded the 4 MiB boundary,
+                            // shorten prompt/error cleanly so the Failed state still persists.
+                            turn_to_save.error =
+                                Some("turn output exceeded chat file size limit".to_string());
+                            truncate_utf8_in_place(&mut turn_to_save.prompt, 128);
+                            upsert_turn(&mut persisted, turn_to_save);
+                            persisted.updated_at = now_rfc3339();
+                            let _ = store.save_thread(&persisted);
+                        }
+                        Some(reason)
+                    }
+                }
             }
-            persisted.updated_at = now_rfc3339();
-            let _ = store.save_thread(&persisted);
+            Err(load_err) => Some(format!(
+                "failed to reload chat thread for terminal save: {load_err}"
+            )),
         }
+    };
+
+    if let Some(err_msg) = persist_error {
+        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+        drop_session = true;
     }
 
     if drop_session {
@@ -743,4 +828,31 @@ async fn drive_turn_stream(
             event: final_ev,
         });
     }
+}
+
+fn upsert_turn(thread: &mut ChatThread, turn: ChatTurn) {
+    if let Some(slot) = thread.turns.iter_mut().find(|t| t.turn_id == turn.turn_id) {
+        *slot = turn;
+    } else {
+        thread.turns.push(turn);
+    }
+}
+
+fn json_value_byte_cost<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_string(value).map_or(0, |s| s.len())
+}
+
+fn json_pretty_byte_cost<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_string_pretty(value).map_or(0, |s| s.len().saturating_add(8))
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s.truncate(end);
 }

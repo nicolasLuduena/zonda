@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use zonda_acp::{
-    AcpError, AcpSession, AgentProfile, AgentProfileKind, ChatParseLimits, ChatStore, ChatThread,
-    ChatTurn, McpServerConfig, McpTransport, StopReason, TurnStatus,
+    AcpError, AcpLimits, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, ChatParseLimits,
+    ChatStore, ChatThread, ChatTurn, McpServerConfig, McpTransport, StopReason, TurnStatus,
 };
 
 fn mock_acp_bin() -> PathBuf {
@@ -81,6 +81,86 @@ async fn concurrent_start_prompt_returns_turn_in_progress_without_corrupting_act
     let (_, stop) = slow.collect_events().await.expect("drain cancelled turn");
     assert_eq!(stop, StopReason::Cancelled);
     session.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn idle_agent_exit_marks_session_closed_for_start_prompt_and_cancel() {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = AgentProfile::custom(AgentProfileKind::Mock, mock_acp_bin(), Vec::new());
+    let session = AcpSession::spawn(&profile, tmp.path(), Vec::new())
+        .await
+        .expect("spawn session");
+
+    let turn = session
+        .start_prompt("[exit-after-turn] finish then exit")
+        .await
+        .expect("start turn 1");
+    let (_, stop) = turn.collect_events().await.expect("collect turn 1");
+    assert_eq!(stop, StopReason::EndTurn);
+
+    // Give the child a brief moment to exit and close stdout while idle.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let prompt_err = session
+        .start_prompt("turn after idle exit")
+        .await
+        .expect_err("start_prompt after idle exit must return SessionClosed");
+    assert!(
+        matches!(prompt_err, AcpError::SessionClosed),
+        "expected AcpError::SessionClosed, got: {prompt_err:?}"
+    );
+
+    let cancel_err = session
+        .cancel()
+        .await
+        .expect_err("cancel after idle exit must return SessionClosed");
+    assert!(
+        matches!(cancel_err, AcpError::SessionClosed),
+        "expected AcpError::SessionClosed, got: {cancel_err:?}"
+    );
+
+    session.close().await.expect("close after idle exit must still reap cleanly");
+}
+
+#[tokio::test]
+async fn shutdown_during_unresponsive_turn_fails_waiters_so_turn_handle_terminates() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut profile = AgentProfile::custom(AgentProfileKind::Mock, mock_acp_bin(), Vec::new());
+    profile.limits = AcpLimits {
+        shutdown_grace_ms: 150,
+        ..AcpLimits::default()
+    };
+    let session = std::sync::Arc::new(
+        AcpSession::spawn(&profile, tmp.path(), Vec::new())
+            .await
+            .expect("spawn session"),
+    );
+
+    let mut turn = session
+        .start_prompt("[hang-ignore-cancel]")
+        .await
+        .expect("start hanging turn");
+
+    let first = tokio::time::timeout(Duration::from_secs(3), turn.next_event())
+        .await
+        .expect("initial event timeout")
+        .expect("initial event present")
+        .expect("initial event ok");
+    assert!(matches!(first, AgentEvent::ToolCall(_)));
+
+    // Keep an Arc<AcpSession> alive (matching drive_turn_stream) while shutdown kills the child
+    // and aborts the reader task; turn.next_event() must still resolve with SessionClosed.
+    let session_keepalive = std::sync::Arc::clone(&session);
+    session.shutdown().await.expect("shutdown unresponsive session");
+
+    let next = tokio::time::timeout(Duration::from_secs(2), turn.next_event())
+        .await
+        .expect("turn handle must not hang after shutdown");
+    assert!(
+        matches!(next, Some(Err(AcpError::SessionClosed)) | None),
+        "expected SessionClosed or stream end after shutdown, got: {next:?}"
+    );
+    drop(session_keepalive);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -86,7 +87,8 @@ pub struct AcpSession {
     session_id: String,
     limits: AcpLimits,
     next_id: AtomicU64,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
+    shutdown_started: AtomicBool,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     reader_state: Arc<Mutex<ReaderState>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
@@ -164,12 +166,14 @@ impl AcpSession {
 
         let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
         let reader_state = Arc::new(Mutex::new(ReaderState::default()));
+        let closed = Arc::new(AtomicBool::new(false));
 
         let reader_state_bg = Arc::clone(&reader_state);
         let stdin_bg = Arc::clone(&stdin_arc);
+        let closed_bg = Arc::clone(&closed);
         let limits = profile.limits;
         let reader_task = tokio::spawn(async move {
-            run_stdout_reader(stdout, limits, reader_state_bg, stdin_bg).await;
+            run_stdout_reader(stdout, limits, reader_state_bg, stdin_bg, closed_bg).await;
         });
 
         let mut session = Self {
@@ -182,7 +186,8 @@ impl AcpSession {
             session_id: String::new(),
             limits,
             next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
+            closed,
+            shutdown_started: AtomicBool::new(false),
             stdin: stdin_arc,
             reader_state,
             reader_task: Mutex::new(Some(reader_task)),
@@ -287,6 +292,9 @@ impl AcpSession {
 
         {
             let mut state = self.reader_state.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(AcpError::SessionClosed);
+            }
             if state.active_turn.is_some() {
                 return Err(AcpError::TurnInProgress);
             }
@@ -314,6 +322,10 @@ impl AcpSession {
             {
                 state.active_turn = None;
             }
+            if self.closed.load(Ordering::Acquire) || is_broken_pipe(&err) {
+                self.closed.store(true, Ordering::Release);
+                return Err(AcpError::SessionClosed);
+            }
             return Err(err);
         }
 
@@ -333,14 +345,22 @@ impl AcpSession {
                 "sessionId": self.session_id
             }
         });
-        write_json_line(&self.stdin, &msg).await
+        match write_json_line(&self.stdin, &msg).await {
+            Ok(()) => Ok(()),
+            Err(err) if self.closed.load(Ordering::Acquire) || is_broken_pipe(&err) => {
+                self.closed.store(true, Ordering::Release);
+                Err(AcpError::SessionClosed)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Cleanly cancels any active turn, closes child stdin, waits up to `shutdown_grace_ms` for
-    /// graceful exit, and terminates/reaps the subprocess to prevent orphaned processes.
+    /// graceful exit, terminates/reaps the subprocess, and fails any remaining waiters so turn
+    /// consumers always observe termination.
     pub async fn shutdown(&self) -> Result<(), AcpError> {
-        let was_closed = self.closed.swap(true, Ordering::AcqRel);
-        if was_closed {
+        self.closed.store(true, Ordering::Release);
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
 
@@ -384,6 +404,10 @@ impl AcpSession {
             task.abort();
             let _ = task.await;
         }
+
+        // Fail any active turn or pending RPC that outlived the aborted reader task so
+        // `PromptTurnHandle::next_event` always resolves and reaches terminal persistence.
+        fail_all_waiters(&self.reader_state, || AcpError::SessionClosed).await;
         Ok(())
     }
 
@@ -449,17 +473,39 @@ async fn write_json_line(
     Ok(())
 }
 
+fn is_broken_pipe(err: &AcpError) -> bool {
+    matches!(
+        err,
+        AcpError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+            )
+    )
+}
+
+struct ClosedOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClosedOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 async fn run_stdout_reader(
     stdout: tokio::process::ChildStdout,
     limits: AcpLimits,
     state: Arc<Mutex<ReaderState>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
+    closed: Arc<AtomicBool>,
 ) {
+    let _closed_guard = ClosedOnDrop(Arc::clone(&closed));
     let mut reader = BufReader::new(stdout);
 
     loop {
         match read_bounded_line(&mut reader, limits.max_message_bytes).await {
             Ok(None) => {
+                closed.store(true, Ordering::Release);
                 fail_all_waiters(&state, || AcpError::SessionClosed).await;
                 break;
             }
@@ -468,6 +514,7 @@ async fn run_stdout_reader(
                     continue;
                 }
                 if let Err(err) = validate_json_depth(&line, limits.max_json_depth) {
+                    closed.store(true, Ordering::Release);
                     fail_all_waiters(&state, || match &err {
                         AcpError::NestingTooDeep { max_depth } => AcpError::NestingTooDeep {
                             max_depth: *max_depth,
@@ -483,6 +530,7 @@ async fn run_stdout_reader(
                 let text = match std::str::from_utf8(&line) {
                     Ok(t) => t,
                     Err(source) => {
+                        closed.store(true, Ordering::Release);
                         fail_all_waiters(&state, || AcpError::InvalidUtf8 { source }).await;
                         break;
                     }
@@ -491,6 +539,7 @@ async fn run_stdout_reader(
                 let value: Value = match serde_json::from_str(text) {
                     Ok(v) => v,
                     Err(source) => {
+                        closed.store(true, Ordering::Release);
                         let msg = source.to_string();
                         // Preserve structured MalformedJson on the primary waiter.
                         let (turn_tx, rpcs) = take_all_waiters(&state).await;
@@ -520,10 +569,12 @@ async fn run_stdout_reader(
                 handle_incoming_json(value, &state, &stdin).await;
             }
             Err(AcpError::MessageTooLarge { actual, max }) => {
+                closed.store(true, Ordering::Release);
                 fail_all_waiters(&state, || AcpError::MessageTooLarge { actual, max }).await;
                 break;
             }
             Err(err) => {
+                closed.store(true, Ordering::Release);
                 let reason = err.to_string();
                 fail_all_waiters(&state, || AcpError::Protocol {
                     reason: reason.clone(),
