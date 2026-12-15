@@ -8,7 +8,7 @@ use zonda_doc::{
     LayerKind, MAX_TEXT_LAYER_BYTES, Page, TextAlignment, TextStyle, Transform2D, load_project_dir,
     save_project_dir,
 };
-use zonda_render::decode_png_bytes;
+use zonda_render::{compare_rgba_images, decode_png_bytes};
 
 fn zonda_bin() -> &'static str {
     env!("CARGO_BIN_EXE_zonda")
@@ -212,8 +212,39 @@ fn cli_export_png_renders_en_and_es_text_layers_matching_golden_pixel_for_pixel(
     let exported_file = canonical_dir.join(EXPORTS_DIR_NAME).join("bilingual.png");
     assert!(exported_file.is_file(), "expected exported PNG on disk");
 
+    // Repeat export on the same adapter to assert exact deterministic pixel equality.
+    let repeat_out = run_zonda(
+        &[
+            "export",
+            "--png",
+            "--project",
+            &proj_str,
+            "--deliverable",
+            "deliv-card",
+            "--out",
+            "bilingual-repeat.png",
+        ],
+        &config_dir,
+        &projects_dir,
+    );
+    assert!(
+        repeat_out.status.success(),
+        "repeat zonda export --png failed:\n{}",
+        String::from_utf8_lossy(&repeat_out.stderr)
+    );
+
     let exported_img =
         decode_png_bytes(&fs::read(&exported_file).expect("read exported png")).expect("decode");
+    let repeat_img = decode_png_bytes(
+        &fs::read(canonical_dir.join(EXPORTS_DIR_NAME).join("bilingual-repeat.png"))
+            .expect("read repeat png"),
+    )
+    .expect("decode repeat");
+    assert_eq!(
+        exported_img.pixels, repeat_img.pixels,
+        "repeated same-adapter zonda export --png must be pixel-identical"
+    );
+
     let golden_img = decode_png_bytes(
         &fs::read(golden_cli_text_path()).expect("read committed CLI text golden"),
     )
@@ -221,9 +252,10 @@ fn cli_export_png_renders_en_and_es_text_layers_matching_golden_pixel_for_pixel(
 
     assert_eq!(exported_img.width, golden_img.width);
     assert_eq!(exported_img.height, golden_img.height);
-    assert_eq!(
-        exported_img.pixels, golden_img.pixels,
-        "zonda export --png with en + es (`áéíóúñ¿¡`) text layers must match committed golden pixel-for-pixel"
+    let parity = compare_rgba_images(&exported_img, &golden_img).expect("compare cli golden");
+    assert!(
+        parity.max_channel_delta <= 2 && parity.psnr_db >= 45.0,
+        "zonda export --png with en + es (`áéíóúñ¿¡`) text layers must match committed golden within cross-adapter Vulkan parity (Δ <= 2, PSNR >= 45 dB): {parity:?}"
     );
 }
 

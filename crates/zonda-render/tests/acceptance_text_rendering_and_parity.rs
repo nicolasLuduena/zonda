@@ -202,7 +202,8 @@ fn en_and_es_text_layers_rasterize_and_match_committed_goldens_pixel_for_pixel()
     assert!(es_metrics.glyph_count >= 25, "expected >= 25 es glyphs, got {}", es_metrics.glyph_count);
     assert!(es_metrics.line_count >= 2, "expected wrapped es lines >= 2, got {}", es_metrics.line_count);
 
-    // 2. Render English offscreen PNG and compare pixel-for-pixel against committed golden.
+    // 2. Render English offscreen PNG twice (asserting exact same-process, same-format determinism)
+    // and assert cross-adapter parity against committed golden (docs/agents/verification.md).
     let en_out = en_dir.join("exports").join("en-check.png");
     let en_rendered = gpu
         .export_scene_png(&mut renderer, &en_dir, &en_scene, &en_out)
@@ -211,17 +212,28 @@ fn en_and_es_text_layers_rasterize_and_match_committed_goldens_pixel_for_pixel()
     let en_decoded = decode_png_bytes(&fs::read(&en_out).expect("read en png")).expect("decode en");
     assert_eq!(en_decoded, en_rendered);
 
+    let en_out_repeat = en_dir.join("exports").join("en-check-repeat.png");
+    let en_rendered_repeat = gpu
+        .export_scene_png(&mut renderer, &en_dir, &en_scene, &en_out_repeat)
+        .expect("export en png repeat");
+    assert_eq!(
+        en_decoded.pixels, en_rendered_repeat.pixels,
+        "same-process, same-format English text PNG must be pixel-identical across renders"
+    );
+
     let en_golden =
         decode_png_bytes(&fs::read(golden_en_path()).expect("read committed en golden"))
             .expect("decode en golden");
     assert_eq!(en_decoded.width, en_golden.width);
     assert_eq!(en_decoded.height, en_golden.height);
-    assert_eq!(
-        en_decoded.pixels, en_golden.pixels,
-        "same-process, same-format English text PNG must match committed golden pixel-for-pixel"
+    let en_parity = compare_rgba_images(&en_decoded, &en_golden).expect("compare en golden");
+    assert!(
+        en_parity.max_channel_delta <= 2 && en_parity.psnr_db >= 45.0,
+        "English text PNG must match committed golden within cross-adapter Vulkan parity (Δ <= 2, PSNR >= 45 dB): {en_parity:?}"
     );
 
-    // 3. Render Spanish (`áéíóúñ¿¡`) offscreen PNG and compare pixel-for-pixel against committed golden.
+    // 3. Render Spanish (`áéíóúñ¿¡`) offscreen PNG twice (exact same-process determinism)
+    // and assert cross-adapter parity against committed golden (docs/agents/verification.md).
     let es_out = es_dir.join("exports").join("es-check.png");
     let es_rendered = gpu
         .export_scene_png(&mut renderer, &es_dir, &es_scene, &es_out)
@@ -230,14 +242,24 @@ fn en_and_es_text_layers_rasterize_and_match_committed_goldens_pixel_for_pixel()
     let es_decoded = decode_png_bytes(&fs::read(&es_out).expect("read es png")).expect("decode es");
     assert_eq!(es_decoded, es_rendered);
 
+    let es_out_repeat = es_dir.join("exports").join("es-check-repeat.png");
+    let es_rendered_repeat = gpu
+        .export_scene_png(&mut renderer, &es_dir, &es_scene, &es_out_repeat)
+        .expect("export es png repeat");
+    assert_eq!(
+        es_decoded.pixels, es_rendered_repeat.pixels,
+        "same-process, same-format Spanish (`áéíóúñ¿¡`) text PNG must be pixel-identical across renders"
+    );
+
     let es_golden =
         decode_png_bytes(&fs::read(golden_es_path()).expect("read committed es golden"))
             .expect("decode es golden");
     assert_eq!(es_decoded.width, es_golden.width);
     assert_eq!(es_decoded.height, es_golden.height);
-    assert_eq!(
-        es_decoded.pixels, es_golden.pixels,
-        "same-process, same-format Spanish (`áéíóúñ¿¡`) text PNG must match committed golden pixel-for-pixel"
+    let es_parity = compare_rgba_images(&es_decoded, &es_golden).expect("compare es golden");
+    assert!(
+        es_parity.max_channel_delta <= 2 && es_parity.psnr_db >= 45.0,
+        "Spanish (`áéíóúñ¿¡`) text PNG must match committed golden within cross-adapter Vulkan parity (Δ <= 2, PSNR >= 45 dB): {es_parity:?}"
     );
 
     // 4. Prove diacritics & inverted punctuation actually rasterize distinct pixels from stripped ASCII.
