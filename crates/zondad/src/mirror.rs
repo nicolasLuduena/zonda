@@ -798,23 +798,22 @@ fn apply_single_op(
         }
         DiffOp::TranscriptDocUpdated {
             transcript_id,
-            old_transcript_doc,
-            new_transcript_doc,
+            delta,
         } => {
             op.validate().map_err(|err| DaemonError::MirrorApply {
                 reason: err.to_string(),
             })?;
             if let Some(docs) = transcript_docs {
-                if docs.get(transcript_id) != old_transcript_doc.as_deref() {
-                    return Err(DaemonError::MirrorApply {
+                let next_doc = delta
+                    .apply(docs.get(transcript_id))
+                    .map_err(|err| DaemonError::MirrorApply {
                         reason: format!(
-                            "transcript `{transcript_id}` document diverged in mirror"
+                            "transcript `{transcript_id}` document diverged in mirror: {err}"
                         ),
-                    });
-                }
-                match new_transcript_doc {
+                    })?;
+                match next_doc {
                     Some(doc) => {
-                        docs.insert(transcript_id.clone(), (**doc).clone());
+                        docs.insert(transcript_id.clone(), doc);
                     }
                     None => {
                         let _ = docs.remove(transcript_id);

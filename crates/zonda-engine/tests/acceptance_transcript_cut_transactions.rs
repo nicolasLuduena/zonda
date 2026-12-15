@@ -1225,6 +1225,9 @@ fn large_near_limit_transcript_cut_commits_undoes_redoes_and_keeps_undo_history_
         .expect("commit prior tx");
     let pre_cut_json_bytes = fs::read(&json_path).expect("read pre-cut zonda.json");
     let pre_cut_project = engine.project().clone();
+    let pre_cut_snap = engine
+        .create_named_snapshot("Pre-cut large checkpoint", "2026-12-15T12:20:30Z")
+        .expect("create pre-cut snapshot for large transcript");
 
     // 2. Cut words 100..=104 (5 words + 4 internal 50ms gaps = 950ms) and silence after word 500 (50ms).
     let cut_tx = Transaction::single(
@@ -1307,6 +1310,218 @@ fn large_near_limit_transcript_cut_commits_undoes_redoes_and_keeps_undo_history_
         fs::read(&tr_path).expect("read redone large transcript"),
         post_cut_tr_bytes
     );
+
+    // 5. Restoring the pre-cut Time Travel Snapshot on a ~3 MiB transcript must also commit,
+    // undo, and redo cleanly using compact TranscriptDocDelta::Patched (never FileTooLarge!).
+    let snap_restore_diff = reopened
+        .restore_snapshot(&pre_cut_snap.snapshot_id)
+        .expect("restore pre-cut snapshot on ~3 MiB transcript must succeed");
+    assert_eq!(snap_restore_diff.revision, 5);
+    assert_eq!(reopened.project(), &pre_cut_project);
+    assert_eq!(
+        fs::read(&tr_path).expect("read snapshot-restored large transcript"),
+        pre_cut_tr_bytes
+    );
+    let post_restore_history = fs::read(&history_path).expect("read undo_history after restore");
+    assert!(
+        post_restore_history.len() < 512 * 1024,
+        "undo_history.json after restoring ~3 MiB transcript snapshot must stay compact (<512 KiB), got {} bytes",
+        post_restore_history.len()
+    );
+
+    drop(reopened);
+    let mut reopened_after_snap =
+        ProjectEngine::open(&canonical_dir).expect("reopen after large snapshot restore");
+    let _ = reopened_after_snap
+        .undo()
+        .expect("undo large snapshot restore");
+    assert_eq!(reopened_after_snap.project(), &post_cut_project);
+    assert_eq!(
+        fs::read(&tr_path).expect("read undone restore large transcript"),
+        post_cut_tr_bytes
+    );
+    let _ = reopened_after_snap
+        .redo()
+        .expect("redo large snapshot restore");
+    assert_eq!(reopened_after_snap.project(), &pre_cut_project);
+    assert_eq!(
+        fs::read(&tr_path).expect("read redone restore large transcript"),
+        pre_cut_tr_bytes
+    );
+}
+
+#[test]
+fn restoring_snapshot_without_transcript_row_after_cut_still_reopens_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let seeded = seed_av_caption_project(
+        &tmp,
+        "legacy-snapshot-reopen-project",
+        "en",
+        "tr-legacy",
+        make_words(&[
+            ("Hello", 0, 200),
+            ("um", 200, 450),
+            ("Zonda", 450, 680),
+            ("studio", 680, 900),
+        ]),
+        1000,
+        Ticks::ZERO,
+    );
+    let tr_path = seeded.project_dir.join(&seeded.transcript_rel_path);
+    let pre_cut_tr_bytes = fs::read(&tr_path).expect("read pre-cut transcript");
+
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("open");
+
+    // 1. Capture a snapshot and strip its `snapshot_transcript_docs` row to simulate a legacy
+    // pre-PR snapshot that only captured `zonda.json` + Copy Docs.
+    let legacy_snap = engine
+        .create_named_snapshot("Legacy pre-PR checkpoint", "2026-12-15T12:30:00Z")
+        .expect("create snapshot");
+    {
+        let db_path = seeded.project_dir.join(".zonda").join("history.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open history.db");
+        let deleted = conn
+            .execute(
+                "DELETE FROM snapshot_transcript_docs WHERE snapshot_id = ?1",
+                rusqlite::params![&legacy_snap.snapshot_id],
+            )
+            .expect("delete snapshot_transcript_docs row");
+        assert_eq!(deleted, 1);
+    }
+
+    // 2. Cut word 1 ("um"), updating both zonda.json and on-disk assets/transcripts/tr-legacy.json.
+    let cut_tx = Transaction::single(
+        "Delete filler word",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-legacy".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 1,
+                end_index: 1,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("cut tx");
+    let _ = engine
+        .commit(cut_tx, "2026-12-15T12:31:00Z")
+        .expect("commit cut");
+    let post_cut_project = engine.project().clone();
+    let post_cut_tr_bytes = fs::read(&tr_path).expect("read post-cut transcript");
+    assert_ne!(post_cut_tr_bytes, pre_cut_tr_bytes);
+
+    // 3. Restore the legacy snapshot (which has no transcript row). zonda.json reverts to the
+    // 4-word TranscriptAsset while on-disk assets/transcripts/tr-legacy.json still holds 3 words.
+    let _ = engine
+        .restore_snapshot(&legacy_snap.snapshot_id)
+        .expect("restore legacy snapshot");
+    assert_eq!(engine.project(), &seeded.initial_project);
+    assert!(engine.transcript_doc("tr-legacy").is_none());
+
+    // 4. Reopening from disk MUST succeed (skipping the stale on-disk transcript file instead of
+    // returning CorruptHistory), rejecting a new TranscriptCut cleanly, and allowing Undo back to
+    // the consistent post-cut state.
+    drop(engine);
+    let mut reopened = ProjectEngine::open(&seeded.project_dir)
+        .expect("project must reopen cleanly after restoring snapshot without transcript row");
+    assert_eq!(reopened.project(), &seeded.initial_project);
+    assert!(reopened.transcript_doc("tr-legacy").is_none());
+
+    let cut_while_stale = Transaction::single(
+        "Cut while on-disk transcript is stale",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-legacy".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 0,
+                end_index: 0,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("cut tx");
+    let err = reopened
+        .commit(cut_while_stale, "2026-12-15T12:32:00Z")
+        .expect_err("cut against stale on-disk transcript must fail cleanly");
+    assert!(matches!(err, EngineError::InvalidTranscriptCut { .. }));
+    assert_eq!(reopened.project(), &seeded.initial_project);
+
+    let _ = reopened.undo().expect("undo legacy snapshot restore");
+    assert_eq!(reopened.project(), &post_cut_project);
+    assert_eq!(
+        reopened.transcript_doc("tr-legacy").expect("post-cut doc").words.len(),
+        3
+    );
+
+    // 5. Verify that taking a snapshot after RegisterTranscript -> undo (TranscriptRemoved) ->
+    // redo (re-registers asset while leaving transcript_docs unloaded in memory) backfills the
+    // matching on-disk transcript doc so restoring after a subsequent cut restores both zonda.json
+    // and assets/transcripts/<id>.json cleanly.
+    let second_doc = TranscriptDocument {
+        schema_version: TRANSCRIPT_SCHEMA_VERSION,
+        id: "tr-redo".to_string(),
+        source_media_id: Some("media-video".to_string()),
+        language: "en".to_string(),
+        words: make_words(&[
+            ("Alpha", 0, 200),
+            ("beta", 200, 450),
+            ("gamma", 450, 700),
+        ]),
+    };
+    let second_asset = save_transcript_asset(&seeded.project_dir, &second_doc, None)
+        .expect("save second transcript");
+    let second_tr_path = seeded.project_dir.join(&second_asset.asset_path);
+    let second_pre_bytes = fs::read(&second_tr_path).expect("read second transcript");
+
+    let reg_tx = Transaction::single(
+        "Register second transcript",
+        Command::RegisterTranscript {
+            transcript: second_asset,
+        },
+    )
+    .expect("register tx");
+    let _ = reopened
+        .commit(reg_tx, "2026-12-15T12:33:00Z")
+        .expect("commit RegisterTranscript");
+    let _ = reopened.undo().expect("undo RegisterTranscript (TranscriptRemoved)");
+    let _ = reopened.redo().expect("redo RegisterTranscript");
+    assert!(
+        reopened.transcript_doc("tr-redo").is_none(),
+        "redoing RegisterTranscript after TranscriptRemoved leaves doc unloaded in memory"
+    );
+
+    let snap_after_redo = reopened
+        .create_named_snapshot("After redo RegisterTranscript", "2026-12-15T12:35:00Z")
+        .expect("create snapshot after redo RegisterTranscript");
+    let cut_second = Transaction::single(
+        "Cut word 1 in second transcript",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-redo".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 1,
+                end_index: 1,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("cut second");
+    let _ = reopened
+        .commit(cut_second, "2026-12-15T12:36:00Z")
+        .expect("commit cut second");
+    assert_eq!(reopened.transcript_doc("tr-redo").expect("doc").words.len(), 2);
+
+    let _ = reopened
+        .restore_snapshot(&snap_after_redo.snapshot_id)
+        .expect("restore snapshot captured after redo RegisterTranscript");
+    assert_eq!(
+        fs::read(&second_tr_path).expect("restored second transcript"),
+        second_pre_bytes
+    );
+    assert_eq!(reopened.transcript_doc("tr-redo").expect("doc").words.len(), 3);
 }
 
 #[test]

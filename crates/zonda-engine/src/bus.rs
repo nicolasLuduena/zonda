@@ -8,6 +8,7 @@ use zonda_doc::{
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
+    TranscriptDocDelta,
 };
 
 use crate::error::EngineError;
@@ -925,16 +926,17 @@ fn apply_command(
                     .map(Box::new),
                 None => transcript_docs.remove(&transcript_id).map(Box::new),
             };
+            let forward_delta =
+                TranscriptDocDelta::from_docs(old_doc.as_deref(), transcript.as_deref())?;
+            let inverse_delta = forward_delta.invert()?;
             Ok((
                 DiffOp::TranscriptDocUpdated {
                     transcript_id: transcript_id.clone(),
-                    old_transcript_doc: old_doc.clone(),
-                    new_transcript_doc: transcript.clone(),
+                    delta: forward_delta,
                 },
                 DiffOp::TranscriptDocUpdated {
                     transcript_id,
-                    old_transcript_doc: transcript,
-                    new_transcript_doc: old_doc,
+                    delta: inverse_delta,
                 },
             ))
         }
@@ -2155,20 +2157,17 @@ fn apply_diff_op(
         }
         DiffOp::TranscriptDocUpdated {
             transcript_id,
-            old_transcript_doc,
-            new_transcript_doc,
+            delta,
         } => {
-            let current = transcript_docs.get(transcript_id);
-            let expected_old = old_transcript_doc.as_deref();
-            if current != expected_old {
-                return Err(EngineError::CorruptHistory {
+            let next_doc = delta
+                .apply(transcript_docs.get(transcript_id))
+                .map_err(|_| EngineError::CorruptHistory {
                     reason: "transcript document state diverged from undo history",
-                });
-            }
-            match new_transcript_doc {
+                })?;
+            match next_doc {
                 Some(doc) => {
                     doc.validate()?;
-                    transcript_docs.insert(transcript_id.clone(), (**doc).clone());
+                    transcript_docs.insert(transcript_id.clone(), doc);
                 }
                 None => {
                     let _ = transcript_docs.remove(transcript_id);

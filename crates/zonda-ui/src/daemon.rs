@@ -1467,8 +1467,7 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
             }
             DiffOp::TranscriptDocUpdated {
                 transcript_id: _,
-                old_transcript_doc: _,
-                new_transcript_doc: _,
+                delta: _,
             } => {
                 op.validate().map_err(|err| DaemonError::MirrorApply {
                     reason: err.to_string(),

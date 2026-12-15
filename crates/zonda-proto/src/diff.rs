@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
     MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, MAX_TRANSCRIPT_WORDS, Page,
-    Project, SmartMedia, Track, TranscriptAsset, TranscriptDocument, TranscriptWord, Transform2D,
+    Project, SmartMedia, Track, TranscriptAsset, TranscriptWord, Transform2D,
     Variable, VariableId, VariableValue, validate_copy_doc_content, validate_copy_doc_path,
     validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
@@ -19,6 +19,7 @@ use crate::command::{
     validate_variable_proto,
 };
 use crate::error::ProtoError;
+use crate::transcript_delta::TranscriptDocDelta;
 
 /// Recorded `(width, height)` dimensions for a single [`zonda_doc::Page`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,10 +468,7 @@ pub enum DiffOp {
     },
     TranscriptDocUpdated {
         transcript_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        old_transcript_doc: Option<Box<TranscriptDocument>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        new_transcript_doc: Option<Box<TranscriptDocument>>,
+        delta: TranscriptDocDelta,
     },
     TrackAdded {
         composition_id: String,
@@ -868,28 +866,10 @@ impl DiffOp {
             }
             Self::TranscriptDocUpdated {
                 transcript_id,
-                old_transcript_doc,
-                new_transcript_doc,
+                delta,
             } => {
                 validate_identifier(transcript_id, "diff.transcript_id")?;
-                if let Some(old) = old_transcript_doc {
-                    old.validate()?;
-                    if old.id != *transcript_id {
-                        return Err(ProtoError::InvalidField {
-                            field: "diff.old_transcript_doc",
-                            reason: "old_transcript_doc.id must match transcript_id",
-                        });
-                    }
-                }
-                if let Some(new) = new_transcript_doc {
-                    new.validate()?;
-                    if new.id != *transcript_id {
-                        return Err(ProtoError::InvalidField {
-                            field: "diff.new_transcript_doc",
-                            reason: "new_transcript_doc.id must match transcript_id",
-                        });
-                    }
-                }
+                delta.validate(transcript_id)?;
                 Ok(())
             }
             Self::TrackAdded {

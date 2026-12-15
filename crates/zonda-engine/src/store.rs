@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{
-    DocError, MAX_TRANSCRIPT_BYTES, ParseLimits, Project, TranscriptDocument,
+    DocError, MAX_TRANSCRIPT_BYTES, ParseLimits, Project, TranscriptAsset, TranscriptDocument,
     load_project_dir_with_limits, load_transcript_asset_with_limits, read_bounded_file,
     read_copy_doc, read_copy_docs, remove_copy_doc_file, resolve_copy_doc_path,
-    resolve_project_asset_path, save_project_dir, save_transcript_asset,
+    resolve_project_asset_path, save_project_dir, save_transcript_asset, sha256_bytes,
     validate_copy_doc_sync_targets, validate_json_depth, validate_relative_transcript_asset_path,
     write_copy_doc_atomic,
 };
@@ -180,11 +180,17 @@ impl ProjectEngine {
     ) -> Result<SnapshotMetadata, EngineError> {
         let label_str = label.into();
         let ts = timestamp.into();
+        let snapshot_transcript_docs = collect_snapshot_transcript_docs(
+            &self.project_dir,
+            self.bus.project(),
+            self.bus.transcript_docs(),
+            self.limits,
+        )?;
         SnapshotStore::create_snapshot(
             &self.project_dir,
             self.bus.project(),
             self.bus.copy_docs(),
-            self.bus.transcript_docs(),
+            &snapshot_transcript_docs,
             self.bus.revision(),
             &label_str,
             kind,
@@ -237,17 +243,18 @@ impl ProjectEngine {
         let restored_updated_at = captured_project.updated_at.clone();
         let tx_label = format!("Restore snapshot {} ({})", meta.snapshot_id, meta.label);
 
+        let current_transcripts = self.bus.transcript_docs();
         let mut commands = Vec::with_capacity(
             1usize
                 .saturating_add(captured_transcript_docs.len())
-                .saturating_add(self.bus.transcript_docs().len()),
+                .saturating_add(current_transcripts.len()),
         );
+        let captured_transcript_assets = captured_project.transcripts.clone();
         commands.push(Command::RestoreDocument {
             document: Box::new(captured_project),
             copy_docs: captured_copy_docs,
         });
 
-        let current_transcripts = self.bus.transcript_docs();
         for (id, captured_doc) in &captured_transcript_docs {
             if current_transcripts.get(id) != Some(captured_doc) {
                 commands.push(Command::RestoreTranscriptDoc {
@@ -256,12 +263,17 @@ impl ProjectEngine {
                 });
             }
         }
-        for id in current_transcripts.keys() {
+        for (id, current_doc) in current_transcripts {
             if !captured_transcript_docs.contains_key(id) {
-                commands.push(Command::RestoreTranscriptDoc {
-                    transcript_id: id.clone(),
-                    transcript: None,
-                });
+                let still_matches_restored_asset = captured_transcript_assets
+                    .get(id)
+                    .is_some_and(|asset| transcript_doc_matches_asset(current_doc, asset));
+                if !still_matches_restored_asset {
+                    commands.push(Command::RestoreTranscriptDoc {
+                        transcript_id: id.clone(),
+                        transcript: None,
+                    });
+                }
             }
         }
 
@@ -494,6 +506,43 @@ fn transcript_parse_limits(engine_limits: ParseLimits) -> ParseLimits {
     }
 }
 
+fn transcript_doc_matches_asset(doc: &TranscriptDocument, asset: &TranscriptAsset) -> bool {
+    if doc.id != asset.id
+        || doc.language != asset.language
+        || doc.words.len() != asset.word_count as usize
+        || doc.duration() != asset.duration
+    {
+        return false;
+    }
+    doc.to_json_pretty()
+        .is_ok_and(|rendered| sha256_bytes(rendered.as_bytes()) == asset.sha256)
+}
+
+fn collect_snapshot_transcript_docs(
+    canonical_dir: &Path,
+    project: &Project,
+    loaded_transcripts: &BTreeMap<String, TranscriptDocument>,
+    engine_limits: ParseLimits,
+) -> Result<BTreeMap<String, TranscriptDocument>, EngineError> {
+    let mut snapshot_docs = loaded_transcripts.clone();
+    let limits = transcript_parse_limits(engine_limits);
+    for (id, asset) in &project.transcripts {
+        if snapshot_docs.contains_key(id) {
+            continue;
+        }
+        match load_transcript_asset_with_limits(canonical_dir, &asset.asset_path, limits) {
+            Ok(doc) if transcript_doc_matches_asset(&doc, asset) => {
+                snapshot_docs.insert(id.clone(), doc);
+            }
+            Ok(_) => {}
+            Err(DocError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EngineError::Doc(err)),
+        }
+    }
+    Ok(snapshot_docs)
+}
+
 fn load_project_transcript_docs(
     canonical_dir: &Path,
     project: &Project,
@@ -504,7 +553,9 @@ fn load_project_transcript_docs(
     for (id, asset) in &project.transcripts {
         match load_transcript_asset_with_limits(canonical_dir, &asset.asset_path, limits) {
             Ok(doc) => {
-                if doc.id == *id {
+                // Skip stale or out-of-sync on-disk transcript files (e.g., after restoring a
+                // legacy snapshot that had no captured transcript row) rather than failing open.
+                if transcript_doc_matches_asset(&doc, asset) {
                     map.insert(id.clone(), doc);
                 }
             }
@@ -527,35 +578,46 @@ fn preload_transcripts_for_tx(
     engine_limits: ParseLimits,
 ) -> Result<(), EngineError> {
     let limits = transcript_parse_limits(engine_limits);
-    let mut pending_paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending_assets: BTreeMap<String, (TranscriptAsset, bool)> = BTreeMap::new();
 
     for cmd in &tx.commands {
         match cmd {
             Command::RegisterTranscript { transcript } => {
                 if !staged.transcript_docs().contains_key(&transcript.id) {
-                    pending_paths
-                        .insert(transcript.id.clone(), transcript.asset_path.clone());
+                    pending_assets
+                        .entry(transcript.id.clone())
+                        .or_insert_with(|| (transcript.clone(), false));
                 }
             }
             Command::TranscriptCut { transcript_id, .. } => {
                 if !staged.transcript_docs().contains_key(transcript_id)
-                    && !pending_paths.contains_key(transcript_id)
                     && let Some(asset) = staged.project().transcripts.get(transcript_id)
                 {
-                    pending_paths.insert(transcript_id.clone(), asset.asset_path.clone());
+                    pending_assets.insert(transcript_id.clone(), (asset.clone(), true));
                 }
             }
             _ => {}
         }
     }
 
-    for (id, asset_path) in pending_paths {
-        match load_transcript_asset_with_limits(project_dir, &asset_path, limits) {
+    for (id, (asset, require_match)) in pending_assets {
+        match load_transcript_asset_with_limits(project_dir, &asset.asset_path, limits) {
             Ok(doc) => {
                 if doc.id != id {
-                    return Err(EngineError::InvalidTranscriptCut {
-                        reason: "loaded transcript document id does not match TranscriptAsset.id",
-                    });
+                    if require_match {
+                        return Err(EngineError::InvalidTranscriptCut {
+                            reason: "loaded transcript document id does not match TranscriptAsset.id",
+                        });
+                    }
+                    continue;
+                }
+                if !transcript_doc_matches_asset(&doc, &asset) {
+                    if require_match {
+                        return Err(EngineError::InvalidTranscriptCut {
+                            reason: "transcript document metadata diverged from registered TranscriptAsset",
+                        });
+                    }
+                    continue;
                 }
                 staged.insert_loaded_transcript_doc(id, doc)?;
             }

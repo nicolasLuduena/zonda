@@ -29,6 +29,7 @@ pub use diff::{
 };
 pub use error::ProtoError;
 pub use transcript_delta::{
-    apply_audio_track_clips_delta, apply_track_clips_delta, apply_transcript_words_delta,
-    collapse_tick_across_removed_ranges, expand_tick_across_removed_ranges,
+    TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta,
+    apply_track_clips_delta, apply_transcript_words_delta, collapse_tick_across_removed_ranges,
+    expand_tick_across_removed_ranges,
 };

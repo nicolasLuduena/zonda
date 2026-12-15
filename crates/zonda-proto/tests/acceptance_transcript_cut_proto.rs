@@ -3,7 +3,7 @@ use zonda_doc::{
 };
 use zonda_proto::{
     Command, DiffKind, DiffOp, DocumentDiff, MAX_TRANSCRIPT_CUT_SPANS, ProtoError, Transaction,
-    TranscriptCutMode, TranscriptCutSpan, apply_transcript_words_delta,
+    TranscriptCutMode, TranscriptCutSpan, TranscriptDocDelta, apply_transcript_words_delta,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -343,4 +343,19 @@ fn transcript_cut_applied_diff_roundtrips_and_validates_invariants() {
         reverted: false,
     };
     assert!(empty_tr_bad_op.validate().is_err());
+
+    // TranscriptDocDelta produces a compact shift-aware Patched delta that round-trips and inverts.
+    let doc_delta =
+        TranscriptDocDelta::from_docs(Some(&old_doc), Some(&new_doc)).expect("build doc delta");
+    assert!(matches!(doc_delta, TranscriptDocDelta::Patched { .. }));
+    doc_delta.validate("tr-1").expect("valid doc delta");
+    let applied_new = doc_delta
+        .apply(Some(&old_doc))
+        .expect("apply forward doc delta");
+    assert_eq!(applied_new.as_ref(), Some(&new_doc));
+    let inv_delta = doc_delta.invert().expect("invert doc delta");
+    let applied_old = inv_delta
+        .apply(Some(&new_doc))
+        .expect("apply inverse doc delta");
+    assert_eq!(applied_old.as_ref(), Some(&old_doc));
 }
