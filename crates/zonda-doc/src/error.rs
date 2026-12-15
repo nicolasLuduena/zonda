@@ -1,0 +1,47 @@
+use std::path::PathBuf;
+
+/// Structured errors returned by `zonda-doc` persistence, validation, and path guards.
+#[derive(Debug, thiserror::Error)]
+pub enum DocError {
+    #[error("invalid project name `{name}`: {reason}")]
+    InvalidProjectName { name: String, reason: &'static str },
+
+    #[error("invalid project field `{field}`: {reason}")]
+    InvalidField {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("path traversal or symlink escape rejected: {}", path.display())]
+    PathTraversal { path: PathBuf },
+
+    #[error("expected a directory at {}", path.display())]
+    NotADirectory { path: PathBuf },
+
+    #[error("project already exists at {}", path.display())]
+    ProjectAlreadyExists { path: PathBuf },
+
+    #[error("missing project file at {}", path.display())]
+    MissingProjectFile { path: PathBuf },
+
+    #[error("file exceeds maximum allowed size ({actual} bytes > {max} bytes)")]
+    FileTooLarge { actual: u64, max: usize },
+
+    #[error("JSON nesting depth exceeds maximum allowed depth of {max_depth}")]
+    NestingTooDeep { max_depth: usize },
+
+    #[error("unsupported zonda.json schema_version {found} (expected {expected})")]
+    UnsupportedSchemaVersion { found: u32, expected: u32 },
+
+    #[error("invalid UTF-8 in project document: {source}")]
+    InvalidUtf8 { source: std::str::Utf8Error },
+
+    #[error("malformed zonda.json: {source}")]
+    MalformedJson { source: serde_json::Error },
+
+    #[error("I/O error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
