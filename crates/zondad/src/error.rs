@@ -49,6 +49,12 @@ pub enum DaemonError {
     #[error("invalid media tool request: {reason}")]
     InvalidMediaToolRequest { reason: &'static str },
 
+    #[error("invalid social copy guide request: {reason}")]
+    InvalidCopyGuideRequest { reason: &'static str },
+
+    #[error("copy doc `{target}` not found")]
+    CopyDocNotFound { target: String },
+
     #[error("chat thread `{thread_id}` already exists")]
     ChatThreadExists { thread_id: String },
 

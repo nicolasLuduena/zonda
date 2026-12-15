@@ -25,7 +25,8 @@ use crate::error::DaemonError;
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
+    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, EvaluateCopyGuideRequest,
+    EvaluateCopyGuideResponse, HealthResponse, InstantiateCopyTemplateRequest, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
     SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
@@ -465,6 +466,32 @@ impl DaemonClient {
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
         self.request_json(Method::POST, "/v1/plugins/brand-kits/apply", &req)
+            .await
+    }
+
+    pub async fn instantiate_copy_template(
+        &self,
+        req: &InstantiateCopyTemplateRequest,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(dir) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(dir))?;
+        }
+        self.request_json(Method::POST, "/v1/plugins/social-copy/instantiate", req)
+            .await
+    }
+
+    pub async fn evaluate_copy_guide(
+        &self,
+        req: &EvaluateCopyGuideRequest,
+    ) -> Result<EvaluateCopyGuideResponse, DaemonError> {
+        if let Some(dir) = req.project_dir.as_deref() {
+            validate_no_traversal(Path::new(dir))?;
+        }
+        if let Some(dir) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(dir))?;
+        }
+        self.request_json(Method::POST, "/v1/plugins/social-copy/evaluate", req)
             .await
     }
 
