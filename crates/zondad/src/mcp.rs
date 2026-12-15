@@ -558,6 +558,48 @@ enum McpCallFailure {
     ToolError(String),
 }
 
+fn reject_unknown_arg_keys(
+    args_obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), McpCallFailure> {
+    for key in args_obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(McpCallFailure::ToolError(format!(
+                "unexpected argument `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn optional_str_arg<'a>(
+    args_obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, McpCallFailure> {
+    match args_obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(McpCallFailure::ToolError(format!(
+            "argument `{key}` must be a string"
+        ))),
+    }
+}
+
+fn required_str_arg<'a>(
+    args_obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, McpCallFailure> {
+    match args_obj.get(key) {
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(McpCallFailure::ToolError(format!(
+            "argument `{key}` must be a string"
+        ))),
+        None => Err(McpCallFailure::ToolError(format!(
+            "missing required string argument `{key}`"
+        ))),
+    }
+}
+
 async fn dispatch_mcp_tool_call(
     state: &AppState,
     host: &dyn AgentHost,
@@ -575,45 +617,43 @@ async fn dispatch_mcp_tool_call(
         }
     };
 
-    let raw_project_dir = args_obj
-        .get("project_dir")
-        .and_then(Value::as_str);
+    let raw_project_dir = optional_str_arg(&args_obj, "project_dir")?;
 
     match tool_name {
         MCP_TOOL_INSPECT_PROJECT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             host.inspect_project(&project_dir)
                 .await
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_INSPECT_DELIVERABLE => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "deliverable_id"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
-            let Some(deliverable_id) = args_obj.get("deliverable_id").and_then(Value::as_str)
-            else {
-                return Err(McpCallFailure::ToolError(
-                    "inspect_deliverable requires string `deliverable_id`".to_string(),
-                ));
-            };
+            let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?;
             host.inspect_deliverable(&project_dir, deliverable_id)
                 .await
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_INSPECT_COPY_DOCS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "path"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
-            let path = args_obj.get("path").and_then(Value::as_str);
+            let path = optional_str_arg(&args_obj, "path")?;
             host.inspect_copy_docs(&project_dir, path)
                 .await
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_INSPECT_TRANSCRIPT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "media_id", "path"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
-            let media_id = args_obj.get("media_id").and_then(Value::as_str);
-            let path = args_obj.get("path").and_then(Value::as_str);
+            let media_id = optional_str_arg(&args_obj, "media_id")?;
+            let path = optional_str_arg(&args_obj, "path")?;
             host.inspect_transcript(&project_dir, media_id, path)
                 .await
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_DISPATCH_TRANSACTION => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "transaction"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let Some(tx_val) = args_obj.get("transaction").cloned() else {
                 return Err(McpCallFailure::ToolError(
@@ -639,21 +679,24 @@ async fn dispatch_mcp_tool_call(
                 .map_err(|e| McpCallFailure::ToolError(format!("failed to serialize diff: {e}")))
         }
         MCP_TOOL_RUN_MEDIA_TOOL => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "tool_name", "args"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
-            let Some(media_tool_name) = args_obj.get("tool_name").and_then(Value::as_str) else {
-                return Err(McpCallFailure::ToolError(
-                    "run_media_tool requires string `tool_name`".to_string(),
-                ));
+            let media_tool_name = required_str_arg(&args_obj, "tool_name")?;
+            let tool_args = match args_obj.get("args") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(_) => {
+                    return Err(McpCallFailure::ToolError(
+                        "argument `args` must be a JSON object".to_string(),
+                    ));
+                }
             };
-            let tool_args = args_obj
-                .get("args")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
             host.run_media_tool(&project_dir, media_tool_name, tool_args)
                 .await
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_RELOAD_PLUGINS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
             let project_dir = match (auth, raw_project_dir) {
                 (RequestAuth::McpSession { .. }, _) => {
                     Some(resolve_authorized_project_dir(auth, raw_project_dir)?)

@@ -516,7 +516,7 @@ impl SnapshotStore {
         }
 
         let project = Project::from_json_bytes_with_limits(&decompressed, limits)?;
-        let copy_docs = load_snapshot_copy_docs(&conn, snapshot_id)?;
+        let copy_docs = load_snapshot_copy_docs(&conn, snapshot_id, limits)?;
         Ok((meta, project, copy_docs))
     }
 }
@@ -524,10 +524,12 @@ impl SnapshotStore {
 fn load_snapshot_copy_docs(
     conn: &Connection,
     snapshot_id: &str,
+    limits: ParseLimits,
 ) -> Result<BTreeMap<String, String>, EngineError> {
     if !table_exists(conn, "snapshot_copy_docs")? {
         return Ok(BTreeMap::new());
     }
+    let max_doc_bytes = MAX_COPY_DOC_BYTES.min(limits.max_bytes);
 
     let doc_count: i64 = conn
         .query_row(
@@ -603,12 +605,12 @@ fn load_snapshot_copy_docs(
                 reason: "Copy Doc compressed blob length mismatch in history.db",
             });
         }
-        if uncomp > MAX_COPY_DOC_BYTES as u64
-            || blob_len > (MAX_COPY_DOC_BYTES as u64).saturating_add(1024)
+        if uncomp > max_doc_bytes as u64
+            || blob_len > (max_doc_bytes as u64).saturating_add(1024)
         {
             return Err(EngineError::Doc(DocError::FileTooLarge {
                 actual: uncomp.max(blob_len),
-                max: MAX_COPY_DOC_BYTES,
+                max: max_doc_bytes,
             }));
         }
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -639,7 +641,7 @@ fn load_snapshot_copy_docs(
                 reason: "Copy Doc compressed blob length does not match metadata",
             });
         }
-        let decompressed = decompress_gzip_bounded(&compressed, uncomp, MAX_COPY_DOC_BYTES)?;
+        let decompressed = decompress_gzip_bounded(&compressed, uncomp, max_doc_bytes)?;
         if decompressed.len() as u64 != uncomp {
             return Err(EngineError::CorruptSnapshot {
                 reason: "Copy Doc decompressed length does not match metadata",

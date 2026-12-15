@@ -426,6 +426,7 @@ impl ChatManager {
         let project_dir_bg = project_str.clone();
         let thread_id_bg = req.thread_id.clone();
         let turn_id_bg = turn_id.clone();
+        let mcp_security_bg = self.mcp_security.clone();
 
         // Hold `in_flight` across `tokio::spawn` (non-blocking) so a fast-completing turn task
         // cannot clear `in_flight` before this slot is populated.
@@ -444,6 +445,7 @@ impl ChatManager {
                     turn_byte_budget,
                     turn_handle,
                     ws_tx,
+                    mcp_security_bg,
                     post_turn_snapshot,
                 )
                 .await;
@@ -625,10 +627,6 @@ async fn ensure_live_session(
 }
 
 async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
-    {
-        let mut mut_guard = runtime.turn_mutation.lock().await;
-        *mut_guard = None;
-    }
     let in_flight = {
         let mut guard = runtime.in_flight.lock().await;
         guard.take()
@@ -644,6 +642,11 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
             task.abort();
             let _ = task.await;
         }
+    }
+
+    {
+        let mut mut_guard = runtime.turn_mutation.lock().await;
+        *mut_guard = None;
     }
 
     let cached_session = {
@@ -668,6 +671,7 @@ async fn drive_turn_stream(
     turn_byte_budget: usize,
     mut handle: zonda_acp::PromptTurnHandle,
     ws_tx: broadcast::Sender<WsServerMessage>,
+    mcp_security: Option<SecurityState>,
     post_turn_snapshot: Option<PostTurnSnapshotCallback>,
 ) {
     let mut sequence: u64 = 0;
@@ -974,6 +978,9 @@ async fn drive_turn_stream(
             }
         };
         if let Some(broken) = should_shutdown {
+            if let Some(sec) = &mcp_security {
+                sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
+            }
             let _ = broken.shutdown().await;
         }
     }

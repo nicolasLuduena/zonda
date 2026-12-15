@@ -473,6 +473,39 @@ async fn mcp_protocol_errors_media_tools_plugin_reload_and_symlink_guards_behave
     let parsed: Value = serde_json::from_str(&body).expect("json");
     assert_eq!(parsed["error"]["code"], -32602);
 
+    // wrong-type and unknown tool arguments -> isError: true
+    let (_, body) = post_mcp(
+        port,
+        &token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": MCP_TOOL_INSPECT_PROJECT,
+                "arguments": { "project_dir": 12345 }
+            }
+        }),
+    );
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["result"]["isError"], true);
+
+    let (_, body) = post_mcp(
+        port,
+        &token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": MCP_TOOL_INSPECT_PROJECT,
+                "arguments": { "project_dir": proj_str, "unexpected_key": true }
+            }
+        }),
+    );
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["result"]["isError"], true);
+
     // run_media_tool: list_media, probe_media, and unsupported tool rejection
     let (_, body) = post_mcp(
         port,

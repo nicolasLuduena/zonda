@@ -1007,10 +1007,15 @@ fn call_mcp_rpc(mcp: &HttpMcpEndpoint, payload: &Value) -> Result<Value, String>
         .flush()
         .map_err(|e| format!("failed flushing MCP request: {e}"))?;
 
+    const MAX_MOCK_MCP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
     let mut raw_resp = Vec::new();
     stream
+        .take(MAX_MOCK_MCP_RESPONSE_BYTES.saturating_add(1))
         .read_to_end(&mut raw_resp)
         .map_err(|e| format!("failed reading MCP response: {e}"))?;
+    if raw_resp.len() as u64 > MAX_MOCK_MCP_RESPONSE_BYTES {
+        return Err("MCP HTTP response exceeded 4 MiB mock client bound".to_string());
+    }
 
     let resp_text =
         String::from_utf8(raw_resp).map_err(|e| format!("non-UTF-8 MCP HTTP response: {e}"))?;
