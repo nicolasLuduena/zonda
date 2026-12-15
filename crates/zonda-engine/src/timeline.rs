@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
     Clip, Composition, CompositionKind, DocError, MediaKind, Project, SmartMedia, Timeline, Track,
-    TrackKind,
+    TrackKind, TranscriptAsset,
 };
 use zonda_proto::{DiffOp, RippleDeleteTarget, TrackClipsTransition};
 use zonda_time::{Rational, Ticks, TimeError, TimeRange};
@@ -56,16 +56,11 @@ fn find_clip_index(track: &Track, clip_id: &str) -> Result<usize, EngineError> {
         })
 }
 
-fn track_accepts_media(track_kind: TrackKind, media_kind: MediaKind) -> bool {
-    matches!(
-        (track_kind, media_kind),
-        (TrackKind::Video, MediaKind::Video) | (TrackKind::Overlay, MediaKind::Image)
-    )
-}
-
 fn validate_clip_source_bounds(
     clip_id: &str,
+    track_kind: TrackKind,
     media: &BTreeMap<String, SmartMedia>,
+    transcripts: &BTreeMap<String, TranscriptAsset>,
     media_id: &str,
     duration: Ticks,
     source_in: Ticks,
@@ -108,44 +103,71 @@ fn validate_clip_source_bounds(
         });
     }
 
-    let Some(asset) = media.get(media_id) else {
-        return Err(EngineError::Doc(DocError::MissingReference {
-            kind: "smart_media",
-            id: media_id.to_string(),
-        }));
-    };
-
-    if asset.kind == MediaKind::Video {
-        match asset.duration {
-            Some(media_duration) => {
-                // Exact i128 rational inequality:
-                // source_in + duration * (num / den) <= media_duration
-                let den = i128::from(playback_rate.den());
-                let lhs = i128::from(source_in.as_i64())
-                    .checked_mul(den)
-                    .and_then(|s| {
-                        i128::from(duration.as_i64())
-                            .checked_mul(i128::from(playback_rate.num()))
-                            .and_then(|d| s.checked_add(d))
-                    })
-                    .ok_or(DocError::Time(TimeError::Overflow))?;
-                let rhs = i128::from(media_duration.as_i64())
-                    .checked_mul(den)
-                    .ok_or(DocError::Time(TimeError::Overflow))?;
-                if lhs > rhs {
-                    return Err(EngineError::SourceBoundsOutOfRange {
-                        clip_id: clip_id.to_string(),
-                        reason: "source_out exceeds media_duration",
-                    });
-                }
-            }
-            None if require_video_duration => {
-                return Err(EngineError::SourceBoundsOutOfRange {
-                    clip_id: clip_id.to_string(),
-                    reason: "video SmartMedia must declare duration to validate trim source bounds",
+    match track_kind {
+        TrackKind::Video => {
+            let Some(asset) = media.get(media_id) else {
+                return Err(EngineError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: media_id.to_string(),
+                }));
+            };
+            if asset.kind != MediaKind::Video {
+                return Err(EngineError::InvalidTimelineEdit {
+                    reason: "video track clip must reference video SmartMedia",
                 });
             }
-            None => {}
+            match asset.duration {
+                Some(media_duration) => {
+                    // Exact i128 rational inequality:
+                    // source_in + duration * (num / den) <= media_duration
+                    let den = i128::from(playback_rate.den());
+                    let lhs = i128::from(source_in.as_i64())
+                        .checked_mul(den)
+                        .and_then(|s| {
+                            i128::from(duration.as_i64())
+                                .checked_mul(i128::from(playback_rate.num()))
+                                .and_then(|d| s.checked_add(d))
+                        })
+                        .ok_or(DocError::Time(TimeError::Overflow))?;
+                    let rhs = i128::from(media_duration.as_i64())
+                        .checked_mul(den)
+                        .ok_or(DocError::Time(TimeError::Overflow))?;
+                    if lhs > rhs {
+                        return Err(EngineError::SourceBoundsOutOfRange {
+                            clip_id: clip_id.to_string(),
+                            reason: "source_out exceeds media_duration",
+                        });
+                    }
+                }
+                None if require_video_duration => {
+                    return Err(EngineError::SourceBoundsOutOfRange {
+                        clip_id: clip_id.to_string(),
+                        reason: "video SmartMedia must declare duration to validate trim source bounds",
+                    });
+                }
+                None => {}
+            }
+        }
+        TrackKind::Overlay => {
+            let Some(asset) = media.get(media_id) else {
+                return Err(EngineError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: media_id.to_string(),
+                }));
+            };
+            if asset.kind != MediaKind::Image {
+                return Err(EngineError::InvalidTimelineEdit {
+                    reason: "overlay track clip must reference image SmartMedia",
+                });
+            }
+        }
+        TrackKind::Caption => {
+            if !transcripts.contains_key(media_id) {
+                return Err(EngineError::Doc(DocError::MissingReference {
+                    kind: "transcript",
+                    id: media_id.to_string(),
+                }));
+            }
         }
     }
 
@@ -208,6 +230,7 @@ pub(crate) fn apply_trim_clip(
     }
 
     let media_snapshot = project.media.clone();
+    let transcripts_snapshot = project.transcripts.clone();
     let timeline = find_timeline_mut(project, &composition_id)?;
     if new_range.end > timeline.duration {
         return Err(EngineError::InvalidTimelineEdit {
@@ -223,6 +246,7 @@ pub(crate) fn apply_trim_clip(
             kind: "track",
             id: track_id.clone(),
         })?;
+    let track_kind = track.kind;
     let clip_idx = find_clip_index(track, &clip_id)?;
 
     let (old_timeline_in, old_duration, old_source_in, media_id, playback_rate) = {
@@ -241,7 +265,9 @@ pub(crate) fn apply_trim_clip(
 
     validate_clip_source_bounds(
         &clip_id,
+        track_kind,
         &media_snapshot,
+        &transcripts_snapshot,
         &media_id,
         duration,
         source_in,
@@ -297,6 +323,7 @@ pub(crate) fn apply_split_clip(
     new_clip_name: Option<String>,
 ) -> Result<(DiffOp, DiffOp), EngineError> {
     let media_snapshot = project.media.clone();
+    let transcripts_snapshot = project.transcripts.clone();
     let timeline = find_timeline_mut(project, &composition_id)?;
 
     // Clip IDs must be unique across all tracks in the timeline.
@@ -317,6 +344,7 @@ pub(crate) fn apply_split_clip(
             kind: "track",
             id: track_id.clone(),
         })?;
+    let track_kind = track.kind;
     let clip_idx = find_clip_index(track, &clip_id)?;
 
     let original = track
@@ -356,7 +384,9 @@ pub(crate) fn apply_split_clip(
 
     validate_clip_source_bounds(
         &clip_id,
+        track_kind,
         &media_snapshot,
+        &transcripts_snapshot,
         &original.media_id,
         left_duration,
         original.source_in,
@@ -365,7 +395,9 @@ pub(crate) fn apply_split_clip(
     )?;
     validate_clip_source_bounds(
         &new_clip_id,
+        track_kind,
         &media_snapshot,
+        &transcripts_snapshot,
         &original.media_id,
         right_duration,
         right_source_in,
@@ -433,13 +465,14 @@ pub(crate) fn apply_move_clip(
     }
 
     let media_snapshot = project.media.clone();
+    let transcripts_snapshot = project.transcripts.clone();
     let timeline = find_timeline_mut(project, &composition_id)?;
 
     let from_track_idx = find_track_index(timeline, &track_id)?;
     let to_track_id = target_track_id.unwrap_or_else(|| track_id.clone());
     let to_track_idx = find_track_index(timeline, &to_track_id)?;
 
-    let (from_index, old_timeline_in, clip_duration, media_id) = {
+    let (from_track_kind, from_index, old_timeline_in, clip_duration, media_id) = {
         let from_track = timeline
             .tracks
             .get(from_track_idx)
@@ -455,14 +488,13 @@ pub(crate) fn apply_move_clip(
                 kind: "clip",
                 id: clip_id.clone(),
             })?;
-        (from_index, clip.timeline_in, clip.duration, clip.media_id.clone())
-    };
-
-    let Some(asset) = media_snapshot.get(&media_id) else {
-        return Err(EngineError::Doc(DocError::MissingReference {
-            kind: "smart_media",
-            id: media_id,
-        }));
+        (
+            from_track.kind,
+            from_index,
+            clip.timeline_in,
+            clip.duration,
+            clip.media_id.clone(),
+        )
     };
 
     let target_track = timeline
@@ -472,11 +504,49 @@ pub(crate) fn apply_move_clip(
             kind: "track",
             id: to_track_id.clone(),
         })?;
-    if !track_accepts_media(target_track.kind, asset.kind) {
+    if from_track_kind != target_track.kind {
         return Err(EngineError::IncompatibleTrackKind {
             clip_id,
             target_track_id: to_track_id,
         });
+    }
+    match target_track.kind {
+        TrackKind::Video => {
+            let Some(asset) = media_snapshot.get(&media_id) else {
+                return Err(EngineError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: media_id,
+                }));
+            };
+            if asset.kind != MediaKind::Video {
+                return Err(EngineError::IncompatibleTrackKind {
+                    clip_id,
+                    target_track_id: to_track_id,
+                });
+            }
+        }
+        TrackKind::Overlay => {
+            let Some(asset) = media_snapshot.get(&media_id) else {
+                return Err(EngineError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: media_id,
+                }));
+            };
+            if asset.kind != MediaKind::Image {
+                return Err(EngineError::IncompatibleTrackKind {
+                    clip_id,
+                    target_track_id: to_track_id,
+                });
+            }
+        }
+        TrackKind::Caption => {
+            if !transcripts_snapshot.contains_key(&media_id) {
+                return Err(EngineError::Doc(DocError::MissingReference {
+                    kind: "transcript",
+                    id: media_id,
+                }));
+            }
+        }
     }
 
     let new_range =
@@ -557,9 +627,11 @@ fn generate_unique_ripple_clip_id(base_id: &str, used_ids: &mut BTreeSet<String>
 
 fn compute_ripple_deleted_clips_for_range(
     clips: &[Clip],
+    track_kind: TrackKind,
     range: TimeRange,
     removed_dur: Ticks,
     media: &BTreeMap<String, SmartMedia>,
+    transcripts: &BTreeMap<String, TranscriptAsset>,
     used_ids: &mut BTreeSet<String>,
 ) -> Result<Vec<Clip>, EngineError> {
     let mut out = Vec::with_capacity(clips.len());
@@ -603,7 +675,9 @@ fn compute_ripple_deleted_clips_for_range(
                 .map_err(DocError::Time)?;
             validate_clip_source_bounds(
                 &clip.id,
+                track_kind,
                 media,
+                transcripts,
                 &clip.media_id,
                 new_dur,
                 clip.source_in,
@@ -633,7 +707,9 @@ fn compute_ripple_deleted_clips_for_range(
                 .map_err(DocError::Time)?;
             validate_clip_source_bounds(
                 &clip.id,
+                track_kind,
                 media,
+                transcripts,
                 &clip.media_id,
                 remaining_dur,
                 new_source_in,
@@ -669,7 +745,9 @@ fn compute_ripple_deleted_clips_for_range(
 
         validate_clip_source_bounds(
             &clip.id,
+            track_kind,
             media,
+            transcripts,
             &clip.media_id,
             left_dur,
             clip.source_in,
@@ -679,7 +757,9 @@ fn compute_ripple_deleted_clips_for_range(
         let right_id = generate_unique_ripple_clip_id(&clip.id, used_ids);
         validate_clip_source_bounds(
             &right_id,
+            track_kind,
             media,
+            transcripts,
             &clip.media_id,
             right_dur,
             right_source_in,
@@ -709,6 +789,7 @@ pub(crate) fn apply_ripple_delete(
     target: RippleDeleteTarget,
 ) -> Result<(DiffOp, DiffOp), EngineError> {
     let media_snapshot = project.media.clone();
+    let transcripts_snapshot = project.transcripts.clone();
     let timeline = find_timeline_mut(project, &composition_id)?;
 
     let (removed_range, track_transitions) = match target {
@@ -795,12 +876,15 @@ pub(crate) fn apply_ripple_delete(
                         .ok_or(EngineError::InvalidTimelineEdit {
                             reason: "target track disappeared during ripple delete",
                         })?;
+                let track_kind = track.kind;
                 let old_clips = track.clips.clone();
                 let new_clips = compute_ripple_deleted_clips_for_range(
                     &old_clips,
+                    track_kind,
                     range,
                     removed_dur,
                     &media_snapshot,
+                    &transcripts_snapshot,
                     &mut used_ids,
                 )?;
                 track.clips = new_clips.clone();

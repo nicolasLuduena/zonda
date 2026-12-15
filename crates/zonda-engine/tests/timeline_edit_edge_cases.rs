@@ -1,6 +1,6 @@
 use zonda_doc::{
     Clip, ColorRgba, Composition, CompositionKind, EvaluatedLayer, MediaKind, MediaStorage,
-    Project, SmartMedia, Timeline, Track, TrackKind, Transform2D, eval,
+    Project, SmartMedia, Timeline, Track, TrackKind, TranscriptAsset, Transform2D, eval,
 };
 use zonda_engine::{CommandBus, EngineError};
 use zonda_proto::{Command, RippleDeleteTarget, Transaction};
@@ -494,4 +494,139 @@ fn smart_media_validation_rejects_image_duration_and_non_positive_video_duration
 
     let neg_vid = make_video("vid-neg", Some(Ticks::new(-5)));
     assert!(neg_vid.validate().is_err());
+}
+
+#[test]
+fn caption_track_supports_trim_split_move_and_ripple_delete_and_rejects_cross_kind_move() {
+    let mut project = Project::new("Caption Edits", "2026-12-15T12:00:00Z").expect("new");
+    let four_secs = Ticks::from_seconds(4).expect("4s");
+    let one_sec = Ticks::from_seconds(1).expect("1s");
+    let two_secs = Ticks::from_seconds(2).expect("2s");
+
+    project
+        .media
+        .insert("v1".to_string(), make_video("v1", Some(four_secs)));
+    project.transcripts.insert(
+        "tr-1".to_string(),
+        TranscriptAsset {
+            id: "tr-1".to_string(),
+            source_media_id: "v1".to_string(),
+            language: "en".to_string(),
+            asset_path: "assets/transcripts/tr-1.json".to_string(),
+            sha256: "c".repeat(64),
+            word_count: 4,
+        },
+    );
+
+    project.compositions.insert(
+        "comp".to_string(),
+        Composition {
+            id: "comp".to_string(),
+            name: "Subtitled".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: four_secs,
+                    tracks: vec![
+                        Track {
+                            id: "t-v1".to_string(),
+                            name: "V1".to_string(),
+                            kind: TrackKind::Video,
+                            visible: true,
+                            clips: Vec::new(),
+                        },
+                        Track {
+                            id: "t-cap1".to_string(),
+                            name: "Captions 1".to_string(),
+                            kind: TrackKind::Caption,
+                            visible: true,
+                            clips: vec![Clip {
+                                id: "cap-1".to_string(),
+                                name: "Hello world".to_string(),
+                                media_id: "tr-1".to_string(),
+                                timeline_in: Ticks::ZERO,
+                                duration: two_secs,
+                                source_in: Ticks::ZERO,
+                                playback_rate: Rational::ONE,
+                                opacity: 1.0,
+                                transform: default_transform(),
+                            }],
+                        },
+                        Track {
+                            id: "t-cap2".to_string(),
+                            name: "Captions 2".to_string(),
+                            kind: TrackKind::Caption,
+                            visible: true,
+                            clips: Vec::new(),
+                        },
+                    ],
+                },
+            },
+        },
+    );
+
+    let initial_json = project.to_json_pretty().expect("json");
+    let mut bus = CommandBus::new(project).expect("bus");
+
+    // Moving a caption clip onto a video track must reject IncompatibleTrackKind.
+    let bad_move = Transaction::single(
+        "Caption to video",
+        Command::MoveClip {
+            composition_id: "comp".to_string(),
+            track_id: "t-cap1".to_string(),
+            clip_id: "cap-1".to_string(),
+            target_track_id: Some("t-v1".to_string()),
+            new_timeline_in: Ticks::ZERO,
+        },
+    )
+    .expect("bad_move");
+    assert!(matches!(
+        bus.commit(bad_move, "2026-12-15T12:01:00Z"),
+        Err(EngineError::IncompatibleTrackKind { .. })
+    ));
+
+    // Split -> Trim -> Move (Caption -> Caption) -> RippleDelete on Caption tracks.
+    let tx = Transaction::new(
+        "Caption timeline edits",
+        vec![
+            Command::SplitClip {
+                composition_id: "comp".to_string(),
+                track_id: "t-cap1".to_string(),
+                clip_id: "cap-1".to_string(),
+                split_at: one_sec,
+                new_clip_id: "cap-2".to_string(),
+                new_clip_name: Some("world".to_string()),
+            },
+            Command::TrimClip {
+                composition_id: "comp".to_string(),
+                track_id: "t-cap1".to_string(),
+                clip_id: "cap-2".to_string(),
+                timeline_in: one_sec,
+                duration: Ticks::from_millis(500).expect("500ms"),
+                source_in: one_sec,
+            },
+            Command::MoveClip {
+                composition_id: "comp".to_string(),
+                track_id: "t-cap1".to_string(),
+                clip_id: "cap-2".to_string(),
+                target_track_id: Some("t-cap2".to_string()),
+                new_timeline_in: two_secs,
+            },
+            Command::RippleDelete {
+                composition_id: "comp".to_string(),
+                target: RippleDeleteTarget::Clip {
+                    track_id: "t-cap1".to_string(),
+                    clip_id: "cap-1".to_string(),
+                },
+            },
+        ],
+    )
+    .expect("tx");
+    bus.commit(tx, "2026-12-15T12:01:01Z").expect("commit");
+    bus.undo().expect("undo");
+    assert_eq!(bus.project().to_json_pretty().expect("undone"), initial_json);
+    bus.redo().expect("redo");
 }
