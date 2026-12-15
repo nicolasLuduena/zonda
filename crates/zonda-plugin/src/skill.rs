@@ -733,7 +733,7 @@ fn validate_markdown_body(body: &str, field: &'static str) -> Result<(), PluginE
             reason: "skill markdown cannot contain NUL bytes",
         });
     }
-    if body.trim().is_empty() {
+    if !body.chars().any(|c| !c.is_whitespace() && !c.is_control()) {
         return Err(PluginError::InvalidField {
             field,
             reason: "skill markdown body cannot be empty",

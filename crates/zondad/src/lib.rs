@@ -11,6 +11,7 @@
 pub mod chat;
 pub mod client;
 pub mod commands;
+pub mod context;
 pub mod discovery;
 pub mod error;
 pub mod mcp;
@@ -27,6 +28,10 @@ pub use client::{DaemonClient, WsEventStream, find_zondad_binary};
 pub use commands::{
     COMMAND_REGISTRY_SCHEMA_VERSION, CommandArgKind, CommandArgSpec, CommandDescriptor,
     CommandRegistry, CommandRegistryResponse, SearchableProject,
+};
+pub use context::{
+    DEFAULT_PROJECT_LOCALE, PROJECT_LOCALE_EXT_NAMESPACE, assemble_project_session_context,
+    resolve_project_locale,
 };
 pub use discovery::{
     DAEMON_PROTOCOL_VERSION, DISCOVERY_FILE_NAME, DiscoveryInfo, InstanceLock, LOCK_FILE_NAME,

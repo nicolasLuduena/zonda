@@ -9,9 +9,9 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use zonda_acp::{
     AcpError, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, ChatStore, ChatThread,
-    ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES, StopReason,
-    ToolCallRecord, ToolCallStatus, TurnSnapshotContext, TurnStatus, build_zonda_mcp_server_config,
-    generate_thread_id, validate_thread_id,
+    ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES, RenderedSessionContext,
+    StopReason, ToolCallRecord, ToolCallStatus, TurnSnapshotContext, TurnStatus,
+    build_zonda_mcp_server_config, generate_thread_id, validate_thread_id,
 };
 
 use crate::error::DaemonError;
@@ -263,6 +263,24 @@ impl ChatManager {
         ws_tx: broadcast::Sender<WsServerMessage>,
         post_turn_snapshot: Option<PostTurnSnapshotCallback>,
     ) -> Result<ChatPromptResponse, DaemonError> {
+        self.send_prompt_with_context_and_snapshot_hook(
+            canonical_project,
+            req,
+            ws_tx,
+            None,
+            post_turn_snapshot,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_prompt_with_context_and_snapshot_hook(
+        &self,
+        canonical_project: &Path,
+        req: &ChatPromptRequest,
+        ws_tx: broadcast::Sender<WsServerMessage>,
+        session_context: Option<RenderedSessionContext>,
+        post_turn_snapshot: Option<PostTurnSnapshotCallback>,
+    ) -> Result<ChatPromptResponse, DaemonError> {
         validate_thread_id(&req.thread_id)?;
         if req.prompt.trim().is_empty() {
             return Err(DaemonError::InvalidChatPrompt {
@@ -381,11 +399,15 @@ impl ChatManager {
                     canonical_project,
                     &req.thread_id,
                     self.mcp_security.as_ref(),
+                    session_context.as_ref(),
                     force_respawn,
                 )
                 .await?;
 
-                match session.start_prompt(&req.prompt).await {
+                match session
+                    .start_prompt_with_context(&req.prompt, session_context.as_ref())
+                    .await
+                {
                     Ok(handle) => Ok((session, handle)),
                     Err(AcpError::SessionClosed) => {
                         let fresh = ensure_live_session(
@@ -394,10 +416,13 @@ impl ChatManager {
                             canonical_project,
                             &req.thread_id,
                             self.mcp_security.as_ref(),
+                            session_context.as_ref(),
                             true,
                         )
                         .await?;
-                        let handle = fresh.start_prompt(&req.prompt).await?;
+                        let handle = fresh
+                            .start_prompt_with_context(&req.prompt, session_context.as_ref())
+                            .await?;
                         Ok((fresh, handle))
                     }
                     Err(err) => Err(DaemonError::Acp(err)),
@@ -583,6 +608,7 @@ async fn ensure_live_session(
     canonical_project: &Path,
     thread_id: &str,
     mcp_security: Option<&SecurityState>,
+    initial_context: Option<&RenderedSessionContext>,
     force_respawn: bool,
 ) -> Result<Arc<AcpSession>, DaemonError> {
     let old_session = {
@@ -612,7 +638,10 @@ async fn ensure_live_session(
         None => Vec::new(),
     };
 
-    let spawned = match AcpSession::spawn(profile, canonical_project, mcp_servers).await {
+    let spawned =
+        match AcpSession::spawn_with_context(profile, canonical_project, mcp_servers, initial_context)
+            .await
+        {
         Ok(session) => Arc::new(session),
         Err(err) => {
             if let Some(sec) = mcp_security {

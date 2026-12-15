@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use zonda_acp::{RenderedSessionContext, SessionContextLimits};
 use zonda_doc::{
     CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
     init_project_in_dir, init_project_in_root, inspect_missing_media, load_project_dir_with_limits,
@@ -44,6 +45,7 @@ use zonda_time::Ticks;
 use crate::chat::{ChatManager, PostTurnSnapshotCallback};
 use crate::client::DaemonClient;
 use crate::commands::{CommandRegistry, CommandRegistryResponse, SearchableProject};
+use crate::context::assemble_project_session_context;
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
     generate_bearer_token, remove_discovery_if_owned, resolve_config_dir, resolve_projects_dir,
@@ -248,7 +250,13 @@ fn compute_project_hashes(
     Ok((doc_hash, hist_hash, docs_hash))
 }
 
-type PluginCache = Arc<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>>>;
+#[derive(Default)]
+struct PluginCacheState {
+    generation: u64,
+    entries: BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>,
+}
+
+type PluginCache = Arc<Mutex<PluginCacheState>>;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -257,6 +265,7 @@ pub(crate) struct AppState {
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
+    project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
     pub(crate) chats: Arc<ChatManager>,
@@ -385,28 +394,75 @@ impl AppState {
         cache.insert(key, registry);
     }
 
+    async fn record_project_plugin_config(&self, project_dir: Option<&Path>, cfg_dir: &Path) {
+        let Some(proj) = project_dir else {
+            return;
+        };
+        let mut map = self.project_plugin_configs.lock().await;
+        if !map.contains_key(proj)
+            && map.len() >= MAX_CACHED_PLUGIN_VIEWS
+            && let Some(evict) = map.keys().next().cloned()
+        {
+            let _ = map.remove(&evict);
+        }
+        map.insert(proj.to_path_buf(), cfg_dir.to_path_buf());
+    }
+
+    async fn resolve_project_plugin_config_dir(
+        &self,
+        canonical_dir: &Path,
+    ) -> Result<PathBuf, DaemonError> {
+        {
+            let map = self.project_plugin_configs.lock().await;
+            if let Some(cfg) = map.get(canonical_dir) {
+                return Ok(cfg.clone());
+            }
+        }
+        self.resolve_effective_config_dir(None)
+    }
+
     async fn get_or_load_plugins(
         &self,
         cfg_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PluginRegistry, DaemonError> {
+        self.record_project_plugin_config(project_dir, cfg_dir).await;
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
         let key = (cfg_key, project_dir.map(Path::to_path_buf));
-        {
-            let cache = self.plugins.lock().await;
-            if let Some(existing) = cache.get(&key) {
+
+        const MAX_RELOAD_RACE_RETRIES: usize = 3;
+        for attempt in 0..MAX_RELOAD_RACE_RETRIES {
+            let start_gen = {
+                let cache = self.plugins.lock().await;
+                if let Some(existing) = cache.entries.get(&key) {
+                    return Ok(existing.clone());
+                }
+                cache.generation
+            };
+
+            let discovered = Self::discover_plugins_blocking(
+                cfg_dir.to_path_buf(),
+                project_dir.map(Path::to_path_buf),
+            )
+            .await?;
+
+            let mut cache = self.plugins.lock().await;
+            if let Some(existing) = cache.entries.get(&key) {
                 return Ok(existing.clone());
             }
+            if cache.generation != start_gen {
+                // A Reload completed while we were scanning disk; never publish a stale result.
+                if attempt + 1 < MAX_RELOAD_RACE_RETRIES {
+                    continue;
+                }
+                return Ok(discovered);
+            }
+            Self::insert_bounded_plugin_cache(&mut cache.entries, key, discovered.clone());
+            return Ok(discovered);
         }
-        let discovered =
-            Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
-                .await?;
-        let mut cache = self.plugins.lock().await;
-        if let Some(existing) = cache.get(&key) {
-            return Ok(existing.clone());
-        }
-        Self::insert_bounded_plugin_cache(&mut cache, key, discovered.clone());
-        Ok(discovered)
+
+        Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
+            .await
     }
 
     /// Recomputes per-project skill overrides from the authoritative open session (or `zonda.json`
@@ -460,18 +516,20 @@ impl AppState {
         cfg_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PluginRegistry, DaemonError> {
+        self.record_project_plugin_config(project_dir, cfg_dir).await;
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
         let discovered =
             Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
                 .await?;
         let mut cache = self.plugins.lock().await;
+        cache.generation = cache.generation.saturating_add(1);
         match project_dir {
             Some(proj) => {
                 // Invalidate global-only cached view for this config_dir so any updated global
                 // plugins are also observed on subsequent global-only queries.
-                let _ = cache.remove(&(cfg_key.clone(), None));
+                let _ = cache.entries.remove(&(cfg_key.clone(), None));
                 Self::insert_bounded_plugin_cache(
-                    &mut cache,
+                    &mut cache.entries,
                     (cfg_key, Some(proj.to_path_buf())),
                     discovered.clone(),
                 );
@@ -479,11 +537,36 @@ impl AppState {
             None => {
                 // Global reload invalidates cached project-scoped views for this config_dir so
                 // subsequent requests pick up updated global plugins alongside project overrides.
-                cache.retain(|(cached_cfg, _), _| cached_cfg != &cfg_key);
-                Self::insert_bounded_plugin_cache(&mut cache, (cfg_key, None), discovered.clone());
+                cache
+                    .entries
+                    .retain(|(cached_cfg, _), _| cached_cfg != &cfg_key);
+                Self::insert_bounded_plugin_cache(
+                    &mut cache.entries,
+                    (cfg_key, None),
+                    discovered.clone(),
+                );
             }
         }
         Ok(discovered)
+    }
+
+    async fn assemble_acp_session_context(
+        &self,
+        canonical_dir: &Path,
+        session_lock: &Arc<Mutex<ProjectSession>>,
+    ) -> Result<RenderedSessionContext, DaemonError> {
+        let project = {
+            let mut session = session_lock.lock().await;
+            let _ = self.reload_session_and_notify(canonical_dir, &mut session);
+            session.engine.project().clone()
+        };
+
+        let cfg_dir = self.resolve_project_plugin_config_dir(canonical_dir).await?;
+        let mut registry = self.get_or_load_plugins(&cfg_dir, Some(canonical_dir)).await?;
+        let project_ext = read_project_skills_ext(&project).ok().flatten();
+        registry.apply_project_disable_state(project_ext.as_ref());
+
+        assemble_project_session_context(&project, &registry, SessionContextLimits::default())
     }
 
     async fn capture_post_turn_snapshot(
@@ -594,7 +677,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     default_config_dir: thread_cfg_dir,
                     default_projects_dir: thread_proj_dir,
                     sessions: Arc::new(Mutex::new(BTreeMap::new())),
-                    plugins: Arc::new(Mutex::new(initial_plugins)),
+                    plugins: Arc::new(Mutex::new(PluginCacheState {
+                        generation: 0,
+                        entries: initial_plugins,
+                    })),
+                    project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
                     chats,
@@ -832,8 +919,13 @@ struct CommandsQuery {
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let status = if *state.shutdown_tx.borrow() {
+        "shutting_down"
+    } else {
+        "ok"
+    };
     Json(HealthResponse {
-        status: "ok".to_string(),
+        status: status.to_string(),
         pid: state.pid,
         protocol_version: DAEMON_PROTOCOL_VERSION,
     })
@@ -1528,18 +1620,18 @@ async fn handle_toggle_skill(
 
             // Update all cached views for this config_dir in-place without rescanning `.md` files.
             let mut cache = state.plugins.lock().await;
-            for ((cached_cfg, _), reg) in cache.iter_mut() {
+            for ((cached_cfg, _), reg) in cache.entries.iter_mut() {
                 if cached_cfg == &cfg_key {
                     reg.apply_global_disable_state(&global_state);
                 }
             }
             let view_key = (cfg_key, project_dir.clone());
-            let mut updated = if let Some(existing) = cache.get(&view_key).cloned() {
+            let mut updated = if let Some(existing) = cache.entries.get(&view_key).cloned() {
                 existing
             } else {
                 let mut updated = initial_registry;
                 updated.apply_global_disable_state(&global_state);
-                AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
+                AppState::insert_bounded_plugin_cache(&mut cache.entries, view_key, updated.clone());
                 updated
             };
             drop(cache);
@@ -1596,13 +1688,13 @@ async fn handle_toggle_skill(
 
             let view_key = (cfg_key, Some(canon_dir));
             let mut cache = state.plugins.lock().await;
-            if let Some(existing) = cache.get_mut(&view_key) {
+            if let Some(existing) = cache.entries.get_mut(&view_key) {
                 existing.apply_project_disable_state(project_ext.as_ref());
                 existing.clone()
             } else {
                 let mut updated = initial_registry;
                 updated.apply_project_disable_state(project_ext.as_ref());
-                AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
+                AppState::insert_bounded_plugin_cache(&mut cache.entries, view_key, updated.clone());
                 updated
             }
         }
@@ -2226,7 +2318,11 @@ async fn handle_chat_prompt(
     body: Body,
 ) -> Result<Json<ChatPromptResponse>, ApiError> {
     let req: ChatPromptRequest = read_bounded_body_json(body).await?;
-    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let session_context = state
+        .assemble_acp_session_context(&canonical_dir, &session_lock)
+        .await
+        .ok();
     let hook_state = state.clone();
     let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
         let st = hook_state.clone();
@@ -2237,10 +2333,11 @@ async fn handle_chat_prompt(
     });
     let resp = state
         .chats
-        .send_prompt_with_snapshot_hook(
+        .send_prompt_with_context_and_snapshot_hook(
             &canonical_dir,
             &req,
             state.ws_tx.clone(),
+            session_context,
             Some(post_turn_hook),
         )
         .await?;
@@ -2549,6 +2646,7 @@ impl IntoResponse for ApiError {
             | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
+                | AcpError::InvalidContext { .. }
                 | AcpError::InvalidThreadId { .. }
                 | AcpError::PathTraversal { .. }
                 | AcpError::NotAFile { .. }

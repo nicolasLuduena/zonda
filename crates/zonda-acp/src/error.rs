@@ -9,6 +9,12 @@ pub enum AcpError {
         reason: &'static str,
     },
 
+    #[error("invalid ACP session context field `{field}`: {reason}")]
+    InvalidContext {
+        field: &'static str,
+        reason: &'static str,
+    },
+
     #[error("invalid chat thread ID `{thread_id}`: {reason}")]
     InvalidThreadId {
         thread_id: String,

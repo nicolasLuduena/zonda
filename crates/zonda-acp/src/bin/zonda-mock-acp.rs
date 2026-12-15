@@ -91,6 +91,10 @@ fn main() {
     let mut session_cwd = String::new();
     let mut session_mcp_servers: Vec<Value> = Vec::new();
     let mut zonda_mcp: Option<HttpMcpEndpoint> = None;
+    let mut initial_context: Option<Value> = None;
+    let mut latest_context: Option<Value> = None;
+    let mut latest_context_text: Option<String> = None;
+    let mut context_updates_received: u64 = 0;
 
     while let Ok(msg) = rx.recv() {
         let line = match msg {
@@ -153,6 +157,14 @@ fn main() {
                     .cloned()
                     .unwrap_or_default();
                 zonda_mcp = extract_zonda_mcp_endpoint(&session_mcp_servers);
+                initial_context = req
+                    .get("params")
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(|m| m.get("zondaContext"))
+                    .cloned();
+                latest_context = initial_context.clone();
+                latest_context_text = None;
+                context_updates_received = 0;
                 if let Some(id) = req_id {
                     let resp = json!({
                         "jsonrpc": "2.0",
@@ -181,6 +193,66 @@ fn main() {
                     .unwrap_or(&active_session_id)
                     .to_string();
                 let prompt_text = extract_prompt_text(&req);
+                let turn_context_text = extract_session_context_text(&req);
+                let turn_meta_context = req
+                    .get("params")
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(|m| m.get("zondaContext"))
+                    .cloned();
+                let turn_context_received =
+                    turn_context_text.is_some() || turn_meta_context.is_some();
+                if turn_context_received {
+                    context_updates_received = context_updates_received.saturating_add(1);
+                    if let Some(meta_ctx) = turn_meta_context {
+                        latest_context = Some(meta_ctx);
+                    }
+                    if let Some(ref ctx_text) = turn_context_text {
+                        latest_context_text = Some(ctx_text.clone());
+                    }
+                }
+
+                if prompt_text.contains("[acp-echo-context]") {
+                    let payload = json!({
+                        "turn": turn_counter,
+                        "session_id": session_id,
+                        "initial_context": initial_context,
+                        "latest_context": latest_context,
+                        "turn_context_received": turn_context_received,
+                        "turn_context_text": turn_context_text,
+                        "latest_context_text": latest_context_text,
+                        "context_updates_received": context_updates_received,
+                    });
+                    let echoed = serde_json::to_string(&payload)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let msg_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": echoed
+                                }
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &msg_notif).is_err() {
+                        break;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "stopReason": "end_turn"
+                        }
+                    });
+                    if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
 
                 if prompt_text.contains("[mcp-echo-servers]") {
                     let echoed = serde_json::to_string(&session_mcp_servers)
@@ -554,6 +626,13 @@ fn main() {
     }
 }
 
+fn is_session_context_block(item: &Value) -> bool {
+    item.get("_meta")
+        .and_then(|m| m.get("zondaRole"))
+        .and_then(Value::as_str)
+        == Some("session_context")
+}
+
 fn extract_prompt_text(req: &Value) -> String {
     let Some(prompt_items) = req
         .get("params")
@@ -564,11 +643,36 @@ fn extract_prompt_text(req: &Value) -> String {
     };
     let mut combined = String::new();
     for item in prompt_items {
+        if is_session_context_block(item) {
+            continue;
+        }
         if let Some(text) = item.get("text").and_then(Value::as_str) {
             combined.push_str(text);
         }
     }
     combined
+}
+
+fn extract_session_context_text(req: &Value) -> Option<String> {
+    let prompt_items = req
+        .get("params")
+        .and_then(|p| p.get("prompt"))
+        .and_then(Value::as_array)?;
+    let mut combined = String::new();
+    let mut found = false;
+    for item in prompt_items {
+        if !is_session_context_block(item) {
+            continue;
+        }
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            if found {
+                combined.push('\n');
+            }
+            combined.push_str(text);
+            found = true;
+        }
+    }
+    if found { Some(combined) } else { None }
 }
 
 #[derive(Clone, Copy)]
