@@ -364,7 +364,7 @@ fn adversarial_untrusted_manifests_emit_structured_warnings_and_never_panic() {
         .expect("write malformed");
 
     // 4. Invalid UTF-8 bytes
-    fs::write(plugins_dir.join("04_bad_utf8.json"), &[0xff, 0xfe, 0x00, 0x80])
+    fs::write(plugins_dir.join("04_bad_utf8.json"), [0xff, 0xfe, 0x00, 0x80])
         .expect("write bad utf8");
 
     // 5. Path-traversing identifier inside manifest
