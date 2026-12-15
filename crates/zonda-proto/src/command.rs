@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, ExportFormat, Layer, LayerKind, MAX_CANVAS_DIMENSION, Transform2D,
-    validate_identifier, validate_label,
+    Deliverable, DocError, ExportFormat, Layer, LayerKind, MAX_CANVAS_DIMENSION,
+    MAX_TEXT_LAYER_BYTES, Transform2D, validate_bcp47_language_tag, validate_identifier,
+    validate_label,
 };
 
 use crate::bounds::{ProtoParseLimits, decode_bounded_json};
@@ -324,6 +325,26 @@ pub(crate) fn validate_layer_static(layer: &Layer) -> Result<(), ProtoError> {
     match content {
         LayerKind::Image { media_id } => {
             validate_identifier(media_id, "layer.content.media_id")?;
+        }
+        LayerKind::Text {
+            text,
+            language,
+            style,
+        } => {
+            if text.len() > MAX_TEXT_LAYER_BYTES {
+                return Err(ProtoError::Doc(DocError::TextTooLong {
+                    actual: text.len(),
+                    max: MAX_TEXT_LAYER_BYTES,
+                }));
+            }
+            if text.contains('\0') {
+                return Err(ProtoError::InvalidField {
+                    field: "layer.content.text",
+                    reason: "text layer content cannot contain NUL bytes",
+                });
+            }
+            validate_bcp47_language_tag(language)?;
+            style.validate()?;
         }
     }
     Ok(())

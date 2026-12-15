@@ -22,14 +22,16 @@ pub use bounds::{
 };
 pub use document::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind,
-    MAX_CANVAS_DIMENSION, MAX_STATIC_PAGES, MediaKind, MediaStorage, Page, SmartMedia, Timeline,
-    Track, TrackKind, Transform2D, validate_identifier, validate_label,
+    MAX_CANVAS_DIMENSION, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE, MAX_FONT_WEIGHT, MAX_STATIC_PAGES,
+    MAX_TEXT_LANGUAGE_TAG_BYTES, MAX_TEXT_LAYER_BYTES, MIN_FONT_SIZE, MIN_FONT_WEIGHT, MediaKind,
+    MediaStorage, Page, SmartMedia, TextAlignment, TextStyle, Timeline, Track, TrackKind,
+    Transform2D, validate_bcp47_language_tag, validate_identifier, validate_label,
 };
 pub use error::DocError;
 pub use eval::{
-    EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene, EvaluatedVideoLayer, eval,
-    eval_deliverable, eval_deliverable_at, eval_deliverable_pages, eval_static_composition,
-    eval_static_composition_pages,
+    EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer,
+    EvaluatedVideoLayer, eval, eval_deliverable, eval_deliverable_at, eval_deliverable_pages,
+    eval_static_composition, eval_static_composition_pages,
 };
 pub use media::{
     ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, format_export_page_rel_path,

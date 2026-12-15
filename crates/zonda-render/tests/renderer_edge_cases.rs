@@ -147,7 +147,10 @@ fn multi_viewport_single_render_pass_uses_distinct_dynamic_uniforms() {
 
     // Upload two distinct media IDs into the same renderer.
     let mut blue_scene_distinct = blue_scene.clone();
-    blue_scene_distinct.layers[0].media_id = "blue-id".to_string();
+    let EvaluatedLayer::Image(blue_img) = &mut blue_scene_distinct.layers[0] else {
+        panic!("expected EvaluatedLayer::Image");
+    };
+    blue_img.media_id = "blue-id".to_string();
     renderer
         .prepare_scene_from_project(gpu.device(), gpu.queue(), &red_dir, &red_scene)
         .expect("prep red");
