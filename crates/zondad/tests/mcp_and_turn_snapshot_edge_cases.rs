@@ -759,3 +759,93 @@ async fn zondad_omits_http_mcp_server_when_agent_does_not_advertise_mcp_http_cap
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn mcp_tools_call_accepts_meta_and_daemon_opens_project_with_skipped_docs_entries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let proj = seed_project(&tmp, "meta-and-docs-skip");
+    let proj_str = proj.to_string_lossy().into_owned();
+
+    // Seed oversized (> 512 KiB), non-UTF-8, and symlinked entries under docs/.
+    fs::write(
+        proj.join(DOCS_DIR_NAME).join("transcript.md"),
+        "a".repeat(600 * 1024),
+    )
+    .expect("write 600 KiB transcript.md");
+    fs::write(
+        proj.join(DOCS_DIR_NAME).join("corrupt.md"),
+        [0xff, 0xfe, 0xfd],
+    )
+    .expect("write non-utf8 doc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_brand = tmp.path().join("external-brand");
+        fs::create_dir_all(&outside_brand).expect("create external brand dir");
+        fs::write(outside_brand.join("guide.md"), "EXTERNAL SECRET").expect("write brand guide");
+        symlink(&outside_brand, proj.join(DOCS_DIR_NAME).join("brand")).expect("symlink brand dir");
+    }
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+    let port = daemon.addr().port();
+    let token = daemon.discovery().token.clone();
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+
+    // Daemon snapshot/open/time-travel operations must succeed on projects with non-Copy-Doc entries under docs/.
+    let snap = client.snapshot(&proj).await.expect("open project snapshot");
+    assert_eq!(snap.project.title, "meta-and-docs-skip");
+
+    // MCP tools/call carrying standard `_meta` (e.g. progressToken) must succeed.
+    let (status, body) = post_mcp(
+        port,
+        &token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": MCP_TOOL_INSPECT_COPY_DOCS,
+                "arguments": { "project_dir": proj_str },
+                "_meta": { "progressToken": "tok-progress-77" }
+            }
+        }),
+    );
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["result"]["isError"], false);
+    let docs = parsed["result"]["structuredContent"]["docs"]
+        .as_array()
+        .expect("docs array");
+    assert_eq!(docs.len(), 1, "only valid docs/caption.md should be loaded");
+    assert_eq!(docs[0]["path"], "docs/caption.md");
+
+    // Explicit read of the oversized file still enforces hard validation guard.
+    let (_, body) = post_mcp(
+        port,
+        &token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 78,
+            "method": "tools/call",
+            "params": {
+                "name": MCP_TOOL_INSPECT_COPY_DOCS,
+                "arguments": {
+                    "project_dir": proj_str,
+                    "path": "docs/transcript.md"
+                },
+                "_meta": { "progressToken": 78 }
+            }
+        }),
+    );
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["result"]["isError"], true);
+
+    daemon.shutdown().await.expect("shutdown");
+}

@@ -469,6 +469,8 @@ struct McpToolCallParams {
     name: String,
     #[serde(default)]
     arguments: Value,
+    #[serde(default, rename = "_meta")]
+    _meta: Option<Value>,
 }
 
 /// Axum handler for `POST /v1/mcp` implementing Streamable HTTP JSON-RPC 2.0 MCP backed by

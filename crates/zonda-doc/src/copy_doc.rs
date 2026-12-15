@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::bounds::{ParseLimits, read_bounded_file};
 use crate::error::DocError;
-use crate::paths::{validate_no_traversal, verify_existing_child_within_root};
+use crate::paths::validate_no_traversal;
 use crate::project::write_atomic;
 
 /// Project subdirectory holding attached Markdown Copy Docs.
@@ -116,8 +116,14 @@ pub fn validate_copy_doc_content(content: &str) -> Result<(), DocError> {
     Ok(())
 }
 
-/// Reads all Markdown Copy Docs under canonical `<project>/docs/` into a deterministic map keyed
-/// by project-relative POSIX path (`docs/.../*.md`). Returns an empty map if `docs/` does not exist.
+/// Reads all valid Markdown Copy Docs under canonical `<project>/docs/` into a deterministic map
+/// keyed by project-relative POSIX path (`docs/.../*.md`).
+///
+/// Returns an empty map if `docs/` does not exist, is a symlink, or is not a directory. Invalid
+/// entries encountered during directory scanning (symlinks, oversized files, non-UTF-8 files or
+/// filenames, invalid path segments, nesting beyond depth 8, or files beyond the 256-doc cap) are
+/// skipped rather than failing project open; hard validation guards remain enforced on explicit
+/// read/write/delete/restore operations.
 pub fn read_copy_docs(project_dir: &Path) -> Result<BTreeMap<String, String>, DocError> {
     validate_no_traversal(project_dir)?;
     let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
@@ -130,23 +136,25 @@ pub fn read_copy_docs(project_dir: &Path) -> Result<BTreeMap<String, String>, Do
         });
     }
 
-    let Some(canonical_docs) =
-        verify_existing_child_within_root(&canonical_project, DOCS_DIR_NAME)?
-    else {
+    let docs_path = canonical_project.join(DOCS_DIR_NAME);
+    let docs_sym = match fs::symlink_metadata(&docs_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => {
+            return Err(DocError::Io {
+                path: docs_path,
+                source,
+            });
+        }
+    };
+    if docs_sym.file_type().is_symlink() || !docs_sym.is_dir() {
+        return Ok(BTreeMap::new());
+    }
+    let Ok(canonical_docs) = fs::canonicalize(&docs_path) else {
         return Ok(BTreeMap::new());
     };
-    let docs_path = canonical_project.join(DOCS_DIR_NAME);
-    let docs_sym = fs::symlink_metadata(&docs_path).map_err(|source| DocError::Io {
-        path: docs_path.clone(),
-        source,
-    })?;
-    if docs_sym.file_type().is_symlink() {
-        return Err(DocError::PathTraversal { path: docs_path });
-    }
-    if !canonical_docs.is_dir() {
-        return Err(DocError::NotADirectory {
-            path: canonical_docs,
-        });
+    if !canonical_docs.starts_with(&canonical_project) || !canonical_docs.is_dir() {
+        return Ok(BTreeMap::new());
     }
 
     let mut out = BTreeMap::new();
@@ -173,10 +181,8 @@ fn scan_copy_docs_recursive(
     limits: ParseLimits,
     out: &mut BTreeMap<String, String>,
 ) -> Result<(), DocError> {
-    if depth > MAX_COPY_DOC_DIR_DEPTH {
-        return Err(DocError::PathTraversal {
-            path: current_dir.to_path_buf(),
-        });
+    if depth > MAX_COPY_DOC_DIR_DEPTH || out.len() >= MAX_COPY_DOCS_PER_PROJECT {
+        return Ok(());
     }
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
@@ -191,7 +197,7 @@ fn scan_copy_docs_recursive(
         })?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
-            return Err(DocError::PathTraversal { path: entry.path() });
+            continue;
         };
         if name_str.starts_with('.') {
             continue;
@@ -201,23 +207,27 @@ fn scan_copy_docs_recursive(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name_str, entry_path) in entries {
-        let sym_meta = fs::symlink_metadata(&entry_path).map_err(|source| DocError::Io {
-            path: entry_path.clone(),
-            source,
-        })?;
-        if sym_meta.file_type().is_symlink() {
-            return Err(DocError::PathTraversal { path: entry_path });
+        if out.len() >= MAX_COPY_DOCS_PER_PROJECT {
+            break;
         }
-        let canonical_child = fs::canonicalize(&entry_path).map_err(|source| DocError::Io {
-            path: entry_path.clone(),
-            source,
-        })?;
+        let Ok(sym_meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canonical_child) = fs::canonicalize(&entry_path) else {
+            continue;
+        };
         if !canonical_child.starts_with(canonical_docs_root) {
-            return Err(DocError::PathTraversal { path: entry_path });
+            continue;
         }
 
         let child_rel = format!("{rel_prefix}/{name_str}");
         if sym_meta.is_dir() {
+            if name_str.starts_with(' ') || name_str.ends_with(' ') || name_str.chars().any(char::is_control) {
+                continue;
+            }
             scan_copy_docs_recursive(
                 canonical_docs_root,
                 &canonical_child,
@@ -227,17 +237,18 @@ fn scan_copy_docs_recursive(
                 out,
             )?;
         } else if sym_meta.is_file() && name_str.ends_with(".md") {
-            if out.len() >= MAX_COPY_DOCS_PER_PROJECT {
-                return Err(DocError::InvalidField {
-                    field: "docs",
-                    reason: "project exceeds maximum allowed Copy Docs (256)",
-                });
+            let Ok(validated_rel) = validate_copy_doc_path(&child_rel) else {
+                continue;
+            };
+            let Ok(bytes) = read_bounded_file(&canonical_child, limits) else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if validate_copy_doc_content(text).is_err() {
+                continue;
             }
-            let validated_rel = validate_copy_doc_path(&child_rel)?;
-            let bytes = read_bounded_file(&canonical_child, limits)?;
-            let text =
-                std::str::from_utf8(&bytes).map_err(|source| DocError::InvalidUtf8 { source })?;
-            validate_copy_doc_content(text)?;
             out.insert(validated_rel, text.to_string());
         }
     }
@@ -600,15 +611,38 @@ mod tests {
         assert_eq!(after_sync, desired);
         assert!(!canonical_dir.join("docs/sub/script.md").exists());
 
+        // Invalid entries under docs/ (oversized, non-UTF-8, spaced segment, deep nesting, symlinks)
+        // are skipped by scan so existing projects remain openable, while explicit read/write paths
+        // still enforce hard guards.
+        fs::write(
+            canonical_dir.join("docs/oversized.md"),
+            "x".repeat(MAX_COPY_DOC_BYTES + 1024),
+        )
+        .expect("write oversized");
+        fs::write(canonical_dir.join("docs/non_utf8.md"), [0xff, 0xfe, 0x00]).expect("write bin");
+        fs::write(canonical_dir.join("docs/ leading-space.md"), "# Spaced\n")
+            .expect("write spaced");
+        let deep_dir = canonical_dir.join("docs/a/b/c/d/e/f/g/h/i");
+        fs::create_dir_all(&deep_dir).expect("deep dir");
+        fs::write(deep_dir.join("too_deep.md"), "# Deep\n").expect("write deep");
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
             let outside = tmp.path().join("outside.md");
             fs::write(&outside, "secret").expect("write outside");
             symlink(&outside, canonical_dir.join("docs/escape.md")).expect("symlink");
-            assert!(read_copy_docs(&canonical_dir).is_err());
+
+            let outside_dir = tmp.path().join("outside-brand");
+            fs::create_dir_all(&outside_dir).expect("outside dir");
+            fs::write(outside_dir.join("brand.md"), "brand").expect("brand doc");
+            symlink(&outside_dir, canonical_dir.join("docs/brand")).expect("symlink dir");
+
             assert!(read_copy_doc(&canonical_dir, "docs/escape.md").is_err());
             assert!(write_copy_doc_atomic(&canonical_dir, "docs/escape.md", "nope").is_err());
         }
+
+        let scanned = read_copy_docs(&canonical_dir).expect("scan skips invalid entries");
+        assert_eq!(scanned, desired);
     }
 }
