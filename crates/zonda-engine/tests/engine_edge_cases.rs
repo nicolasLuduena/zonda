@@ -151,7 +151,9 @@ fn locked_layer_rejects_reorder_allows_visibility_and_can_be_unlocked() {
         .commit(unlock_reorder, "2026-12-15T10:03:00Z")
         .expect("unlock + reorder");
     let _ = bus.undo().expect("undo unlock + reorder");
-    let CompositionKind::Static { pages } = &bus.project().compositions["c1"].body;
+    let CompositionKind::Static { pages } = &bus.project().compositions["c1"].body else {
+        panic!("expected static composition");
+    };
     assert_eq!(pages[0].layers[1].id, "l2");
     assert!(pages[0].layers[1].locked);
 }

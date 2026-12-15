@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zonda_doc::{
-    DocError, EXPORTS_DIR_NAME, EvaluatedScene, ExportFormat, MAX_CANVAS_DIMENSION,
+    DocError, EXPORTS_DIR_NAME, EvaluatedFrame, EvaluatedScene, ExportFormat, MAX_CANVAS_DIMENSION,
     format_export_page_rel_path, resolve_export_path_in_dir, resolve_project_export_path,
     validate_no_traversal, write_atomic,
 };
@@ -240,6 +240,180 @@ impl OffscreenGpu {
             true,
         );
         let rendered = self.render_scene_offscreen(renderer, project_dir, scene, &params)?;
+        let png_bytes = encode_png_bytes(&rendered)?;
+        ensure_export_parent_dirs(project_dir, parent_dir)?;
+        let _ = write_atomic(parent_dir, file_name, &png_bytes)?;
+        Ok(rendered)
+    }
+
+    /// Renders an [`EvaluatedFrame`] (static image and/or pre-uploaded planar `YUV420P` video
+    /// layers) into an offscreen `wgpu::Texture` matching `params.{size, format}` and reads back
+    /// straight RGBA8 pixels.
+    pub fn render_frame_offscreen(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+        params: &ViewportDrawParams,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        let width = params.size[0];
+        let height = params.size[1];
+        let max_dim = self
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+
+        let bpp = bytes_per_pixel(params.format)?;
+        let unpadded_bytes_per_row = width
+            .checked_mul(bpp)
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = align_up_u32(unpadded_bytes_per_row, align);
+        let readback_size = u64::from(padded_bytes_per_row)
+            .checked_mul(u64::from(height))
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        if readback_size > self.device.limits().max_buffer_size {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+
+        renderer.ensure_device(self.device_key, &self.device);
+        renderer.begin_frame();
+        renderer.prepare_frame_images_from_project(&self.device, &self.queue, project_dir, frame)?;
+
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zonda-render offscreen frame target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: params.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("zonda-render offscreen frame readback buffer"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("zonda-render offscreen frame encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zonda-render offscreen frame pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render_frame_into_pass(&self.device, &self.queue, &mut pass, frame, params)?;
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let map_result = rx.recv().map_err(|_| RenderError::BufferMapFailed)?;
+        map_result.map_err(|_| RenderError::BufferMapFailed)?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|_| RenderError::BufferMapFailed)?;
+        let pixels = decode_readback_to_rgba8(
+            &mapped,
+            width,
+            height,
+            padded_bytes_per_row as usize,
+            params.format,
+            params.srgb_blend,
+        )?;
+        drop(mapped);
+        readback_buffer.unmap();
+
+        RgbaImageBuffer::new(width, height, pixels)
+    }
+
+    /// Renders an [`EvaluatedFrame`] offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes
+    /// deterministic PNG bytes, and atomically writes the file strictly inside `<project>/exports/`.
+    pub fn export_frame_png(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+        output_path: &Path,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        let validated_path = validate_export_target_path(project_dir, output_path)?;
+        let parent_dir = validated_path.parent().ok_or_else(|| {
+            RenderError::Doc(DocError::PathTraversal {
+                path: output_path.to_path_buf(),
+            })
+        })?;
+        let file_name = validated_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                RenderError::Doc(DocError::PathTraversal {
+                    path: output_path.to_path_buf(),
+                })
+            })?;
+
+        let params = ViewportDrawParams::full_target(
+            frame.output_width,
+            frame.output_height,
+            wgpu::TextureFormat::Bgra8Unorm,
+            true,
+        );
+        let rendered = self.render_frame_offscreen(renderer, project_dir, frame, &params)?;
         let png_bytes = encode_png_bytes(&rendered)?;
         ensure_export_parent_dirs(project_dir, parent_dir)?;
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;

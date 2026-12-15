@@ -61,6 +61,59 @@ pub fn sha256_file(path: &Path) -> Result<String, DocError> {
     Ok(out)
 }
 
+/// Validates an external canonical absolute path reference (no traversal, no NUL bytes).
+pub fn validate_path_reference(path_ref: &str) -> Result<PathBuf, DocError> {
+    if path_ref.is_empty() || path_ref.contains('\0') {
+        return Err(DocError::PathTraversal {
+            path: PathBuf::from(path_ref),
+        });
+    }
+    let path = Path::new(path_ref);
+    if !path.is_absolute() {
+        return Err(DocError::PathTraversal {
+            path: path.to_path_buf(),
+        });
+    }
+    validate_no_traversal(path)?;
+    Ok(path.to_path_buf())
+}
+
+/// Validates and resolves any [`SmartMedia`] record to an existing regular file path on disk.
+///
+/// - `CopiedAsset` and `ReflinkedAsset` are resolved strictly inside canonical `<project>/assets/`.
+/// - `PathReference` must be an absolute, traversal-free regular file (never a symlink).
+pub fn resolve_smart_media_path(
+    project_dir: &Path,
+    media: &SmartMedia,
+) -> Result<PathBuf, DocError> {
+    match media.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            resolve_project_asset_path(project_dir, &media.asset_path)
+        }
+        MediaStorage::PathReference => {
+            let path = validate_path_reference(&media.asset_path)?;
+            let sym_meta = fs::symlink_metadata(&path).map_err(|source| DocError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(DocError::PathTraversal { path });
+            }
+            if !sym_meta.is_file() {
+                return Err(DocError::InvalidField {
+                    field: "media.asset_path",
+                    reason: "path reference target must be a regular file",
+                });
+            }
+            let canonical = fs::canonicalize(&path).map_err(|source| DocError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            Ok(canonical)
+        }
+    }
+}
+
 /// Validates a project-relative POSIX asset path strictly under `assets/` (no traversal or separators escape).
 pub(crate) fn validate_relative_asset_path(asset_rel_path: &str) -> Result<PathBuf, DocError> {
     if asset_rel_path.is_empty()
@@ -641,7 +694,7 @@ pub fn import_image_copy(
     Ok(media)
 }
 
-fn validate_asset_file_name(name: &str) -> Result<String, DocError> {
+pub fn validate_asset_file_name(name: &str) -> Result<String, DocError> {
     if name.trim().is_empty() {
         return Err(DocError::InvalidField {
             field: "asset_file_name",

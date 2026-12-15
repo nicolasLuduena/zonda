@@ -18,18 +18,25 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use zonda_doc::{
-    ExportFormat, ParseLimits, eval_deliverable_pages, format_export_page_rel_path,
-    import_image_copy, init_project_in_dir, init_project_in_root, load_project_dir,
-    read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path, save_project_dir,
-    validate_no_traversal,
+    DocError, EvaluatedLayer, ExportFormat, ParseLimits, eval, eval_deliverable_at,
+    eval_deliverable_pages, format_export_page_rel_path, init_project_in_dir, init_project_in_root,
+    load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
+    resolve_smart_media_path, save_project_dir, validate_no_traversal,
 };
 use zonda_engine::ProjectEngine;
+use zonda_media::{
+    ColorRange, ColorSpace, ImportOptions, decode_frame_at, smart_media_import,
+};
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
-use zonda_render::{OffscreenGpu, SceneRenderer};
+use zonda_render::{
+    OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
+    yuv_layer_cache_key,
+};
+use zonda_time::Ticks;
 
 use crate::cli::{
-    Cli, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs, ProjectCommand, TopCommand, TxApplyArgs,
-    TxArgs, TxCommand,
+    Cli, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs, ProjectCommand, RenderFrameArgs,
+    TopCommand, TxApplyArgs, TxArgs, TxCommand,
 };
 use crate::registry::{CliError, ProjectRegistry, RegistryEntry};
 use crate::time::now_rfc3339;
@@ -119,6 +126,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             project,
             id,
             name,
+            ai_generated,
         }) => {
             let (canonical_dir, mut doc) = load_project_dir(&project)?;
             let media_id = match id {
@@ -129,7 +137,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 return Err(CliError::DuplicateMediaId { id: media_id });
             }
 
-            let media = import_image_copy(&canonical_dir, &source, &media_id, name.as_deref())?;
+            let media = smart_media_import(
+                &canonical_dir,
+                &source,
+                &media_id,
+                ImportOptions {
+                    asset_file_name: name,
+                    is_ai_generated: ai_generated,
+                },
+            )?;
             let asset_path = media.asset_path.clone();
             let (width, height) = (media.width, media.height);
             doc.media.insert(media.id.clone(), media);
@@ -251,6 +267,110 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     );
                 }
             }
+            Ok(())
+        }
+        TopCommand::RenderFrame(RenderFrameArgs {
+            t,
+            project,
+            composition,
+            deliverable,
+            out,
+        }) => {
+            if t < 0 {
+                return Err(CliError::Doc(DocError::InvalidField {
+                    field: "t",
+                    reason: "render-frame timestamp cannot be negative",
+                }));
+            }
+            if composition.is_some() && deliverable.is_some() {
+                return Err(CliError::ConflictingRenderTarget);
+            }
+
+            let ticks = Ticks::new(t);
+            let (canonical_dir, doc) = load_project_dir(&project)?;
+
+            let rel_out = out.unwrap_or_else(|| format!("frame-{t}.png"));
+            let output_path = resolve_project_export_path(&canonical_dir, &rel_out)?;
+
+            let frame = if let Some(deliv_id) = deliverable {
+                eval_deliverable_at(&doc, &deliv_id, ticks)?
+            } else if let Some(comp_id) = composition {
+                eval(&doc, &comp_id, ticks)?
+            } else if doc.deliverables.len() == 1 {
+                let sole_deliv = doc
+                    .deliverables
+                    .keys()
+                    .next()
+                    .ok_or(CliError::NoDeliverables)?;
+                eval_deliverable_at(&doc, sole_deliv, ticks)?
+            } else {
+                match doc.compositions.len() {
+                    0 => return Err(CliError::NoCompositions),
+                    1 => {
+                        let sole_comp = doc
+                            .compositions
+                            .keys()
+                            .next()
+                            .ok_or(CliError::NoCompositions)?;
+                        eval(&doc, sole_comp, ticks)?
+                    }
+                    count => return Err(CliError::AmbiguousComposition { count }),
+                }
+            };
+
+            let gpu = OffscreenGpu::new()?;
+            let mut renderer = SceneRenderer::new();
+            renderer.ensure_device(gpu.device_key(), gpu.device());
+
+            for layer in &frame.layers {
+                if let EvaluatedLayer::Video(vlayer) = layer {
+                    let media =
+                        doc.media
+                            .get(&vlayer.media_id)
+                            .ok_or_else(|| DocError::MissingReference {
+                                kind: "smart_media",
+                                id: vlayer.media_id.clone(),
+                            })?;
+                    let source_path = resolve_smart_media_path(&canonical_dir, media)?;
+                    let decoded = decode_frame_at(&source_path, vlayer.source_time)?;
+                    let color_space = match decoded.color_space {
+                        ColorSpace::Bt709 => YuvColorSpace::Bt709,
+                        ColorSpace::Bt601 => YuvColorSpace::Bt601,
+                    };
+                    let color_range = match decoded.color_range {
+                        ColorRange::Limited => YuvColorRange::Limited,
+                        ColorRange::Full => YuvColorRange::Full,
+                    };
+                    let yuv_key = yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
+                    renderer.upload_yuv420p(
+                        gpu.device(),
+                        gpu.queue(),
+                        &yuv_key,
+                        Yuv420pPlaneData {
+                            width: decoded.width,
+                            height: decoded.height,
+                            y_plane: &decoded.y_plane,
+                            u_plane: &decoded.u_plane,
+                            v_plane: &decoded.v_plane,
+                            y_stride: decoded.y_stride,
+                            uv_stride: decoded.uv_stride,
+                            color_space,
+                            color_range,
+                        },
+                    )?;
+                }
+            }
+
+            let rendered =
+                gpu.export_frame_png(&mut renderer, &canonical_dir, &frame, &output_path)?;
+
+            println!(
+                "Rendered frame at t={t} for `{}` to {} ({}x{})",
+                frame.composition_id,
+                output_path.display(),
+                rendered.width,
+                rendered.height
+            );
             Ok(())
         }
         TopCommand::Tx(TxArgs { command }) => match command {

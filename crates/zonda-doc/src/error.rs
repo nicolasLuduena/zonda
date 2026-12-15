@@ -48,6 +48,9 @@ pub enum DocError {
     #[error("malformed zonda.json: {source}")]
     MalformedJson { source: serde_json::Error },
 
+    #[error(transparent)]
+    Time(#[from] zonda_time::TimeError),
+
     #[error("I/O error at {}: {source}", path.display())]
     Io {
         path: PathBuf,

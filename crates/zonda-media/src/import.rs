@@ -1,0 +1,487 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zonda_doc::{
+    ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, SmartMedia,
+    import_image_copy, sha256_file, validate_asset_file_name, validate_identifier,
+    validate_no_traversal, verify_existing_child_within_root,
+};
+
+use crate::decode::probe_video;
+use crate::error::MediaError;
+
+static IMPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Options controlling Smart Media Import ingestion behavior.
+#[derive(Debug, Clone, Default)]
+pub struct ImportOptions {
+    /// Optional explicit destination filename inside `<project>/assets/`.
+    pub asset_file_name: Option<String>,
+    /// Marks AI-generated outputs, which are always copied into `<project>/assets/` regardless of size.
+    pub is_ai_generated: bool,
+}
+
+/// Non-destructive Smart Media Import implementing Zonda's ingestion rules (GLOSSARY.md):
+///
+/// - Assets `<= 25 MiB` or any AI-generated output: copy into `<project>/assets/`.
+/// - Assets `> 25 MiB` (non-AI): attempt zero-byte OS copy-on-write reflink (`FICLONE` on
+///   Linux Btrfs/XFS, `clonefile` on macOS APFS) into `<project>/assets/` on the same filesystem.
+/// - Fallback when OS reflinks are unsupported or cross-device: store a canonical absolute
+///   [`MediaStorage::PathReference`] (never a hardlink and never a symlink).
+///
+/// The original source file on disk is opened read-only and is NEVER mutated.
+pub fn smart_media_import(
+    project_dir: &Path,
+    source_path: &Path,
+    media_id: &str,
+    options: ImportOptions,
+) -> Result<SmartMedia, MediaError> {
+    validate_no_traversal(project_dir)?;
+    validate_no_traversal(source_path)?;
+    validate_identifier(media_id, "media.id")?;
+
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| MediaError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(MediaError::Doc(DocError::NotADirectory {
+            path: canonical_project,
+        }));
+    }
+
+    // Open source read-only to inspect metadata and magic bytes without mutating it.
+    let mut header_file = File::open(source_path).map_err(|source| MediaError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    let source_meta = header_file.metadata().map_err(|source| MediaError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    if !source_meta.is_file() {
+        return Err(MediaError::OpenFailed {
+            path: source_path.to_path_buf(),
+            message: "source media must be a regular file".to_string(),
+        });
+    }
+    let size_bytes = source_meta.len();
+    if size_bytes == 0 {
+        return Err(MediaError::OpenFailed {
+            path: source_path.to_path_buf(),
+            message: "source media file is empty".to_string(),
+        });
+    }
+
+    let mut magic = [0u8; 16];
+    let magic_len = header_file.read(&mut magic).map_err(|source| MediaError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    drop(header_file);
+
+    // Route standard still image formats to zonda-doc's image import and never misclassify oversized
+    // images as Video via FFmpeg's image2 demuxer.
+    if is_known_image_magic(magic.get(..magic_len).unwrap_or(&[])) {
+        if size_bytes > MAX_COPY_IMPORT_BYTES {
+            return Err(MediaError::Doc(DocError::AssetTooLarge {
+                actual: size_bytes,
+                max: MAX_COPY_IMPORT_BYTES,
+            }));
+        }
+        let image_media = import_image_copy(
+            &canonical_project,
+            source_path,
+            media_id,
+            options.asset_file_name.as_deref(),
+        )?;
+        return Ok(image_media);
+    }
+
+    // Validate destination filename before probing/copying.
+    let requested_name = match options.asset_file_name.as_deref() {
+        Some(explicit) => validate_asset_file_name(explicit)?,
+        None => {
+            let inferred = source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(DocError::InvalidField {
+                    field: "asset_file_name",
+                    reason: "source path must end with a valid UTF-8 file name",
+                })?;
+            validate_asset_file_name(inferred)?
+        }
+    };
+
+    // Probe video container & codec before touching `<project>/assets/`.
+    let probe = probe_video(source_path)?;
+    let sha256 = sha256_file(source_path)?;
+
+    let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated;
+
+    let (storage, asset_path) = if should_copy {
+        let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
+        let final_name = stream_copy_into_assets(
+            &canonical_assets,
+            source_path,
+            &requested_name,
+            options.asset_file_name.is_some(),
+            &sha256,
+        )?;
+        (
+            MediaStorage::CopiedAsset,
+            format!("{ASSETS_DIR_NAME}/{final_name}"),
+        )
+    } else {
+        // Large (> 25 MiB) non-AI asset: attempt same-FS OS CoW reflink, else PathReference.
+        let canonical_source =
+            fs::canonicalize(source_path).map_err(|source| MediaError::Io {
+                path: source_path.to_path_buf(),
+                source,
+            })?;
+        if is_same_filesystem(&canonical_source, &canonical_project) {
+            let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
+            match try_reflink_into_assets(
+                &canonical_assets,
+                &canonical_source,
+                &requested_name,
+                options.asset_file_name.is_some(),
+                &sha256,
+            )? {
+                Some(final_name) => (
+                    MediaStorage::ReflinkedAsset,
+                    format!("{ASSETS_DIR_NAME}/{final_name}"),
+                ),
+                None => (
+                    MediaStorage::PathReference,
+                    path_to_utf8_string(&canonical_source)?,
+                ),
+            }
+        } else {
+            (
+                MediaStorage::PathReference,
+                path_to_utf8_string(&canonical_source)?,
+            )
+        }
+    };
+
+    let media = SmartMedia {
+        id: media_id.to_string(),
+        kind: MediaKind::Video,
+        storage,
+        asset_path,
+        sha256,
+        size_bytes,
+        width: probe.width,
+        height: probe.height,
+    };
+    media.validate()?;
+    Ok(media)
+}
+
+fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {
+    match verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)? {
+        Some(existing) => {
+            if !existing.is_dir() {
+                return Err(MediaError::Doc(DocError::NotADirectory { path: existing }));
+            }
+            Ok(existing)
+        }
+        None => {
+            let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
+            fs::create_dir(&assets_dir).map_err(|source| MediaError::Io {
+                path: assets_dir.clone(),
+                source,
+            })?;
+            let canonical = fs::canonicalize(&assets_dir).map_err(|source| MediaError::Io {
+                path: assets_dir,
+                source,
+            })?;
+            Ok(canonical)
+        }
+    }
+}
+
+fn stream_copy_into_assets(
+    canonical_assets: &Path,
+    source_path: &Path,
+    requested_name: &str,
+    explicit_name: bool,
+    sha256: &str,
+) -> Result<String, MediaError> {
+    let target_name =
+        resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
+    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)?
+        && existing.is_file()
+        && sha256_file(&existing)? == sha256
+    {
+        return Ok(target_name);
+    }
+
+    let tmp_name = unique_temp_name(&target_name);
+    let tmp_path = canonical_assets.join(&tmp_name);
+    let dst_path = canonical_assets.join(&target_name);
+
+    let copy_res = (|| -> Result<(), std::io::Error> {
+        let mut src = File::open(source_path)?;
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(chunk) = buf.get(..n) {
+                dst.write_all(chunk)?;
+            }
+        }
+        dst.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MediaError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&tmp_path, &dst_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MediaError::Io {
+            path: dst_path,
+            source,
+        });
+    }
+
+    Ok(target_name)
+}
+
+fn try_reflink_into_assets(
+    canonical_assets: &Path,
+    canonical_source: &Path,
+    requested_name: &str,
+    explicit_name: bool,
+    sha256: &str,
+) -> Result<Option<String>, MediaError> {
+    let target_name =
+        resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
+    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)?
+        && existing.is_file()
+        && sha256_file(&existing)? == sha256
+    {
+        return Ok(Some(target_name));
+    }
+
+    let tmp_name = unique_temp_name(&target_name);
+    let tmp_path = canonical_assets.join(&tmp_name);
+    let dst_path = canonical_assets.join(&target_name);
+
+    match os_reflink_file(canonical_source, &tmp_path) {
+        ReflinkResult::Success => {
+            if let Err(source) = fs::rename(&tmp_path, &dst_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(MediaError::Io {
+                    path: dst_path,
+                    source,
+                });
+            }
+            Ok(Some(target_name))
+        }
+        ReflinkResult::Unsupported => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(None)
+        }
+        ReflinkResult::Error(source) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(MediaError::Io {
+                path: tmp_path,
+                source,
+            })
+        }
+    }
+}
+
+fn resolve_destination_asset_name(
+    canonical_assets: &Path,
+    requested_name: &str,
+    explicit_name: bool,
+    sha256: &str,
+) -> Result<String, MediaError> {
+    match verify_existing_child_within_root(canonical_assets, requested_name)? {
+        Some(existing_path) => {
+            if !existing_path.is_file() {
+                return Err(MediaError::Doc(DocError::InvalidField {
+                    field: "asset_file_name",
+                    reason: "existing asset path is not a regular file",
+                }));
+            }
+            if sha256_file(&existing_path)? == sha256 {
+                Ok(requested_name.to_string())
+            } else if explicit_name {
+                Err(MediaError::Doc(DocError::InvalidField {
+                    field: "asset_file_name",
+                    reason: "asset name already in use with different content",
+                }))
+            } else {
+                let disambiguated = disambiguate_file_name(requested_name, sha256);
+                if let Some(existing_disambig) =
+                    verify_existing_child_within_root(canonical_assets, &disambiguated)?
+                    && (!existing_disambig.is_file() || sha256_file(&existing_disambig)? != sha256)
+                {
+                    return Err(MediaError::Doc(DocError::InvalidField {
+                        field: "asset_file_name",
+                        reason: "disambiguated asset name already in use with different content",
+                    }));
+                }
+                Ok(disambiguated)
+            }
+        }
+        None => Ok(requested_name.to_string()),
+    }
+}
+
+fn disambiguate_file_name(file_name: &str, sha256: &str) -> String {
+    let prefix = sha256.get(..8).unwrap_or("copy");
+    match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}-{prefix}.{ext}")
+        }
+        _ => format!("{file_name}-{prefix}"),
+    }
+}
+
+fn unique_temp_name(target_name: &str) -> String {
+    let pid = std::process::id();
+    let seq = IMPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".{target_name}.tmp.{pid}.{seq}")
+}
+
+fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or(MediaError::Doc(DocError::InvalidField {
+            field: "media.asset_path",
+            reason: "source media path must be valid UTF-8",
+        }))
+}
+
+fn is_known_image_magic(bytes: &[u8]) -> bool {
+    let is_png = bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice());
+    let is_jpeg = bytes.get(..2) == Some([0xFF, 0xD8].as_slice());
+    let is_bmp = bytes.get(..2) == Some(b"BM".as_slice());
+    let is_webp = bytes.get(..4) == Some(b"RIFF".as_slice())
+        && bytes.get(8..12) == Some(b"WEBP".as_slice());
+    let is_gif = bytes.get(..6) == Some(b"GIF87a".as_slice())
+        || bytes.get(..6) == Some(b"GIF89a".as_slice());
+    is_png || is_jpeg || is_bmp || is_webp || is_gif
+}
+
+#[cfg(unix)]
+fn is_same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_same_filesystem(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+enum ReflinkResult {
+    Success,
+    Unsupported,
+    Error(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+fn os_reflink_file(src: &Path, dst: &Path) -> ReflinkResult {
+    use std::os::unix::io::AsRawFd;
+
+    // Linux `_IOW(0x94, 9, int)` = FICLONE ioctl for Btrfs / XFS copy-on-write clones.
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+
+    let src_file = match File::open(src) {
+        Ok(f) => f,
+        Err(err) => return ReflinkResult::Error(err),
+    };
+    let dst_file = match OpenOptions::new().write(true).create_new(true).open(dst) {
+        Ok(f) => f,
+        Err(err) => return ReflinkResult::Error(err),
+    };
+
+    // SAFETY: `FICLONE` takes a valid destination fd and source fd; both files remain open across
+    // the ioctl call. On failure, errno is inspected and the caller removes `dst`.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
+    if rc == 0 {
+        if let Err(err) = dst_file.sync_all() {
+            return ReflinkResult::Error(err);
+        }
+        return ReflinkResult::Success;
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(
+            libc::EOPNOTSUPP
+            | libc::EXDEV
+            | libc::EINVAL
+            | libc::ENOSYS
+            | libc::ENOTTY
+            | libc::EBADF
+            | libc::EPERM
+            | libc::EACCES
+            | libc::EROFS,
+        ) => ReflinkResult::Unsupported,
+        _ => ReflinkResult::Error(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn os_reflink_file(src: &Path, dst: &Path) -> ReflinkResult {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+        return ReflinkResult::Unsupported;
+    };
+    let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+        return ReflinkResult::Unsupported;
+    };
+
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths; flags = 0 performs APFS CoW clone.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if rc == 0 {
+        return ReflinkResult::Success;
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(
+            libc::ENOTSUP
+            | libc::EXDEV
+            | libc::EINVAL
+            | libc::ENOSYS
+            | libc::EPERM
+            | libc::EACCES
+            | libc::EROFS,
+        ) => ReflinkResult::Unsupported,
+        _ => ReflinkResult::Error(err),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn os_reflink_file(_src: &Path, _dst: &Path) -> ReflinkResult {
+    ReflinkResult::Unsupported
+}

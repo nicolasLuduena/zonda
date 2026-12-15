@@ -275,6 +275,12 @@ fn find_page_mut<'a>(
                 kind: "page",
                 id: page_id.to_string(),
             }),
+        CompositionKind::Timed { timeline: _ } => {
+            Err(EngineError::Doc(zonda_doc::DocError::InvalidField {
+                field: "composition_id",
+                reason: "page commands require a static composition",
+            }))
+        }
     }
 }
 
