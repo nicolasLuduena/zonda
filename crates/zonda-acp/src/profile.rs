@@ -172,7 +172,7 @@ pub struct McpServerConfig {
 pub enum McpTransport {
     Http {
         url: String,
-        #[serde(default)]
+        #[serde(default, with = "acp_http_headers")]
         headers: BTreeMap<String, String>,
     },
     Stdio {
@@ -182,6 +182,61 @@ pub enum McpTransport {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+}
+
+/// Wire-level ACP `HttpHeader` object (`{"name", "value"}`) used inside `McpServer::Http.headers`.
+mod acp_http_headers {
+    use std::collections::BTreeMap;
+
+    use serde::de::Error as DeError;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct HeaderRef<'a> {
+        name: &'a str,
+        value: &'a str,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HeaderOwned {
+        name: String,
+        value: String,
+    }
+
+    pub fn serialize<S>(
+        headers: &BTreeMap<String, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let list: Vec<HeaderRef<'_>> = headers
+            .iter()
+            .map(|(name, value)| HeaderRef {
+                name: name.as_str(),
+                value: value.as_str(),
+            })
+            .collect();
+        list.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let list = Vec::<HeaderOwned>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for header in list {
+            if map.insert(header.name.clone(), header.value).is_some() {
+                return Err(D::Error::custom(format!(
+                    "duplicate HTTP header `{}` in MCP server config",
+                    header.name
+                )));
+            }
+        }
+        Ok(map)
+    }
 }
 
 /// Locates the deterministic `zonda-mock-acp` binary via `ZONDA_MOCK_ACP_BIN`, sibling to

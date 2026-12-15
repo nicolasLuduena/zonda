@@ -621,6 +621,11 @@ async fn ensure_live_session(
             return Err(DaemonError::Acp(err));
         }
     };
+    if !spawned.initialize_result().supports_mcp_http
+        && let Some(sec) = mcp_security
+    {
+        sec.revoke_mcp_session_tokens(canonical_project, thread_id);
+    }
     let mut guard = runtime.acp.lock().await;
     *guard = Some(Arc::clone(&spawned));
     Ok(spawned)

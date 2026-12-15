@@ -280,3 +280,99 @@ fn chat_store_enforces_schema_version_id_match_turn_cap_delete_and_dir_symlinks(
         ));
     }
 }
+
+#[tokio::test]
+async fn mcp_http_headers_use_acp_array_schema_and_respect_agent_http_capability() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Wire JSON for McpTransport::Http must use ACP's `[{"name", "value"}]` array schema.
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_string(), "Bearer tok-123".to_string());
+    let http_cfg = McpServerConfig {
+        name: "zonda".to_string(),
+        transport: McpTransport::Http {
+            url: "http://127.0.0.1:43210/v1/mcp".to_string(),
+            headers,
+        },
+    };
+    let wire = serde_json::to_value(&http_cfg).expect("serialize McpServerConfig");
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "name": "zonda",
+            "type": "http",
+            "url": "http://127.0.0.1:43210/v1/mcp",
+            "headers": [
+                { "name": "Authorization", "value": "Bearer tok-123" }
+            ]
+        })
+    );
+
+    // Reject legacy map-shaped headers and duplicate header names on decode.
+    let map_shaped = serde_json::json!({
+        "name": "zonda",
+        "type": "http",
+        "url": "http://127.0.0.1:43210/v1/mcp",
+        "headers": { "Authorization": "Bearer tok-123" }
+    });
+    assert!(serde_json::from_value::<McpServerConfig>(map_shaped).is_err());
+
+    let dup_headers = serde_json::json!({
+        "name": "zonda",
+        "type": "http",
+        "url": "http://127.0.0.1:43210/v1/mcp",
+        "headers": [
+            { "name": "Authorization", "value": "Bearer a" },
+            { "name": "Authorization", "value": "Bearer b" }
+        ]
+    });
+    assert!(serde_json::from_value::<McpServerConfig>(dup_headers).is_err());
+
+    // 2. When agent does NOT advertise `agentCapabilities.mcpCapabilities.http: true`,
+    //    `session/new` omits HTTP MCP servers while keeping Stdio MCP servers.
+    let stdio_cfg = McpServerConfig {
+        name: "helper".to_string(),
+        transport: McpTransport::Stdio {
+            command: "zonda-helper".to_string(),
+            args: vec!["--stdio".to_string()],
+            env: BTreeMap::new(),
+        },
+    };
+    let no_http_profile = AgentProfile::custom(
+        AgentProfileKind::Mock,
+        mock_acp_bin(),
+        vec!["--no-mcp-http".to_string()],
+    );
+    let session = AcpSession::spawn(
+        &no_http_profile,
+        tmp.path(),
+        vec![http_cfg, stdio_cfg.clone()],
+    )
+    .await
+    .expect("spawn mock ACP without HTTP MCP capability");
+    assert!(!session.initialize_result().supports_mcp_http);
+
+    let turn = session
+        .start_prompt("[mcp-echo-servers]")
+        .await
+        .expect("start echo prompt");
+    let (events, stop) = turn.collect_events().await.expect("collect echo turn");
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let full_text: String = events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::MessageChunk { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let echoed: Vec<McpServerConfig> =
+        serde_json::from_str(&full_text).expect("decode echoed mcpServers");
+    assert_eq!(
+        echoed,
+        vec![stdio_cfg],
+        "HTTP MCP server must be omitted when agent does not advertise mcpCapabilities.http"
+    );
+
+    session.close().await.expect("close session");
+}

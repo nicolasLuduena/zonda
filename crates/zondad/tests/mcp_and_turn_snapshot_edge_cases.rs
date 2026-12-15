@@ -701,3 +701,61 @@ async fn mcp_protocol_errors_media_tools_plugin_reload_and_symlink_guards_behave
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn zondad_omits_http_mcp_server_when_agent_does_not_advertise_mcp_http_capability() {
+    let mock_bin = ensure_mock_acp_binary();
+    let tmp = TempDir::new().expect("tempdir");
+    let proj = seed_project(&tmp, "no-http-mcp-proj");
+    let proj_str = proj.to_string_lossy().into_owned();
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let mut ws = client.connect_ws(Some(&proj)).await.expect("connect ws");
+    let _ = ws.next_message().await;
+
+    let _ = client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj_str.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("no-http-thread".to_string()),
+            title: None,
+            program: Some(mock_bin.to_string_lossy().into_owned()),
+            args: Some(vec!["--no-mcp-http".to_string()]),
+        })
+        .await
+        .expect("start thread without HTTP MCP capability");
+
+    let turn = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj_str.clone(),
+            thread_id: "no-http-thread".to_string(),
+            prompt: "[mcp-echo-servers]".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("send echo prompt");
+
+    let (echoed_json, stop) =
+        collect_turn_text(&mut ws, &proj_str, "no-http-thread", &turn.turn_id).await;
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let echoed_raw: Value = serde_json::from_str(&echoed_json).expect("decode echoed json");
+    assert_eq!(
+        echoed_raw,
+        json!([]),
+        "zondad must omit Zonda HTTP MCP server when agent does not advertise mcpCapabilities.http"
+    );
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown");
+}

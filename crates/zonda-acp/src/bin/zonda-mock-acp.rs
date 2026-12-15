@@ -44,6 +44,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let mut default_delay_ms: u64 = 0;
     let mut label = String::from("zonda-mock-acp");
+    let mut advertise_mcp_http = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--delay-ms" => {
@@ -57,6 +58,9 @@ fn main() {
                 if let Some(val) = args.next() {
                     label = val;
                 }
+            }
+            "--no-mcp-http" => {
+                advertise_mcp_http = false;
             }
             _ => {}
         }
@@ -107,6 +111,15 @@ fn main() {
         match method {
             "initialize" => {
                 if let Some(id) = req_id {
+                    let agent_capabilities = if advertise_mcp_http {
+                        json!({
+                            "mcpCapabilities": {
+                                "http": true
+                            }
+                        })
+                    } else {
+                        json!({})
+                    };
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -116,7 +129,7 @@ fn main() {
                                 "name": label,
                                 "version": env!("CARGO_PKG_VERSION")
                             },
-                            "agentCapabilities": {}
+                            "agentCapabilities": agent_capabilities
                         }
                     });
                     if write_json(&mut out, &resp).is_err() {
@@ -580,12 +593,16 @@ fn extract_zonda_mcp_endpoint(servers: &[Value]) -> Option<HttpMcpEndpoint> {
             None => (rest, "/"),
         };
         let mut headers = BTreeMap::new();
-        if let Some(hdr_map) = server.get("headers").and_then(Value::as_object) {
-            for (k, v) in hdr_map {
-                if let Some(vs) = v.as_str() {
-                    headers.insert(k.clone(), vs.to_string());
-                }
+        if let Some(hdr_arr) = server.get("headers").and_then(Value::as_array) {
+            for item in hdr_arr {
+                let obj = item.as_object()?;
+                let name = obj.get("name").and_then(Value::as_str)?;
+                let value = obj.get("value").and_then(Value::as_str)?;
+                headers.insert(name.to_string(), value.to_string());
             }
+        } else if server.get("headers").is_some() {
+            // Strict ACP schema: HTTP MCP server `headers` must be an array of `{"name","value"}`.
+            return None;
         }
         return Some(HttpMcpEndpoint {
             authority: authority.to_string(),
