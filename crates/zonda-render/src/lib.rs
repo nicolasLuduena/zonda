@@ -13,6 +13,7 @@ mod image_io;
 mod offscreen;
 mod pdf;
 mod renderer;
+mod text;
 
 pub use error::RenderError;
 pub use image_io::{
@@ -25,3 +26,4 @@ pub use renderer::{
     DeviceKey, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
     clamp_scissor, yuv_layer_cache_key,
 };
+pub use text::{MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics};

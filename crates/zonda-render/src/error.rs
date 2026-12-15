@@ -29,6 +29,15 @@ pub enum RenderError {
     #[error("missing uploaded GPU texture for media `{media_id}`")]
     MissingUploadedTexture { media_id: String },
 
+    #[error("missing prepared GPU text texture for layer `{layer_id}`")]
+    MissingPreparedText { layer_id: String },
+
+    #[error("invalid text layer: {reason}")]
+    InvalidTextLayer { reason: String },
+
+    #[error("text layer exceeded layout or rasterization limits: {reason}")]
+    TextLayoutExceededLimits { reason: String },
+
     #[error("unsupported offscreen readback texture format: {format:?}")]
     UnsupportedTargetFormat { format: wgpu::TextureFormat },
 

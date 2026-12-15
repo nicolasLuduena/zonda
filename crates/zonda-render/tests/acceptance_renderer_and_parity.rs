@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, Composition, CompositionKind, Deliverable, EvaluatedImageLayer, EvaluatedScene,
-    ExportFormat, Layer, LayerKind, Page, Transform2D, eval_deliverable, import_image_copy,
-    init_project_in_dir, save_project_dir,
+    ColorRgba, Composition, CompositionKind, Deliverable, EvaluatedImageLayer, EvaluatedLayer,
+    EvaluatedScene, ExportFormat, Layer, LayerKind, Page, Transform2D, eval_deliverable,
+    import_image_copy, init_project_in_dir, save_project_dir,
 };
 use zonda_render::{
     DeviceKey, OffscreenGpu, SceneRenderer, ViewportDrawParams, clamp_scissor, compare_rgba_images,
@@ -127,14 +127,17 @@ fn cross_format_parity_rgba16float_isolated_vs_bgra8unorm_offscreen() {
     let (project_dir, mut scene) = build_golden_project(&tmp);
 
     // Non-axis-aligned rotation, non-uniform scale, partial opacity to stress cross-format parity.
-    scene.layers[0].transform = Transform2D {
+    let EvaluatedLayer::Image(first_layer) = &mut scene.layers[0] else {
+        panic!("expected EvaluatedLayer::Image");
+    };
+    first_layer.transform = Transform2D {
         x: 66.0,
         y: 49.0,
         scale_x: 1.35,
         scale_y: 0.9,
         rotation_deg: 27.5,
     };
-    scene.layers[0].opacity = 0.72;
+    first_layer.opacity = 0.72;
 
     let gpu = OffscreenGpu::new().expect("init offscreen wgpu");
     let mut renderer = SceneRenderer::new();
@@ -296,6 +299,9 @@ fn viewport_origin_scissor_srgb_blend_device_key_release_gpu_and_dynamic_uniform
     );
 
     // 4. Dynamic uniform offsets: two distinct layers in one pass do not clobber each other.
+    let EvaluatedLayer::Image(ref base_img_layer) = scene.layers[0] else {
+        panic!("expected EvaluatedLayer::Image");
+    };
     let two_layer_scene = EvaluatedScene {
         time_ticks: 0,
         composition_id: "two-layers".to_string(),
@@ -306,10 +312,10 @@ fn viewport_origin_scissor_srgb_blend_device_key_release_gpu_and_dynamic_uniform
         output_height: 64,
         background: ColorRgba::from_u8(0, 0, 0, 255),
         layers: vec![
-            EvaluatedImageLayer {
+            EvaluatedLayer::Image(EvaluatedImageLayer {
                 layer_id: "left".to_string(),
-                media_id: scene.layers[0].media_id.clone(),
-                asset_path: scene.layers[0].asset_path.clone(),
+                media_id: base_img_layer.media_id.clone(),
+                asset_path: base_img_layer.asset_path.clone(),
                 source_width: 32,
                 source_height: 32,
                 transform: Transform2D {
@@ -320,11 +326,11 @@ fn viewport_origin_scissor_srgb_blend_device_key_release_gpu_and_dynamic_uniform
                     rotation_deg: 0.0,
                 },
                 opacity: 1.0,
-            },
-            EvaluatedImageLayer {
+            }),
+            EvaluatedLayer::Image(EvaluatedImageLayer {
                 layer_id: "right".to_string(),
-                media_id: scene.layers[0].media_id.clone(),
-                asset_path: scene.layers[0].asset_path.clone(),
+                media_id: base_img_layer.media_id.clone(),
+                asset_path: base_img_layer.asset_path.clone(),
                 source_width: 32,
                 source_height: 32,
                 transform: Transform2D {
@@ -335,7 +341,7 @@ fn viewport_origin_scissor_srgb_blend_device_key_release_gpu_and_dynamic_uniform
                     rotation_deg: 180.0,
                 },
                 opacity: 1.0,
-            },
+            }),
         ],
     };
     let two_img = gpu

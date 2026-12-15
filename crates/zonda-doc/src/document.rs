@@ -12,6 +12,27 @@ pub const MAX_CANVAS_DIMENSION: u32 = 16_384;
 /// Maximum number of ordered [`Page`]s accepted inside a single static [`Composition`].
 pub const MAX_STATIC_PAGES: usize = 1_024;
 
+/// Maximum UTF-8 byte length accepted for a single text [`Layer`].
+pub const MAX_TEXT_LAYER_BYTES: usize = 64 * 1024;
+
+/// Maximum ASCII byte length accepted for a BCP-47 language tag on a text [`Layer`].
+pub const MAX_TEXT_LANGUAGE_TAG_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length accepted for a font family name.
+pub const MAX_FONT_FAMILY_BYTES: usize = 256;
+
+/// Minimum font size in canvas pixels accepted for a text [`Layer`].
+pub const MIN_FONT_SIZE: f32 = 1.0;
+
+/// Maximum font size in canvas pixels accepted for a text [`Layer`].
+pub const MAX_FONT_SIZE: f32 = 1_024.0;
+
+/// Minimum OpenType/CSS font weight accepted for a text [`Layer`].
+pub const MIN_FONT_WEIGHT: u16 = 1;
+
+/// Maximum OpenType/CSS font weight accepted for a text [`Layer`].
+pub const MAX_FONT_WEIGHT: u16 = 1_000;
+
 /// Straight (non-premultiplied) sRGB RGBA color with components in `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,11 +195,299 @@ impl SmartMedia {
     }
 }
 
+/// Horizontal paragraph alignment for a styled text [`Layer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlignment {
+    Start,
+    Center,
+    End,
+    Left,
+    Right,
+}
+
+/// Typography styling for a multilingual text [`Layer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextStyle {
+    /// Font family name (for example `"sans-serif"` or `"Liberation Sans"`).
+    pub font_family: String,
+    /// Font size in canvas pixels (`1.0..=1024.0`).
+    pub font_size: f32,
+    /// OpenType/CSS font weight (`1..=1000`, e.g., `400` regular, `700` bold).
+    pub font_weight: u16,
+    /// Straight sRGB RGBA fill color.
+    pub color: ColorRgba,
+    /// Horizontal paragraph alignment within the layout box.
+    pub alignment: TextAlignment,
+    /// Optional maximum line width in canvas pixels for automatic word wrapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<f32>,
+}
+
+impl TextStyle {
+    pub fn validate(&self) -> Result<(), DocError> {
+        let Self {
+            font_family,
+            font_size,
+            font_weight,
+            color,
+            alignment,
+            max_width,
+        } = self;
+
+        if font_family.trim().is_empty() {
+            return Err(DocError::InvalidField {
+                field: "layer.content.style.font_family",
+                reason: "font family cannot be empty or whitespace",
+            });
+        }
+        if font_family.len() > MAX_FONT_FAMILY_BYTES {
+            return Err(DocError::InvalidField {
+                field: "layer.content.style.font_family",
+                reason: "font family exceeds maximum length",
+            });
+        }
+        if font_family.contains('\0') || font_family.chars().any(char::is_control) {
+            return Err(DocError::InvalidField {
+                field: "layer.content.style.font_family",
+                reason: "font family cannot contain NUL or control characters",
+            });
+        }
+
+        if !font_size.is_finite() || *font_size < MIN_FONT_SIZE || *font_size > MAX_FONT_SIZE {
+            return Err(DocError::InvalidField {
+                field: "layer.content.style.font_size",
+                reason: "font size must be finite and within [1.0, 1024.0]",
+            });
+        }
+
+        if *font_weight < MIN_FONT_WEIGHT || *font_weight > MAX_FONT_WEIGHT {
+            return Err(DocError::InvalidField {
+                field: "layer.content.style.font_weight",
+                reason: "font weight must be within [1, 1000]",
+            });
+        }
+
+        color.validate()?;
+
+        match alignment {
+            TextAlignment::Start
+            | TextAlignment::Center
+            | TextAlignment::End
+            | TextAlignment::Left
+            | TextAlignment::Right => {}
+        }
+
+        if let Some(width) = max_width
+            && (!width.is_finite() || *width <= 0.0 || *width > MAX_CANVAS_DIMENSION as f32)
+        {
+            return Err(DocError::InvalidField {
+                field: "layer.content.style.max_width",
+                reason: "max_width must be finite, positive, and within maximum canvas width",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Validates a generic BCP-47 language tag (for example `"en"`, `"es"`, `"es-419"`, `"zh-Hant-TW"`,
+/// `"zh-cmn-Hans-CN"`, `"de-DE-1901"`, or `"x-studio"`) structurally without any hardcoded
+/// language allowlist.
+pub fn validate_bcp47_language_tag(tag: &str) -> Result<(), DocError> {
+    let invalid = |reason: &'static str| DocError::InvalidField {
+        field: "layer.content.language",
+        reason,
+    };
+
+    if tag.is_empty() {
+        return Err(invalid("language tag cannot be empty"));
+    }
+    if tag.len() > MAX_TEXT_LANGUAGE_TAG_BYTES {
+        return Err(invalid("language tag exceeds maximum length"));
+    }
+    if !tag.is_ascii()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(invalid(
+            "language tag must contain only ASCII alphanumeric characters and hyphens",
+        ));
+    }
+
+    let mut subtags = tag.split('-');
+    let Some(primary) = subtags.next() else {
+        return Err(invalid("language tag missing primary language subtag"));
+    };
+
+    // Private-use-only BCP-47 tags: `x` followed by one or more 1..=8 alphanumeric subtags.
+    if primary.eq_ignore_ascii_case("x") {
+        let mut count = 0usize;
+        for subtag in subtags {
+            if subtag.is_empty() || subtag.len() > 8 {
+                return Err(invalid("BCP-47 private-use subtag length must be within 1..=8"));
+            }
+            count = count.saturating_add(1);
+        }
+        if count == 0 {
+            return Err(invalid(
+                "BCP-47 private-use tag must contain at least one subtag after `x`",
+            ));
+        }
+        return Ok(());
+    }
+
+    let primary_is_iso = (2..=3).contains(&primary.len())
+        && primary.bytes().all(|b| b.is_ascii_alphabetic());
+    let primary_is_registered = (5..=8).contains(&primary.len())
+        && primary.bytes().all(|b| b.is_ascii_alphabetic());
+    if !primary_is_iso && !primary_is_registered {
+        return Err(invalid(
+            "primary BCP-47 language subtag must be 2 to 3 (or 5 to 8) ASCII letters, or `x` private-use",
+        ));
+    }
+
+    let mut rest = subtags.peekable();
+
+    // Optional extended-language subtags (RFC 5646 §2.2.2: up to 3 `3ALPHA` subtags after a 2-3 letter primary).
+    if primary_is_iso {
+        let mut extlang_count = 0u8;
+        while extlang_count < 3 {
+            let Some(&next) = rest.peek() else {
+                break;
+            };
+            if next.len() == 3 && next.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let _ = rest.next();
+                extlang_count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Optional script subtag (4 ASCII letters) and/or region subtag (2 ASCII letters or 3 ASCII digits).
+    let mut has_region = false;
+    if let Some(&next) = rest.peek() {
+        if next.len() == 4 && next.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let _ = rest.next();
+            if let Some(&after_script) = rest.peek()
+                && is_region_subtag(after_script)
+            {
+                let _ = rest.next();
+                has_region = true;
+            }
+        } else if is_region_subtag(next) {
+            let _ = rest.next();
+            has_region = true;
+        } else if next.len() == 2 || next.len() == 3 {
+            return Err(invalid(
+                "BCP-47 region subtag must be 2 ASCII letters or 3 ASCII digits",
+            ));
+        }
+    }
+
+    // Optional variant / extension / private-use subtags.
+    let mut in_private_use = false;
+    let mut in_extension = false;
+    let mut expect_extension_value = false;
+    let mut seen_singletons: BTreeSet<u8> = BTreeSet::new();
+    let mut seen_variants: BTreeSet<String> = BTreeSet::new();
+
+    for subtag in rest {
+        if subtag.is_empty() || subtag.len() > 8 {
+            return Err(invalid("BCP-47 subtag length must be within 1..=8"));
+        }
+
+        if in_private_use {
+            expect_extension_value = false;
+            continue;
+        }
+
+        if subtag.len() == 1 {
+            if expect_extension_value {
+                return Err(invalid(
+                    "BCP-47 singleton subtag must be followed by at least one value subtag",
+                ));
+            }
+            let Some(&singleton_byte) = subtag.as_bytes().first() else {
+                return Err(invalid("empty BCP-47 singleton subtag"));
+            };
+            let lower = singleton_byte.to_ascii_lowercase();
+            if lower == b'x' {
+                in_private_use = true;
+                in_extension = false;
+                expect_extension_value = true;
+            } else {
+                if !seen_singletons.insert(lower) {
+                    return Err(invalid("duplicate BCP-47 extension singleton subtag"));
+                }
+                in_extension = true;
+                expect_extension_value = true;
+            }
+            continue;
+        }
+
+        if in_extension {
+            if subtag.len() < 2 {
+                return Err(invalid(
+                    "BCP-47 extension subtag must be at least 2 characters",
+                ));
+            }
+            expect_extension_value = false;
+            continue;
+        }
+
+        // Otherwise must be a valid BCP-47 variant subtag (5..=8 alnum, or 4 alnum starting with digit).
+        let is_variant = (5..=8).contains(&subtag.len())
+            || (subtag.len() == 4
+                && subtag
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit));
+        if !is_variant {
+            let reason = if has_region {
+                "invalid BCP-47 variant or extension subtag"
+            } else {
+                "invalid BCP-47 script, region, or variant subtag"
+            };
+            return Err(invalid(reason));
+        }
+        if !seen_variants.insert(subtag.to_ascii_lowercase()) {
+            return Err(invalid("duplicate BCP-47 variant subtag"));
+        }
+    }
+
+    if expect_extension_value {
+        return Err(invalid(
+            "BCP-47 singleton subtag cannot terminate a language tag",
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_region_subtag(s: &str) -> bool {
+    (s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Addressable Layer content payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayerKind {
-    Image { media_id: String },
+    Image {
+        media_id: String,
+    },
+    Text {
+        /// UTF-8 text content to shape and render.
+        text: String,
+        /// Generic BCP-47 language tag (for example `"en"`, `"es"`, `"es-419"`, `"ja-JP"`).
+        language: String,
+        /// Typography styling (family, size, weight, color, alignment, wrapping).
+        style: TextStyle,
+    },
 }
 
 /// A visual element inside a [`Page`].
@@ -221,6 +530,26 @@ impl Layer {
             LayerKind::Image { media_id } => {
                 validate_identifier(media_id, "layer.content.media_id")?;
             }
+            LayerKind::Text {
+                text,
+                language,
+                style,
+            } => {
+                if text.len() > MAX_TEXT_LAYER_BYTES {
+                    return Err(DocError::TextTooLong {
+                        actual: text.len(),
+                        max: MAX_TEXT_LAYER_BYTES,
+                    });
+                }
+                if text.contains('\0') {
+                    return Err(DocError::InvalidField {
+                        field: "layer.content.text",
+                        reason: "text layer content cannot contain NUL bytes",
+                    });
+                }
+                validate_bcp47_language_tag(language)?;
+                style.validate()?;
+            }
         }
         Ok(())
     }
@@ -236,6 +565,11 @@ impl Layer {
                     });
                 }
             }
+            LayerKind::Text {
+                text: _,
+                language: _,
+                style: _,
+            } => {}
         }
         Ok(())
     }
@@ -952,5 +1286,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bcp47_validator_handles_variants_extensions_and_rejects_malformed_subtags() {
+        for ok in [
+            "en",
+            "es",
+            "es-AR",
+            "es-419",
+            "zh-Hant-TW",
+            "zh-cmn-Hans-CN",
+            "ca-ES-valencia",
+            "de-DE-1901",
+            "en-US-u-ca-gregory",
+            "es-x-custom-1",
+            "x-studio",
+            "x-studio-studio",
+            "en-x-dup-dup",
+            "de-1996",
+        ] {
+            assert!(
+                validate_bcp47_language_tag(ok).is_ok(),
+                "expected `{ok}` to be valid BCP-47"
+            );
+        }
+        for bad in [
+            "",
+            "x",
+            "en_US",
+            "en-12",
+            "en-1a2",
+            "en-u",
+            "en-u-a-b",
+            "en-u-ca-u-tz",
+            "en-x",
+            "en-123456789",
+            "e-US",
+            "engl",
+            "de-DE-1901-1901",
+            "ca-ES-valencia-VALENCIA",
+            "zh-aaa-bbb-ccc-ddd",
+        ] {
+            assert!(
+                validate_bcp47_language_tag(bad).is_err(),
+                "expected `{bad}` to be rejected as invalid BCP-47"
+            );
+        }
     }
 }

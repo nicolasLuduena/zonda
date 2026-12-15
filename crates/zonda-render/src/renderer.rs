@@ -1,18 +1,24 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
     ColorRgba, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene,
-    EvaluatedVideoLayer, MAX_CANVAS_DIMENSION, Transform2D, resolve_project_asset_path,
+    EvaluatedTextLayer, EvaluatedVideoLayer, MAX_CANVAS_DIMENSION, Transform2D,
+    resolve_project_asset_path,
 };
 
 use crate::error::RenderError;
 use crate::image_io::decode_image_file_bounded;
+use crate::text::{RasterizedText, TextCacheKey, TextEngine, TextLayoutMetrics, validate_text_layer};
 
 const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
 const INITIAL_UNIFORM_SLOTS: u32 = 256;
+const MAX_CACHED_TEXT_TEXTURES: usize = 128;
+const MAX_TEXT_LAYERS_PER_SCENE: usize = 256;
+/// Total GPU memory budget across cached text layer textures (128 MiB).
+const MAX_TEXT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Color matrix standard used by the GPU planar `YUV420P` shader pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +141,32 @@ struct CachedYuvTexture {
     bind_group: wgpu::BindGroup,
 }
 
+struct CachedTextTexture {
+    width: u32,
+    height: u32,
+    size_bytes: usize,
+    layout_width: f32,
+    layout_height: f32,
+    offset_x: f32,
+    offset_y: f32,
+    is_color: bool,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+enum CachedTextEntry {
+    Empty,
+    Texture(CachedTextTexture),
+}
+
+impl CachedTextEntry {
+    fn size_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Texture(tex) => tex.size_bytes,
+        }
+    }
+}
 struct GpuState {
     shader: wgpu::ShaderModule,
     yuv_shader: wgpu::ShaderModule,
@@ -156,13 +188,17 @@ struct GpuState {
     white_bind_group: wgpu::BindGroup,
     textures: HashMap<String, CachedTexture>,
     yuv_textures: HashMap<String, CachedYuvTexture>,
+    text_textures: HashMap<TextCacheKey, CachedTextEntry>,
+    text_cache_bytes: usize,
 }
 
 /// Rune-free pure-`wgpu` scene renderer supporting per-format pipeline caching, dynamic uniform
-/// offsets, isolated layer `origin`/`scissor`/`srgb_blend`, `DeviceKey` recreation, and `release_gpu()`.
+/// offsets, isolated layer `origin`/`scissor`/`srgb_blend`, `DeviceKey` recreation, `release_gpu()`,
+/// and deterministic Parley/HarfRust multilingual text shaping and rendering.
 pub struct SceneRenderer {
     device_key: Option<DeviceKey>,
     gpu: Option<GpuState>,
+    text_engine: TextEngine,
 }
 
 impl Default for SceneRenderer {
@@ -177,6 +213,7 @@ impl SceneRenderer {
         Self {
             device_key: None,
             gpu: None,
+            text_engine: TextEngine::new(),
         }
     }
 
@@ -488,7 +525,8 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Loads, decodes (bounded), and uploads all static image textures required by `frame` from `<project>/assets/`.
+    /// Loads, decodes (bounded), and uploads all static image and text textures required by `frame`
+    /// from `<project>/assets/`.
     ///
     /// Video layers (`EvaluatedLayer::Video`) are uploaded by the caller via [`Self::upload_yuv420p`]
     /// so `zonda-render` stays completely decoupled from `zonda-media` and FFmpeg (ADR-0001).
@@ -508,12 +546,16 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
+        let frame_text_keys = collect_text_keys(&frame.layers)?;
         for layer in &frame.layers {
             match layer {
                 EvaluatedLayer::Image(img) => {
                     self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
                 }
                 EvaluatedLayer::Video(_) => {}
+                EvaluatedLayer::Text(text) => {
+                    self.prepare_single_text_layer(device, queue, max_dim, text, &frame_text_keys)?;
+                }
             }
         }
         Ok(())
@@ -560,7 +602,191 @@ impl SceneRenderer {
         )
     }
 
-    /// Loads, decodes (bounded), and uploads all image textures required by `scene` from `<project>/assets/`.
+    /// Shapes a styled multilingual text layer via Parley/HarfRust and returns its layout metrics
+    /// (wrapped width/height, line count, glyph count, and canonical BCP-47 language tag).
+    pub fn shape_text_layer(
+        &mut self,
+        layer: &EvaluatedTextLayer,
+    ) -> Result<TextLayoutMetrics, RenderError> {
+        self.text_engine.shape_text_layer(layer)
+    }
+
+    /// Shapes, rasterizes, and uploads GPU textures for every text layer in `scene` without
+    /// requiring a project directory on disk (useful before direct `render_into_pass` calls).
+    pub fn prepare_text_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &EvaluatedScene,
+    ) -> Result<(), RenderError> {
+        if self.gpu.is_none() {
+            return Err(RenderError::DeviceNotInitialized);
+        }
+
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+
+        let scene_text_keys = collect_text_keys(&scene.layers)?;
+        for layer in &scene.layers {
+            if let EvaluatedLayer::Text(text_layer) = layer {
+                self.prepare_single_text_layer(device, queue, max_dim, text_layer, &scene_text_keys)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn prepare_single_text_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        max_dim: u32,
+        layer: &EvaluatedTextLayer,
+        protected_keys: &HashSet<TextCacheKey>,
+    ) -> Result<(), RenderError> {
+        let _ = validate_text_layer(layer)?;
+        let key = TextCacheKey::from_layer(layer);
+
+        let already_prepared = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.text_textures.contains_key(&key));
+        if already_prepared {
+            return Ok(());
+        }
+
+        let rasterized = self.text_engine.rasterize_text_layer(layer, max_dim)?;
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+
+        match rasterized {
+            None => {
+                if gpu.text_textures.len() >= MAX_CACHED_TEXT_TEXTURES {
+                    evict_unprotected_text_cache(gpu, protected_keys);
+                }
+                gpu.text_textures.insert(key, CachedTextEntry::Empty);
+            }
+            Some(RasterizedText {
+                width,
+                height,
+                layout_width,
+                layout_height,
+                offset_x,
+                offset_y,
+                rgba8,
+                is_color,
+            }) => {
+                let tex_bytes = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| RenderError::TextLayoutExceededLimits {
+                        reason: "text texture byte size overflow".to_string(),
+                    })?;
+
+                if gpu.text_textures.len() >= MAX_CACHED_TEXT_TEXTURES
+                    || gpu.text_cache_bytes.saturating_add(tex_bytes) > MAX_TEXT_CACHE_BYTES
+                {
+                    evict_unprotected_text_cache(gpu, protected_keys);
+                }
+
+                if gpu.text_cache_bytes.saturating_add(tex_bytes) > MAX_TEXT_CACHE_BYTES {
+                    return Err(RenderError::TextLayoutExceededLimits {
+                        reason: format!(
+                            "active scene text textures ({} bytes) exceed GPU text cache budget ({MAX_TEXT_CACHE_BYTES} bytes)",
+                            gpu.text_cache_bytes.saturating_add(tex_bytes)
+                        ),
+                    });
+                }
+
+                let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("zonda-render text layer texture"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                if let Some(err) = pollster::block_on(val_scope.pop()) {
+                    let _ = pollster::block_on(oom_scope.pop());
+                    return Err(RenderError::TextLayoutExceededLimits {
+                        reason: format!("GPU rejected text texture allocation: {err}"),
+                    });
+                }
+                if let Some(err) = pollster::block_on(oom_scope.pop()) {
+                    return Err(RenderError::TextLayoutExceededLimits {
+                        reason: format!("GPU out of memory allocating text texture: {err}"),
+                    });
+                }
+
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba8,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width.saturating_mul(4)),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("zonda-render text bind group"),
+                    layout: &gpu.texture_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                        },
+                    ],
+                });
+
+                gpu.text_textures.insert(
+                    key,
+                    CachedTextEntry::Texture(CachedTextTexture {
+                        width,
+                        height,
+                        size_bytes: tex_bytes,
+                        layout_width,
+                        layout_height,
+                        offset_x,
+                        offset_y,
+                        is_color,
+                        _texture: texture,
+                        bind_group,
+                    }),
+                );
+                gpu.text_cache_bytes = gpu.text_cache_bytes.saturating_add(tex_bytes);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Loads, decodes (bounded), and uploads all image and text layer textures required by `scene`
+    /// from `<project>/assets/`.
     pub fn prepare_scene_from_project(
         &mut self,
         device: &wgpu::Device,
@@ -577,8 +803,17 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
+        let scene_text_keys = collect_text_keys(&scene.layers)?;
         for layer in &scene.layers {
-            self.prepare_single_image_layer(device, queue, project_dir, layer, max_dim)?;
+            match layer {
+                EvaluatedLayer::Image(img) => {
+                    self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
+                }
+                EvaluatedLayer::Video(_) => {}
+                EvaluatedLayer::Text(text) => {
+                    self.prepare_single_text_layer(device, queue, max_dim, text, &scene_text_keys)?;
+                }
+            }
         }
 
         Ok(())
@@ -593,121 +828,8 @@ impl SceneRenderer {
         scene: &EvaluatedScene,
         params: &ViewportDrawParams,
     ) -> Result<(), RenderError> {
-        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
-
-        if scene.canvas_width == 0 || scene.canvas_height == 0 {
-            return Err(RenderError::InvalidDimensions {
-                width: scene.canvas_width,
-                height: scene.canvas_height,
-            });
-        }
-        if params.size[0] == 0 || params.size[1] == 0 {
-            return Ok(());
-        }
-
-        let Some([sx, sy, sw, sh]) = clamp_scissor(params.scissor, params.size) else {
-            return Ok(());
-        };
-
-        // Upload 1x1 white texel once per GPU device lifecycle for solid background quads.
-        if !gpu.white_uploaded {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &gpu.white_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &[255u8, 255, 255, 255],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-            gpu.white_uploaded = true;
-        }
-
-        let draws_needed = u32::try_from(scene.layers.len())
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or(RenderError::InvalidDimensions {
-                width: scene.canvas_width,
-                height: scene.canvas_height,
-            })?;
-        let required_slots = gpu
-            .next_uniform_slot
-            .checked_add(draws_needed)
-            .ok_or(RenderError::InvalidDimensions {
-                width: scene.canvas_width,
-                height: scene.canvas_height,
-            })?;
-        gpu.ensure_uniform_slots(device, required_slots)?;
-        let pipeline = gpu.pipeline_for_format(device, params.format);
-
-        pass.set_scissor_rect(sx, sy, sw, sh);
-        pass.set_pipeline(pipeline);
-
-        let srgb_flag = if params.srgb_blend { 1.0 } else { 0.0 };
-        let slot_opacity = params.opacity.clamp(0.0, 1.0);
-
-        // 1. Background quad covering the viewport slot.
-        let bg_corners = compute_canvas_quad_ndc(
-            scene.canvas_width,
-            scene.canvas_height,
-            params,
-        );
-        let bg_uniform = LayerUniforms {
-            corners: bg_corners,
-            tint: color_to_array(scene.background),
-            flags: [slot_opacity, srgb_flag, 0.0, 0.0],
-        };
-        let bg_offset = gpu.write_uniform_slot(queue, &bg_uniform);
-        pass.set_bind_group(0, &gpu.uniform_bind_group, &[bg_offset]);
-        pass.set_bind_group(1, &gpu.white_bind_group, &[]);
-        pass.draw(0..6, 0..1);
-
-        // 2. Visible image layers in back-to-front painter's order.
-        for layer in &scene.layers {
-            if !gpu.textures.contains_key(&layer.media_id) {
-                return Err(RenderError::MissingUploadedTexture {
-                    media_id: layer.media_id.clone(),
-                });
-            }
-            let corners = compute_layer_quad_ndc(
-                layer,
-                scene.canvas_width,
-                scene.canvas_height,
-                params,
-            );
-            let layer_uniform = LayerUniforms {
-                corners,
-                tint: [1.0, 1.0, 1.0, 1.0],
-                flags: [
-                    (layer.opacity * slot_opacity).clamp(0.0, 1.0),
-                    srgb_flag,
-                    0.0,
-                    0.0,
-                ],
-            };
-            let offset = gpu.write_uniform_slot(queue, &layer_uniform);
-            let cached = gpu
-                .textures
-                .get(&layer.media_id)
-                .ok_or_else(|| RenderError::MissingUploadedTexture {
-                    media_id: layer.media_id.clone(),
-                })?;
-            pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
-            pass.set_bind_group(1, &cached.bind_group, &[]);
-            pass.draw(0..6, 0..1);
-        }
-
-        Ok(())
+        let frame = EvaluatedFrame::from(scene);
+        self.render_frame_into_pass(device, queue, pass, &frame, params)
     }
 
     /// Renders an [`EvaluatedFrame`] (supporting both static RGBA image layers and planar `YUV420P`
@@ -933,6 +1055,57 @@ impl SceneRenderer {
                     pass.set_bind_group(1, &cached.bind_group, &[]);
                     pass.draw(0..6, 0..1);
                 }
+                EvaluatedLayer::Text(text) => {
+                    let _ = validate_text_layer(text)?;
+                    let key = TextCacheKey::from_layer(text);
+                    let Some(entry) = gpu.text_textures.get(&key) else {
+                        return Err(RenderError::MissingPreparedText {
+                            layer_id: text.layer_id.clone(),
+                        });
+                    };
+                    let CachedTextEntry::Texture(cached_meta) = entry else {
+                        continue;
+                    };
+                    let corners = compute_text_quad_ndc(
+                        text.transform,
+                        cached_meta.layout_width,
+                        cached_meta.layout_height,
+                        cached_meta.offset_x,
+                        cached_meta.offset_y,
+                        cached_meta.width,
+                        cached_meta.height,
+                        frame.canvas_width,
+                        frame.canvas_height,
+                        params,
+                    );
+                    let tint = if cached_meta.is_color {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        color_to_array(text.style.color)
+                    };
+                    let layer_uniform = LayerUniforms {
+                        corners,
+                        tint,
+                        flags: [
+                            (text.opacity * slot_opacity).clamp(0.0, 1.0),
+                            srgb_flag,
+                            0.0,
+                            0.0,
+                        ],
+                    };
+                    let offset = gpu.write_uniform_slot(queue, &layer_uniform);
+                    let Some(CachedTextEntry::Texture(cached)) = gpu.text_textures.get(&key) else {
+                        return Err(RenderError::MissingPreparedText {
+                            layer_id: text.layer_id.clone(),
+                        });
+                    };
+                    if let Some(rgba_pipeline) = gpu.pipelines.get(&params.format) {
+                        pass.set_pipeline(rgba_pipeline);
+                    }
+                    pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                    pass.set_bind_group(1, &cached.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
             }
         }
 
@@ -1108,6 +1281,8 @@ impl GpuState {
             white_bind_group,
             textures: HashMap::new(),
             yuv_textures: HashMap::new(),
+            text_textures: HashMap::new(),
+            text_cache_bytes: 0,
         }
     }
 
@@ -1275,6 +1450,32 @@ fn create_uniform_buffer(
     (buffer, bind_group)
 }
 
+fn evict_unprotected_text_cache(gpu: &mut GpuState, protected_keys: &HashSet<TextCacheKey>) {
+    gpu.text_textures
+        .retain(|existing_key, _| protected_keys.contains(existing_key));
+    gpu.text_cache_bytes = gpu
+        .text_textures
+        .values()
+        .fold(0usize, |acc, entry| acc.saturating_add(entry.size_bytes()));
+}
+
+fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>, RenderError> {
+    let mut keys = HashSet::new();
+    for layer in layers {
+        if let EvaluatedLayer::Text(text) = layer {
+            keys.insert(TextCacheKey::from_layer(text));
+            if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
+                return Err(RenderError::TextLayoutExceededLimits {
+                    reason: format!(
+                        "scene exceeds maximum supported distinct text layers ({MAX_TEXT_LAYERS_PER_SCENE})"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(keys)
+}
+
 fn align_up_u32(value: u32, alignment: u32) -> u32 {
     if alignment == 0 {
         return value;
@@ -1331,22 +1532,6 @@ fn compute_canvas_quad_ndc(
         [bl[0], bl[1], 0.0, 1.0],
         [br[0], br[1], 1.0, 1.0],
     ]
-}
-
-fn compute_layer_quad_ndc(
-    layer: &EvaluatedImageLayer,
-    canvas_width: u32,
-    canvas_height: u32,
-    params: &ViewportDrawParams,
-) -> [[f32; 4]; 4] {
-    compute_quad_ndc(
-        layer.transform,
-        layer.source_width,
-        layer.source_height,
-        canvas_width,
-        canvas_height,
-        params,
-    )
 }
 
 fn compute_quad_ndc(
@@ -1449,6 +1634,72 @@ fn write_r8_plane(
             depth_or_array_layers: 1,
         },
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_text_quad_ndc(
+    transform: Transform2D,
+    layout_width: f32,
+    layout_height: f32,
+    offset_x: f32,
+    offset_y: f32,
+    tex_width: u32,
+    tex_height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let Transform2D {
+        x,
+        y,
+        scale_x,
+        scale_y,
+        rotation_deg,
+    } = transform;
+
+    let sx = f64::from(scale_x);
+    let sy = f64::from(scale_y);
+    let left = (-0.5 * f64::from(layout_width) - f64::from(offset_x)) * sx;
+    let right = left + f64::from(tex_width) * sx;
+    let top = (-0.5 * f64::from(layout_height) - f64::from(offset_y)) * sy;
+    let bottom = top + f64::from(tex_height) * sy;
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
+    let cx = f64::from(x);
+    let cy = f64::from(y);
+
+    let (left, right, top, bottom) = if sin_t == 0.0
+        && cos_t == 1.0
+        && (sx - 1.0).abs() < 1e-6
+        && (sy - 1.0).abs() < 1e-6
+    {
+        let qx = (cx + left).round();
+        let qy = (cy + top).round();
+        (
+            qx - cx,
+            qx - cx + f64::from(tex_width),
+            qy - cy,
+            qy - cy + f64::from(tex_height),
+        )
+    } else {
+        (left, right, top, bottom)
+    };
+
+    let corner_specs = [
+        (left, top, 0.0_f32, 0.0_f32),
+        (right, top, 1.0_f32, 0.0_f32),
+        (left, bottom, 0.0_f32, 1.0_f32),
+        (right, bottom, 1.0_f32, 1.0_f32),
+    ];
+
+    let mut out = [[0.0_f32; 4]; 4];
+    for (dst, (lx, ly, u, v)) in out.iter_mut().zip(corner_specs) {
+        let rx = lx * cos_t - ly * sin_t;
+        let ry = lx * sin_t + ly * cos_t;
+        let ndc = canvas_point_to_ndc(cx + rx, cy + ry, canvas_width, canvas_height, params);
+        *dst = [ndc[0], ndc[1], u, v];
+    }
+    out
 }
 
 /// Computes `(sin(deg), cos(deg))` with exact values on cardinal multiples of 90 degrees so

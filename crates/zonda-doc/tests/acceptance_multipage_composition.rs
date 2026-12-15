@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, Composition, CompositionKind, Deliverable, DocError, ExportFormat, Layer, LayerKind,
-    Page, Project, Transform2D, eval_deliverable_pages, eval_static_composition_pages,
+    ColorRgba, Composition, CompositionKind, Deliverable, DocError, EvaluatedLayer, ExportFormat,
+    Layer, LayerKind, Page, Project, Transform2D, eval_deliverable_pages, eval_static_composition_pages,
     format_export_page_rel_path, import_image_copy, init_project_in_dir, load_project_dir,
     resolve_export_path_in_dir, save_project_dir,
 };
@@ -157,8 +157,13 @@ fn multipage_static_composition_roundtrip_and_eval_at_zero_preserves_page_order_
         assert_eq!(scene.output_width, w);
         assert_eq!(scene.output_height, h);
         assert_eq!(scene.layers.len(), 1);
-        assert_eq!(scene.layers[0].layer_id, visible_layer_id);
-        assert_eq!(scene.layers[0].asset_path, media.asset_path);
+        match &scene.layers[0] {
+            EvaluatedLayer::Image(img) => {
+                assert_eq!(img.layer_id, visible_layer_id);
+                assert_eq!(img.asset_path, media.asset_path);
+            }
+            other => panic!("expected EvaluatedLayer::Image, got {other:?}"),
+        }
     }
 }
 

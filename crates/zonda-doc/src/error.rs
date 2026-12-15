@@ -30,6 +30,9 @@ pub enum DocError {
     #[error("asset exceeds maximum allowed copy-import size ({actual} bytes > {max} bytes)")]
     AssetTooLarge { actual: u64, max: u64 },
 
+    #[error("text layer exceeds maximum allowed length ({actual} bytes > {max} bytes)")]
+    TextTooLong { actual: usize, max: usize },
+
     #[error("invalid or unsupported image at {}: {reason}", path.display())]
     InvalidImage { path: PathBuf, reason: &'static str },
 

@@ -2,7 +2,7 @@ use zonda_time::Ticks;
 
 use crate::document::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, MediaStorage,
-    Page, SmartMedia, Timeline, Track, TrackKind, Transform2D,
+    Page, SmartMedia, TextStyle, Timeline, Track, TrackKind, Transform2D,
 };
 use crate::error::DocError;
 use crate::project::Project;
@@ -34,11 +34,23 @@ pub struct EvaluatedVideoLayer {
     pub opacity: f32,
 }
 
-/// Unified evaluated layer emitted by pure [`eval`] and [`eval_deliverable_at`].
+/// Pure evaluated multilingual text draw call emitted by static Composition evaluation at `t = 0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedTextLayer {
+    pub layer_id: String,
+    pub text: String,
+    pub language: String,
+    pub style: TextStyle,
+    pub transform: Transform2D,
+    pub opacity: f32,
+}
+
+/// Unified evaluated layer emitted by pure evaluation in back-to-front painter's order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EvaluatedLayer {
     Image(EvaluatedImageLayer),
     Video(EvaluatedVideoLayer),
+    Text(EvaluatedTextLayer),
 }
 
 /// Pure, deterministic evaluated scene produced for static Compositions at `t = 0`.
@@ -54,7 +66,7 @@ pub struct EvaluatedScene {
     pub output_height: u32,
     pub background: ColorRgba,
     /// Visible layers ordered back-to-front (painter's order).
-    pub layers: Vec<EvaluatedImageLayer>,
+    pub layers: Vec<EvaluatedLayer>,
 }
 
 /// Pure, deterministic evaluated frame emitted by [`eval`] for both static (`t = 0` fast path)
@@ -95,7 +107,7 @@ impl From<&EvaluatedScene> for EvaluatedFrame {
             output_width: *output_width,
             output_height: *output_height,
             background: *background,
-            layers: layers.iter().cloned().map(EvaluatedLayer::Image).collect(),
+            layers: layers.clone(),
         }
     }
 }
@@ -474,7 +486,7 @@ fn eval_page_inner(
                             kind: "smart_media",
                             id: media_id.clone(),
                         })?;
-                evaluated_layers.push(EvaluatedImageLayer {
+                evaluated_layers.push(EvaluatedLayer::Image(EvaluatedImageLayer {
                     layer_id: layer_id.clone(),
                     media_id: media.id.clone(),
                     asset_path: media.asset_path.clone(),
@@ -482,7 +494,21 @@ fn eval_page_inner(
                     source_height: media.height,
                     transform: *transform,
                     opacity: *opacity,
-                });
+                }));
+            }
+            LayerKind::Text {
+                text,
+                language,
+                style,
+            } => {
+                evaluated_layers.push(EvaluatedLayer::Text(EvaluatedTextLayer {
+                    layer_id: layer_id.clone(),
+                    text: text.clone(),
+                    language: language.clone(),
+                    style: style.clone(),
+                    transform: *transform,
+                    opacity: *opacity,
+                }));
             }
         }
     }
