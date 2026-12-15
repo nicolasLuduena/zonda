@@ -13,17 +13,16 @@ mod registry;
 mod time;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
 use zonda_doc::{
     DocError, EvaluatedLayer, ExportFormat, ParseLimits, eval, eval_deliverable_at,
-    eval_deliverable_pages, format_export_page_rel_path, init_project_in_dir, init_project_in_root,
-    load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
-    resolve_smart_media_path, save_project_dir, validate_no_traversal,
+    eval_deliverable_pages, format_export_page_rel_path, load_project_dir, read_bounded_file,
+    resolve_export_path_in_dir, resolve_project_export_path, resolve_smart_media_path,
+    save_project_dir, validate_no_traversal,
 };
-use zonda_engine::ProjectEngine;
 use zonda_media::{
     ColorRange, ColorSpace, ImportOptions, decode_frame_at, smart_media_import,
 };
@@ -33,12 +32,15 @@ use zonda_render::{
     yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
+use zondad::{
+    DaemonClient, resolve_config_dir, resolve_projects_dir, resolve_runtime_dir,
+};
 
 use crate::cli::{
-    Cli, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs, ProjectCommand, RenderFrameArgs,
-    TopCommand, TxApplyArgs, TxArgs, TxCommand,
+    Cli, DaemonArgs, DaemonCommand, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs,
+    ProjectCommand, RenderFrameArgs, TopCommand, TxApplyArgs, TxArgs, TxCommand,
 };
-use crate::registry::{CliError, ProjectRegistry, RegistryEntry};
+use crate::registry::{CliError, RegistryEntry};
 use crate::time::now_rfc3339;
 
 fn main() -> ExitCode {
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), CliError> {
     let Cli {
+        runtime_dir,
         config_dir,
         projects_dir,
         command,
@@ -61,46 +64,72 @@ fn run(cli: Cli) -> Result<(), CliError> {
 
     match command {
         TopCommand::Project(ProjectArgs { command }) => {
-            let resolved_config_dir = resolve_config_dir(config_dir)?;
+            let resolved_config_dir = absolutize_validated(resolve_config_dir(config_dir)?)?;
+            let resolved_runtime_dir = absolutize_validated(resolve_runtime_dir(
+                runtime_dir,
+                Some(resolved_config_dir.clone()),
+            )?)?;
+
             match command {
                 ProjectCommand::New { name, dir } => {
-                    let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
-                    let now = now_rfc3339();
-                    let (canonical_dir, project) = match dir {
-                        Some(target_dir) => init_project_in_dir(&target_dir, &name, &now)?,
-                        None => {
-                            let resolved_projects_dir = resolve_projects_dir(projects_dir)?;
-                            init_project_in_root(&resolved_projects_dir, &name, &now)?
-                        }
+                    let abs_dir = match dir {
+                        Some(target) => Some(absolutize_validated(target)?),
+                        None => None,
+                    };
+                    let abs_projects_dir = if abs_dir.is_none() {
+                        Some(absolutize_validated(resolve_projects_dir(projects_dir)?)?)
+                    } else {
+                        None
                     };
 
-                    reg.record_opened(&canonical_dir, &project.title, &now);
-                    let _ = reg.save(&resolved_config_dir)?;
+                    let resp = block_on_daemon(async {
+                        let client = DaemonClient::connect_or_spawn(
+                            &resolved_runtime_dir,
+                            Some(&resolved_config_dir),
+                            abs_projects_dir.as_deref(),
+                        )
+                        .await?;
+                        client
+                            .new_project(
+                                &name,
+                                abs_dir.as_deref(),
+                                Some(&resolved_config_dir),
+                                abs_projects_dir.as_deref(),
+                            )
+                            .await
+                    })?;
 
-                    println!(
-                        "Created project `{}` at {}",
-                        project.title,
-                        canonical_dir.display()
-                    );
+                    println!("Created project `{}` at {}", resp.title, resp.project_dir);
                     Ok(())
                 }
                 ProjectCommand::Open { path } => {
-                    let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
-                    let (canonical_dir, project) = load_project_dir(&path)?;
-                    let now = now_rfc3339();
+                    let abs_path = absolutize_validated(path)?;
+                    let resp = block_on_daemon(async {
+                        let client = DaemonClient::connect_or_spawn(
+                            &resolved_runtime_dir,
+                            Some(&resolved_config_dir),
+                            None,
+                        )
+                        .await?;
+                        client
+                            .open_project(&abs_path, Some(&resolved_config_dir))
+                            .await
+                    })?;
 
-                    reg.record_opened(&canonical_dir, &project.title, &now);
-                    let _ = reg.save(&resolved_config_dir)?;
-
-                    println!(
-                        "Opened project `{}` at {}",
-                        project.title,
-                        canonical_dir.display()
-                    );
+                    println!("Opened project `{}` at {}", resp.title, resp.project_dir);
                     Ok(())
                 }
                 ProjectCommand::Ls { json } => {
-                    let reg = ProjectRegistry::load(&resolved_config_dir)?;
+                    let reg = block_on_daemon(async {
+                        let client = DaemonClient::connect_or_spawn(
+                            &resolved_runtime_dir,
+                            Some(&resolved_config_dir),
+                            None,
+                        )
+                        .await?;
+                        client.list_projects(Some(&resolved_config_dir)).await
+                    })?;
+
                     if json {
                         let rendered = serde_json::to_string_pretty(&reg)
                             .map_err(|source| CliError::MalformedRegistryJson { source })?;
@@ -403,8 +432,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     _ => return Err(CliError::MissingTransactionInput),
                 };
 
-                let mut engine = ProjectEngine::open(&project)?;
-                let diff = engine.commit(tx, now_rfc3339())?;
+                let abs_project = absolutize_validated(project)?;
+                let resolved_runtime_dir =
+                    absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+                let resp = block_on_daemon(async {
+                    let client =
+                        DaemonClient::connect_or_spawn(&resolved_runtime_dir, config_dir.as_deref(), None)
+                            .await?;
+                    client.dispatch_tx(&abs_project, tx).await
+                })?;
+
+                let diff = resp.diff;
                 if json {
                     print!("{}", diff.to_json_pretty()?);
                 } else {
@@ -419,8 +457,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
             }
         },
         TopCommand::Undo(HistoryArgs { project, json }) => {
-            let mut engine = ProjectEngine::open(&project)?;
-            let diff = engine.undo()?;
+            let abs_project = absolutize_validated(project)?;
+            let resolved_runtime_dir =
+                absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+            let resp = block_on_daemon(async {
+                let client = DaemonClient::connect_or_spawn(
+                    &resolved_runtime_dir,
+                    config_dir.as_deref(),
+                    None,
+                )
+                .await?;
+                client.undo(&abs_project).await
+            })?;
+
+            let diff = resp.diff;
             if json {
                 print!("{}", diff.to_json_pretty()?);
             } else {
@@ -434,8 +484,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         TopCommand::Redo(HistoryArgs { project, json }) => {
-            let mut engine = ProjectEngine::open(&project)?;
-            let diff = engine.redo()?;
+            let abs_project = absolutize_validated(project)?;
+            let resolved_runtime_dir =
+                absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+            let resp = block_on_daemon(async {
+                let client = DaemonClient::connect_or_spawn(
+                    &resolved_runtime_dir,
+                    config_dir.as_deref(),
+                    None,
+                )
+                .await?;
+                client.redo(&abs_project).await
+            })?;
+
+            let diff = resp.diff;
             if json {
                 print!("{}", diff.to_json_pretty()?);
             } else {
@@ -448,7 +510,59 @@ fn run(cli: Cli) -> Result<(), CliError> {
             }
             Ok(())
         }
+        TopCommand::Daemon(DaemonArgs { command }) => {
+            let resolved_runtime_dir =
+                absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir)?)?;
+            match command {
+                DaemonCommand::Status => {
+                    let (info, health) = block_on_daemon(async {
+                        let client = DaemonClient::connect_existing(&resolved_runtime_dir).await?;
+                        let health = client.health().await?;
+                        Ok((client.discovery().clone(), health))
+                    })?;
+                    println!(
+                        "zondad running (pid={}, port={}, protocol_version={}, status={})",
+                        info.pid, info.port, health.protocol_version, health.status
+                    );
+                    Ok(())
+                }
+                DaemonCommand::Stop => {
+                    block_on_daemon(async {
+                        let client = DaemonClient::connect_existing(&resolved_runtime_dir).await?;
+                        client.shutdown().await
+                    })?;
+                    println!("Stopped zondad");
+                    Ok(())
+                }
+            }
+        }
     }
+}
+
+fn block_on_daemon<F, T>(future: F) -> Result<T, CliError>
+where
+    F: std::future::Future<Output = Result<T, zondad::DaemonError>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| CliError::Io {
+            path: PathBuf::from("tokio-runtime"),
+            source,
+        })?;
+    Ok(rt.block_on(future)?)
+}
+
+fn absolutize_validated(path: PathBuf) -> Result<PathBuf, CliError> {
+    validate_no_traversal(&path)?;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let cwd = env::current_dir().map_err(|source| CliError::Io {
+        path: PathBuf::from("."),
+        source,
+    })?;
+    Ok(cwd.join(path))
 }
 
 fn select_export_format(
@@ -475,7 +589,7 @@ fn select_export_format(
 }
 
 fn derive_media_id(
-    source: &std::path::Path,
+    source: &Path,
     existing: &std::collections::BTreeMap<String, zonda_doc::SmartMedia>,
 ) -> String {
     let raw_stem = source
@@ -509,42 +623,4 @@ fn derive_media_id(
         }
         suffix = suffix.saturating_add(1);
     }
-}
-
-fn resolve_config_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, CliError> {
-    if let Some(dir) = override_dir {
-        return Ok(dir);
-    }
-
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("zonda"));
-    }
-
-    Ok(home_dir()?.join(".config").join("zonda"))
-}
-
-fn resolve_projects_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, CliError> {
-    if let Some(dir) = override_dir {
-        return Ok(dir);
-    }
-
-    Ok(home_dir()?.join("ZondaProjects"))
-}
-
-fn home_dir() -> Result<PathBuf, CliError> {
-    if let Some(home) = env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home));
-    }
-
-    if let Some(profile) = env::var_os("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return Ok(PathBuf::from(profile));
-    }
-
-    Err(CliError::MissingHomeDir)
 }

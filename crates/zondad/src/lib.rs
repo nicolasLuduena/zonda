@@ -1,0 +1,36 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+pub mod client;
+pub mod discovery;
+pub mod error;
+pub mod mirror;
+pub mod protocol;
+pub mod registry;
+pub mod security;
+pub mod server;
+mod time;
+
+pub use client::{DaemonClient, WsEventStream, find_zondad_binary};
+pub use discovery::{
+    DAEMON_PROTOCOL_VERSION, DISCOVERY_FILE_NAME, DiscoveryInfo, InstanceLock, LOCK_FILE_NAME,
+    ensure_runtime_dir_0700, generate_bearer_token, resolve_config_dir, resolve_projects_dir,
+    resolve_runtime_dir,
+};
+pub use error::DaemonError;
+pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
+pub use protocol::{
+    ErrorResponse, HealthResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest,
+    ProjectOpenRequest, ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse,
+    WsServerMessage,
+};
+pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
+pub use security::{SecurityState, validate_loopback_bind};
+pub use server::{DaemonConfig, RunningDaemon, StartOutcome, start_daemon, start_or_converge};

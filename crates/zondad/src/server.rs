@@ -1,0 +1,882 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::header::CONNECTION;
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use zonda_doc::{
+    DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, init_project_in_dir, init_project_in_root,
+    sha256_file, validate_no_traversal,
+};
+use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
+use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
+
+use crate::client::DaemonClient;
+use crate::discovery::{
+    DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
+    generate_bearer_token, remove_discovery_if_owned, resolve_config_dir, resolve_projects_dir,
+    write_discovery_atomic,
+};
+use crate::error::DaemonError;
+use crate::protocol::{
+    ErrorResponse, HealthResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest,
+    ProjectOpenRequest, ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse,
+    WsServerMessage,
+};
+use crate::registry::ProjectRegistry;
+use crate::security::{
+    SecurityState, decode_bounded_json, security_middleware, validate_loopback_bind,
+};
+use crate::time::now_rfc3339;
+
+const WS_BROADCAST_CAPACITY: usize = 256;
+const CONVERGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONVERGE_POLL: Duration = Duration::from_millis(25);
+const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Startup configuration for [`start_daemon`] and [`start_or_converge`].
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub bind_addr: SocketAddr,
+    pub runtime_dir: PathBuf,
+    pub config_dir: Option<PathBuf>,
+    pub projects_dir: Option<PathBuf>,
+}
+
+/// Outcome of [`start_or_converge`]: either this process became the live singleton daemon,
+/// or it converged cleanly onto an already-healthy live instance.
+#[derive(Debug)]
+pub enum StartOutcome {
+    Started(RunningDaemon),
+    Converged(DiscoveryInfo),
+}
+
+/// Handle to a running loopback `zondad` server holding its exclusive per-user instance lock.
+pub struct RunningDaemon {
+    discovery: DiscoveryInfo,
+    addr: SocketAddr,
+    canonical_runtime_dir: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
+    server_thread: Option<std::thread::JoinHandle<()>>,
+    _instance_lock: InstanceLock,
+}
+
+impl std::fmt::Debug for RunningDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningDaemon")
+            .field("discovery", &self.discovery)
+            .field("addr", &self.addr)
+            .field("canonical_runtime_dir", &self.canonical_runtime_dir)
+            .finish()
+    }
+}
+
+impl RunningDaemon {
+    pub fn discovery(&self) -> &DiscoveryInfo {
+        &self.discovery
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Waits until shutdown is requested (via `POST /v1/shutdown`, watchdog, or signal) and cleans up.
+    pub async fn wait_until_shutdown(self) -> Result<(), DaemonError> {
+        let mut rx = self.shutdown_tx.subscribe();
+        if !*rx.borrow() {
+            let _ = rx.changed().await;
+        }
+        self.finish_shutdown().await
+    }
+
+    /// Requests graceful shutdown, waits for the server to stop, removes `daemon.json`, and releases the lock.
+    pub async fn shutdown(self) -> Result<(), DaemonError> {
+        let _ = self.shutdown_tx.send(true);
+        self.finish_shutdown().await
+    }
+
+    async fn finish_shutdown(mut self) -> Result<(), DaemonError> {
+        if let Some(handle) = self.server_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        remove_discovery_if_owned(
+            &self.canonical_runtime_dir,
+            self.discovery.pid,
+            &self.discovery.token,
+        );
+        drop(self._instance_lock);
+        Ok(())
+    }
+
+    /// Triggers shutdown from an external signal handler without consuming `self`.
+    pub fn shutdown_handle(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+}
+
+struct ProjectSession {
+    engine: ProjectEngine,
+    last_doc_sha256: String,
+    last_history_sha256: Option<String>,
+}
+
+impl ProjectSession {
+    fn open(canonical_dir: &Path) -> Result<Self, DaemonError> {
+        let engine = ProjectEngine::open(canonical_dir)?;
+        let (last_doc_sha256, last_history_sha256) = compute_project_hashes(canonical_dir)?;
+        Ok(Self {
+            engine,
+            last_doc_sha256,
+            last_history_sha256,
+        })
+    }
+
+    fn reload_if_modified_on_disk(&mut self) -> Result<(), DaemonError> {
+        let dir = self.engine.project_dir().to_path_buf();
+        let (doc_hash, hist_hash) = compute_project_hashes(&dir)?;
+        if doc_hash != self.last_doc_sha256 || hist_hash != self.last_history_sha256 {
+            self.engine = ProjectEngine::open(&dir)?;
+            self.last_doc_sha256 = doc_hash;
+            self.last_history_sha256 = hist_hash;
+        }
+        Ok(())
+    }
+
+    fn refresh_hashes(&mut self) -> Result<(), DaemonError> {
+        let dir = self.engine.project_dir().to_path_buf();
+        let (doc_hash, hist_hash) = compute_project_hashes(&dir)?;
+        self.last_doc_sha256 = doc_hash;
+        self.last_history_sha256 = hist_hash;
+        Ok(())
+    }
+}
+
+fn compute_project_hashes(canonical_dir: &Path) -> Result<(String, Option<String>), DaemonError> {
+    let doc_path = canonical_dir.join(PROJECT_FILE_NAME);
+    let doc_hash = sha256_file(&doc_path)?;
+    let hist_path = canonical_dir
+        .join(INTERNALS_DIR_NAME)
+        .join(UNDO_HISTORY_FILE_NAME);
+    let hist_hash = if hist_path.is_file() {
+        Some(sha256_file(&hist_path)?)
+    } else {
+        None
+    };
+    Ok((doc_hash, hist_hash))
+}
+
+#[derive(Clone)]
+struct AppState {
+    pid: u32,
+    default_config_dir: Option<PathBuf>,
+    default_projects_dir: Option<PathBuf>,
+    sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
+    ws_tx: broadcast::Sender<WsServerMessage>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl AppState {
+    fn resolve_effective_config_dir(&self, req_override: Option<&str>) -> Result<PathBuf, DaemonError> {
+        match req_override {
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                validate_no_traversal(&path)?;
+                Ok(path)
+            }
+            None => resolve_config_dir(self.default_config_dir.clone()),
+        }
+    }
+
+    fn resolve_effective_projects_dir(&self, req_override: Option<&str>) -> Result<PathBuf, DaemonError> {
+        match req_override {
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                validate_no_traversal(&path)?;
+                Ok(path)
+            }
+            None => resolve_projects_dir(self.default_projects_dir.clone()),
+        }
+    }
+
+    async fn get_or_open_session(
+        &self,
+        raw_project_dir: &str,
+    ) -> Result<(PathBuf, Arc<Mutex<ProjectSession>>), DaemonError> {
+        let input = PathBuf::from(raw_project_dir);
+        validate_no_traversal(&input)?;
+        let canonical = fs::canonicalize(&input).map_err(|source| DaemonError::Io {
+            path: input,
+            source,
+        })?;
+
+        let mut map = self.sessions.lock().await;
+        if let Some(existing) = map.get(&canonical) {
+            return Ok((canonical, Arc::clone(existing)));
+        }
+
+        let session = ProjectSession::open(&canonical)?;
+        let handle = Arc::new(Mutex::new(session));
+        map.insert(canonical.clone(), Arc::clone(&handle));
+        Ok((canonical, handle))
+    }
+}
+
+/// Starts a loopback `zondad` instance, failing with [`DaemonError::AlreadyRunning`] if another
+/// instance already holds the per-user lock in `config.runtime_dir`.
+pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
+    validate_loopback_bind(config.bind_addr)?;
+    let canonical_runtime_dir = ensure_runtime_dir_0700(&config.runtime_dir)?;
+    let instance_lock = InstanceLock::try_acquire(&canonical_runtime_dir)?;
+
+    let token = generate_bearer_token()?;
+    let pid = std::process::id();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<SocketAddr, DaemonError>>();
+
+    let thread_bind_addr = config.bind_addr;
+    let thread_rt_dir = canonical_runtime_dir.clone();
+    let thread_cfg_dir = config.config_dir;
+    let thread_proj_dir = config.projects_dir;
+    let thread_token = token.clone();
+    let thread_shutdown_tx = shutdown_tx.clone();
+
+    let server_thread = std::thread::Builder::new()
+        .name("zondad-server".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(source) => {
+                    let _ = ready_tx.send(Err(DaemonError::Io {
+                        path: thread_rt_dir,
+                        source,
+                    }));
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let listener = match TcpListener::bind(thread_bind_addr).await {
+                    Ok(listener) => listener,
+                    Err(source) => {
+                        let _ = ready_tx.send(Err(DaemonError::Io {
+                            path: thread_rt_dir,
+                            source,
+                        }));
+                        return;
+                    }
+                };
+                let bound_addr = match listener.local_addr() {
+                    Ok(addr) => addr,
+                    Err(source) => {
+                        let _ = ready_tx.send(Err(DaemonError::Io {
+                            path: thread_rt_dir,
+                            source,
+                        }));
+                        return;
+                    }
+                };
+                if let Err(err) = validate_loopback_bind(bound_addr) {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+
+                let discovery = DiscoveryInfo {
+                    pid,
+                    port: bound_addr.port(),
+                    token: thread_token.clone(),
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                };
+
+                let (ws_tx, _) = broadcast::channel(WS_BROADCAST_CAPACITY);
+                let security = SecurityState::new(bound_addr.port(), &thread_token);
+                let state = AppState {
+                    pid,
+                    default_config_dir: thread_cfg_dir,
+                    default_projects_dir: thread_proj_dir,
+                    sessions: Arc::new(Mutex::new(BTreeMap::new())),
+                    ws_tx,
+                    shutdown_tx: thread_shutdown_tx.clone(),
+                };
+
+                let router = Router::new()
+                    .route("/v1/health", get(handle_health))
+                    .route("/v1/projects", get(handle_list_projects))
+                    .route("/v1/projects/new", post(handle_new_project))
+                    .route("/v1/projects/open", post(handle_open_project))
+                    .route(
+                        "/v1/projects/snapshot",
+                        get(handle_snapshot_get).post(handle_snapshot_post),
+                    )
+                    .route("/v1/projects/tx", post(handle_tx))
+                    .route("/v1/projects/undo", post(handle_undo))
+                    .route("/v1/projects/redo", post(handle_redo))
+                    .route("/v1/shutdown", post(handle_shutdown))
+                    .route("/v1/ws", get(handle_ws))
+                    .layer(DefaultBodyLimit::max(DEFAULT_MAX_PROTO_JSON_BYTES))
+                    .layer(middleware::from_fn_with_state(
+                        security,
+                        security_middleware,
+                    ))
+                    .with_state(state);
+
+                // Write 0600 discovery file atomically AFTER binding socket so clients can connect immediately.
+                if let Err(err) = write_discovery_atomic(&thread_rt_dir, &discovery) {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+
+                let _ = ready_tx.send(Ok(bound_addr));
+
+                // Watchdog exits cleanly if runtime_dir / daemon.json disappears (e.g. test TempDir drop).
+                let watch_rt = thread_rt_dir.clone();
+                let watch_token = thread_token;
+                let watch_shutdown = thread_shutdown_tx.clone();
+                let watchdog_task = tokio::spawn(async move {
+                    let mut watch_rx = watch_shutdown.subscribe();
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(WATCHDOG_INTERVAL) => {
+                                let still_owned = DiscoveryInfo::read_from_dir(&watch_rt)
+                                    .is_ok_and(|info| info.pid == pid && info.token == watch_token);
+                                if !still_owned {
+                                    let _ = watch_shutdown.send(true);
+                                    break;
+                                }
+                            }
+                            _ = watch_rx.changed() => {
+                                if *watch_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let mut shutdown_rx = shutdown_rx;
+                let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let _ = server.await;
+                watchdog_task.abort();
+                let _ = watchdog_task.await;
+            });
+        })
+        .map_err(|source| DaemonError::Io {
+            path: canonical_runtime_dir.clone(),
+            source,
+        })?;
+
+    let bound_addr = match ready_rx.await {
+        Ok(Ok(addr)) => addr,
+        Ok(Err(err)) => {
+            let _ = server_thread.join();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = server_thread.join();
+            return Err(DaemonError::Transport {
+                reason: "zondad server thread exited before reporting readiness".to_string(),
+            });
+        }
+    };
+
+    let discovery = DiscoveryInfo {
+        pid,
+        port: bound_addr.port(),
+        token,
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+    };
+
+    Ok(RunningDaemon {
+        discovery,
+        addr: bound_addr,
+        canonical_runtime_dir,
+        shutdown_tx,
+        server_thread: Some(server_thread),
+        _instance_lock: instance_lock,
+    })
+}
+
+/// Starts `zondad`, or if another concurrent process already holds the per-user lock, waits for it
+/// to pass an authenticated health probe and converges cleanly (ADR-0002).
+pub async fn start_or_converge(config: DaemonConfig) -> Result<StartOutcome, DaemonError> {
+    validate_loopback_bind(config.bind_addr)?;
+    let deadline = Instant::now() + CONVERGE_TIMEOUT;
+
+    loop {
+        match start_daemon(config.clone()).await {
+            Ok(running) => return Ok(StartOutcome::Started(running)),
+            Err(DaemonError::AlreadyRunning { .. }) => {
+                if let Ok(info) = DiscoveryInfo::read_from_dir(&config.runtime_dir) {
+                    let client = DaemonClient::from_discovery(info.clone());
+                    if let Ok(health) = client.health().await
+                        && health.status == "ok"
+                        && health.protocol_version == DAEMON_PROTOCOL_VERSION
+                    {
+                        return Ok(StartOutcome::Converged(info));
+                    }
+                }
+
+                if Instant::now() >= deadline {
+                    return Err(DaemonError::StartupTimeout {
+                        runtime_dir: config.runtime_dir,
+                    });
+                }
+                tokio::time::sleep(CONVERGE_POLL).await;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListProjectsQuery {
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectQuery {
+    project: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WsQuery {
+    project: Option<String>,
+}
+
+async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_string(),
+        pid: state.pid,
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+    })
+}
+
+async fn handle_list_projects(
+    State(state): State<AppState>,
+    Query(query): Query<ListProjectsQuery>,
+) -> Result<Json<ProjectRegistry>, ApiError> {
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let registry = ProjectRegistry::load(&cfg_dir)?;
+    Ok(Json(registry))
+}
+
+async fn handle_new_project(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ProjectInfoResponse>, ApiError> {
+    let req: ProjectNewRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+
+    // Load and validate registry BEFORE touching project files on disk (preserves atomic behavior).
+    let mut registry = ProjectRegistry::load(&cfg_dir)?;
+    let now = now_rfc3339();
+
+    let (canonical_dir, project) = match req.dir {
+        Some(raw_dir) => {
+            let target = PathBuf::from(&raw_dir);
+            validate_no_traversal(&target)?;
+            init_project_in_dir(&target, &req.name, &now)?
+        }
+        None => {
+            let projects_dir =
+                state.resolve_effective_projects_dir(req.projects_dir.as_deref())?;
+            init_project_in_root(&projects_dir, &req.name, &now)?
+        }
+    };
+
+    registry.record_opened(&canonical_dir, &project.title, &now);
+    let _ = registry.save(&cfg_dir)?;
+
+    // Open session in memory so immediate snapshots/txs work seamlessly.
+    let session = ProjectSession::open(&canonical_dir)?;
+    let revision = session.engine.revision();
+    let mut map = state.sessions.lock().await;
+    map.insert(canonical_dir.clone(), Arc::new(Mutex::new(session)));
+    drop(map);
+
+    Ok(Json(ProjectInfoResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        title: project.title.clone(),
+        revision,
+        project,
+    }))
+}
+
+async fn handle_open_project(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ProjectInfoResponse>, ApiError> {
+    let req: ProjectOpenRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let mut registry = ProjectRegistry::load(&cfg_dir)?;
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.path).await?;
+    let mut session = session_lock.lock().await;
+    session.reload_if_modified_on_disk()?;
+    let project = session.engine.project().clone();
+    let revision = session.engine.revision();
+    drop(session);
+
+    let now = now_rfc3339();
+    registry.record_opened(&canonical_dir, &project.title, &now);
+    let _ = registry.save(&cfg_dir)?;
+
+    Ok(Json(ProjectInfoResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        title: project.title.clone(),
+        revision,
+        project,
+    }))
+}
+
+async fn handle_snapshot_get(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectQuery>,
+) -> Result<Json<ProjectSnapshot>, ApiError> {
+    build_snapshot(&state, &query.project).await
+}
+
+async fn handle_snapshot_post(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ProjectSnapshot>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    build_snapshot(&state, &req.project_dir).await
+}
+
+async fn build_snapshot(
+    state: &AppState,
+    raw_project_dir: &str,
+) -> Result<Json<ProjectSnapshot>, ApiError> {
+    let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
+    let mut session = session_lock.lock().await;
+    session.reload_if_modified_on_disk()?;
+
+    Ok(Json(ProjectSnapshot {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        revision: session.engine.revision(),
+        can_undo: session.engine.can_undo(),
+        can_redo: session.engine.can_redo(),
+        project: session.engine.project().clone(),
+    }))
+}
+
+async fn handle_tx(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: TxDispatchRequest = read_bounded_body_json(body).await?;
+    req.transaction.validate()?;
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    session.reload_if_modified_on_disk()?;
+
+    let diff = session.engine.commit(req.transaction, now_rfc3339())?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    // Broadcast diff to WebSocket subscribers BEFORE returning the HTTP response (ADR-0002).
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_undo(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    session.reload_if_modified_on_disk()?;
+
+    let diff = session.engine.undo()?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_redo(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    session.reload_if_modified_on_disk()?;
+
+    let diff = session.engine.redo()?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_shutdown(State(state): State<AppState>) -> Json<ShutdownResponse> {
+    let _ = state.shutdown_tx.send(true);
+    Json(ShutdownResponse {
+        status: "shutting_down".to_string(),
+    })
+}
+
+async fn handle_ws(
+    State(state): State<AppState>,
+    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let filter_project = match query.project {
+        Some(raw) => {
+            let path = PathBuf::from(&raw);
+            validate_no_traversal(&path)?;
+            let normalized = if path.exists() {
+                fs::canonicalize(&path).map_err(|source| DaemonError::Io { path, source })?
+            } else {
+                path
+            };
+            Some(normalized.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+
+    // Subscribe BEFORE completing upgrade so no diffs are missed after handshake.
+    let rx = state.ws_tx.subscribe();
+    let shutdown_rx = state.shutdown_tx.subscribe();
+
+    Ok(ws.on_upgrade(move |socket| {
+        run_ws_connection(socket, filter_project, rx, shutdown_rx)
+    }))
+}
+
+async fn run_ws_connection(
+    mut socket: WebSocket,
+    filter_project: Option<String>,
+    mut rx: broadcast::Receiver<WsServerMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let hello = WsServerMessage::Hello {
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        subscribed_project: filter_project.clone(),
+    };
+    if let Ok(text) = serde_json::to_string(&hello)
+        && socket.send(AxumWsMessage::Text(text.into())).await.is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = socket.send(AxumWsMessage::Close(None)).await;
+                    break;
+                }
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(msg) => {
+                        let matches = match (&filter_project, &msg) {
+                            (None, _) => true,
+                            (Some(target), WsServerMessage::Diff { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::ResyncRequired { project_dir, .. }) => project_dir == target,
+                            (Some(_), WsServerMessage::Hello { .. }) => true,
+                        };
+                        if matches
+                            && let Ok(text) = serde_json::to_string(&msg)
+                            && socket.send(AxumWsMessage::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let resync = WsServerMessage::ResyncRequired {
+                            project_dir: filter_project.clone().unwrap_or_default(),
+                            latest_revision: 0,
+                        };
+                        if let Ok(text) = serde_json::to_string(&resync)
+                            && socket.send(AxumWsMessage::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(AxumWsMessage::Ping(payload))) => {
+                        if socket.send(AxumWsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn read_bounded_body_json<T: serde::de::DeserializeOwned>(
+    body: Body,
+) -> Result<T, DaemonError> {
+    let bytes = axum::body::to_bytes(body, DEFAULT_MAX_PROTO_JSON_BYTES)
+        .await
+        .map_err(|_| DaemonError::PayloadTooLarge {
+            actual: DEFAULT_MAX_PROTO_JSON_BYTES.saturating_add(1),
+            max: DEFAULT_MAX_PROTO_JSON_BYTES,
+        })?;
+    decode_bounded_json(&bytes)
+}
+
+struct ApiError(DaemonError);
+
+impl From<DaemonError> for ApiError {
+    fn from(value: DaemonError) -> Self {
+        Self(value)
+    }
+}
+
+impl From<DocError> for ApiError {
+    fn from(value: DocError) -> Self {
+        Self(DaemonError::Doc(value))
+    }
+}
+
+impl From<zonda_proto::ProtoError> for ApiError {
+    fn from(value: zonda_proto::ProtoError) -> Self {
+        Self(DaemonError::Proto(value))
+    }
+}
+
+impl From<EngineError> for ApiError {
+    fn from(value: EngineError) -> Self {
+        Self(DaemonError::Engine(value))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            DaemonError::PayloadTooLarge { .. }
+            | DaemonError::Doc(DocError::FileTooLarge { .. })
+            | DaemonError::Engine(EngineError::Doc(DocError::FileTooLarge { .. })) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            DaemonError::Doc(DocError::Io { source, .. })
+            | DaemonError::Engine(EngineError::Doc(DocError::Io { source, .. }))
+            | DaemonError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                StatusCode::NOT_FOUND
+            }
+            DaemonError::Doc(_)
+            | DaemonError::Proto(_)
+            | DaemonError::Engine(_)
+            | DaemonError::NotAFile { .. }
+            | DaemonError::MalformedJson { .. }
+            | DaemonError::InvalidUtf8 { .. }
+            | DaemonError::UnsupportedRegistryVersion { .. }
+            | DaemonError::InvalidRegistryEntry { .. }
+            | DaemonError::MissingHomeDir => StatusCode::BAD_REQUEST,
+            DaemonError::NonLoopbackBind { .. } => StatusCode::FORBIDDEN,
+            DaemonError::AlreadyRunning { .. } => StatusCode::CONFLICT,
+            DaemonError::StartupTimeout { .. }
+            | DaemonError::DaemonBinaryNotFound
+            | DaemonError::UnsupportedProtocolVersion { .. }
+            | DaemonError::InvalidDiscovery { .. }
+            | DaemonError::RandomFailure { .. }
+            | DaemonError::HttpStatus { .. }
+            | DaemonError::Transport { .. }
+            | DaemonError::MirrorApply { .. }
+            | DaemonError::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+
+        let mut resp = (
+            status,
+            Json(ErrorResponse {
+                error: self.0.to_string(),
+            }),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+        resp
+    }
+}
