@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use zonda_acp::AcpError;
 use zonda_doc::DocError;
 use zonda_engine::EngineError;
 use zonda_plugin::PluginError;
@@ -20,6 +21,15 @@ pub enum DaemonError {
 
     #[error(transparent)]
     Plugin(#[from] PluginError),
+
+    #[error(transparent)]
+    Acp(#[from] AcpError),
+
+    #[error("chat thread `{thread_id}` already exists")]
+    ChatThreadExists { thread_id: String },
+
+    #[error("invalid chat prompt: {reason}")]
+    InvalidChatPrompt { reason: &'static str },
 
     #[error("non-loopback bind address rejected: {addr} (zondad binds strictly to 127.0.0.1 or [::1])")]
     NonLoopbackBind { addr: SocketAddr },

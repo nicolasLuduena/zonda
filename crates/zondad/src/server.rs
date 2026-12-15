@@ -26,6 +26,7 @@ use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_plugin::{PluginError, PluginRegistry};
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
 
+use crate::chat::ChatManager;
 use crate::client::DaemonClient;
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
@@ -34,8 +35,10 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::protocol::{
-    ApplyPlatformPresetRequest, ErrorResponse, HealthResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
+    ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
+    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
@@ -44,7 +47,7 @@ use crate::security::{
 };
 use crate::time::now_rfc3339;
 
-const WS_BROADCAST_CAPACITY: usize = 256;
+const WS_BROADCAST_CAPACITY: usize = 1024;
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONVERGE_POLL: Duration = Duration::from_millis(25);
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
@@ -211,6 +214,7 @@ struct AppState {
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
+    chats: Arc<ChatManager>,
     ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -470,12 +474,15 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     initial_plugins.insert((key_cfg, None), registry);
                 }
 
+                let chats = Arc::new(ChatManager::new());
+                let chats_for_shutdown = Arc::clone(&chats);
                 let state = AppState {
                     pid,
                     default_config_dir: thread_cfg_dir,
                     default_projects_dir: thread_proj_dir,
                     sessions: Arc::new(Mutex::new(BTreeMap::new())),
                     plugins: Arc::new(Mutex::new(initial_plugins)),
+                    chats,
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
                 };
@@ -498,6 +505,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         "/v1/plugins/presets/apply",
                         post(handle_apply_platform_preset),
                     )
+                    .route("/v1/chats/start", post(handle_chat_start))
+                    .route("/v1/chats/list", post(handle_chat_list))
+                    .route("/v1/chats/get", post(handle_chat_get))
+                    .route("/v1/chats/prompt", post(handle_chat_prompt))
+                    .route("/v1/chats/cancel", post(handle_chat_cancel))
+                    .route("/v1/chats/close", post(handle_chat_close))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
                     .layer(DefaultBodyLimit::max(DEFAULT_MAX_PROTO_JSON_BYTES))
@@ -549,6 +562,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     }
                 });
                 let _ = server.await;
+                chats_for_shutdown.shutdown_all().await;
                 watchdog_task.abort();
                 let _ = watchdog_task.await;
             });
@@ -928,6 +942,69 @@ async fn handle_apply_platform_preset(
     }))
 }
 
+async fn handle_chat_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatThreadResponse>, ApiError> {
+    let req: ChatStartRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.start_thread(&canonical_dir, &req).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_list(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatThreadListResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.list_threads(&canonical_dir).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_get(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatThreadResponse>, ApiError> {
+    let req: ChatThreadRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.get_thread(&canonical_dir, &req.thread_id).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_prompt(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatPromptResponse>, ApiError> {
+    let req: ChatPromptRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state
+        .chats
+        .send_prompt(&canonical_dir, &req, state.ws_tx.clone())
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_cancel(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatCancelResponse>, ApiError> {
+    let req: ChatThreadRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.cancel_turn(&canonical_dir, &req.thread_id).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_close(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatCloseResponse>, ApiError> {
+    let req: ChatThreadRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.close_thread(&canonical_dir, &req.thread_id).await?;
+    Ok(Json(resp))
+}
+
 async fn handle_shutdown(State(state): State<AppState>) -> Json<ShutdownResponse> {
     let _ = state.shutdown_tx.send(true);
     Json(ShutdownResponse {
@@ -997,6 +1074,7 @@ async fn run_ws_connection(
                             (None, _) => true,
                             (Some(target), WsServerMessage::Diff { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ResyncRequired { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::AgentEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. }) => true,
                         };
                         if matches
@@ -1130,17 +1208,22 @@ impl From<PluginError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        use zonda_acp::AcpError;
+
         let status = match &self.0 {
             DaemonError::PayloadTooLarge { .. }
             | DaemonError::Doc(DocError::FileTooLarge { .. })
             | DaemonError::Engine(EngineError::Doc(DocError::FileTooLarge { .. }))
-            | DaemonError::Plugin(PluginError::ManifestTooLarge { .. }) => {
+            | DaemonError::Plugin(PluginError::ManifestTooLarge { .. })
+            | DaemonError::Acp(AcpError::FileTooLarge { .. } | AcpError::MessageTooLarge { .. }) => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            DaemonError::Plugin(PluginError::PresetNotFound { .. }) => StatusCode::NOT_FOUND,
+            DaemonError::Plugin(PluginError::PresetNotFound { .. })
+            | DaemonError::Acp(AcpError::ThreadNotFound { .. }) => StatusCode::NOT_FOUND,
             DaemonError::Doc(DocError::Io { source, .. })
             | DaemonError::Engine(EngineError::Doc(DocError::Io { source, .. }))
             | DaemonError::Plugin(PluginError::Io { source, .. })
+            | DaemonError::Acp(AcpError::Io { source, .. })
             | DaemonError::Io { source, .. }
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
@@ -1150,6 +1233,20 @@ impl IntoResponse for ApiError {
             | DaemonError::Proto(_)
             | DaemonError::Engine(_)
             | DaemonError::Plugin(_)
+            | DaemonError::Acp(
+                AcpError::InvalidProfile { .. }
+                | AcpError::InvalidThreadId { .. }
+                | AcpError::PathTraversal { .. }
+                | AcpError::NotAFile { .. }
+                | AcpError::NotADirectory { .. }
+                | AcpError::NestingTooDeep { .. }
+                | AcpError::TooManyTurns { .. }
+                | AcpError::UnsupportedSchemaVersion { .. }
+                | AcpError::ThreadIdMismatch { .. }
+                | AcpError::InvalidUtf8 { .. }
+                | AcpError::MalformedJson { .. },
+            )
+            | DaemonError::InvalidChatPrompt { .. }
             | DaemonError::NotAFile { .. }
             | DaemonError::MalformedJson { .. }
             | DaemonError::InvalidUtf8 { .. }
@@ -1157,8 +1254,18 @@ impl IntoResponse for ApiError {
             | DaemonError::InvalidRegistryEntry { .. }
             | DaemonError::MissingHomeDir => StatusCode::BAD_REQUEST,
             DaemonError::NonLoopbackBind { .. } => StatusCode::FORBIDDEN,
-            DaemonError::AlreadyRunning { .. } => StatusCode::CONFLICT,
-            DaemonError::StartupTimeout { .. }
+            DaemonError::AlreadyRunning { .. }
+            | DaemonError::ChatThreadExists { .. }
+            | DaemonError::Acp(AcpError::TurnInProgress) => StatusCode::CONFLICT,
+            DaemonError::Acp(
+                AcpError::Protocol { .. }
+                | AcpError::RpcError { .. }
+                | AcpError::SessionClosed
+                | AcpError::MockBinaryNotFound
+                | AcpError::RandomFailure { .. }
+                | AcpError::Io { .. },
+            )
+            | DaemonError::StartupTimeout { .. }
             | DaemonError::DaemonBinaryNotFound
             | DaemonError::UnsupportedProtocolVersion { .. }
             | DaemonError::InvalidDiscovery { .. }

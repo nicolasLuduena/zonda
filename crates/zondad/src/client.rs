@@ -22,8 +22,10 @@ use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
-    ApplyPlatformPresetRequest, ErrorResponse, HealthResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
+    ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
+    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
@@ -318,6 +320,71 @@ impl DaemonClient {
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
         self.request_json(Method::POST, "/v1/plugins/presets/apply", &req)
+            .await
+    }
+
+    pub async fn start_chat_thread(
+        &self,
+        req: &ChatStartRequest,
+    ) -> Result<ChatThreadResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/chats/start", req)
+            .await
+    }
+
+    pub async fn list_chat_threads(
+        &self,
+        project_dir: &Path,
+    ) -> Result<ChatThreadListResponse, DaemonError> {
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/chats/list", &req)
+            .await
+    }
+
+    pub async fn get_chat_thread(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+    ) -> Result<ChatThreadResponse, DaemonError> {
+        let req = ChatThreadRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/chats/get", &req).await
+    }
+
+    pub async fn send_chat_prompt(
+        &self,
+        req: &ChatPromptRequest,
+    ) -> Result<ChatPromptResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/chats/prompt", req)
+            .await
+    }
+
+    pub async fn cancel_chat_turn(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+    ) -> Result<ChatCancelResponse, DaemonError> {
+        let req = ChatThreadRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/chats/cancel", &req)
+            .await
+    }
+
+    pub async fn close_chat_thread(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+    ) -> Result<ChatCloseResponse, DaemonError> {
+        let req = ChatThreadRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/chats/close", &req)
             .await
     }
 

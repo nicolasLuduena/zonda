@@ -8,6 +8,7 @@
     )
 )]
 
+pub mod chat;
 pub mod client;
 pub mod discovery;
 pub mod error;
@@ -18,6 +19,7 @@ pub mod security;
 pub mod server;
 mod time;
 
+pub use chat::ChatManager;
 pub use client::{DaemonClient, WsEventStream, find_zondad_binary};
 pub use discovery::{
     DAEMON_PROTOCOL_VERSION, DISCOVERY_FILE_NAME, DiscoveryInfo, InstanceLock, LOCK_FILE_NAME,
@@ -27,8 +29,10 @@ pub use discovery::{
 pub use error::DaemonError;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
-    ApplyPlatformPresetRequest, ErrorResponse, HealthResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
+    ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
+    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};

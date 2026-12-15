@@ -39,6 +39,8 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs`
 - `crates/zondad/tests/acceptance_daemon_security.rs`
 - `crates/zondad/tests/acceptance_plugin_reload_and_presets.rs`
+- `crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs`
+- `crates/zondad/tests/acceptance_acp_ws_and_persistence.rs`
 
 ## Threat model and adversarial checks
 

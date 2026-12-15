@@ -146,16 +146,15 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         cargo_toml.contains("crates/zondad"),
         "root Cargo.toml must register crates/zondad"
     );
+    assert!(
+        cargo_toml.contains("crates/zonda-acp"),
+        "root Cargo.toml must register crates/zonda-acp"
+    );
 
-    for unintroduced_crate in [
-        "zonda-acp",
-        "zonda-ui",
-    ] {
-        assert!(
-            !cargo_toml.contains(unintroduced_crate),
-            "root Cargo.toml must not scaffold unintroduced crate {unintroduced_crate}"
-        );
-    }
+    assert!(
+        !cargo_toml.contains("zonda-ui"),
+        "root Cargo.toml must not scaffold unintroduced crate zonda-ui"
+    );
 
     let mut crate_dirs: Vec<String> = fs::read_dir(root.join("crates"))
         .expect("read crates/")
@@ -172,6 +171,7 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         crate_dirs,
         vec![
             "zonda".to_string(),
+            "zonda-acp".to_string(),
             "zonda-doc".to_string(),
             "zonda-engine".to_string(),
             "zonda-media".to_string(),
@@ -181,7 +181,7 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
             "zonda-time".to_string(),
             "zondad".to_string(),
         ],
-        "crates/ must contain only zonda, zonda-doc, zonda-engine, zonda-media, zonda-plugin, zonda-proto, zonda-render, zonda-time, and zondad in P1"
+        "crates/ must contain only zonda, zonda-acp, zonda-doc, zonda-engine, zonda-media, zonda-plugin, zonda-proto, zonda-render, zonda-time, and zondad in P1+AI1"
     );
 }
 
@@ -480,6 +480,46 @@ fn ael_check_rejects_simulated_forbidden_imports() {
             "crates/zonda-media/src/forbidden_plugin_probe.rs",
             "use zonda_plugin::PluginRegistry;\n",
             "zonda_plugin import inside zonda-media",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_zondad_probe.rs",
+            "use zondad::DaemonConfig;\n",
+            "zondad import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_engine_probe.rs",
+            "use zonda_engine::CommandBus;\n",
+            "zonda_engine import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_render_probe.rs",
+            "use zonda_render::SceneRenderer;\n",
+            "zonda_render import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_media_probe.rs",
+            "use zonda_media::AsyncVideoDecoder;\n",
+            "zonda_media import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_doc_probe.rs",
+            "use zonda_doc::Project;\n",
+            "zonda_doc import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_wgpu_probe.rs",
+            "use wgpu::Device;\n",
+            "wgpu import inside zonda-acp",
+        ),
+        (
+            "crates/zonda-acp/src/forbidden_sqlite_probe.rs",
+            "use rusqlite::Connection;\n",
+            "rusqlite import inside zonda-acp",
         ),
     ];
 
