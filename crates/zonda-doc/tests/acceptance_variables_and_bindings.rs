@@ -421,7 +421,7 @@ fn validation_rejects_undefined_variable_type_mismatch_and_invalid_binding_targe
         variable_id: fs_id,
     });
     assert!(bad_font_size.validate().is_err());
-    assert!(MIN_FONT_SIZE > 0.0);
+    const { assert!(MIN_FONT_SIZE > 0.0) };
 }
 
 #[test]

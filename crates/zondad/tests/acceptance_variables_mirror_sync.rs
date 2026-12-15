@@ -84,7 +84,8 @@ async fn zondad_streams_variable_diffs_and_mirror_stays_synchronized_across_rebi
 
     let handle = start_daemon(DaemonConfig {
         runtime_dir: runtime_dir.clone(),
-        config_dir: config_dir.clone(),
+        config_dir: Some(config_dir.clone()),
+        projects_dir: None,
         bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
     })
     .await
@@ -98,6 +99,11 @@ async fn zondad_streams_variable_diffs_and_mirror_stays_synchronized_across_rebi
         .connect_ws(Some(&project_dir))
         .await
         .expect("connect ws");
+    let _hello = timeout(Duration::from_secs(5), ws.next_message())
+        .await
+        .expect("ws hello timeout")
+        .expect("ws hello ok")
+        .expect("ws hello some");
 
     let red = ColorRgba::from_u8(230, 30, 40, 255);
     let cyan = ColorRgba::from_u8(20, 220, 235, 255);

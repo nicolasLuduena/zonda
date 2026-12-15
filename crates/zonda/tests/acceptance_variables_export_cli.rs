@@ -35,7 +35,7 @@ fn run_zonda(
 /// bound text token colors cleanly independent of antialiasing coverage).
 fn count_dominant_channel_pixels(img: &RgbaImageBuffer, channel: usize) -> usize {
     let mut count = 0usize;
-    for px in img.pixels.chunks_exact(4) {
+    for px in img.pixels.as_chunks::<4>().0 {
         let r = px[0];
         let g = px[1];
         let b = px[2];
