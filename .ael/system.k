@@ -20,6 +20,7 @@ ael.Decision("downward_crate_dag") {
         ref.component("zonda_acp")
         ref.component("zondad")
         ref.component("zonda_cli")
+        ref.component("zonda_ui")
     ]
     rejected_alternatives = {
         shared_rune_in_core = "Importing rune outside zonda-ui couples headless CLI, daemon, render, media, engine, proto, and document crates to desktop UI and winit."
@@ -35,6 +36,7 @@ ael.Decision("daemon_lifecycle_and_security") {
     governs = [
         ref.component("zondad")
         ref.component("zonda_cli")
+        ref.component("zonda_ui")
     ]
     rejected_alternatives = {
         sse_only = "Server-Sent Events lack full-duplex framing for future bidirectional ACP and cancellation streams."
@@ -60,13 +62,14 @@ ael.Invariant("strict_layer_firewall") {
         ref.component("zonda_acp")
         ref.component("zondad")
         ref.component("zonda_cli")
+        ref.component("zonda_ui")
     ]
 }
 
 ael.Invariant("bounded_untrusted_parsing") {
     category = "security"
     title = "Pre-decode size and nesting-depth bounds"
-    statement = "Untrusted zonda.json, projects.json, daemon.json, plugin manifests, zonda-proto payloads, ACP stdio JSON-RPC frames, .zonda/chats/ transcripts, HTTP/WS JSON bodies, undo_history.json, and media inputs enforce pre-decode bounds and validation before deserialization or allocation and return structured errors or warnings without panicking."
+    statement = "Untrusted zonda.json, projects.json, daemon.json, plugin manifests, zonda-proto payloads, ACP stdio JSON-RPC frames, .zonda/chats/ transcripts, HTTP/WS JSON bodies, .ftl locale catalogs, undo_history.json, and media inputs enforce pre-decode bounds and validation before deserialization or allocation and return structured errors or warnings without panicking."
     scope = [
         ref.component("zonda_doc")
         ref.component("zonda_proto")
@@ -76,13 +79,14 @@ ael.Invariant("bounded_untrusted_parsing") {
         ref.component("zonda_acp")
         ref.component("zondad")
         ref.component("zonda_cli")
+        ref.component("zonda_ui")
     ]
 }
 
 ael.Invariant("canonical_path_boundaries") {
     category = "security"
     title = "Canonical path-traversal and symlink-escape guards"
-    statement = "Project creation, opening, saving, plugin discovery/reload, undo history persistence, .zonda/chats/ thread persistence, daemon routes, Smart Media Import, export, and registry I/O reject parent-directory traversal (..) and symlink escapes outside canonical roots."
+    statement = "Project creation, opening, saving, plugin discovery/reload, undo history persistence, .zonda/chats/ thread persistence, daemon routes, Smart Media Import, export, locale catalog loading, and registry I/O reject parent-directory traversal (..) and symlink escapes outside canonical roots."
     scope = [
         ref.component("zonda_doc")
         ref.component("zonda_plugin")
@@ -92,6 +96,7 @@ ael.Invariant("canonical_path_boundaries") {
         ref.component("zonda_acp")
         ref.component("zondad")
         ref.component("zonda_cli")
+        ref.component("zonda_ui")
     ]
 }
 
@@ -142,6 +147,7 @@ ael.Invariant("localhost_daemon_security") {
     scope = [
         ref.component("zondad")
         ref.component("zonda_cli")
+        ref.component("zonda_ui")
     ]
 }
 
@@ -153,6 +159,13 @@ ael.Invariant("sqlite_time_travel_snapshots") {
         ref.component("zonda_engine")
         ref.component("zonda_cli")
     ]
+}
+
+ael.Invariant("generic_bcp47_i18n") {
+    category = "consistency"
+    title = "Generic BCP-47 Fluent localization without hardcoded language enums"
+    statement = "All user-facing desktop UI strings load from Fluent (.ftl) catalogs keyed by arbitrary BCP-47 LanguageIdentifiers with fallback to en and zero hardcoded two-language enums."
+    scope = [ref.component("zonda_ui")]
 }
 
 # --- External forbidden boundaries ---
@@ -208,26 +221,20 @@ ael.Component("zonda_engine_forbidden") {
 ael.Component("zonda_media_forbidden") {
     external = True
     title = "Substrates and upward layers forbidden inside L3 zonda-media"
-    statement = "SQLite, zonda-acp, zonda-ui, and wgpu are forbidden inside zonda-media (ADR-0001, ADR-0004)."
+    statement = "SQLite and wgpu are forbidden inside zonda-media (ADR-0001, ADR-0004)."
 }
 
 ael.Component("zonda_acp_forbidden") {
     external = True
-    title = "UI and heavy substrates forbidden inside L5 zonda-acp"
-    statement = "zonda-ui, SQLite, wgpu, and FFmpeg are forbidden inside L5 zonda-acp (ADR-0001)."
-}
-
-ael.Component("zondad_forbidden") {
-    external = True
-    title = "UI crates forbidden inside L5 zondad"
-    statement = "L6 zonda-ui is forbidden inside L5 zondad (ADR-0001)."
+    title = "Heavy substrates forbidden inside L5 zonda-acp"
+    statement = "SQLite, wgpu, and FFmpeg are forbidden inside L5 zonda-acp (ADR-0001)."
 }
 
 # --- Internal workspace components ---
 
 ael.Component("zonda_non_ui") {
     title = "Non-UI Zonda workspace layers"
-    statement = "Logical container for all Zonda crates outside L6 zonda-ui; children inherit the rune and Git-crate import bans."
+    statement = "Logical container for all Zonda crates outside L6 zonda-ui; children inherit the rune, zonda-ui, and Git-crate import bans."
     forbids = [
         ael.Forbid(ref.component("rune")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
@@ -236,6 +243,10 @@ ael.Component("zonda_non_ui") {
         ael.Forbid(ref.component("git_internals")) {
             per = [ref.invariant("sqlite_time_travel_snapshots")]
             reason = "Zonda Time Travel Snapshots must use SQLite in .zonda/history.db with zero Git crate dependencies."
+        }
+        ael.Forbid(ref.component("zonda_ui")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "No non-UI crate may depend upward on L6 zonda-ui."
         }
     ]
     preserves = [ref.invariant("strict_layer_firewall")]
@@ -695,10 +706,6 @@ ael.Component("zondad") {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L5 zondad must not depend on the zonda CLI binary crate."
         }
-        ael.Forbid(ref.component("zondad_forbidden")) {
-            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
-            reason = "L5 zondad must never import L6 zonda-ui."
-        }
     ]
     preserves = [
         ref.invariant("strict_layer_firewall")
@@ -748,6 +755,44 @@ ael.Component("zonda_cli") {
     ]
 }
 
+ael.Component("zonda_ui") {
+    runtime = "desktop_ui_binary"
+    title = "zonda-ui (L6 native 120Hz anomalyco/rune shell)"
+    statement = "Sole workspace consumer of anomalyco/rune, implementing the Direction C Tactile Precision Studio shell, generic BCP-47 Fluent (.ftl) i18n loader, Projects Switcher, and authenticated loopback zondad auto-spawn + read-only mirror."
+    uses = [
+        ael.Use(ref.component("rune")) {
+            purpose = "Render the native 120Hz desktop shell and headless tooling snapshots."
+        }
+        ael.Use(ref.component("zonda_doc")) {
+            purpose = "Hold a read-only Project mirror and reuse bounded JSON/path validators."
+        }
+        ael.Use(ref.component("zonda_proto")) {
+            purpose = "Decode versioned DocumentDiff streams from zondad over WebSocket."
+        }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("zonda_engine")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L6 zonda-ui must never import L2 zonda-engine; all document mutations flow through zondad."
+        }
+        ael.Forbid(ref.component("zondad")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L6 zonda-ui communicates with zondad over authenticated loopback HTTP+WebSocket and never links zondad/zonda-engine."
+        }
+        ael.Forbid(ref.component("zonda_cli")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L6 zonda-ui must not depend on the zonda CLI binary crate."
+        }
+    ]
+    preserves = [
+        ref.invariant("strict_layer_firewall")
+        ref.invariant("bounded_untrusted_parsing")
+        ref.invariant("canonical_path_boundaries")
+        ref.invariant("localhost_daemon_security")
+        ref.invariant("generic_bcp47_i18n")
+    ]
+}
+
 # --- Implementation & verifier bindings ---
 
 impl.Bind(ref.component("rune")) {
@@ -765,7 +810,6 @@ impl.Bind(ref.component("git_internals")) {
 
 impl.Bind(ref.component("zonda_upward_layers")) {
     packages = [
-        "zonda_ui"
         "rusqlite"
         "wgpu"
         "ffmpeg_next"
@@ -784,14 +828,12 @@ impl.Bind(ref.component("marketing_brand_kit")) {
 impl.Bind(ref.component("zonda_render_forbidden")) {
     packages = [
         "rusqlite"
-        "zonda_ui"
         "ffmpeg_next"
     ]
 }
 
 impl.Bind(ref.component("zonda_proto_forbidden")) {
     packages = [
-        "zonda_ui"
         "rusqlite"
         "wgpu"
         "ffmpeg_next"
@@ -800,7 +842,6 @@ impl.Bind(ref.component("zonda_proto_forbidden")) {
 
 impl.Bind(ref.component("zonda_plugin_forbidden")) {
     packages = [
-        "zonda_ui"
         "rusqlite"
         "wgpu"
         "ffmpeg_next"
@@ -809,7 +850,6 @@ impl.Bind(ref.component("zonda_plugin_forbidden")) {
 
 impl.Bind(ref.component("zonda_engine_forbidden")) {
     packages = [
-        "zonda_ui"
         "wgpu"
         "ffmpeg_next"
     ]
@@ -818,24 +858,17 @@ impl.Bind(ref.component("zonda_engine_forbidden")) {
 impl.Bind(ref.component("zonda_media_forbidden")) {
     packages = [
         "rusqlite"
-        "zonda_ui"
         "wgpu"
     ]
 }
 
 impl.Bind(ref.component("zonda_acp_forbidden")) {
     packages = [
-        "zonda_ui"
         "rusqlite"
         "wgpu"
         "ffmpeg_next"
     ]
 }
-
-impl.Bind(ref.component("zondad_forbidden")) {
-    packages = ["zonda_ui"]
-}
-
 impl.Bind(ref.component("zonda_time")) {
     owns = [impl.glob("crates/zonda-time/src/**")]
     code = [
@@ -954,6 +987,17 @@ impl.Bind(ref.component("zonda_cli")) {
     ]
 }
 
+impl.Bind(ref.component("zonda_ui")) {
+    owns = [impl.glob("crates/zonda-ui/src/**")]
+    code = [
+        impl.symbol("i18n::I18nCatalog")
+        impl.symbol("theme::DirectionCTheme")
+        impl.symbol("daemon::DaemonConnection")
+        impl.symbol("daemon::ReadOnlyMirror")
+        impl.symbol("shell::run_shell")
+    ]
+}
+
 impl.Bind(ref.invariant("strict_layer_firewall")) {
     verified_by = [
         impl.file("crates/zonda/tests/acceptance_workspace_and_ael.rs")
@@ -977,6 +1021,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
     ]
 }
 
@@ -999,6 +1044,8 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda-media/tests/acceptance_h264_mp4_encode.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
     ]
 }
 
@@ -1048,6 +1095,15 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
+    ]
+}
+
+impl.Bind(ref.invariant("generic_bcp47_i18n")) {
+    verified_by = [
+        impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
     ]
 }
 
