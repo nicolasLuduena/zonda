@@ -341,8 +341,8 @@ fn zonda_acp_crate_has_zero_zondad_zonda_engine_zonda_doc_or_rune_imports() {
                 "use zonda_engine",
                 "zonda_doc::",
                 "use zonda_doc",
-                "rune::",
-                "use rune",
+                concat!("rune", "::"),
+                concat!("use ", "rune"),
             ] {
                 assert!(
                     !trimmed.contains(forbidden),
