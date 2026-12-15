@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zonda_doc::{Deliverable, Layer, Transform2D, validate_identifier, validate_label};
+use zonda_doc::{Deliverable, Layer, Project, Transform2D, validate_identifier, validate_label};
 
 use crate::bounds::{ProtoParseLimits, decode_bounded_json};
 use crate::command::{validate_deliverable_static, validate_layer_static};
@@ -74,6 +74,10 @@ pub enum DiffOp {
         layer_id: String,
         old_locked: bool,
         new_locked: bool,
+    },
+    DocumentReplaced {
+        previous: Box<Project>,
+        next: Box<Project>,
     },
 }
 
@@ -183,6 +187,11 @@ impl DiffOp {
                 validate_identifier(composition_id, "diff.composition_id")?;
                 validate_identifier(page_id, "diff.page_id")?;
                 validate_identifier(layer_id, "diff.layer_id")?;
+                Ok(())
+            }
+            Self::DocumentReplaced { previous, next } => {
+                previous.validate()?;
+                next.validate()?;
                 Ok(())
             }
         }

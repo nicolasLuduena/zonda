@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     Deliverable, DocError, ExportFormat, Layer, LayerKind, MAX_CANVAS_DIMENSION,
-    MAX_TEXT_LAYER_BYTES, Transform2D, validate_bcp47_language_tag, validate_identifier,
+    MAX_TEXT_LAYER_BYTES, Project, Transform2D, validate_bcp47_language_tag, validate_identifier,
     validate_label,
 };
 
@@ -68,6 +68,9 @@ pub enum Command {
         layer_id: String,
         locked: bool,
     },
+
+    /// Atomically replaces the full [`Project`] document state (used by Time Travel Snapshot restore).
+    RestoreDocument { document: Box<Project> },
 }
 
 impl Command {
@@ -151,6 +154,10 @@ impl Command {
                 validate_identifier(composition_id, "command.composition_id")?;
                 validate_identifier(page_id, "command.page_id")?;
                 validate_identifier(layer_id, "command.layer_id")?;
+                Ok(())
+            }
+            Self::RestoreDocument { document } => {
+                document.validate()?;
                 Ok(())
             }
         }

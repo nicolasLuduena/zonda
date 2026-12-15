@@ -19,11 +19,15 @@ pub const HISTORY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY_ENTRIES: usize = 4096;
 
 /// One atomic reversible Transaction entry stored on the Undo or Redo stack.
+///
+/// When `inverse_ops` is empty, inverse operations are derived deterministically in reverse order
+/// from `forward_ops` (avoiding duplicate copies of full-document payloads in `undo_history.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryEntry {
     pub label: String,
     pub forward_ops: Vec<DiffOp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inverse_ops: Vec<DiffOp>,
     pub previous_updated_at: String,
     pub next_updated_at: String,
@@ -41,19 +45,19 @@ impl HistoryEntry {
         } = self;
 
         validate_label(label, "history.entry.label")?;
-        if forward_ops.is_empty() || inverse_ops.is_empty() {
+        if forward_ops.is_empty() {
             return Err(EngineError::CorruptHistory {
-                reason: "history entry must contain at least one forward and inverse op",
-            });
-        }
-        if forward_ops.len() != inverse_ops.len() {
-            return Err(EngineError::CorruptHistory {
-                reason: "forward_ops and inverse_ops lengths must match",
+                reason: "history entry must contain at least one forward op",
             });
         }
         if forward_ops.len() > DEFAULT_MAX_COMMANDS_PER_TX {
             return Err(EngineError::CorruptHistory {
                 reason: "history entry exceeds maximum operations per transaction",
+            });
+        }
+        if !inverse_ops.is_empty() && forward_ops.len() != inverse_ops.len() {
+            return Err(EngineError::CorruptHistory {
+                reason: "forward_ops and inverse_ops lengths must match",
             });
         }
         if previous_updated_at.trim().is_empty() || previous_updated_at.contains('\0') {
@@ -69,11 +73,202 @@ impl HistoryEntry {
         for op in forward_ops {
             op.validate()?;
         }
-        for op in inverse_ops {
-            op.validate()?;
+        if inverse_ops.is_empty() {
+            if !forward_ops.iter().all(can_derive_inverse_op) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "history entry omits inverse_ops for a non-invertible forward op",
+                });
+            }
+        } else {
+            for op in inverse_ops {
+                op.validate()?;
+            }
         }
         Ok(())
     }
+
+    /// Returns the inverse operations for this entry, deriving them from `forward_ops`
+    /// when `inverse_ops` is omitted.
+    pub fn resolved_inverse_ops(&self) -> Result<Vec<DiffOp>, EngineError> {
+        if !self.inverse_ops.is_empty() {
+            return Ok(self.inverse_ops.clone());
+        }
+        derive_inverse_ops(&self.forward_ops).ok_or(EngineError::CorruptHistory {
+            reason: "cannot derive inverse_ops from forward_ops",
+        })
+    }
+}
+
+pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
+    match op {
+        DiffOp::DeliverableCreated { deliverable: _ }
+        | DiffOp::DeliverableRenamed {
+            deliverable_id: _,
+            old_name: _,
+            new_name: _,
+        }
+        | DiffOp::PageRenamed {
+            composition_id: _,
+            page_id: _,
+            old_name: _,
+            new_name: _,
+        }
+        | DiffOp::LayerAdded {
+            composition_id: _,
+            page_id: _,
+            index: _,
+            layer: _,
+        }
+        | DiffOp::LayerTransformed {
+            composition_id: _,
+            page_id: _,
+            layer_id: _,
+            old_transform: _,
+            new_transform: _,
+        }
+        | DiffOp::LayerReordered {
+            composition_id: _,
+            page_id: _,
+            layer_id: _,
+            from_index: _,
+            to_index: _,
+        }
+        | DiffOp::LayerVisibilityChanged {
+            composition_id: _,
+            page_id: _,
+            layer_id: _,
+            old_visible: _,
+            new_visible: _,
+        }
+        | DiffOp::LayerLockChanged {
+            composition_id: _,
+            page_id: _,
+            layer_id: _,
+            old_locked: _,
+            new_locked: _,
+        }
+        | DiffOp::DocumentReplaced {
+            previous: _,
+            next: _,
+        } => true,
+        DiffOp::DeliverableRemoved { deliverable_id: _ }
+        | DiffOp::LayerRemoved {
+            composition_id: _,
+            page_id: _,
+            index: _,
+            layer_id: _,
+        } => false,
+    }
+}
+
+pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
+    match op {
+        DiffOp::DeliverableCreated { deliverable } => Some(DiffOp::DeliverableRemoved {
+            deliverable_id: deliverable.id.clone(),
+        }),
+        DiffOp::DeliverableRemoved { deliverable_id: _ } => None,
+        DiffOp::DeliverableRenamed {
+            deliverable_id,
+            old_name,
+            new_name,
+        } => Some(DiffOp::DeliverableRenamed {
+            deliverable_id: deliverable_id.clone(),
+            old_name: new_name.clone(),
+            new_name: old_name.clone(),
+        }),
+        DiffOp::PageRenamed {
+            composition_id,
+            page_id,
+            old_name,
+            new_name,
+        } => Some(DiffOp::PageRenamed {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            old_name: new_name.clone(),
+            new_name: old_name.clone(),
+        }),
+        DiffOp::LayerAdded {
+            composition_id,
+            page_id,
+            index,
+            layer,
+        } => Some(DiffOp::LayerRemoved {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            index: *index,
+            layer_id: layer.id.clone(),
+        }),
+        DiffOp::LayerRemoved {
+            composition_id: _,
+            page_id: _,
+            index: _,
+            layer_id: _,
+        } => None,
+        DiffOp::LayerTransformed {
+            composition_id,
+            page_id,
+            layer_id,
+            old_transform,
+            new_transform,
+        } => Some(DiffOp::LayerTransformed {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            old_transform: *new_transform,
+            new_transform: *old_transform,
+        }),
+        DiffOp::LayerReordered {
+            composition_id,
+            page_id,
+            layer_id,
+            from_index,
+            to_index,
+        } => Some(DiffOp::LayerReordered {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            from_index: *to_index,
+            to_index: *from_index,
+        }),
+        DiffOp::LayerVisibilityChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_visible,
+            new_visible,
+        } => Some(DiffOp::LayerVisibilityChanged {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            old_visible: *new_visible,
+            new_visible: *old_visible,
+        }),
+        DiffOp::LayerLockChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_locked,
+            new_locked,
+        } => Some(DiffOp::LayerLockChanged {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            old_locked: *new_locked,
+            new_locked: *old_locked,
+        }),
+        DiffOp::DocumentReplaced { previous, next } => Some(DiffOp::DocumentReplaced {
+            previous: next.clone(),
+            next: previous.clone(),
+        }),
+    }
+}
+
+pub(crate) fn derive_inverse_ops(forward_ops: &[DiffOp]) -> Option<Vec<DiffOp>> {
+    let mut inverse = Vec::with_capacity(forward_ops.len());
+    for op in forward_ops.iter().rev() {
+        inverse.push(derive_inverse_op(op)?);
+    }
+    Some(inverse)
 }
 
 #[derive(Serialize)]

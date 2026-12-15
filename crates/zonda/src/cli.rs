@@ -45,6 +45,9 @@ pub enum TopCommand {
     /// Deterministically redo the most recently undone Transaction.
     Redo(HistoryArgs),
 
+    /// Create, list, and restore SQLite Time Travel Snapshots in `.zonda/history.db`.
+    Snapshot(SnapshotArgs),
+
     /// Inspect or stop the local loopback `zondad` daemon.
     Daemon(DaemonArgs),
 }
@@ -177,6 +180,68 @@ pub struct TxApplyArgs {
 
 #[derive(Debug, Args)]
 pub struct HistoryArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Output the resulting `DocumentDiff` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SnapshotArgs {
+    #[command(subcommand)]
+    pub command: SnapshotCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommand {
+    /// Create a named or auto-labeled Time Travel Snapshot in `.zonda/history.db`.
+    Create(SnapshotCreateArgs),
+
+    /// List persisted Time Travel Snapshots in `.zonda/history.db`.
+    Ls(SnapshotLsArgs),
+
+    /// Restore a Time Travel Snapshot as a single atomic, undoable Transaction.
+    Restore(SnapshotRestoreArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SnapshotCreateArgs {
+    /// Human-readable checkpoint label (required unless --auto is passed).
+    #[arg(required_unless_present = "auto")]
+    pub label: Option<String>,
+
+    /// Create an auto-labeled snapshot (optional custom label may still be provided).
+    #[arg(long)]
+    pub auto: bool,
+
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Output the created `SnapshotMetadata` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SnapshotLsArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Output snapshot metadata list as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SnapshotRestoreArgs {
+    /// Snapshot identifier to restore (from `zonda snapshot ls`).
+    pub id: String,
+
     /// Path to the Zonda Project directory (defaults to current directory).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,

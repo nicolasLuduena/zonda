@@ -2,7 +2,7 @@ use zonda_doc::{Composition, CompositionKind, Layer, Page, Project, validate_lab
 use zonda_proto::{Command, DiffKind, DiffOp, DocumentDiff, Transaction};
 
 use crate::error::EngineError;
-use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES};
+use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
 
 /// In-memory typed Command Bus owning a [`Project`], monotonic `revision: u64`,
 /// and deterministic Undo/Redo stacks.
@@ -149,10 +149,15 @@ impl CommandBus {
         };
         diff.validate()?;
 
+        let stored_inverse_ops = match derive_inverse_ops(&forward_ops) {
+            Some(derived) if derived == inverse_ops => Vec::new(),
+            _ => inverse_ops,
+        };
+
         let entry = HistoryEntry {
             label,
             forward_ops,
-            inverse_ops,
+            inverse_ops: stored_inverse_ops,
             previous_updated_at,
             next_updated_at,
         };
@@ -182,8 +187,9 @@ impl CommandBus {
             .checked_add(1)
             .ok_or(EngineError::RevisionOverflow)?;
 
+        let inverse_ops = entry.resolved_inverse_ops()?;
         let mut candidate = self.project.clone();
-        for op in &entry.inverse_ops {
+        for op in &inverse_ops {
             apply_diff_op(&mut candidate, op)?;
         }
         candidate.updated_at = entry.previous_updated_at.clone();
@@ -194,7 +200,7 @@ impl CommandBus {
             revision: next_revision,
             kind: DiffKind::Undo,
             label: entry.label.clone(),
-            ops: entry.inverse_ops.clone(),
+            ops: inverse_ops,
         };
         diff.validate()?;
 
@@ -545,6 +551,21 @@ fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp)
                 },
             ))
         }
+        Command::RestoreDocument { document } => {
+            document.validate()?;
+            let previous = Box::new(project.clone());
+            *project = (*document).clone();
+            Ok((
+                DiffOp::DocumentReplaced {
+                    previous: previous.clone(),
+                    next: document.clone(),
+                },
+                DiffOp::DocumentReplaced {
+                    previous: document,
+                    next: previous,
+                },
+            ))
+        }
     }
 }
 
@@ -767,5 +788,47 @@ fn apply_diff_op(project: &mut Project, op: &DiffOp) -> Result<(), EngineError> 
             layer.locked = *new_locked;
             Ok(())
         }
+        DiffOp::DocumentReplaced { previous, next } => {
+            previous.validate()?;
+            next.validate()?;
+            if !projects_match_ignoring_updated_at(project, previous) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "document state diverged from undo history",
+                });
+            }
+            *project = (**next).clone();
+            Ok(())
+        }
     }
+}
+
+fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
+    let Project {
+        schema_version: a_schema_version,
+        title: a_title,
+        created_at: a_created_at,
+        updated_at: _,
+        media: a_media,
+        compositions: a_compositions,
+        deliverables: a_deliverables,
+        ext: a_ext,
+    } = a;
+    let Project {
+        schema_version: b_schema_version,
+        title: b_title,
+        created_at: b_created_at,
+        updated_at: _,
+        media: b_media,
+        compositions: b_compositions,
+        deliverables: b_deliverables,
+        ext: b_ext,
+    } = b;
+
+    a_schema_version == b_schema_version
+        && a_title == b_title
+        && a_created_at == b_created_at
+        && a_media == b_media
+        && a_compositions == b_compositions
+        && a_deliverables == b_deliverables
+        && a_ext == b_ext
 }

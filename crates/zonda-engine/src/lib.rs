@@ -11,11 +11,16 @@
 mod bus;
 mod error;
 mod history;
+mod snapshots;
 mod store;
 
 pub use bus::CommandBus;
 pub use error::EngineError;
 pub use history::{
     HISTORY_SCHEMA_VERSION, HistoryEntry, MAX_HISTORY_ENTRIES, UNDO_HISTORY_FILE_NAME,
+};
+pub use snapshots::{
+    HISTORY_DB_FILE_NAME, MAX_SNAPSHOT_LABEL_BYTES, MAX_SNAPSHOTS, SNAPSHOT_DB_SCHEMA_VERSION,
+    SnapshotKind, SnapshotMetadata, SnapshotStore,
 };
 pub use store::ProjectEngine;

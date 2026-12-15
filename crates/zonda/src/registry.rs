@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use zonda_doc::DocError;
+use zonda_engine::EngineError;
 use zonda_media::MediaError;
 use zonda_proto::ProtoError;
 use zonda_render::RenderError;
@@ -19,6 +20,9 @@ pub enum CliError {
     Proto(#[from] ProtoError),
 
     #[error(transparent)]
+    Engine(#[from] EngineError),
+
+    #[error(transparent)]
     Render(#[from] RenderError),
 
     #[error(transparent)]
@@ -32,6 +36,12 @@ pub enum CliError {
 
     #[error("missing transaction input; pass --file <path> or --inline <json>")]
     MissingTransactionInput,
+
+    #[error("missing snapshot label; pass <label> or --auto")]
+    MissingSnapshotLabel,
+
+    #[error("failed to serialize snapshot JSON: {source}")]
+    MalformedSnapshotJson { source: serde_json::Error },
 
     #[error("missing export format flag; pass one of --png, --jpg, --webp, or --pdf")]
     MissingExportFormat,
