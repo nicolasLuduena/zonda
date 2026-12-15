@@ -18,6 +18,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-doc/tests/acceptance_text_layer.rs`
 - `crates/zonda-proto/tests/acceptance_proto_and_bounds.rs`
 - `crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs`
+- `crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs`
 - `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
 - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
 - `crates/zonda-render/tests/acceptance_multipage_export_and_parity.rs`
@@ -27,6 +28,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_import_and_export_cli.rs`
 - `crates/zonda/tests/acceptance_multipage_export_cli.rs`
 - `crates/zonda/tests/acceptance_render_frame_cli.rs`
+- `crates/zonda/tests/acceptance_snapshot_cli.rs`
 - `crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs`
 - `crates/zonda/tests/acceptance_daemon_cli.rs`
 - `crates/zonda/tests/acceptance_text_export_cli.rs`
