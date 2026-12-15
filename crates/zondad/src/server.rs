@@ -18,8 +18,9 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, init_project_in_dir, init_project_in_root,
-    sha256_file, validate_no_traversal,
+    DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits, init_project_in_dir,
+    init_project_in_root, read_bounded_file, sha256_bytes, validate_no_traversal,
+    verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
@@ -168,16 +169,33 @@ impl ProjectSession {
 }
 
 fn compute_project_hashes(canonical_dir: &Path) -> Result<(String, Option<String>), DaemonError> {
-    let doc_path = canonical_dir.join(PROJECT_FILE_NAME);
-    let doc_hash = sha256_file(&doc_path)?;
-    let hist_path = canonical_dir
-        .join(INTERNALS_DIR_NAME)
-        .join(UNDO_HISTORY_FILE_NAME);
-    let hist_hash = if hist_path.is_file() {
-        Some(sha256_file(&hist_path)?)
-    } else {
-        None
-    };
+    let limits = ParseLimits::default();
+    let doc_path = verify_existing_child_within_root(canonical_dir, PROJECT_FILE_NAME)?
+        .ok_or_else(|| DaemonError::Io {
+            path: canonical_dir.join(PROJECT_FILE_NAME),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "zonda.json not found"),
+        })?;
+    if !doc_path.is_file() {
+        return Err(DaemonError::NotAFile { path: doc_path });
+    }
+    let doc_bytes = read_bounded_file(&doc_path, limits)?;
+    let doc_hash = sha256_bytes(&doc_bytes);
+
+    let hist_hash =
+        if let Some(internals) = verify_existing_child_within_root(canonical_dir, INTERNALS_DIR_NAME)?
+            && internals.is_dir()
+            && let Some(hist_path) =
+                verify_existing_child_within_root(&internals, UNDO_HISTORY_FILE_NAME)?
+        {
+            if !hist_path.is_file() {
+                return Err(DaemonError::NotAFile { path: hist_path });
+            }
+            let hist_bytes = read_bounded_file(&hist_path, limits)?;
+            Some(sha256_bytes(&hist_bytes))
+        } else {
+            None
+        };
+
     Ok((doc_hash, hist_hash))
 }
 
@@ -717,14 +735,16 @@ async fn handle_ws(
     // Subscribe BEFORE completing upgrade so no diffs are missed after handshake.
     let rx = state.ws_tx.subscribe();
     let shutdown_rx = state.shutdown_tx.subscribe();
+    let ws_state = state;
 
     Ok(ws.on_upgrade(move |socket| {
-        run_ws_connection(socket, filter_project, rx, shutdown_rx)
+        run_ws_connection(socket, ws_state, filter_project, rx, shutdown_rx)
     }))
 }
 
 async fn run_ws_connection(
     mut socket: WebSocket,
+    state: AppState,
     filter_project: Option<String>,
     mut rx: broadcast::Receiver<WsServerMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -765,9 +785,25 @@ async fn run_ws_connection(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let latest_revision = match &filter_project {
+                            Some(dir) => {
+                                let path = PathBuf::from(dir);
+                                let session_opt = {
+                                    let map = state.sessions.lock().await;
+                                    map.get(&path).cloned()
+                                };
+                                match session_opt {
+                                    Some(session_lock) => {
+                                        session_lock.lock().await.engine.revision()
+                                    }
+                                    None => 0,
+                                }
+                            }
+                            None => 0,
+                        };
                         let resync = WsServerMessage::ResyncRequired {
                             project_dir: filter_project.clone().unwrap_or_default(),
-                            latest_revision: 0,
+                            latest_revision,
                         };
                         if let Ok(text) = serde_json::to_string(&resync)
                             && socket.send(AxumWsMessage::Text(text.into())).await.is_err()
@@ -798,9 +834,18 @@ async fn read_bounded_body_json<T: serde::de::DeserializeOwned>(
 ) -> Result<T, DaemonError> {
     let bytes = axum::body::to_bytes(body, DEFAULT_MAX_PROTO_JSON_BYTES)
         .await
-        .map_err(|_| DaemonError::PayloadTooLarge {
-            actual: DEFAULT_MAX_PROTO_JSON_BYTES.saturating_add(1),
-            max: DEFAULT_MAX_PROTO_JSON_BYTES,
+        .map_err(|err| {
+            let boxed = err.into_inner();
+            if boxed.is::<http_body_util::LengthLimitError>() {
+                DaemonError::PayloadTooLarge {
+                    actual: DEFAULT_MAX_PROTO_JSON_BYTES.saturating_add(1),
+                    max: DEFAULT_MAX_PROTO_JSON_BYTES,
+                }
+            } else {
+                DaemonError::Transport {
+                    reason: format!("failed to read HTTP request body: {boxed}"),
+                }
+            }
         })?;
     decode_bounded_json(&bytes)
 }

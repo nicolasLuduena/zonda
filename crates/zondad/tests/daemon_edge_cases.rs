@@ -364,3 +364,60 @@ async fn concurrent_transactions_serialize_monotonically_and_watchdog_exits_on_d
         .expect("watchdog must shut down daemon when daemon.json is removed")
         .expect("clean shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_runtime_dir_and_post_open_zonda_json_symlink_escape_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Symlinked runtime_dir leaf is rejected on startup.
+    let outside_rt = tmp.path().join("outside-rt");
+    fs::create_dir_all(&outside_rt).expect("mkdir outside");
+    let symlink_rt = tmp.path().join("symlink-rt");
+    symlink(&outside_rt, &symlink_rt).expect("symlink runtime_dir");
+
+    let bad_start = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: symlink_rt,
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await;
+    assert!(
+        bad_start.is_err(),
+        "zondad must reject a symlinked runtime_dir leaf"
+    );
+
+    // 2. Post-open replacement of zonda.json with an escaping symlink is rejected cleanly.
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("valid-rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let project_dir = tmp.path().join("symlink-swap-proj");
+    let created = client
+        .new_project("Symlink Guard", Some(&project_dir), None, None)
+        .await
+        .expect("create project");
+    let canonical = PathBuf::from(&created.project_dir);
+
+    let secret_outside = tmp.path().join("outside.json");
+    fs::write(&secret_outside, b"{}").expect("write outside");
+    let doc_path = canonical.join("zonda.json");
+    fs::remove_file(&doc_path).expect("remove zonda.json");
+    symlink(&secret_outside, &doc_path).expect("symlink escaping zonda.json");
+
+    let snap_res = client.snapshot(&canonical).await;
+    assert!(
+        snap_res.is_err(),
+        "snapshot must reject externally swapped escaping symlink zonda.json"
+    );
+
+    daemon.shutdown().await.expect("shutdown");
+}

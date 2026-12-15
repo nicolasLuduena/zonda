@@ -263,28 +263,25 @@ impl DaemonClient {
         &self,
         project_dir: Option<&Path>,
     ) -> Result<WsEventStream, DaemonError> {
-        let url = match project_dir {
+        let query = match project_dir {
             Some(dir) => {
                 validate_no_traversal(dir)?;
-                format!(
-                    "ws://127.0.0.1:{}/v1/ws?project={}",
-                    self.discovery.port,
-                    percent_encode_query_value(&dir.to_string_lossy())
-                )
+                format!("?project={}", percent_encode_query_value(&dir.to_string_lossy()))
             }
-            None => format!("ws://127.0.0.1:{}/v1/ws", self.discovery.port),
+            None => String::new(),
         };
+
+        let (_, host_str) = connect_loopback_stream(self.discovery.port).await?;
+        let url = format!("ws://{host_str}/v1/ws{query}");
 
         let mut request = url
             .into_client_request()
             .map_err(|err| DaemonError::Transport {
                 reason: err.to_string(),
             })?;
-        let host_val = format!("127.0.0.1:{}", self.discovery.port)
-            .parse()
-            .map_err(|_| DaemonError::Transport {
-                reason: "invalid loopback Host header".to_string(),
-            })?;
+        let host_val = host_str.parse().map_err(|_| DaemonError::Transport {
+            reason: "invalid loopback Host header".to_string(),
+        })?;
         let auth_val = format!("Bearer {}", self.discovery.token)
             .parse()
             .map_err(|_| DaemonError::Transport {
@@ -331,11 +328,7 @@ impl DaemonClient {
         body: Bytes,
         has_json_body: bool,
     ) -> Result<R, DaemonError> {
-        let stream = TcpStream::connect(("127.0.0.1", self.discovery.port))
-            .await
-            .map_err(|err| DaemonError::Transport {
-                reason: format!("failed to connect to loopback zondad: {err}"),
-            })?;
+        let (stream, host_value) = connect_loopback_stream(self.discovery.port).await?;
         let io = TokioIo::new(stream);
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(io)
@@ -348,7 +341,6 @@ impl DaemonClient {
             let _ = conn.await;
         });
 
-        let host_value = format!("127.0.0.1:{}", self.discovery.port);
         let auth_value = format!("Bearer {}", self.discovery.token);
 
         let mut builder = Request::builder()
@@ -396,6 +388,18 @@ impl DaemonClient {
         let text =
             std::str::from_utf8(&bytes).map_err(|source| DaemonError::InvalidUtf8 { source })?;
         serde_json::from_str(text).map_err(|source| DaemonError::MalformedJson { source })
+    }
+}
+
+async fn connect_loopback_stream(port: u16) -> Result<(TcpStream, String), DaemonError> {
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(stream) => Ok((stream, format!("127.0.0.1:{port}"))),
+        Err(v4_err) => match TcpStream::connect(("::1", port)).await {
+            Ok(stream) => Ok((stream, format!("[::1]:{port}"))),
+            Err(_) => Err(DaemonError::Transport {
+                reason: format!("failed to connect to loopback zondad: {v4_err}"),
+            }),
+        },
     }
 }
 

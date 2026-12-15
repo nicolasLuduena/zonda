@@ -210,6 +210,14 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 pub fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<PathBuf, DaemonError> {
     validate_no_traversal(runtime_dir)?;
 
+    if let Ok(meta) = fs::symlink_metadata(runtime_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: runtime_dir.to_path_buf(),
+        }));
+    }
+
     if !runtime_dir.exists() {
         #[cfg(unix)]
         {
