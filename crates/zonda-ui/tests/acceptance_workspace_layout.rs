@@ -456,10 +456,17 @@ fn adversarial_layout_module_preserves_layer_firewall() {
         .join("src")
         .join("layout.rs");
     let content = fs::read_to_string(&layout_rs).expect("read layout.rs");
-    for forbidden in ["zonda_engine", "zondad", "enum Language", "enum Locale"] {
+    for forbidden in ["zonda_engine", "zondad"] {
         assert!(
             !content.contains(forbidden),
             "layout.rs must not reference `{forbidden}`"
+        );
+    }
+    for name in ["Language", "Locale", "Lang"] {
+        let forbidden = format!("enum {name}");
+        assert!(
+            !content.contains(&forbidden),
+            "layout.rs must not contain `{forbidden}`"
         );
     }
 }
