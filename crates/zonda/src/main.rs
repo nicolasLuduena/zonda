@@ -30,7 +30,7 @@ use zonda_media::{
     AudioEncodeConfig, ColorRange, ColorSpace, ExportJobProgress, ImportOptions, Mp4EncodeConfig,
     TARGET_AUDIO_SAMPLE_RATE, VideoDecoderSession, decode_frame_at, mix_audio_plan,
     open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder, smart_media_import,
-    ticks_to_sample_floor,
+    ticks_to_sample_ceil, ticks_to_sample_floor,
 };
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use zonda_render::{
@@ -804,8 +804,16 @@ fn run_mp4_export(
         }
     }
 
-    let mixed_audio = mix_audio_plan(canonical_dir, doc, &audio_plan)?;
-    if mixed_audio.is_some() {
+    let mut mixed_audio = mix_audio_plan(canonical_dir, doc, &audio_plan)?;
+    if let Some(pcm) = mixed_audio.as_mut() {
+        let video_duration = timeline.frame_tick(total_frames)?;
+        let target_frames =
+            usize::try_from(ticks_to_sample_ceil(video_duration, TARGET_AUDIO_SAMPLE_RATE)?)
+                .unwrap_or(pcm.frame_count());
+        let target_samples = target_frames.saturating_mul(2);
+        if pcm.samples.len() < target_samples {
+            pcm.samples.resize(target_samples, 0.0);
+        }
         encode_config = encode_config.with_audio(AudioEncodeConfig::stereo_48khz());
         encode_config.validate()?;
     }

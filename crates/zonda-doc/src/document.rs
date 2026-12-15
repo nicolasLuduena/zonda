@@ -580,10 +580,16 @@ impl Layer {
         self.validate_structure()?;
         match &self.content {
             LayerKind::Image { media_id } => {
-                if !media.contains_key(media_id) {
+                let Some(asset) = media.get(media_id) else {
                     return Err(DocError::MissingReference {
                         kind: "smart_media",
                         id: media_id.clone(),
+                    });
+                };
+                if asset.kind == MediaKind::Audio {
+                    return Err(DocError::InvalidField {
+                        field: "layer.content.media_id",
+                        reason: "image layer cannot reference audio SmartMedia",
                     });
                 }
             }

@@ -215,4 +215,24 @@ fn audio_track_count_limit_and_video_track_rejecting_audio_media_are_enforced() 
         }],
     };
     assert!(bad_timeline.validate(&project.media).is_err());
+
+    // Static image layer referencing Audio SmartMedia must fail validation.
+    let bad_layer = zonda_doc::Layer {
+        id: "l-audio".to_string(),
+        name: "Audio On Image Layer".to_string(),
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: Transform2D {
+            x: 32.0,
+            y: 32.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        },
+        content: zonda_doc::LayerKind::Image {
+            media_id: "a1".to_string(),
+        },
+    };
+    assert!(bad_layer.validate(&project.media).is_err());
 }

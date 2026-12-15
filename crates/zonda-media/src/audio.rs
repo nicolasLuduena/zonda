@@ -358,15 +358,18 @@ pub fn decode_audio_pcm_48k_stereo(path: &Path) -> Result<StereoPcmBuffer, Media
         .saturating_mul(usize::from(TARGET_AUDIO_CHANNELS));
     let mut out_samples: Vec<f32> = Vec::new();
     let mut decoded = FfAudioFrame::empty();
+    let mut decoded_any_frame = false;
+    let mut saw_packet_error = false;
 
     for (stream, packet) in ictx.packets() {
         if stream.index() != audio_stream_idx {
             continue;
         }
         if decoder.send_packet(&packet).is_err() {
+            saw_packet_error = true;
             continue;
         }
-        drain_decoded_audio_frames(
+        if drain_decoded_audio_frames(
             &mut decoder,
             &mut decoded,
             &mut resampler,
@@ -374,11 +377,13 @@ pub fn decode_audio_pcm_48k_stereo(path: &Path) -> Result<StereoPcmBuffer, Media
             src_rate,
             max_interleaved_samples,
             &mut out_samples,
-        )?;
+        )? {
+            decoded_any_frame = true;
+        }
     }
 
     let _ = decoder.send_eof();
-    drain_decoded_audio_frames(
+    if drain_decoded_audio_frames(
         &mut decoder,
         &mut decoded,
         &mut resampler,
@@ -386,11 +391,19 @@ pub fn decode_audio_pcm_48k_stereo(path: &Path) -> Result<StereoPcmBuffer, Media
         src_rate,
         max_interleaved_samples,
         &mut out_samples,
-    )?;
+    )? {
+        decoded_any_frame = true;
+    }
 
     // Flush any remaining FIR resampler tail samples once at EOF.
     if let Some(resampler) = resampler.as_mut() {
         flush_resampler_tail(resampler, max_interleaved_samples, &mut out_samples)?;
+    }
+
+    if !decoded_any_frame && saw_packet_error {
+        return Err(MediaError::DecodeFailed {
+            message: "audio stream produced no decodable frames".to_string(),
+        });
     }
 
     Ok(StereoPcmBuffer {
@@ -649,12 +662,14 @@ fn drain_decoded_audio_frames(
     fallback_rate: u32,
     max_interleaved_samples: usize,
     out_samples: &mut Vec<f32>,
-) -> Result<(), MediaError> {
+) -> Result<bool, MediaError> {
+    let mut decoded_any = false;
     while decoder.receive_frame(decoded).is_ok() {
         let in_samples = decoded.samples();
         if in_samples == 0 {
             continue;
         }
+        decoded_any = true;
 
         let frame_channels = match decoded.channels() {
             0 => fallback_channels,
@@ -732,7 +747,7 @@ fn drain_decoded_audio_frames(
 
         append_packed_stereo_f32(&resampled, max_interleaved_samples, out_samples)?;
     }
-    Ok(())
+    Ok(decoded_any)
 }
 
 fn flush_resampler_tail(
@@ -771,6 +786,14 @@ fn append_packed_stereo_f32(
     let sample_frames = frame.samples();
     if sample_frames == 0 {
         return Ok(());
+    }
+    if frame.planes() == 0
+        || frame.format() != Sample::F32(SampleType::Packed)
+        || frame.channels() != TARGET_AUDIO_CHANNELS
+    {
+        return Err(MediaError::DecodeFailed {
+            message: "resampled audio frame has unexpected format or unallocated buffer".to_string(),
+        });
     }
     let count = sample_frames.saturating_mul(usize::from(TARGET_AUDIO_CHANNELS));
     if out_samples.len().saturating_add(count) > max_interleaved_samples {

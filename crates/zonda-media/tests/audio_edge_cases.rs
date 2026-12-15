@@ -234,4 +234,22 @@ fn audio_encode_config_validation_and_video_only_encoder_reject_pcm_cleanly() {
             .next()
             .is_none()
     );
+
+    // Finishing an audio-enabled encoder with zero encoded audio samples must fail cleanly.
+    let av_cfg = Mp4EncodeConfig::new(64, 64, FrameRate::FPS_30, 2)
+        .with_audio(AudioEncodeConfig::stereo_48khz());
+    let mut av_enc = open_project_h264_mp4_encoder(&project_dir, "no-audio.mp4", av_cfg, None)
+        .expect("open av encoder");
+    let frame = vec![128u8; 64 * 64 * 4];
+    av_enc.encode_rgba_frame(&frame, 0).expect("frame 0");
+    let finish_err = av_enc
+        .finish()
+        .expect_err("audio-enabled finish with 0 audio samples must fail");
+    assert!(matches!(finish_err, MediaError::EncodeFailed { .. }));
+    assert!(
+        fs::read_dir(project_dir.join(EXPORTS_DIR_NAME))
+            .expect("read exports after failed finish")
+            .next()
+            .is_none()
+    );
 }
