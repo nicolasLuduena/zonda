@@ -169,9 +169,10 @@ fn adversarial_no_hardcoded_language_enum_in_zonda_ui_sources() {
 
     for path in files {
         let content = fs::read_to_string(&path).expect("read source file");
-        for forbidden in ["enum Language", "enum Locale", "enum Lang"] {
+        for name in ["Language", "Locale", "Lang"] {
+            let forbidden = format!("enum {name}");
             assert!(
-                !content.contains(forbidden),
+                !content.contains(&forbidden),
                 "hardcoded language enum `{forbidden}` is forbidden in {}",
                 path.display()
             );
