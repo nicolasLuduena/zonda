@@ -4,7 +4,7 @@ use zonda_doc::{
     DocError, ParseLimits, Project, load_project_dir_with_limits, save_project_dir,
     validate_json_depth,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{Command, DocumentDiff, Transaction};
 
 use crate::bus::CommandBus;
 use crate::error::EngineError;
@@ -12,6 +12,7 @@ use crate::history::{
     PersistedHistory, PersistedHistoryRef, estimated_undo_entry_json_bytes, load_history_file,
     save_history_file, verify_history_write_target,
 };
+use crate::snapshots::{SnapshotKind, SnapshotMetadata, SnapshotStore};
 
 /// Disk-backed transactional engine over a local Zonda Project folder.
 ///
@@ -102,6 +103,77 @@ impl ProjectEngine {
         let diff = staged.redo()?;
         self.persist_and_swap(staged)?;
         Ok(diff)
+    }
+
+    /// Captures a compressed Time Travel Snapshot of the current Project state in `.zonda/history.db`.
+    pub fn create_snapshot(
+        &mut self,
+        label: impl Into<String>,
+        kind: SnapshotKind,
+        timestamp: impl Into<String>,
+    ) -> Result<SnapshotMetadata, EngineError> {
+        let label_str = label.into();
+        let ts = timestamp.into();
+        SnapshotStore::create_snapshot(
+            &self.project_dir,
+            self.bus.project(),
+            self.bus.revision(),
+            &label_str,
+            kind,
+            &ts,
+            self.limits,
+        )
+    }
+
+    /// Captures a user-named Time Travel Snapshot in `.zonda/history.db`.
+    pub fn create_named_snapshot(
+        &mut self,
+        label: impl Into<String>,
+        timestamp: impl Into<String>,
+    ) -> Result<SnapshotMetadata, EngineError> {
+        self.create_snapshot(label, SnapshotKind::Named, timestamp)
+    }
+
+    /// Captures an auto-labeled Time Travel Snapshot in `.zonda/history.db`.
+    /// When `label` is `None`, generates a deterministic label recording the current revision.
+    pub fn create_auto_snapshot(
+        &mut self,
+        label: Option<&str>,
+        timestamp: impl Into<String>,
+    ) -> Result<SnapshotMetadata, EngineError> {
+        let resolved_label = match label {
+            Some(custom) => custom.to_string(),
+            None => format!("Auto checkpoint (rev {})", self.bus.revision()),
+        };
+        self.create_snapshot(resolved_label, SnapshotKind::Auto, timestamp)
+    }
+
+    /// Lists all persisted Time Travel Snapshots in `.zonda/history.db`, newest first.
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, EngineError> {
+        SnapshotStore::list_snapshots(&self.project_dir)
+    }
+
+    /// Returns metadata for a single Time Travel Snapshot by ID.
+    pub fn get_snapshot(&self, snapshot_id: &str) -> Result<SnapshotMetadata, EngineError> {
+        SnapshotStore::get_snapshot(&self.project_dir, snapshot_id)
+    }
+
+    /// Restores a Time Travel Snapshot as a single atomic, undoable [`Transaction`].
+    ///
+    /// Reverts `zonda.json` to the exact captured document state while advancing `revision`
+    /// and leaving `assets/` and external source media untouched.
+    pub fn restore_snapshot(&mut self, snapshot_id: &str) -> Result<DocumentDiff, EngineError> {
+        let (meta, captured_project) =
+            SnapshotStore::load_snapshot(&self.project_dir, snapshot_id, self.limits)?;
+        let restored_updated_at = captured_project.updated_at.clone();
+        let tx_label = format!("Restore snapshot {} ({})", meta.snapshot_id, meta.label);
+        let tx = Transaction::single(
+            tx_label,
+            Command::RestoreDocument {
+                document: Box::new(captured_project),
+            },
+        )?;
+        self.commit(tx, restored_updated_at)
     }
 
     fn persist_and_swap(&mut self, mut staged: CommandBus) -> Result<(), EngineError> {

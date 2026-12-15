@@ -331,5 +331,9 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
             layer.locked = *new_locked;
             Ok(())
         }
+        DiffOp::DocumentReplaced { previous: _, next } => {
+            *project = (**next).clone();
+            Ok(())
+        }
     }
 }

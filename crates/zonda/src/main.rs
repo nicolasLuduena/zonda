@@ -23,6 +23,7 @@ use zonda_doc::{
     resolve_export_path_in_dir, resolve_project_export_path, resolve_smart_media_path,
     save_project_dir, validate_no_traversal,
 };
+use zonda_engine::{ProjectEngine, SnapshotMetadata};
 use zonda_media::{
     ColorRange, ColorSpace, ImportOptions, decode_frame_at, smart_media_import,
 };
@@ -38,7 +39,8 @@ use zondad::{
 
 use crate::cli::{
     Cli, DaemonArgs, DaemonCommand, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs,
-    ProjectCommand, RenderFrameArgs, TopCommand, TxApplyArgs, TxArgs, TxCommand,
+    ProjectCommand, RenderFrameArgs, SnapshotArgs, SnapshotCommand, SnapshotCreateArgs,
+    SnapshotLsArgs, SnapshotRestoreArgs, TopCommand, TxApplyArgs, TxArgs, TxCommand,
 };
 use crate::registry::{CliError, RegistryEntry};
 use crate::time::now_rfc3339;
@@ -536,6 +538,81 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 }
             }
         }
+        TopCommand::Snapshot(SnapshotArgs { command }) => match command {
+            SnapshotCommand::Create(SnapshotCreateArgs {
+                label,
+                auto,
+                project,
+                json,
+            }) => {
+                let mut engine = ProjectEngine::open(&project)?;
+                let now = now_rfc3339();
+                let meta = if auto {
+                    engine.create_auto_snapshot(label.as_deref(), now)?
+                } else {
+                    let explicit = label.ok_or(CliError::MissingSnapshotLabel)?;
+                    engine.create_named_snapshot(explicit, now)?
+                };
+                if json {
+                    let rendered = serde_json::to_string_pretty(&meta)
+                        .map_err(|source| CliError::MalformedSnapshotJson { source })?;
+                    println!("{rendered}");
+                } else {
+                    println!(
+                        "Created {} snapshot `{}` (\"{}\", rev {}, {} bytes)",
+                        meta.kind.as_str(),
+                        meta.snapshot_id,
+                        meta.label,
+                        meta.revision,
+                        meta.compressed_bytes
+                    );
+                }
+                Ok(())
+            }
+            SnapshotCommand::Ls(SnapshotLsArgs { project, json }) => {
+                let engine = ProjectEngine::open(&project)?;
+                let snapshots = engine.list_snapshots()?;
+                if json {
+                    let rendered = serde_json::to_string_pretty(&snapshots)
+                        .map_err(|source| CliError::MalformedSnapshotJson { source })?;
+                    println!("{rendered}");
+                } else if snapshots.is_empty() {
+                    println!("No snapshots.");
+                } else {
+                    for SnapshotMetadata {
+                        snapshot_id,
+                        label,
+                        kind,
+                        created_at,
+                        revision,
+                        uncompressed_bytes: _,
+                        compressed_bytes,
+                        payload_sha256: _,
+                    } in &snapshots
+                    {
+                        println!(
+                            "{snapshot_id}\t{}\trev:{revision}\t{created_at}\t{compressed_bytes}B\t{label}",
+                            kind.as_str()
+                        );
+                    }
+                }
+                Ok(())
+            }
+            SnapshotCommand::Restore(SnapshotRestoreArgs { id, project, json }) => {
+                let mut engine = ProjectEngine::open(&project)?;
+                let diff = engine.restore_snapshot(&id)?;
+                if json {
+                    print!("{}", diff.to_json_pretty()?);
+                } else {
+                    println!(
+                        "Restored snapshot `{id}` -> revision {} ({} op(s))",
+                        diff.revision,
+                        diff.ops.len()
+                    );
+                }
+                Ok(())
+            }
+        },
     }
 }
 

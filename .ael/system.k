@@ -137,12 +137,28 @@ ael.Invariant("localhost_daemon_security") {
     ]
 }
 
+ael.Invariant("sqlite_time_travel_snapshots") {
+    category = "consistency"
+    title = "Bounded SQLite Time Travel Snapshots with atomic undoable restore and zero Git internals"
+    statement = "Compressed Time Travel Snapshots persist in .zonda/history.db strictly inside zonda-engine with zero Git dependencies, bounded decompression and row sizes, and atomic undoable restore without mutating assets/ or source media."
+    scope = [
+        ref.component("zonda_engine")
+        ref.component("zonda_cli")
+    ]
+}
+
 # --- External forbidden boundaries ---
 
 ael.Component("rune") {
     external = True
     title = "anomalyco/rune UI framework"
     statement = "Native desktop UI framework strictly isolated to L6 zonda-ui (ADR-0001)."
+}
+
+ael.Component("git_internals") {
+    external = True
+    title = "Git crates and VCS internals"
+    statement = "Git libraries (git2, gix, libgit2_sys) are forbidden across Zonda; Time Travel Snapshots use SQLite in .zonda/history.db."
 }
 
 ael.Component("zonda_upward_layers") {
@@ -191,11 +207,15 @@ ael.Component("zondad_forbidden") {
 
 ael.Component("zonda_non_ui") {
     title = "Non-UI Zonda workspace layers"
-    statement = "Logical container for all Zonda crates outside L6 zonda-ui; children inherit the rune import ban."
+    statement = "Logical container for all Zonda crates outside L6 zonda-ui; children inherit the rune and Git-crate import bans."
     forbids = [
         ael.Forbid(ref.component("rune")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "anomalyco/rune must never be imported outside L6 zonda-ui."
+        }
+        ael.Forbid(ref.component("git_internals")) {
+            per = [ref.invariant("sqlite_time_travel_snapshots")]
+            reason = "Zonda Time Travel Snapshots must use SQLite in .zonda/history.db with zero Git crate dependencies."
         }
     ]
     preserves = [ref.invariant("strict_layer_firewall")]
@@ -346,8 +366,8 @@ ael.Component("zonda_proto") {
 ael.Component("zonda_engine") {
     parent = ref.component("zonda_non_ui")
     runtime = "in_process_rust_crate"
-    title = "zonda-engine (L2 Command Bus and Undo/Redo engine)"
-    statement = "Owns atomic Transaction execution, monotonic revision tracking, and deterministic Undo/Redo persistence."
+    title = "zonda-engine (L2 Command Bus, Undo/Redo, and SQLite Time Travel Snapshots)"
+    statement = "Owns atomic Transaction execution, monotonic revision tracking, deterministic Undo/Redo persistence, and compressed SQLite Time Travel Snapshots in .zonda/history.db."
     uses = [
         ael.Use(ref.component("zonda_doc")) {
             purpose = "Validate, transform, and atomically persist Project documents and .zonda/ history."
@@ -383,6 +403,7 @@ ael.Component("zonda_engine") {
         ref.invariant("bounded_untrusted_parsing")
         ref.invariant("canonical_path_boundaries")
         ref.invariant("atomic_transactions_and_undo_redo")
+        ref.invariant("sqlite_time_travel_snapshots")
     ]
 }
 
@@ -514,7 +535,7 @@ ael.Component("zonda_cli") {
     parent = ref.component("zonda_non_ui")
     runtime = "cli_binary"
     title = "zonda CLI"
-    statement = "Authenticated client of zondad providing zonda project new/open/ls, zonda tx apply, zonda undo/redo, zonda daemon status/stop, plus zonda import, zonda export, and zonda render-frame --t."
+    statement = "Authenticated client of zondad providing zonda project new/open/ls, zonda tx apply, zonda undo/redo, zonda daemon status/stop, zonda snapshot create/ls/restore, plus zonda import, zonda export, and zonda render-frame --t."
     uses = [
         ael.Use(ref.component("zonda_time")) {
             purpose = "Construct exact Ticks from CLI --t arguments."
@@ -524,6 +545,9 @@ ael.Component("zonda_cli") {
         }
         ael.Use(ref.component("zonda_proto")) {
             purpose = "Decode bounded Transaction payloads and format DocumentDiff outputs."
+        }
+        ael.Use(ref.component("zonda_engine")) {
+            purpose = "Create, list, and atomically restore SQLite Time Travel Snapshots in .zonda/history.db."
         }
         ael.Use(ref.component("zonda_render")) {
             purpose = "Render evaluated static and timed Compositions offscreen via wgpu and export deterministic PNG/JPG/WebP/PDF."
@@ -542,6 +566,7 @@ ael.Component("zonda_cli") {
         ref.invariant("non_destructive_smart_media")
         ref.invariant("atomic_transactions_and_undo_redo")
         ref.invariant("localhost_daemon_security")
+        ref.invariant("sqlite_time_travel_snapshots")
     ]
 }
 
@@ -549,6 +574,15 @@ ael.Component("zonda_cli") {
 
 impl.Bind(ref.component("rune")) {
     packages = ["rune"]
+}
+
+impl.Bind(ref.component("git_internals")) {
+    packages = [
+        "git2"
+        "gix"
+        "gix_odb"
+        "libgit2_sys"
+    ]
 }
 
 impl.Bind(ref.component("zonda_upward_layers")) {
@@ -651,6 +685,9 @@ impl.Bind(ref.component("zonda_engine")) {
     owns = [impl.glob("crates/zonda-engine/src/**")]
     code = [
         impl.symbol("bus::CommandBus")
+        impl.symbol("snapshots::SnapshotKind")
+        impl.symbol("snapshots::SnapshotMetadata")
+        impl.symbol("snapshots::SnapshotStore")
         impl.symbol("store::ProjectEngine")
     ]
 }
@@ -708,9 +745,11 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-proto/tests/acceptance_proto_and_bounds.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
+        impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
     ]
 }
 
@@ -720,10 +759,12 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
     ]
 }
@@ -754,7 +795,9 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
 impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
     verified_by = [
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
+        impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
+        impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
     ]
@@ -765,5 +808,12 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
+    ]
+}
+
+impl.Bind(ref.invariant("sqlite_time_travel_snapshots")) {
+    verified_by = [
+        impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
+        impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
     ]
 }

@@ -42,4 +42,16 @@ pub enum EngineError {
 
     #[error("malformed undo history JSON: {source}")]
     MalformedHistoryJson { source: serde_json::Error },
+
+    #[error("snapshot `{snapshot_id}` was not found")]
+    SnapshotNotFound { snapshot_id: String },
+
+    #[error("unsupported snapshot history.db schema_version {found} (expected {expected})")]
+    UnsupportedSnapshotDbVersion { found: u32, expected: u32 },
+
+    #[error("corrupt snapshot data: {reason}")]
+    CorruptSnapshot { reason: &'static str },
+
+    #[error("snapshot database error: {source}")]
+    SnapshotDb { source: rusqlite::Error },
 }
