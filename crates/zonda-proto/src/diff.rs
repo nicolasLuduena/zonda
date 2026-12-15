@@ -110,15 +110,18 @@ fn validate_clip_slice_non_overlapping(clips: &[Clip]) -> Result<(), ProtoError>
                 reason: "duplicate clip id within track transition",
             });
         }
-        for prev in &ranges {
-            if prev.intersects(range) {
-                return Err(ProtoError::InvalidField {
-                    field: "diff.clips",
-                    reason: "clips within track transition must not overlap",
-                });
-            }
-        }
         ranges.push(range);
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    for pair in ranges.windows(2) {
+        if let (Some(prev), Some(next)) = (pair.first(), pair.get(1))
+            && prev.intersects(*next)
+        {
+            return Err(ProtoError::InvalidField {
+                field: "diff.clips",
+                reason: "clips within track transition must not overlap",
+            });
+        }
     }
     Ok(())
 }

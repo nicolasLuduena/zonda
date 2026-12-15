@@ -833,6 +833,25 @@ fn apply_single_op(
                 .ok_or_else(|| DaemonError::MirrorApply {
                     reason: format!("target track `{to_track_id}` not found"),
                 })?;
+            let target_len_after_remove = {
+                let to_track =
+                    timeline
+                        .tracks
+                        .get(to_track_idx)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("target track `{to_track_id}` not found"),
+                        })?;
+                if from_track_idx == to_track_idx {
+                    to_track.clips.len().saturating_sub(1)
+                } else {
+                    to_track.clips.len()
+                }
+            };
+            if *to_index > target_len_after_remove {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip move target index {to_index} out of bounds"),
+                });
+            }
             let mut clip = {
                 let from_track =
                     timeline
@@ -861,11 +880,6 @@ fn apply_single_op(
                     .ok_or_else(|| DaemonError::MirrorApply {
                         reason: format!("target track `{to_track_id}` not found"),
                     })?;
-            if *to_index > to_track.clips.len() {
-                return Err(DaemonError::MirrorApply {
-                    reason: format!("clip move target index {to_index} out of bounds"),
-                });
-            }
             to_track.clips.insert(*to_index, clip);
             Ok(())
         }

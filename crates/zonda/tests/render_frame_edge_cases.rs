@@ -341,7 +341,7 @@ fn render_frame_supports_static_fast_path_timeline_gaps_and_path_referenced_larg
                                 name: "Frame 15".to_string(),
                                 media_id: "media-big".to_string(),
                                 timeline_in: Ticks::ZERO,
-                                duration: one_sec,
+                                duration: half_sec,
                                 source_in: half_sec,
                                 playback_rate: Rational::ONE,
                                 opacity: 1.0,

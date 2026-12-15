@@ -1182,6 +1182,25 @@ pub(crate) fn replay_clip_moved(
             reason: "cannot replay ClipMoved: target track not found",
         })?;
 
+    let target_len_after_remove = {
+        let to_track = timeline
+            .tracks
+            .get(to_track_idx)
+            .ok_or(EngineError::CorruptHistory {
+                reason: "cannot replay ClipMoved: target track not found",
+            })?;
+        if from_track_idx == to_track_idx {
+            to_track.clips.len().saturating_sub(1)
+        } else {
+            to_track.clips.len()
+        }
+    };
+    if to_index > target_len_after_remove {
+        return Err(EngineError::CorruptHistory {
+            reason: "cannot replay ClipMoved: target clip index out of bounds",
+        });
+    }
+
     let mut clip = {
         let from_track = timeline
             .tracks
@@ -1210,11 +1229,6 @@ pub(crate) fn replay_clip_moved(
         .ok_or(EngineError::CorruptHistory {
             reason: "cannot replay ClipMoved: target track not found",
         })?;
-    if to_index > to_track.clips.len() {
-        return Err(EngineError::CorruptHistory {
-            reason: "cannot replay ClipMoved: target clip index out of bounds",
-        });
-    }
     to_track.clips.insert(to_index, clip);
     Ok(())
 }
