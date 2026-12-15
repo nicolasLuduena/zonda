@@ -7,8 +7,8 @@ use zonda_doc::{
     Transform2D, eval_deliverable, import_image_copy, init_project_in_dir,
 };
 use zonda_render::{
-    OffscreenGpu, RgbaImageBuffer, SceneRenderer, ViewportDrawParams, compare_rgba_images,
-    encode_png_bytes,
+    OffscreenGpu, RenderError, RgbaImageBuffer, SceneRenderer, ViewportDrawParams,
+    compare_rgba_images, encode_png_bytes,
 };
 
 fn solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -291,4 +291,77 @@ fn reusing_renderer_across_projects_does_not_alias_same_media_id_and_dimensions(
     let center = (32 * 64 + 32) * 4;
     assert_eq!(&first.pixels[center..center + 4], &[220, 20, 20, 255]);
     assert_eq!(&second.pixels[center..center + 4], &[20, 220, 20, 255]);
+}
+
+#[test]
+fn dimensions_exceeding_device_max_texture_dimension_return_render_error_without_panicking() {
+    let tmp = TempDir::new().expect("tempdir");
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let max_dim = gpu.device().limits().max_texture_dimension_2d;
+    let over_dim = max_dim + 1;
+
+    // 1. Deliverable/target width above device max_texture_dimension_2d (but <= MAX_CANVAS_DIMENSION).
+    let small_png = solid_png_bytes(16, 16, [200, 100, 50, 255]);
+    let (project_dir, mut scene) =
+        make_single_image_project(&tmp.path().join("over-target"), &small_png, 0.0);
+    scene.output_width = over_dim;
+    scene.output_height = 16;
+
+    let mut renderer = SceneRenderer::new();
+    let target_err = gpu
+        .export_scene_png(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &project_dir.join("exports").join("too-wide.png"),
+        )
+        .expect_err("target wider than max_texture_dimension_2d must fail cleanly");
+    assert!(
+        matches!(
+            target_err,
+            RenderError::InvalidDimensions { width, height: 16 } if width == over_dim
+        ),
+        "expected InvalidDimensions, got: {target_err:?}"
+    );
+
+    // 2. Imported wide PNG (e.g. 8193x2, valid in zonda-doc) rejected cleanly before create_texture.
+    let wide_png = solid_png_bytes(over_dim, 2, [40, 180, 220, 255]);
+    let (wide_dir, wide_scene) =
+        make_single_image_project(&tmp.path().join("over-source"), &wide_png, 0.0);
+    let source_err = gpu
+        .export_scene_png(
+            &mut renderer,
+            &wide_dir,
+            &wide_scene,
+            &wide_dir.join("exports").join("wide-src.png"),
+        )
+        .expect_err("source image wider than max_texture_dimension_2d must fail cleanly");
+    assert!(
+        matches!(
+            source_err,
+            RenderError::InvalidDimensions { width, height: 2 } if width == over_dim
+        ),
+        "expected InvalidDimensions, got: {source_err:?}"
+    );
+
+    // 3. Direct upload_image call above device max_texture_dimension_2d also fails cleanly.
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+    let raw_pixels = vec![255u8; (over_dim as usize) * 2 * 4];
+    let upload_err = renderer
+        .upload_image(
+            gpu.device(),
+            gpu.queue(),
+            "direct-wide",
+            over_dim,
+            2,
+            &raw_pixels,
+        )
+        .expect_err("direct upload wider than max_texture_dimension_2d must fail cleanly");
+    assert!(
+        matches!(
+            upload_err,
+            RenderError::InvalidDimensions { width, height: 2 } if width == over_dim
+        ),
+        "expected InvalidDimensions, got: {upload_err:?}"
+    );
 }

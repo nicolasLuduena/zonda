@@ -203,8 +203,11 @@ impl SceneRenderer {
         rgba8_srgb: &[u8],
     ) -> Result<(), RenderError> {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
-        if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION
-        {
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(RenderError::InvalidDimensions { width, height });
         }
         let expected = (width as usize)
@@ -295,7 +298,22 @@ impl SceneRenderer {
             return Err(RenderError::DeviceNotInitialized);
         }
 
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+
         for layer in &scene.layers {
+            if layer.source_width == 0
+                || layer.source_height == 0
+                || layer.source_width > max_dim
+                || layer.source_height > max_dim
+            {
+                return Err(RenderError::InvalidDimensions {
+                    width: layer.source_width,
+                    height: layer.source_height,
+                });
+            }
             let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
             let already_loaded = self.gpu.as_ref().is_some_and(|state| {
                 state.textures.get(&layer.media_id).is_some_and(|tex| {

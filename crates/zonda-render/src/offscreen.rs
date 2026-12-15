@@ -71,12 +71,28 @@ impl OffscreenGpu {
     ) -> Result<RgbaImageBuffer, RenderError> {
         let width = params.size[0];
         let height = params.size[1];
-        if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION
-        {
+        let max_dim = self
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(RenderError::InvalidDimensions { width, height });
         }
 
         let bpp = bytes_per_pixel(params.format)?;
+        let unpadded_bytes_per_row = width
+            .checked_mul(bpp)
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = align_up_u32(unpadded_bytes_per_row, align);
+        let readback_size = u64::from(padded_bytes_per_row)
+            .checked_mul(u64::from(height))
+            .ok_or(RenderError::InvalidDimensions { width, height })?;
+        if readback_size > self.device.limits().max_buffer_size {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+
         renderer.ensure_device(self.device_key, &self.device);
         renderer.begin_frame();
         renderer.prepare_scene_from_project(&self.device, &self.queue, project_dir, scene)?;
@@ -96,15 +112,6 @@ impl OffscreenGpu {
             view_formats: &[],
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let unpadded_bytes_per_row = width
-            .checked_mul(bpp)
-            .ok_or(RenderError::InvalidDimensions { width, height })?;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = align_up_u32(unpadded_bytes_per_row, align);
-        let readback_size = u64::from(padded_bytes_per_row)
-            .checked_mul(u64::from(height))
-            .ok_or(RenderError::InvalidDimensions { width, height })?;
 
         let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("zonda-render offscreen readback buffer"),
