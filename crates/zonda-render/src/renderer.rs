@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
@@ -16,6 +16,7 @@ const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
 const INITIAL_UNIFORM_SLOTS: u32 = 256;
 const MAX_CACHED_TEXT_TEXTURES: usize = 128;
+const MAX_TEXT_LAYERS_PER_SCENE: usize = 256;
 
 /// Color matrix standard used by the GPU planar `YUV420P` shader pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,9 +614,10 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
+        let scene_text_keys = collect_scene_text_keys(scene)?;
         for layer in &scene.layers {
             if let EvaluatedLayer::Text(text_layer) = layer {
-                self.prepare_single_text_layer(device, queue, max_dim, text_layer)?;
+                self.prepare_single_text_layer(device, queue, max_dim, text_layer, &scene_text_keys)?;
             }
         }
 
@@ -628,6 +630,7 @@ impl SceneRenderer {
         queue: &wgpu::Queue,
         max_dim: u32,
         layer: &EvaluatedTextLayer,
+        protected_keys: &HashSet<TextCacheKey>,
     ) -> Result<(), RenderError> {
         let _ = validate_text_layer(layer)?;
         let key = TextCacheKey::from_layer(layer);
@@ -644,7 +647,8 @@ impl SceneRenderer {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
 
         if gpu.text_textures.len() >= MAX_CACHED_TEXT_TEXTURES {
-            gpu.text_textures.clear();
+            gpu.text_textures
+                .retain(|existing_key, _| protected_keys.contains(existing_key));
         }
 
         match rasterized {
@@ -750,6 +754,7 @@ impl SceneRenderer {
             .max_texture_dimension_2d
             .min(MAX_CANVAS_DIMENSION);
 
+        let scene_text_keys = collect_scene_text_keys(scene)?;
         for layer in &scene.layers {
             match layer {
                 EvaluatedLayer::Image(img) => {
@@ -757,7 +762,7 @@ impl SceneRenderer {
                 }
                 EvaluatedLayer::Video(_) => {}
                 EvaluatedLayer::Text(text) => {
-                    self.prepare_single_text_layer(device, queue, max_dim, text)?;
+                    self.prepare_single_text_layer(device, queue, max_dim, text, &scene_text_keys)?;
                 }
             }
         }
@@ -1393,6 +1398,23 @@ fn create_uniform_buffer(
         }],
     });
     (buffer, bind_group)
+}
+
+fn collect_scene_text_keys(scene: &EvaluatedScene) -> Result<HashSet<TextCacheKey>, RenderError> {
+    let mut keys = HashSet::new();
+    for layer in &scene.layers {
+        if let EvaluatedLayer::Text(text) = layer {
+            keys.insert(TextCacheKey::from_layer(text));
+            if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
+                return Err(RenderError::TextLayoutExceededLimits {
+                    reason: format!(
+                        "scene exceeds maximum supported distinct text layers ({MAX_TEXT_LAYERS_PER_SCENE})"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn align_up_u32(value: u32, alignment: u32) -> u32 {

@@ -44,7 +44,7 @@ pub struct TextLayoutMetrics {
     pub language: String,
 }
 
-/// Content-addressed cache key for rasterized text masks (color tint is applied in WGSL).
+/// Content-addressed cache key for rasterized text textures.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TextCacheKey {
     text: String,
@@ -52,6 +52,7 @@ pub(crate) struct TextCacheKey {
     font_family: String,
     font_size_bits: u32,
     font_weight: u16,
+    color_bits: [u32; 4],
     alignment: TextAlignment,
     max_width_bits: Option<u32>,
 }
@@ -64,6 +65,12 @@ impl TextCacheKey {
             font_family: layer.style.font_family.clone(),
             font_size_bits: layer.style.font_size.to_bits(),
             font_weight: layer.style.font_weight,
+            color_bits: [
+                layer.style.color.r.to_bits(),
+                layer.style.color.g.to_bits(),
+                layer.style.color.b.to_bits(),
+                layer.style.color.a.to_bits(),
+            ],
             alignment: layer.style.alignment,
             max_width_bits: layer.style.max_width.map(f32::to_bits),
         }

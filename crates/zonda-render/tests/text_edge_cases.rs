@@ -207,13 +207,73 @@ fn text_cache_eviction_and_multipage_pdf_export_with_text_layers_work() {
     let mut renderer = SceneRenderer::new();
     renderer.ensure_device(gpu.device_key(), gpu.device());
 
-    // Prepare 140 distinct text layers (> 128 cache cap) to exercise bounded cache eviction.
-    for i in 0..140u32 {
-        let scene = make_text_scene(&format!("Slide #{i} — ñáéíóú"), "es-AR", TextAlignment::Center, 0.0, 1.0);
+    // Prepare 127 distinct text layers right up to the 128-entry cache threshold, then render a
+    // single scene containing 4 new distinct text layers in one pass to prove eviction never drops
+    // layers belonging to the active scene.
+    for i in 0..127u32 {
+        let scene = make_text_scene(
+            &format!("Warmup #{i} — ñáéíóú"),
+            "es-AR",
+            TextAlignment::Center,
+            0.0,
+            1.0,
+        );
         renderer
             .prepare_text_layers(gpu.device(), gpu.queue(), &scene)
-            .expect("prepare distinct text layer");
+            .expect("prepare warmup text layer");
     }
+
+    let multi_text_scene = EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "multi-text-evict".to_string(),
+        page_id: "p1".to_string(),
+        canvas_width: 240,
+        canvas_height: 160,
+        output_width: 240,
+        output_height: 160,
+        background: ColorRgba::from_u8(12, 16, 28, 255),
+        layers: (0..4u32)
+            .map(|idx| {
+                EvaluatedLayer::Text(EvaluatedTextLayer {
+                    layer_id: format!("line-{idx}"),
+                    text: format!("Active line {idx}: áéíóúñ¿¡"),
+                    language: "es".to_string(),
+                    style: TextStyle {
+                        font_family: "sans-serif".to_string(),
+                        font_size: 18.0,
+                        font_weight: 400,
+                        color: ColorRgba::from_u8(240, 240, 255, 255),
+                        alignment: TextAlignment::Center,
+                        max_width: Some(220.0),
+                    },
+                    transform: Transform2D {
+                        x: 120.0,
+                        y: 25.0 + (idx as f32) * 34.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })
+            })
+            .collect(),
+    };
+    let multi_img = gpu
+        .render_scene_offscreen(
+            &mut renderer,
+            &project_dir,
+            &multi_text_scene,
+            &ViewportDrawParams::full_target(240, 160, wgpu::TextureFormat::Bgra8Unorm, true),
+        )
+        .expect("multi-text scene across cache eviction boundary must render without MissingPreparedText");
+    assert!(
+        multi_img
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&px| px != [12, 16, 28, 255])
+    );
 
     // Export 2-page bilingual deck to PDF cleanly.
     let scenes = vec![
