@@ -107,7 +107,7 @@ fn h264_mp4_encoder_produces_valid_probed_mp4_tracks_progress_and_meets_psnr_tol
 
     let recorded = progress_log.lock().expect("lock log");
     assert!(
-        recorded.len() >= (total_frames as usize) + 1,
+        recorded.len() > total_frames as usize,
         "expected progress callbacks for every frame plus completion, got {}",
         recorded.len()
     );
