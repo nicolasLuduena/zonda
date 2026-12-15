@@ -91,8 +91,8 @@ fn discovers_builtin_whisper_tool_manifest_with_safe_defaults_and_tier_overrides
             .tool
             .args_template
             .iter()
-            .any(|arg| arg.contains("{language}")),
-        "built-in whisper-cli manifest must reference {{language}}"
+            .any(|arg| arg.contains("{language}") || arg.contains("{language_primary}")),
+        "built-in whisper-cli manifest must reference {{language}} or {{language_primary}}"
     );
 
     // Tier precedence: ProjectLocal > Global > BuiltIn across `tool.json` and `<name>.json`.
