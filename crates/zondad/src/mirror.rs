@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use zonda_doc::{CompositionKind, Page, Project, Timeline};
+use zonda_doc::{CompositionKind, MAX_STATIC_PAGES, Page, Project, Timeline};
 use zonda_proto::{CompositionDimensions, DiffOp, DocumentDiff};
 
 use crate::client::DaemonClient;
@@ -201,11 +201,10 @@ fn find_timeline_mut<'a>(
     }
 }
 
-fn find_page_mut<'a>(
+fn find_static_pages_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
-    page_id: &str,
-) -> Result<&'a mut Page, DaemonError> {
+) -> Result<&'a mut Vec<Page>, DaemonError> {
     let comp =
         project
             .compositions
@@ -214,18 +213,27 @@ fn find_page_mut<'a>(
                 reason: format!("composition `{composition_id}` not found"),
             })?;
     match &mut comp.body {
-        CompositionKind::Static { pages } => pages
-            .iter_mut()
-            .find(|p| p.id == page_id)
-            .ok_or_else(|| DaemonError::MirrorApply {
-                reason: format!("page `{page_id}` not found in composition `{composition_id}`"),
-            }),
+        CompositionKind::Static { pages } => Ok(pages),
         CompositionKind::Timed { timeline: _ } => Err(DaemonError::MirrorApply {
             reason: format!(
                 "composition `{composition_id}` is timed; page operations require a static composition"
             ),
         }),
     }
+}
+
+fn find_page_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a mut Page, DaemonError> {
+    let pages = find_static_pages_mut(project, composition_id)?;
+    pages
+        .iter_mut()
+        .find(|p| p.id == page_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("page `{page_id}` not found in composition `{composition_id}`"),
+        })
 }
 
 fn apply_single_op(
@@ -265,6 +273,75 @@ fn apply_single_op(
         } => {
             let page = find_page_mut(project, composition_id, page_id)?;
             page.name = new_name.clone();
+            Ok(())
+        }
+        DiffOp::PageAdded {
+            composition_id,
+            index,
+            page,
+        } => {
+            let pages = find_static_pages_mut(project, composition_id)?;
+            if pages.len() >= MAX_STATIC_PAGES || *index > pages.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page insert index {index} out of bounds"),
+                });
+            }
+            if pages.iter().any(|existing| existing.id == page.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page `{}` already exists", page.id),
+                });
+            }
+            pages.insert(*index, page.clone());
+            Ok(())
+        }
+        DiffOp::PageRemoved {
+            composition_id,
+            index,
+            page_id,
+        } => {
+            let pages = find_static_pages_mut(project, composition_id)?;
+            if pages.len() <= 1 {
+                return Err(DaemonError::MirrorApply {
+                    reason: "cannot remove final page from static composition".to_string(),
+                });
+            }
+            let Some(existing) = pages.get(*index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page remove index {index} out of bounds"),
+                });
+            };
+            if existing.id != *page_id {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page id mismatch at index {index}"),
+                });
+            }
+            let _ = pages.remove(*index);
+            Ok(())
+        }
+        DiffOp::PageReordered {
+            composition_id,
+            page_id,
+            from_index,
+            to_index,
+        } => {
+            let pages = find_static_pages_mut(project, composition_id)?;
+            if *from_index >= pages.len() || *to_index >= pages.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page reorder {from_index} -> {to_index} out of bounds"),
+                });
+            }
+            let Some(existing) = pages.get(*from_index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page reorder source {from_index} out of bounds"),
+                });
+            };
+            if existing.id != *page_id {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page id mismatch at reorder {from_index}"),
+                });
+            }
+            let moved = pages.remove(*from_index);
+            pages.insert(*to_index, moved);
             Ok(())
         }
         DiffOp::LayerAdded {

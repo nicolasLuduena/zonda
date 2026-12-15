@@ -5,8 +5,9 @@ use std::time::Duration;
 use rune::tok::motion;
 use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, LiveText, Phase, ScrollSpec, Spring,
-    TextEdit, Tx, Waker, col, el, row, text, text_input,
+    TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
+use zonda_doc::{ColorRgba, Page};
 
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
@@ -19,6 +20,11 @@ use crate::layout::{
 };
 use crate::palette::{PaletteAction, PaletteState, build_palette_items};
 use crate::theme::DirectionCTheme;
+use crate::viewport::{
+    ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
+    build_add_page_transaction, build_reorder_page_transaction, evaluate_active_static_canvas,
+    resolve_active_static_composition,
+};
 
 const WINDOW_W: f32 = DEFAULT_WINDOW_WIDTH;
 const WINDOW_H: f32 = 720.0;
@@ -27,6 +33,7 @@ const MIN_WINDOW_H: f32 = 560.0;
 const TOP_BAR_H: f32 = 52.0;
 const COMPACT_TIMELINE_H: f32 = 132.0;
 const MULTITRACK_TIMELINE_H: f32 = 200.0;
+const SLIDE_STRIP_H: f32 = 116.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const PALETTE_INPUT_KEY: &str = "command-palette-input";
 const PALETTE_DIALOG_W: f32 = 580.0;
@@ -45,6 +52,8 @@ pub struct LaunchConfig {
     pub new_project_name: Option<String>,
     pub open_folder_path: Option<PathBuf>,
     pub layout: Option<WorkspaceMode>,
+    pub composition: Option<String>,
+    pub page: Option<String>,
 }
 
 impl LaunchConfig {
@@ -113,6 +122,20 @@ impl LaunchConfig {
                         continue;
                     }
                 }
+                "--composition" => {
+                    if let Some(val) = args.get(i + 1) {
+                        cfg.composition = Some(val.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--page" => {
+                    if let Some(val) = args.get(i + 1) {
+                        cfg.page = Some(val.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -149,6 +172,16 @@ struct ShellState {
     live_metrics: LiveText,
     layout: WorkspaceLayout,
     dragging_splitter: Option<SplitterHandle>,
+    selected_composition_id: Option<String>,
+    selected_page_id: Option<String>,
+    pending_select_page_id: Option<String>,
+    active_static_canvas: Option<ActiveStaticCanvas>,
+}
+
+impl ViewportHost for ShellState {
+    fn active_static_canvas(&self) -> Option<&ActiveStaticCanvas> {
+        self.active_static_canvas.as_ref()
+    }
 }
 
 impl ShellState {
@@ -225,11 +258,16 @@ impl ShellState {
             live_metrics: LiveText::new(String::new()),
             layout,
             dragging_splitter: None,
+            selected_composition_id: config.composition,
+            selected_page_id: config.page,
+            pending_select_page_id: None,
+            active_static_canvas: None,
         };
 
         if let Some(ev) = initial_event {
             state.apply_bridge_event(ev);
         }
+        state.refresh_active_canvas();
         state.refresh_live_metrics();
         state
     }
@@ -289,14 +327,116 @@ impl ShellState {
                     BridgeActionErrorKind::Undo => "palette-undo-failed",
                     BridgeActionErrorKind::Redo => "palette-redo-failed",
                     BridgeActionErrorKind::FetchCommands => "palette-commands-failed",
+                    BridgeActionErrorKind::Transaction => "tx-dispatch-failed",
                 };
                 self.error_banner = Some(self.catalog.lookup_args(key, &args));
+                self.pending_select_page_id = None;
             }
         }
+        self.refresh_active_canvas();
         if self.palette.is_open() {
             self.refresh_palette_items();
         }
         self.refresh_live_metrics();
+    }
+
+    fn refresh_active_canvas(&mut self) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            self.active_static_canvas = None;
+            return;
+        };
+        let proj = mirror.project();
+        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
+
+        if let Some(pending) = self.pending_select_page_id.as_deref()
+            && let Some((_, _, pages)) = resolve_active_static_composition(
+                proj,
+                selected_deliv,
+                self.selected_composition_id.as_deref(),
+            )
+            && pages.iter().any(|p| p.id == pending)
+        {
+            self.selected_page_id = self.pending_select_page_id.take();
+        }
+
+        let evaluated = evaluate_active_static_canvas(
+            mirror.project_dir(),
+            proj,
+            mirror.revision(),
+            selected_deliv,
+            self.selected_composition_id.as_deref(),
+            self.selected_page_id.as_deref(),
+        );
+        if let Some(canvas) = &evaluated {
+            self.selected_composition_id = Some(canvas.composition_id.clone());
+            self.selected_page_id = Some(canvas.page_id.clone());
+        }
+        self.active_static_canvas = evaluated;
+    }
+
+    fn select_slide_page(&mut self, page_id: String) {
+        self.selected_page_id = Some(page_id);
+        self.refresh_active_canvas();
+    }
+
+    fn trigger_add_page(&mut self) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let Some(active) = self.active_static_canvas.as_ref() else {
+            return;
+        };
+        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
+        let Some((comp_id, _, pages)) = resolve_active_static_composition(
+            mirror.project(),
+            selected_deliv,
+            Some(active.composition_id.as_str()),
+        ) else {
+            return;
+        };
+        let next_num = pages.len().saturating_add(1) as i64;
+        let mut name_args = FluentArgs::new();
+        name_args.set("index", next_num);
+        let new_name = self
+            .catalog
+            .lookup_args("slide-strip-default-page-name", &name_args);
+        let tx_label = self.catalog.lookup("slide-strip-tx-add-page");
+
+        if let Some((new_page_id, tx)) =
+            build_add_page_transaction(comp_id, pages, active.page_index, new_name, tx_label)
+        {
+            self.pending_select_page_id = Some(new_page_id);
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    fn trigger_reorder_active_page(&mut self, delta: isize) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let Some(active) = self.active_static_canvas.as_ref() else {
+            return;
+        };
+        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
+        let Some((comp_id, _, pages)) = resolve_active_static_composition(
+            mirror.project(),
+            selected_deliv,
+            Some(active.composition_id.as_str()),
+        ) else {
+            return;
+        };
+        let Some(target_idx) = active.page_index.checked_add_signed(delta) else {
+            return;
+        };
+        if target_idx >= pages.len() {
+            return;
+        }
+        let tx_label = self.catalog.lookup("slide-strip-tx-reorder-page");
+        if let Some(tx) =
+            build_reorder_page_transaction(comp_id, pages, &active.page_id, target_idx, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
     }
 
     fn refresh_live_metrics(&mut self) {
@@ -1815,12 +1955,465 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     pane
 }
 
+fn doc_color_to_rune(c: ColorRgba) -> Color {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    Color::srgb((r << 16) | (g << 8) | b).alpha(c.a.clamp(0.0, 1.0))
+}
+
+fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
+    let t = s.theme;
+    let static_badge = s.catalog.lookup("viewport-static-badge");
+    let aria_label = s.catalog.lookup("viewport-gpu-aria-label");
+
+    let mut dim_args = FluentArgs::new();
+    dim_args.set("width", i64::from(active.scene.canvas_width));
+    dim_args.set("height", i64::from(active.scene.canvas_height));
+    let dims_label = s
+        .catalog
+        .lookup_args("viewport-dimensions-badge", &dim_args);
+
+    let mut pos_args = FluentArgs::new();
+    pos_args.set("index", active.page_index.saturating_add(1) as i64);
+    pos_args.set("total", active.page_count as i64);
+    let page_pos_label = s.catalog.lookup_args("viewport-page-position", &pos_args);
+
+    let info_bar = row()
+        .key("canvas-viewport-bar")
+        .w_full()
+        .min_w(0.0)
+        .h(30.0)
+        .px(10.0)
+        .radius(7.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .key("canvas-viewport-bar-left")
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(7.0)
+                .child(
+                    text(active.composition_name.clone())
+                        .key("canvas-active-composition-name")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.5, 600.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    el().key("canvas-static-badge")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.accent_amber_soft)
+                        .border(1.0, t.accent_amber.alpha(0.35))
+                        .child(
+                            text(static_badge)
+                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                                .color(t.accent_amber),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key("canvas-viewport-bar-right")
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().key("canvas-dimensions-pill")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.bg_canvas)
+                        .border(1.0, t.border_subtle)
+                        .child(
+                            text(dims_label)
+                                .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    el().key("canvas-page-position-pill")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.bg_surface_raised)
+                        .border(1.0, t.border_strong)
+                        .child(
+                            text(page_pos_label)
+                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                                .color(t.text_primary),
+                        ),
+                ),
+        );
+
+    // Place `El::effect(CANVAS_VIEWPORT_SLOT)` inside `.clip_rounded(10.0)` with 12pt inset
+    // padding so Rune exercises its isolated layer path (`origin`, `size`, `format`, `scissor`,
+    // `srgb_blend`) while keeping the aspect-fitted artwork completely unobstructed.
+    let gpu_stage = col()
+        .key("slot-canvas-viewport-surface")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(140.0)
+        .px(12.0)
+        .py(12.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .child(
+            effect(CANVAS_VIEWPORT_SLOT)
+                .key("canvas-gpu-viewport")
+                .label(aria_label)
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(116.0),
+        );
+
+    col()
+        .key("slot-canvas-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(180.0)
+        .px(14.0)
+        .py(12.0)
+        .fill(t.bg_canvas)
+        .gap(8.0)
+        .child(info_bar)
+        .child(gpu_stage)
+}
+
+fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page]) -> El {
+    let t = s.theme;
+    let heading = s.catalog.lookup("slide-strip-heading");
+    let mut count_args = FluentArgs::new();
+    count_args.set("count", pages.len() as i64);
+    let count_label = s
+        .catalog
+        .lookup_args("slide-strip-page-count", &count_args);
+
+    let move_left_label = s.catalog.lookup("slide-strip-move-left");
+    let move_left_tip = s.catalog.lookup("slide-strip-move-left-tooltip");
+    let move_right_label = s.catalog.lookup("slide-strip-move-right");
+    let move_right_tip = s.catalog.lookup("slide-strip-move-right-tooltip");
+    let add_page_label = s.catalog.lookup("slide-strip-add-page");
+    let add_page_tip = s.catalog.lookup("slide-strip-add-page-tooltip");
+
+    let can_move_left = active.page_index > 0;
+    let can_move_right = active.page_index.saturating_add(1) < pages.len();
+
+    let btn_move_left = el()
+        .key("btn-slide-move-left")
+        .role("button")
+        .label(move_left_label)
+        .help(move_left_tip)
+        .focusable(can_move_left)
+        .size(26.0, 24.0)
+        .radius(5.0)
+        .fill(if can_move_left {
+            t.bg_surface_raised
+        } else {
+            t.bg_canvas
+        })
+        .hover_fill(if can_move_left {
+            t.bg_surface_hover
+        } else {
+            t.bg_canvas
+        })
+        .border(
+            1.0,
+            if can_move_left {
+                t.border_strong
+            } else {
+                t.border_subtle
+            },
+        )
+        .center()
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            if can_move_left {
+                s.trigger_reorder_active_page(-1);
+                tx.instant();
+            }
+        })
+        .child(
+            text("<")
+                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+                .color(if can_move_left {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                })
+                .a11y_hidden(),
+        );
+
+    let btn_move_right = el()
+        .key("btn-slide-move-right")
+        .role("button")
+        .label(move_right_label)
+        .help(move_right_tip)
+        .focusable(can_move_right)
+        .size(26.0, 24.0)
+        .radius(5.0)
+        .fill(if can_move_right {
+            t.bg_surface_raised
+        } else {
+            t.bg_canvas
+        })
+        .hover_fill(if can_move_right {
+            t.bg_surface_hover
+        } else {
+            t.bg_canvas
+        })
+        .border(
+            1.0,
+            if can_move_right {
+                t.border_strong
+            } else {
+                t.border_subtle
+            },
+        )
+        .center()
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            if can_move_right {
+                s.trigger_reorder_active_page(1);
+                tx.instant();
+            }
+        })
+        .child(
+            text(">")
+                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+                .color(if can_move_right {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                })
+                .a11y_hidden(),
+        );
+
+    let btn_add_page = el()
+        .key("btn-slide-add-page")
+        .role("button")
+        .label(add_page_label.clone())
+        .help(add_page_tip)
+        .focusable(true)
+        .h(24.0)
+        .px(9.0)
+        .radius(5.0)
+        .fill(t.accent_amber)
+        .hover_fill(t.accent_amber_hover)
+        .center()
+        .motion(motion::SNAPPY)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.trigger_add_page();
+            tx.instant();
+        })
+        .child(
+            text(add_page_label)
+                .font(DirectionCTheme::sans(11.0, 600.0))
+                .color(t.accent_amber_ink),
+        );
+
+    let strip_header = row()
+        .key("slide-strip-header")
+        .w_full()
+        .min_w(0.0)
+        .h(26.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .key("slide-strip-header-left")
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(7.0)
+                .child(
+                    text(heading)
+                        .truncate()
+                        .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
+                        .color(t.text_muted),
+                )
+                .child(
+                    text(count_label)
+                        .key("slide-strip-page-count")
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .key("slide-strip-actions")
+                .items_center()
+                .gap(5.0)
+                .child(btn_move_left)
+                .child(btn_move_right)
+                .child(btn_add_page),
+        );
+
+    let mut cards_row = row()
+        .key("slide-strip-cards")
+        .w_full()
+        .min_w(0.0)
+        .h(68.0)
+        .scroll_x()
+        .items_center()
+        .gap(8.0);
+
+    for (idx, page) in pages.iter().enumerate() {
+        let is_selected = page.id == active.page_id;
+        let page_id = page.id.clone();
+        let display_index = format!("{:02}", idx.saturating_add(1));
+
+        let mut dim_args = FluentArgs::new();
+        dim_args.set("width", i64::from(page.width));
+        dim_args.set("height", i64::from(page.height));
+        let card_dims = s
+            .catalog
+            .lookup_args("viewport-dimensions-badge", &dim_args);
+
+        let mut tip_args = FluentArgs::new();
+        tip_args.set("index", idx.saturating_add(1) as i64);
+        tip_args.set("name", page.name.clone());
+        tip_args.set("width", i64::from(page.width));
+        tip_args.set("height", i64::from(page.height));
+        let card_tip = s
+            .catalog
+            .lookup_args("slide-strip-card-tooltip", &tip_args);
+
+        let card_top = row()
+            .key(format!("slide-card-top-{}", page.id))
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_between()
+            .gap(6.0)
+            .child(
+                el().key(format!("slide-card-swatch-{}", page.id))
+                    .size(24.0, 15.0)
+                    .radius(3.0)
+                    .fill(doc_color_to_rune(page.background))
+                    .border(
+                        1.0,
+                        if is_selected {
+                            t.accent_amber.alpha(0.7)
+                        } else {
+                            t.border_strong
+                        },
+                    )
+                    .a11y_hidden(),
+            )
+            .child(
+                text(display_index)
+                    .font(DirectionCTheme::mono_tabular(10.0, 700.0))
+                    .color(if is_selected {
+                        t.accent_amber
+                    } else {
+                        t.text_muted
+                    }),
+            );
+
+        let card = col()
+            .key(format!("slide-card-{}", page.id))
+            .role("button")
+            .label(page.name.clone())
+            .help(card_tip)
+            .focusable(true)
+            .focus_selected(is_selected)
+            .w(116.0)
+            .h(62.0)
+            .px(8.0)
+            .py(5.0)
+            .radius(7.0)
+            .fill(if is_selected {
+                t.bg_surface_raised
+            } else {
+                t.bg_canvas
+            })
+            .hover_fill(t.bg_surface_hover)
+            .border(
+                if is_selected { 1.5 } else { 1.0 },
+                if is_selected {
+                    t.accent_amber
+                } else {
+                    t.border_subtle
+                },
+            )
+            .gap(3.0)
+            .motion(motion::SNAPPY)
+            .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                s.select_slide_page(page_id.clone());
+                tx.instant();
+            })
+            .child(card_top)
+            .child(
+                text(page.name.clone())
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(
+                        11.0,
+                        if is_selected { 600.0 } else { 500.0 },
+                    ))
+                    .color(if is_selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }),
+            )
+            .child(
+                text(card_dims)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::mono_tabular(9.0, 400.0))
+                    .color(t.text_muted),
+            );
+
+        cards_row = cards_row.child(card);
+    }
+
+    col()
+        .key("slot-slide-strip")
+        .w_full()
+        .min_w(0.0)
+        .h(SLIDE_STRIP_H)
+        .px(14.0)
+        .py(8.0)
+        .fill(t.bg_surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(6.0)
+        .child(strip_header)
+        .child(cards_row)
+}
+
 fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     let t = s.theme;
     let mode = s.layout.mode();
     let is_editor_first = mode == WorkspaceMode::EditorFirst;
-    let title = s.catalog.lookup(PaneSlot::Canvas.title_key(mode));
-    let subtitle = s.catalog.lookup(PaneSlot::Canvas.subtitle_key(mode));
+    let is_static_active = s.active_static_canvas.is_some();
+    let title = if is_static_active {
+        s.catalog.lookup("pane-canvas-static-title")
+    } else {
+        s.catalog.lookup(PaneSlot::Canvas.title_key(mode))
+    };
+    let subtitle = if is_static_active {
+        s.catalog.lookup("pane-canvas-static-subtitle")
+    } else {
+        s.catalog.lookup(PaneSlot::Canvas.subtitle_key(mode))
+    };
     let density_label = if is_editor_first {
         s.catalog.lookup("pane-canvas-mode-expanded")
     } else {
@@ -1888,6 +2481,29 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                         }),
                 ),
         );
+
+    if let (Some(active), Some(mirror)) = (&s.active_static_canvas, &s.active_mirror)
+        && let Some((_, _, pages)) = resolve_active_static_composition(
+            mirror.project(),
+            s.layout.selection().selected_deliverable_id.as_deref(),
+            Some(active.composition_id.as_str()),
+        )
+    {
+        let mut pane = col()
+            .key(PaneSlot::Canvas.element_key())
+            .h_full()
+            .fill(t.bg_canvas)
+            .clip_x()
+            .child(header)
+            .child(view_static_gpu_viewport(s, active))
+            .child(view_slide_strip(s, active, pages));
+
+        pane = match fixed_width {
+            Some(w) => pane.w(w),
+            None => pane.grow(1.0).min_w(0.0),
+        };
+        return pane;
+    }
 
     let viewport_title = s.catalog.lookup("pane-viewport-ready-title");
     let viewport_subtitle = s.catalog.lookup("pane-viewport-ready-subtitle");
@@ -2560,5 +3176,7 @@ pub fn run_shell() {
         ..AppSpec::without_init("Zonda", (WINDOW_W, WINDOW_H), view)
     };
 
-    App::new_with(spec, move || ShellState::new(config.clone(), headless)).run();
+    App::new_with(spec, move || ShellState::new(config.clone(), headless))
+        .compositor(ViewportCompositor::new())
+        .run();
 }

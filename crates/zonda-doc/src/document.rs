@@ -637,7 +637,7 @@ pub struct Page {
 }
 
 impl Page {
-    pub(crate) fn validate_structure(&self) -> Result<(), DocError> {
+    pub fn validate_structure(&self) -> Result<(), DocError> {
         let Self {
             id,
             name,

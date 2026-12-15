@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind,
     LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D,
-    Variable, VariableId, VariableValue, validate_bcp47_language_tag, validate_copy_doc_content,
-    validate_copy_doc_path, validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace,
-    validate_identifier, validate_json_value_depth as doc_validate_json_value_depth,
-    validate_label,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Page, Project, Track, TranscriptAsset,
+    Transform2D, Variable, VariableId, VariableValue, validate_bcp47_language_tag,
+    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
+    validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
+    validate_json_value_depth as doc_validate_json_value_depth, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -71,6 +71,21 @@ pub enum Command {
         composition_id: String,
         page_id: String,
         name: String,
+    },
+
+    /// Adds a new [`Page`] to a static Composition (`index: None` appends at the end; `Some(i)` inserts at `i`).
+    AddPage {
+        composition_id: String,
+        page: Page,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+
+    /// Moves an existing [`Page`] within a static Composition to `to_index`.
+    ReorderPage {
+        composition_id: String,
+        page_id: String,
+        to_index: usize,
     },
 
     /// Adds a new [`Layer`] to a Page (`index: None` appends on top; `Some(i)` inserts at `i`).
@@ -257,6 +272,26 @@ impl Command {
                 validate_identifier(composition_id, "command.composition_id")?;
                 validate_identifier(page_id, "command.page_id")?;
                 validate_label(name, "command.name")?;
+                Ok(())
+            }
+            Self::AddPage {
+                composition_id,
+                page,
+                index,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                page.validate_structure()?;
+                Ok(())
+            }
+            Self::ReorderPage {
+                composition_id,
+                page_id,
+                to_index,
+            } => {
+                let _ = to_index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
                 Ok(())
             }
             Self::AddLayer {

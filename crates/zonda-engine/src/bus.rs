@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
-    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_VARIABLE_BINDINGS, MAX_VARIABLES,
-    Page, Project, Timeline, validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
-    validate_label,
+    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
+    MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline, validate_copy_doc_content,
+    validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
@@ -372,11 +372,10 @@ fn find_timeline_mut<'a>(
     }
 }
 
-fn find_page_mut<'a>(
+fn find_static_pages_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
-    page_id: &str,
-) -> Result<&'a mut Page, EngineError> {
+) -> Result<&'a mut Vec<Page>, EngineError> {
     let composition =
         project
             .compositions
@@ -391,13 +390,7 @@ fn find_page_mut<'a>(
         body,
     } = composition;
     match body {
-        CompositionKind::Static { pages } => pages
-            .iter_mut()
-            .find(|page| page.id == page_id)
-            .ok_or_else(|| EngineError::NotFound {
-                kind: "page",
-                id: page_id.to_string(),
-            }),
+        CompositionKind::Static { pages } => Ok(pages),
         CompositionKind::Timed { timeline: _ } => {
             Err(EngineError::Doc(zonda_doc::DocError::InvalidField {
                 field: "composition_id",
@@ -405,6 +398,21 @@ fn find_page_mut<'a>(
             }))
         }
     }
+}
+
+fn find_page_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a mut Page, EngineError> {
+    let pages = find_static_pages_mut(project, composition_id)?;
+    pages
+        .iter_mut()
+        .find(|page| page.id == page_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "page",
+            id: page_id.to_string(),
+        })
 }
 
 fn find_layer_index(page: &Page, layer_id: &str) -> Result<usize, EngineError> {
@@ -504,6 +512,87 @@ fn apply_command(
                     page_id,
                     old_name: name,
                     new_name: old_name,
+                },
+            ))
+        }
+        Command::AddPage {
+            composition_id,
+            page,
+            index,
+        } => {
+            page.validate(&project.media)?;
+            let pages = find_static_pages_mut(project, &composition_id)?;
+            if pages.len() >= MAX_STATIC_PAGES {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition exceeds maximum allowed pages",
+                }));
+            }
+            if pages.iter().any(|existing| existing.id == page.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "page",
+                    id: page.id,
+                });
+            }
+            let len = pages.len();
+            let insert_idx = match index {
+                Some(idx) => {
+                    if idx > len {
+                        return Err(EngineError::IndexOutOfBounds { index: idx, len });
+                    }
+                    idx
+                }
+                None => len,
+            };
+            let page_id = page.id.clone();
+            pages.insert(insert_idx, page.clone());
+            Ok((
+                DiffOp::PageAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    page,
+                },
+                DiffOp::PageRemoved {
+                    composition_id,
+                    index: insert_idx,
+                    page_id,
+                },
+            ))
+        }
+        Command::ReorderPage {
+            composition_id,
+            page_id,
+            to_index,
+        } => {
+            let pages = find_static_pages_mut(project, &composition_id)?;
+            let from_index = pages
+                .iter()
+                .position(|p| p.id == page_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "page",
+                    id: page_id.clone(),
+                })?;
+            let len = pages.len();
+            if to_index >= len {
+                return Err(EngineError::IndexOutOfBounds {
+                    index: to_index,
+                    len,
+                });
+            }
+            let moved = pages.remove(from_index);
+            pages.insert(to_index, moved);
+            Ok((
+                DiffOp::PageReordered {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    from_index,
+                    to_index,
+                },
+                DiffOp::PageReordered {
+                    composition_id,
+                    page_id,
+                    from_index: to_index,
+                    to_index: from_index,
                 },
             ))
         }
@@ -1315,6 +1404,93 @@ fn apply_diff_op(
                 });
             }
             page.name = new_name.clone();
+            Ok(())
+        }
+        DiffOp::PageAdded {
+            composition_id,
+            index,
+            page,
+        } => {
+            page.validate(&project.media)?;
+            let pages = find_static_pages_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay PageAdded: static composition not found",
+                }
+            })?;
+            if pages.len() >= MAX_STATIC_PAGES {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageAdded: exceeds MAX_STATIC_PAGES",
+                });
+            }
+            if *index > pages.len() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageAdded: insertion index out of bounds",
+                });
+            }
+            if pages.iter().any(|existing| existing.id == page.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageAdded: page id already exists",
+                });
+            }
+            pages.insert(*index, page.clone());
+            Ok(())
+        }
+        DiffOp::PageRemoved {
+            composition_id,
+            index,
+            page_id,
+        } => {
+            let pages = find_static_pages_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay PageRemoved: static composition not found",
+                }
+            })?;
+            if pages.len() <= 1 {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageRemoved: static composition must retain at least one page",
+                });
+            }
+            let Some(existing) = pages.get(*index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageRemoved: index out of bounds",
+                });
+            };
+            if existing.id != *page_id {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageRemoved: page id at index diverged",
+                });
+            }
+            let _ = pages.remove(*index);
+            Ok(())
+        }
+        DiffOp::PageReordered {
+            composition_id,
+            page_id,
+            from_index,
+            to_index,
+        } => {
+            let pages = find_static_pages_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay PageReordered: static composition not found",
+                }
+            })?;
+            if *from_index >= pages.len() || *to_index >= pages.len() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageReordered: index out of bounds",
+                });
+            }
+            let Some(existing) = pages.get(*from_index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageReordered: source index out of bounds",
+                });
+            };
+            if existing.id != *page_id {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageReordered: page id at source index diverged",
+                });
+            }
+            let moved = pages.remove(*from_index);
+            pages.insert(*to_index, moved);
             Ok(())
         }
         DiffOp::LayerAdded {

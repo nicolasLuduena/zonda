@@ -21,10 +21,13 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
-    CompositionKind, DocError, Page, ParseLimits, Project, Timeline, read_bounded_file,
-    validate_json_depth, validate_no_traversal, verify_existing_child_within_root,
+    CompositionKind, DocError, MAX_STATIC_PAGES, Page, ParseLimits, Project, Timeline,
+    read_bounded_file, validate_json_depth, validate_no_traversal,
+    verify_existing_child_within_root,
 };
-use zonda_proto::{CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff};
+use zonda_proto::{
+    CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
+};
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
@@ -291,6 +294,29 @@ pub struct ProjectSnapshot {
     pub copy_docs: std::collections::BTreeMap<String, String>,
 }
 
+/// Response returned by `POST /v1/projects/tx`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxResponse {
+    pub project_dir: String,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
+}
+
+/// Outcome of reconciling an incoming WebSocket event against [`ReadOnlyMirror`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorSyncOutcome {
+    /// Contiguous diff (`base_revision == local_revision`) applied incrementally without HTTP resync.
+    Applied { revision: u64 },
+    /// Revision gap or `ResyncRequired` detected; mirror re-baselined via authenticated HTTP snapshot.
+    Resynced {
+        expected_base_revision: u64,
+        observed_base_revision: u64,
+        revision: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TxResult {
@@ -409,6 +435,12 @@ struct ProjectOpenBody {
 #[derive(Debug, Serialize)]
 struct ProjectDirBody {
     project_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TxDispatchBody<'a> {
+    project_dir: String,
+    transaction: &'a Transaction,
 }
 
 /// Authenticated WebSocket stream receiving [`WsEvent`] frames from `zondad`.
@@ -656,6 +688,24 @@ impl DaemonConnection {
             .await
     }
 
+    /// Dispatches a validated atomic [`Transaction`] to `zondad` via `POST /v1/projects/tx`.
+    pub async fn dispatch_tx(
+        &self,
+        project_dir: &Path,
+        transaction: &Transaction,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        transaction.validate().map_err(|err| DaemonError::MirrorApply {
+            reason: err.to_string(),
+        })?;
+        let body = TxDispatchBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            transaction,
+        };
+        self.request_json(Method::POST, "/v1/projects/tx", &body)
+            .await
+    }
+
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
         let _: ShutdownAck = self.request_no_body(Method::POST, "/v1/shutdown").await?;
         Ok(())
@@ -869,8 +919,18 @@ impl ReadOnlyMirror {
         conn: &DaemonConnection,
         event: &WsEvent,
     ) -> Result<bool, DaemonError> {
+        Ok(self.reconcile_ws_event_detailed(conn, event).await?.is_some())
+    }
+
+    /// Reconciles an incoming [`WsEvent`], distinguishing incremental diff application from
+    /// authenticated HTTP full-state snapshot resyncs on revision gaps.
+    pub async fn reconcile_ws_event_detailed(
+        &mut self,
+        conn: &DaemonConnection,
+        event: &WsEvent,
+    ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
         match event {
-            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } => Ok(false),
+            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } => Ok(None),
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -878,44 +938,58 @@ impl ReadOnlyMirror {
                 diff,
             } => {
                 if Path::new(project_dir) != self.project_dir.as_path() {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                let contiguous = *base_revision == self.revision
+                let local_revision = self.revision;
+                let contiguous = *base_revision == local_revision
                     && diff.base_revision == *base_revision
                     && diff.revision == *revision
                     && *revision == base_revision.saturating_add(1)
                     && diff.validate().is_ok();
                 if contiguous {
                     let mut staged = self.project.clone();
-                    if apply_diff_ops(&mut staged, &diff.ops).is_ok() {
+                    if apply_diff_ops(&mut staged, &diff.ops).is_ok() && staged.validate().is_ok() {
                         self.project = staged;
                         self.revision = *revision;
-                        return Ok(true);
+                        return Ok(Some(MirrorSyncOutcome::Applied {
+                            revision: *revision,
+                        }));
                     }
                 }
                 let snapshot = conn.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
                 self.revision = snapshot.revision;
-                Ok(true)
+                Ok(Some(MirrorSyncOutcome::Resynced {
+                    expected_base_revision: local_revision,
+                    observed_base_revision: *base_revision,
+                    revision: self.revision,
+                }))
             }
-            WsEvent::ResyncRequired { project_dir, .. } => {
+            WsEvent::ResyncRequired {
+                project_dir,
+                latest_revision,
+            } => {
                 if !project_dir.is_empty() && Path::new(project_dir) != self.project_dir.as_path() {
-                    return Ok(false);
+                    return Ok(None);
                 }
+                let local_revision = self.revision;
                 let snapshot = conn.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
                 self.revision = snapshot.revision;
-                Ok(true)
+                Ok(Some(MirrorSyncOutcome::Resynced {
+                    expected_base_revision: local_revision,
+                    observed_base_revision: *latest_revision,
+                    revision: self.revision,
+                }))
             }
         }
     }
 }
 
-fn find_page_mut<'a>(
+fn find_static_pages_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
-    page_id: &str,
-) -> Result<&'a mut Page, DaemonError> {
+) -> Result<&'a mut Vec<Page>, DaemonError> {
     let comp =
         project
             .compositions
@@ -924,16 +998,25 @@ fn find_page_mut<'a>(
                 reason: format!("composition `{composition_id}` not found"),
             })?;
     match &mut comp.body {
-        CompositionKind::Static { pages } => pages
-            .iter_mut()
-            .find(|p| p.id == page_id)
-            .ok_or_else(|| DaemonError::MirrorApply {
-                reason: format!("page `{page_id}` not found in composition `{composition_id}`"),
-            }),
+        CompositionKind::Static { pages } => Ok(pages),
         CompositionKind::Timed { timeline: _ } => Err(DaemonError::MirrorApply {
             reason: format!("composition `{composition_id}` is timed"),
         }),
     }
+}
+
+fn find_page_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a mut Page, DaemonError> {
+    let pages = find_static_pages_mut(project, composition_id)?;
+    pages
+        .iter_mut()
+        .find(|p| p.id == page_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("page `{page_id}` not found in composition `{composition_id}`"),
+        })
 }
 
 fn find_timeline_mut<'a>(
@@ -988,6 +1071,72 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
             } => {
                 let page = find_page_mut(project, composition_id, page_id)?;
                 page.name = new_name.clone();
+            }
+            DiffOp::PageAdded {
+                composition_id,
+                index,
+                page,
+            } => {
+                let pages = find_static_pages_mut(project, composition_id)?;
+                if pages.len() >= MAX_STATIC_PAGES || *index > pages.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page insert index {index} out of bounds"),
+                    });
+                }
+                if pages.iter().any(|existing| existing.id == page.id) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page `{}` already exists", page.id),
+                    });
+                }
+                pages.insert(*index, page.clone());
+            }
+            DiffOp::PageRemoved {
+                composition_id,
+                index,
+                page_id,
+            } => {
+                let pages = find_static_pages_mut(project, composition_id)?;
+                if pages.len() <= 1 {
+                    return Err(DaemonError::MirrorApply {
+                        reason: "cannot remove final page from static composition".to_string(),
+                    });
+                }
+                let Some(existing) = pages.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page remove index {index} out of bounds"),
+                    });
+                };
+                if existing.id != *page_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page id mismatch at index {index}"),
+                    });
+                }
+                let _ = pages.remove(*index);
+            }
+            DiffOp::PageReordered {
+                composition_id,
+                page_id,
+                from_index,
+                to_index,
+            } => {
+                let pages = find_static_pages_mut(project, composition_id)?;
+                if *from_index >= pages.len() || *to_index >= pages.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page reorder {from_index} -> {to_index} out of bounds"),
+                    });
+                }
+                let Some(existing) = pages.get(*from_index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page reorder source {from_index} out of bounds"),
+                    });
+                };
+                if existing.id != *page_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page id mismatch at reorder {from_index}"),
+                    });
+                }
+                let moved = pages.remove(*from_index);
+                pages.insert(*to_index, moved);
             }
             DiffOp::LayerAdded {
                 composition_id,
@@ -1647,6 +1796,7 @@ pub enum BridgeCommand {
     FetchCommands,
     Undo,
     Redo,
+    DispatchTx { transaction: Transaction },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -1690,6 +1840,7 @@ pub enum BridgeActionErrorKind {
     Undo,
     Redo,
     FetchCommands,
+    Transaction,
 }
 
 struct BridgeRequest {
@@ -1778,6 +1929,7 @@ impl DaemonBridge {
 
                     let mut active_mirror: Option<ReadOnlyMirror> = None;
                     let mut ws_stream: Option<WsEventStream> = None;
+                    let mut last_local_tx_echo: Option<(PathBuf, u64, u64)> = None;
 
                     if let Some(c) = conn.as_ref() {
                         let mut recent_projects = c
@@ -1870,6 +2022,7 @@ impl DaemonBridge {
                                     req.cmd,
                                     &mut active_mirror,
                                     &mut ws_stream,
+                                    &mut last_local_tx_echo,
                                 )
                                 .await;
                                 if let Some(disconnected_reason) = transport_lost {
@@ -1896,7 +2049,27 @@ impl DaemonBridge {
                             maybe_ws = next_ws_event(&mut ws_stream) => {
                                 match maybe_ws {
                                     Some(Ok(ws_ev)) => {
-                                        if let (Some(c), Some(mirror)) = (conn.as_ref(), active_mirror.as_mut()) {
+                                        let is_self_echo = match (&ws_ev, &last_local_tx_echo) {
+                                            (
+                                                WsEvent::Diff {
+                                                    project_dir,
+                                                    base_revision,
+                                                    revision,
+                                                    ..
+                                                },
+                                                Some((echo_dir, echo_base, echo_rev)),
+                                            ) => {
+                                                Path::new(project_dir) == echo_dir.as_path()
+                                                    && base_revision == echo_base
+                                                    && revision == echo_rev
+                                            }
+                                            _ => false,
+                                        };
+                                        if is_self_echo {
+                                            last_local_tx_echo = None;
+                                        } else if let (Some(c), Some(mirror)) =
+                                            (conn.as_ref(), active_mirror.as_mut())
+                                        {
                                             match mirror.reconcile_ws_event(c, &ws_ev).await {
                                                 Ok(true) => {
                                                     let command_registry = c
@@ -2125,6 +2298,7 @@ async fn handle_bridge_command(
     cmd: BridgeCommand,
     active_mirror: &mut Option<ReadOnlyMirror>,
     ws_stream: &mut Option<WsEventStream>,
+    last_local_tx_echo: &mut Option<(PathBuf, u64, u64)>,
 ) -> (BridgeEvent, Option<String>) {
     let Some(c) = conn.as_ref() else {
         return (
@@ -2383,6 +2557,97 @@ async fn handle_bridge_command(
                     (
                         BridgeEvent::ActionError {
                             kind: err_kind,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::DispatchTx { transaction } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Transaction,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.dispatch_tx(&project_dir, &transaction).await {
+                Ok(tx_resp) => {
+                    let ws_ev = WsEvent::Diff {
+                        project_dir: tx_resp.project_dir.clone(),
+                        base_revision: tx_resp.base_revision,
+                        revision: tx_resp.revision,
+                        diff: tx_resp.diff,
+                    };
+                    if let Some(mirror) = active_mirror.as_mut() {
+                        match mirror.reconcile_ws_event(c, &ws_ev).await {
+                            Ok(_) => {
+                                *last_local_tx_echo = Some((
+                                    mirror.project_dir().to_path_buf(),
+                                    tx_resp.base_revision,
+                                    tx_resp.revision,
+                                ));
+                                let command_registry = c
+                                    .list_commands(
+                                        Some(mirror.project_dir()),
+                                        Some(&paths.config_dir),
+                                    )
+                                    .await
+                                    .ok();
+                                (
+                                    BridgeEvent::MirrorSynced {
+                                        mirror: mirror.clone(),
+                                        ws_live: ws_stream.is_some(),
+                                        command_registry,
+                                    },
+                                    None,
+                                )
+                            }
+                            Err(err) => {
+                                let reason = err.to_string();
+                                let transport_lost = if matches!(err, DaemonError::Transport { .. })
+                                {
+                                    *conn = None;
+                                    *ws_stream = None;
+                                    Some(reason.clone())
+                                } else {
+                                    None
+                                };
+                                (
+                                    BridgeEvent::ActionError {
+                                        kind: BridgeActionErrorKind::Transaction,
+                                        reason,
+                                    },
+                                    transport_lost,
+                                )
+                            }
+                        }
+                    } else {
+                        (
+                            BridgeEvent::ActionError {
+                                kind: BridgeActionErrorKind::Transaction,
+                                reason: "no active project mirror".to_string(),
+                            },
+                            None,
+                        )
+                    }
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Transaction,
                             reason,
                         },
                         transport_lost,

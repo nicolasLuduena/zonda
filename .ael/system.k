@@ -794,10 +794,13 @@ ael.Component("zonda_ui") {
             purpose = "Render the native 120Hz desktop shell and headless tooling snapshots."
         }
         ael.Use(ref.component("zonda_doc")) {
-            purpose = "Hold a read-only Project mirror and reuse bounded JSON/path validators."
+            purpose = "Hold a read-only Project mirror, evaluate static Compositions at t = 0, and reuse bounded JSON/path validators."
         }
         ael.Use(ref.component("zonda_proto")) {
-            purpose = "Decode versioned DocumentDiff streams from zondad over WebSocket."
+            purpose = "Decode versioned DocumentDiff streams from zondad over WebSocket and dispatch typed Transactions."
+        }
+        ael.Use(ref.component("zonda_render")) {
+            purpose = "Embed pure-wgpu SceneRenderer inside Rune El::effect via ViewportDrawParams without leaking Rune into zonda-render."
         }
     ]
     forbids = [
@@ -1091,6 +1094,9 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("palette::PaletteState")
         impl.symbol("palette::build_palette_items")
         impl.symbol("palette::filter_palette_items")
+        impl.symbol("viewport::ViewportCompositor")
+        impl.symbol("viewport::build_viewport_draw_params")
+        impl.symbol("viewport::fit_canvas_rect_in_slot")
         impl.symbol("shell::run_shell")
     ]
 }
@@ -1102,6 +1108,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-plugin/tests/acceptance_social_copy_helpers.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zonda-acp/tests/acceptance_render_frame_host_contract.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
     ]
 }
 
@@ -1252,6 +1259,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
         impl.file("crates/zonda-ui/tests/acceptance_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
     ]
 }
 
@@ -1262,6 +1270,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_workspace_layout.rs")
         impl.file("crates/zonda-ui/tests/acceptance_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
     ]
 }
 
