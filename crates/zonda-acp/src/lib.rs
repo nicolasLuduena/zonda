@@ -10,6 +10,7 @@
 
 pub mod bounds;
 pub mod client;
+pub mod context;
 pub mod error;
 pub mod host;
 pub mod profile;
@@ -23,6 +24,14 @@ pub use bounds::{
     validate_no_traversal,
 };
 pub use client::{AcpSession, PromptTurnHandle};
+pub use context::{
+    BrandTokenEntry, ContextSkillSource, DEFAULT_MAX_BRAND_TOKENS, DEFAULT_MAX_BRAND_VOICE_BYTES,
+    DEFAULT_MAX_CONTEXT_SKILLS, DEFAULT_MAX_SESSION_CONTEXT_BYTES, DEFAULT_MAX_SKILL_BODY_BYTES,
+    DEFAULT_MAX_TOKEN_VALUE_BYTES, InjectedBrandKit, InjectedBrandKitInput, InjectedSkill,
+    InjectedSkillInput, MIN_SESSION_CONTEXT_BYTES, RenderedSessionContext,
+    SESSION_CONTEXT_PROMPT_ROLE, SESSION_CONTEXT_SCHEMA_VERSION, SessionContextInput,
+    SessionContextLimits, validate_bcp47_locale,
+};
 pub use error::AcpError;
 pub use host::{
     AgentHost, HostFuture, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_INSPECT_COPY_DOCS,

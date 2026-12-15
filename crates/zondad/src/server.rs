@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use zonda_acp::{RenderedSessionContext, SessionContextLimits};
 use zonda_doc::{
     CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
     init_project_in_dir, init_project_in_root, inspect_missing_media, load_project_dir_with_limits,
@@ -44,6 +45,7 @@ use zonda_time::Ticks;
 use crate::chat::{ChatManager, PostTurnSnapshotCallback};
 use crate::client::DaemonClient;
 use crate::commands::{CommandRegistry, CommandRegistryResponse, SearchableProject};
+use crate::context::assemble_project_session_context;
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
     generate_bearer_token, remove_discovery_if_owned, resolve_config_dir, resolve_projects_dir,
@@ -484,6 +486,25 @@ impl AppState {
             }
         }
         Ok(discovered)
+    }
+
+    async fn assemble_acp_session_context(
+        &self,
+        canonical_dir: &Path,
+        session_lock: &Arc<Mutex<ProjectSession>>,
+    ) -> Result<RenderedSessionContext, DaemonError> {
+        let project = {
+            let mut session = session_lock.lock().await;
+            self.reload_session_and_notify(canonical_dir, &mut session)?;
+            session.engine.project().clone()
+        };
+
+        let cfg_dir = self.resolve_effective_config_dir(None)?;
+        let mut registry = self.get_or_load_plugins(&cfg_dir, Some(canonical_dir)).await?;
+        let project_ext = read_project_skills_ext(&project).ok().flatten();
+        registry.apply_project_disable_state(project_ext.as_ref());
+
+        assemble_project_session_context(&project, &registry, SessionContextLimits::default())
     }
 
     async fn capture_post_turn_snapshot(
@@ -2226,7 +2247,10 @@ async fn handle_chat_prompt(
     body: Body,
 ) -> Result<Json<ChatPromptResponse>, ApiError> {
     let req: ChatPromptRequest = read_bounded_body_json(body).await?;
-    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let session_context = state
+        .assemble_acp_session_context(&canonical_dir, &session_lock)
+        .await?;
     let hook_state = state.clone();
     let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
         let st = hook_state.clone();
@@ -2237,10 +2261,11 @@ async fn handle_chat_prompt(
     });
     let resp = state
         .chats
-        .send_prompt_with_snapshot_hook(
+        .send_prompt_with_context_and_snapshot_hook(
             &canonical_dir,
             &req,
             state.ws_tx.clone(),
+            Some(session_context),
             Some(post_turn_hook),
         )
         .await?;
@@ -2549,6 +2574,7 @@ impl IntoResponse for ApiError {
             | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
+                | AcpError::InvalidContext { .. }
                 | AcpError::InvalidThreadId { .. }
                 | AcpError::PathTraversal { .. }
                 | AcpError::NotAFile { .. }

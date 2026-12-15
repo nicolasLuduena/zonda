@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::bounds::{AcpLimits, validate_json_depth, validate_no_traversal};
+use crate::context::{RenderedSessionContext, SESSION_CONTEXT_PROMPT_ROLE};
 use crate::error::AcpError;
 use crate::host::validate_mcp_server_config;
 use crate::profile::{AgentProfile, AgentProfileKind, McpServerConfig, McpTransport};
@@ -90,6 +91,8 @@ pub struct AcpSession {
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
     shutdown_started: AtomicBool,
+    initial_context_fingerprint: Option<String>,
+    last_prompt_context_fingerprint: Mutex<Option<String>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     reader_state: Arc<Mutex<ReaderState>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
@@ -123,6 +126,18 @@ impl AcpSession {
         profile: &AgentProfile,
         cwd: &Path,
         mcp_servers: Vec<McpServerConfig>,
+    ) -> Result<Self, AcpError> {
+        Self::spawn_with_context(profile, cwd, mcp_servers, None).await
+    }
+
+    /// Spawns the configured ACP agent directly via OS argv (no shell interpolation), performs the
+    /// ACP `initialize` and `session/new` handshake (attaching optional [`RenderedSessionContext`]
+    /// under `_meta.zondaContext`), and returns a live [`AcpSession`].
+    pub async fn spawn_with_context(
+        profile: &AgentProfile,
+        cwd: &Path,
+        mcp_servers: Vec<McpServerConfig>,
+        initial_context: Option<&RenderedSessionContext>,
     ) -> Result<Self, AcpError> {
         profile.validate()?;
         for server in &mcp_servers {
@@ -193,6 +208,8 @@ impl AcpSession {
             next_id: AtomicU64::new(1),
             closed,
             shutdown_started: AtomicBool::new(false),
+            initial_context_fingerprint: initial_context.map(|ctx| ctx.fingerprint.clone()),
+            last_prompt_context_fingerprint: Mutex::new(None),
             stdin: stdin_arc,
             reader_state,
             reader_task: Mutex::new(Some(reader_task)),
@@ -261,10 +278,22 @@ impl AcpSession {
                 return Err(AcpError::MalformedJson { source });
             }
         };
-        let new_params = json!({
+        let mut new_params = json!({
             "cwd": canonical_cwd.to_string_lossy(),
             "mcpServers": mcp_servers_val,
         });
+        if let Some(ctx) = initial_context {
+            let ctx_val = match serde_json::to_value(ctx) {
+                Ok(val) => val,
+                Err(source) => {
+                    let _ = session.close().await;
+                    return Err(AcpError::MalformedJson { source });
+                }
+            };
+            if let Some(obj) = new_params.as_object_mut() {
+                obj.insert("_meta".to_string(), json!({ "zondaContext": ctx_val }));
+            }
+        }
         let new_result = match session.send_rpc("session/new", new_params).await {
             Ok(val) => val,
             Err(err) => {
@@ -301,14 +330,91 @@ impl AcpSession {
         self.profile_kind
     }
 
+    /// Returns the SHA-256 fingerprint of the initial session context sent in `session/new`, if any.
+    pub fn initial_context_fingerprint(&self) -> Option<&str> {
+        self.initial_context_fingerprint.as_deref()
+    }
+
+    /// Returns the SHA-256 fingerprint of the most recent context delivered in `session/prompt`.
+    pub async fn last_delivered_context_fingerprint(&self) -> Option<String> {
+        self.last_prompt_context_fingerprint.lock().await.clone()
+    }
+
     /// Starts a new ACP `session/prompt` turn, returning a [`PromptTurnHandle`] that yields
     /// ordered [`AgentEvent`]s until completion or cancellation.
     pub async fn start_prompt(&self, prompt: &str) -> Result<PromptTurnHandle, AcpError> {
+        self.start_prompt_with_context(prompt, None).await
+    }
+
+    /// Starts a new ACP `session/prompt` turn with optional [`RenderedSessionContext`].
+    ///
+    /// On the first turn of a session, or whenever `context.fingerprint` differs from the last
+    /// delivered fingerprint (for example after a manual plugin/skill/Brand Kit `Reload`), this
+    /// prepends a clearly tagged `session_context` text block to `params.prompt` and attaches
+    /// `_meta.zondaContext` so both standard external ACP agents and Zonda-aware harnesses observe
+    /// the refreshed context immediately.
+    pub async fn start_prompt_with_context(
+        &self,
+        prompt: &str,
+        context: Option<&RenderedSessionContext>,
+    ) -> Result<PromptTurnHandle, AcpError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AcpError::SessionClosed);
         }
 
+        let mut prompt_blocks = Vec::with_capacity(2);
+        let mut delivered_fingerprint: Option<String> = None;
+        let mut meta_context: Option<Value> = None;
+
+        if let Some(ctx) = context {
+            let needs_delivery = {
+                let last = self.last_prompt_context_fingerprint.lock().await;
+                last.as_deref() != Some(ctx.fingerprint.as_str())
+            };
+            if needs_delivery {
+                let ctx_val =
+                    serde_json::to_value(ctx).map_err(|source| AcpError::MalformedJson { source })?;
+                prompt_blocks.push(json!({
+                    "type": "text",
+                    "text": ctx.rendered_markdown,
+                    "_meta": {
+                        "zondaRole": SESSION_CONTEXT_PROMPT_ROLE,
+                        "fingerprint": ctx.fingerprint,
+                    }
+                }));
+                meta_context = Some(ctx_val);
+                delivered_fingerprint = Some(ctx.fingerprint.clone());
+            }
+        }
+        prompt_blocks.push(json!({ "type": "text", "text": prompt }));
+
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut params = json!({
+            "sessionId": self.session_id,
+            "prompt": prompt_blocks,
+        });
+        if let Some(ctx_val) = meta_context
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("_meta".to_string(), json!({ "zondaContext": ctx_val }));
+        }
+
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/prompt",
+            "params": params
+        });
+        let encoded_len = serde_json::to_vec(&msg)
+            .map_err(|source| AcpError::MalformedJson { source })?
+            .len();
+        if encoded_len > self.limits.max_message_bytes {
+            return Err(AcpError::MessageTooLarge {
+                actual: encoded_len,
+                max: self.limits.max_message_bytes,
+            });
+        }
+
         let (tx, rx) = mpsc::channel(TURN_EVENT_CHANNEL_CAPACITY);
 
         {
@@ -321,18 +427,6 @@ impl AcpSession {
             }
             state.active_turn = Some(ActiveTurn { request_id, tx });
         }
-
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": self.session_id,
-                "prompt": [
-                    { "type": "text", "text": prompt }
-                ]
-            }
-        });
 
         if let Err(err) = write_json_line(&self.stdin, &msg).await {
             let mut state = self.reader_state.lock().await;
@@ -348,6 +442,11 @@ impl AcpSession {
                 return Err(AcpError::SessionClosed);
             }
             return Err(err);
+        }
+
+        if let Some(fp) = delivered_fingerprint {
+            let mut last = self.last_prompt_context_fingerprint.lock().await;
+            *last = Some(fp);
         }
 
         Ok(PromptTurnHandle { rx })
@@ -451,6 +550,17 @@ impl AcpSession {
             "method": method,
             "params": params
         });
+        let encoded_len = serde_json::to_vec(&msg)
+            .map_err(|source| AcpError::MalformedJson { source })?
+            .len();
+        if encoded_len > self.limits.max_message_bytes {
+            let mut state = self.reader_state.lock().await;
+            state.pending_rpc.remove(&request_id);
+            return Err(AcpError::MessageTooLarge {
+                actual: encoded_len,
+                max: self.limits.max_message_bytes,
+            });
+        }
 
         if let Err(err) = write_json_line(&self.stdin, &msg).await {
             let mut state = self.reader_state.lock().await;
