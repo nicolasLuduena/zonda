@@ -23,11 +23,14 @@ pub enum TopCommand {
     /// Create, open, and list local Zonda Projects.
     Project(ProjectArgs),
 
-    /// Import a small image asset (<= 25 MiB) non-destructively into `<project>/assets/`.
+    /// Import an image or video asset non-destructively via Smart Media Import.
     Import(ImportArgs),
 
     /// Render and export a Deliverable into `<project>/exports/`.
     Export(ExportArgs),
+
+    /// Render a single frame of a static or timed Composition at exact `zonda-time` ticks to PNG.
+    RenderFrame(RenderFrameArgs),
 
     /// Validate and apply atomic Transactions through `zonda-engine`.
     Tx(TxArgs),
@@ -41,7 +44,7 @@ pub enum TopCommand {
 
 #[derive(Debug, Args)]
 pub struct ImportArgs {
-    /// Source image file path on disk (never mutated).
+    /// Source media file path on disk (never mutated).
     pub source: PathBuf,
 
     /// Path to the target Zonda Project directory (defaults to current directory).
@@ -55,6 +58,33 @@ pub struct ImportArgs {
     /// Optional destination filename strictly inside `<project>/assets/`.
     #[arg(long)]
     pub name: Option<String>,
+
+    /// Mark asset as AI-generated so it is always copied into `<project>/assets/` regardless of size.
+    #[arg(long)]
+    pub ai_generated: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RenderFrameArgs {
+    /// Exact evaluation timestamp in `zonda-time` ticks (`0` = start / static fast path).
+    #[arg(long = "t", allow_hyphen_values = true)]
+    pub t: i64,
+
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Composition ID to evaluate (optional when --deliverable is set or Project defines one Composition).
+    #[arg(long)]
+    pub composition: Option<String>,
+
+    /// Deliverable ID to evaluate (optional; applies Deliverable output dimensions).
+    #[arg(long)]
+    pub deliverable: Option<String>,
+
+    /// Relative output PNG filename strictly inside `<project>/exports/` (defaults to `frame-<t>.png`).
+    #[arg(long)]
+    pub out: Option<String>,
 }
 
 #[derive(Debug, Args)]

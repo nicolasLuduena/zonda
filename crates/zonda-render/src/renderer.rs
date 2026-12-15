@@ -3,15 +3,44 @@ use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
-    ColorRgba, EvaluatedImageLayer, EvaluatedScene, MAX_CANVAS_DIMENSION, Transform2D,
-    resolve_project_asset_path,
+    ColorRgba, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene,
+    EvaluatedVideoLayer, MAX_CANVAS_DIMENSION, Transform2D, resolve_project_asset_path,
 };
 
 use crate::error::RenderError;
 use crate::image_io::decode_image_file_bounded;
 
 const SHADER_SOURCE: &str = include_str!("shader.wgsl");
+const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
 const INITIAL_UNIFORM_SLOTS: u32 = 256;
+
+/// Color matrix standard used by the GPU planar `YUV420P` shader pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YuvColorSpace {
+    Bt709,
+    Bt601,
+}
+
+/// Signal range used by the GPU planar `YUV420P` shader pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YuvColorRange {
+    Limited,
+    Full,
+}
+
+/// Plain-data borrowed planar `YUV420P` video frame uploaded as three `R8Unorm` textures.
+#[derive(Clone, Copy, Debug)]
+pub struct Yuv420pPlaneData<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub y_plane: &'a [u8],
+    pub u_plane: &'a [u8],
+    pub v_plane: &'a [u8],
+    pub y_stride: u32,
+    pub uv_stride: u32,
+    pub color_space: YuvColorSpace,
+    pub color_range: YuvColorRange,
+}
 
 /// Opaque device identity key enabling Rune-free device-change detection and GPU resource rebuilds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +86,14 @@ impl ViewportDrawParams {
     }
 }
 
+/// Builds the unambiguous per-clip YUV texture cache key `"{track_id}/{clip_id}"`.
+///
+/// `zonda-doc` identifiers cannot contain `'/'`, so this composite key uniquely identifies
+/// a video clip instance across tracks and prevents multi-track texture clobbering.
+pub fn yuv_layer_cache_key(track_id: &str, clip_id: &str) -> String {
+    format!("{track_id}/{clip_id}")
+}
+
 /// Clamps a scissor rectangle `[x, y, w, h]` against `target_size = [target_w, target_h]`.
 /// Returns `None` when the clamped scissor area is empty.
 pub fn clamp_scissor(scissor: [u32; 4], target_size: [u32; 2]) -> Option<[u32; 4]> {
@@ -87,12 +124,27 @@ struct CachedTexture {
     bind_group: wgpu::BindGroup,
 }
 
+struct CachedYuvTexture {
+    width: u32,
+    height: u32,
+    color_space: YuvColorSpace,
+    color_range: YuvColorRange,
+    y_texture: wgpu::Texture,
+    u_texture: wgpu::Texture,
+    v_texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
 struct GpuState {
     shader: wgpu::ShaderModule,
+    yuv_shader: wgpu::ShaderModule,
     uniform_bgl: wgpu::BindGroupLayout,
     texture_bgl: wgpu::BindGroupLayout,
+    yuv_bgl: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
+    yuv_pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    yuv_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -103,6 +155,7 @@ struct GpuState {
     white_uploaded: bool,
     white_bind_group: wgpu::BindGroup,
     textures: HashMap<String, CachedTexture>,
+    yuv_textures: HashMap<String, CachedYuvTexture>,
 }
 
 /// Rune-free pure-`wgpu` scene renderer supporting per-format pipeline caching, dynamic uniform
@@ -147,6 +200,18 @@ impl SceneRenderer {
         self.gpu
             .as_ref()
             .is_some_and(|gpu| gpu.pipelines.contains_key(&format))
+    }
+
+    /// Returns the number of cached per-format planar `YUV420P` pipelines.
+    pub fn cached_yuv_pipeline_count(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |gpu| gpu.yuv_pipelines.len())
+    }
+
+    /// Returns `true` if a planar `YUV420P` `wgpu::RenderPipeline` is cached for `format`.
+    pub fn yuv_pipeline_cached_for(&self, format: wgpu::TextureFormat) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.yuv_pipelines.contains_key(&format))
     }
 
     /// Ensures GPU resources are initialized for `device_key`, rebuilding all GPU resources if
@@ -286,6 +351,215 @@ impl SceneRenderer {
         Ok(())
     }
 
+    /// Uploads (or updates in-place) planar `R8Unorm` Y/U/V textures keyed by `media_id`.
+    ///
+    /// When `media_id` already has cached textures of matching `(width, height)`, existing GPU
+    /// textures and bind groups are reused with zero GPU resource reallocation.
+    pub fn upload_yuv420p(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        media_id: &str,
+        frame: Yuv420pPlaneData<'_>,
+    ) -> Result<(), RenderError> {
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+        let Yuv420pPlaneData {
+            width,
+            height,
+            y_plane,
+            u_plane,
+            v_plane,
+            y_stride,
+            uv_stride,
+            color_space,
+            color_range,
+        } = frame;
+
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+
+        let uv_w = width.div_ceil(2);
+        let uv_h = height.div_ceil(2);
+
+        if y_stride < width {
+            return Err(RenderError::InvalidBufferLength {
+                expected: width as usize,
+                actual: y_stride as usize,
+            });
+        }
+        if uv_stride < uv_w {
+            return Err(RenderError::InvalidBufferLength {
+                expected: uv_w as usize,
+                actual: uv_stride as usize,
+            });
+        }
+
+        let min_y_len = required_strided_plane_bytes(width, height, y_stride)?;
+        if y_plane.len() < min_y_len {
+            return Err(RenderError::InvalidBufferLength {
+                expected: min_y_len,
+                actual: y_plane.len(),
+            });
+        }
+        let min_uv_len = required_strided_plane_bytes(uv_w, uv_h, uv_stride)?;
+        if u_plane.len() < min_uv_len {
+            return Err(RenderError::InvalidBufferLength {
+                expected: min_uv_len,
+                actual: u_plane.len(),
+            });
+        }
+        if v_plane.len() < min_uv_len {
+            return Err(RenderError::InvalidBufferLength {
+                expected: min_uv_len,
+                actual: v_plane.len(),
+            });
+        }
+
+        let needs_alloc = gpu
+            .yuv_textures
+            .get(media_id)
+            .is_none_or(|tex| tex.width != width || tex.height != height);
+
+        if needs_alloc {
+            let y_texture = create_r8_plane_texture(device, "zonda-render yuv Y plane", width, height);
+            let u_texture = create_r8_plane_texture(device, "zonda-render yuv U plane", uv_w, uv_h);
+            let v_texture = create_r8_plane_texture(device, "zonda-render yuv V plane", uv_w, uv_h);
+
+            let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let v_view = v_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zonda-render yuv420p bind group"),
+                layout: &gpu.yuv_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&u_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&v_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                    },
+                ],
+            });
+
+            gpu.yuv_textures.insert(
+                media_id.to_string(),
+                CachedYuvTexture {
+                    width,
+                    height,
+                    color_space,
+                    color_range,
+                    y_texture,
+                    u_texture,
+                    v_texture,
+                    bind_group,
+                },
+            );
+        }
+
+        let cached = gpu
+            .yuv_textures
+            .get_mut(media_id)
+            .ok_or_else(|| RenderError::MissingUploadedTexture {
+                media_id: media_id.to_string(),
+            })?;
+        cached.color_space = color_space;
+        cached.color_range = color_range;
+
+        write_r8_plane(queue, &cached.y_texture, y_plane, width, height, y_stride);
+        write_r8_plane(queue, &cached.u_texture, u_plane, uv_w, uv_h, uv_stride);
+        write_r8_plane(queue, &cached.v_texture, v_plane, uv_w, uv_h, uv_stride);
+
+        Ok(())
+    }
+
+    /// Loads, decodes (bounded), and uploads all static image textures required by `frame` from `<project>/assets/`.
+    ///
+    /// Video layers (`EvaluatedLayer::Video`) are uploaded by the caller via [`Self::upload_yuv420p`]
+    /// so `zonda-render` stays completely decoupled from `zonda-media` and FFmpeg (ADR-0001).
+    pub fn prepare_frame_images_from_project(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+    ) -> Result<(), RenderError> {
+        if self.gpu.is_none() {
+            return Err(RenderError::DeviceNotInitialized);
+        }
+
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+
+        for layer in &frame.layers {
+            match layer {
+                EvaluatedLayer::Image(img) => {
+                    self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
+                }
+                EvaluatedLayer::Video(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_single_image_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project_dir: &Path,
+        layer: &EvaluatedImageLayer,
+        max_dim: u32,
+    ) -> Result<(), RenderError> {
+        if layer.source_width == 0
+            || layer.source_height == 0
+            || layer.source_width > max_dim
+            || layer.source_height > max_dim
+        {
+            return Err(RenderError::InvalidDimensions {
+                width: layer.source_width,
+                height: layer.source_height,
+            });
+        }
+        let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
+        let already_loaded = self.gpu.as_ref().is_some_and(|state| {
+            state.textures.get(&layer.media_id).is_some_and(|tex| {
+                tex.width == layer.source_width
+                    && tex.height == layer.source_height
+                    && tex.source_path.as_deref() == Some(resolved.as_path())
+            })
+        });
+        if already_loaded {
+            return Ok(());
+        }
+
+        let decoded = decode_image_file_bounded(&resolved)?;
+        self.upload_image_with_source(
+            device,
+            queue,
+            &layer.media_id,
+            Some(resolved),
+            (decoded.width, decoded.height),
+            &decoded.pixels,
+        )
+    }
+
     /// Loads, decodes (bounded), and uploads all image textures required by `scene` from `<project>/assets/`.
     pub fn prepare_scene_from_project(
         &mut self,
@@ -304,37 +578,7 @@ impl SceneRenderer {
             .min(MAX_CANVAS_DIMENSION);
 
         for layer in &scene.layers {
-            if layer.source_width == 0
-                || layer.source_height == 0
-                || layer.source_width > max_dim
-                || layer.source_height > max_dim
-            {
-                return Err(RenderError::InvalidDimensions {
-                    width: layer.source_width,
-                    height: layer.source_height,
-                });
-            }
-            let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
-            let already_loaded = self.gpu.as_ref().is_some_and(|state| {
-                state.textures.get(&layer.media_id).is_some_and(|tex| {
-                    tex.width == layer.source_width
-                        && tex.height == layer.source_height
-                        && tex.source_path.as_deref() == Some(resolved.as_path())
-                })
-            });
-            if already_loaded {
-                continue;
-            }
-
-            let decoded = decode_image_file_bounded(&resolved)?;
-            self.upload_image_with_source(
-                device,
-                queue,
-                &layer.media_id,
-                Some(resolved),
-                (decoded.width, decoded.height),
-                &decoded.pixels,
-            )?;
+            self.prepare_single_image_layer(device, queue, project_dir, layer, max_dim)?;
         }
 
         Ok(())
@@ -465,6 +709,235 @@ impl SceneRenderer {
 
         Ok(())
     }
+
+    /// Renders an [`EvaluatedFrame`] (supporting both static RGBA image layers and planar `YUV420P`
+    /// video layers via the BT.709/BT.601 WGSL pass) into an existing `&mut wgpu::RenderPass<'_>`.
+    pub fn render_frame_into_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &EvaluatedFrame,
+        params: &ViewportDrawParams,
+    ) -> Result<(), RenderError> {
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+
+        if frame.canvas_width == 0 || frame.canvas_height == 0 {
+            return Err(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            });
+        }
+        if params.size[0] == 0 || params.size[1] == 0 {
+            return Ok(());
+        }
+
+        let Some([sx, sy, sw, sh]) = clamp_scissor(params.scissor, params.size) else {
+            return Ok(());
+        };
+
+        // Upload 1x1 white texel once per GPU device lifecycle for solid background quads.
+        if !gpu.white_uploaded {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &gpu.white_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255u8, 255, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            gpu.white_uploaded = true;
+        }
+
+        let draws_needed = u32::try_from(frame.layers.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            })?;
+        let required_slots = gpu
+            .next_uniform_slot
+            .checked_add(draws_needed)
+            .ok_or(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            })?;
+        gpu.ensure_uniform_slots(device, required_slots)?;
+
+        let has_video = frame
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, EvaluatedLayer::Video(_)));
+        gpu.ensure_rgba_pipeline(device, params.format);
+        if has_video {
+            gpu.ensure_yuv_pipeline(device, params.format);
+        }
+
+        pass.set_scissor_rect(sx, sy, sw, sh);
+
+        let srgb_flag = if params.srgb_blend { 1.0 } else { 0.0 };
+        let slot_opacity = params.opacity.clamp(0.0, 1.0);
+
+        // 1. Background quad covering the viewport slot.
+        let bg_corners = compute_canvas_quad_ndc(frame.canvas_width, frame.canvas_height, params);
+        let bg_uniform = LayerUniforms {
+            corners: bg_corners,
+            tint: color_to_array(frame.background),
+            flags: [slot_opacity, srgb_flag, 0.0, 0.0],
+        };
+        let bg_offset = gpu.write_uniform_slot(queue, &bg_uniform);
+        if let Some(rgba_pipeline) = gpu.pipelines.get(&params.format) {
+            pass.set_pipeline(rgba_pipeline);
+        }
+        pass.set_bind_group(0, &gpu.uniform_bind_group, &[bg_offset]);
+        pass.set_bind_group(1, &gpu.white_bind_group, &[]);
+        pass.draw(0..6, 0..1);
+
+        // 2. Visible image and video layers in back-to-front painter's order.
+        for layer in &frame.layers {
+            match layer {
+                EvaluatedLayer::Image(img) => {
+                    if !gpu.textures.contains_key(&img.media_id) {
+                        return Err(RenderError::MissingUploadedTexture {
+                            media_id: img.media_id.clone(),
+                        });
+                    }
+                    let corners = compute_quad_ndc(
+                        img.transform,
+                        img.source_width,
+                        img.source_height,
+                        frame.canvas_width,
+                        frame.canvas_height,
+                        params,
+                    );
+                    let layer_uniform = LayerUniforms {
+                        corners,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        flags: [
+                            (img.opacity * slot_opacity).clamp(0.0, 1.0),
+                            srgb_flag,
+                            0.0,
+                            0.0,
+                        ],
+                    };
+                    let offset = gpu.write_uniform_slot(queue, &layer_uniform);
+                    let cached = gpu.textures.get(&img.media_id).ok_or_else(|| {
+                        RenderError::MissingUploadedTexture {
+                            media_id: img.media_id.clone(),
+                        }
+                    })?;
+                    if let Some(rgba_pipeline) = gpu.pipelines.get(&params.format) {
+                        pass.set_pipeline(rgba_pipeline);
+                    }
+                    pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                    pass.set_bind_group(1, &cached.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+                EvaluatedLayer::Video(vid) => {
+                    let EvaluatedVideoLayer {
+                        track_id,
+                        clip_id,
+                        media_id,
+                        storage: _,
+                        asset_path: _,
+                        source_time: _,
+                        source_width,
+                        source_height,
+                        transform,
+                        opacity,
+                    } = vid;
+                    let cache_key = yuv_layer_cache_key(track_id, clip_id);
+                    let lookup_key = if gpu.yuv_textures.contains_key(&cache_key) {
+                        cache_key
+                    } else {
+                        // Allow bare `media_id` lookup ONLY when a caller uploaded a single
+                        // shared texture without composite keys and `frame` has exactly one
+                        // video layer referencing `media_id`; multi-clip frames or composite-key
+                        // uploads must fail cleanly rather than silently aliasing another clip.
+                        let has_composite_uploads =
+                            gpu.yuv_textures.keys().any(|k| k.contains('/'));
+                        let media_video_layer_count = frame
+                            .layers
+                            .iter()
+                            .filter(|l| {
+                                matches!(l, EvaluatedLayer::Video(v) if v.media_id == *media_id)
+                            })
+                            .count();
+                        if !has_composite_uploads
+                            && media_video_layer_count == 1
+                            && gpu.yuv_textures.contains_key(media_id)
+                        {
+                            media_id.clone()
+                        } else {
+                            return Err(RenderError::MissingUploadedTexture {
+                                media_id: cache_key,
+                            });
+                        }
+                    };
+                    let (space_flag, range_flag) = {
+                        let cached = gpu.yuv_textures.get(&lookup_key).ok_or_else(|| {
+                            RenderError::MissingUploadedTexture {
+                                media_id: lookup_key.clone(),
+                            }
+                        })?;
+                        let sf = match cached.color_space {
+                            YuvColorSpace::Bt709 => 0.0,
+                            YuvColorSpace::Bt601 => 1.0,
+                        };
+                        let rf = match cached.color_range {
+                            YuvColorRange::Limited => 0.0,
+                            YuvColorRange::Full => 1.0,
+                        };
+                        (sf, rf)
+                    };
+                    let corners = compute_quad_ndc(
+                        *transform,
+                        *source_width,
+                        *source_height,
+                        frame.canvas_width,
+                        frame.canvas_height,
+                        params,
+                    );
+                    let layer_uniform = LayerUniforms {
+                        corners,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        flags: [
+                            (*opacity * slot_opacity).clamp(0.0, 1.0),
+                            srgb_flag,
+                            space_flag,
+                            range_flag,
+                        ],
+                    };
+                    let offset = gpu.write_uniform_slot(queue, &layer_uniform);
+                    let cached = gpu.yuv_textures.get(&lookup_key).ok_or(
+                        RenderError::MissingUploadedTexture {
+                            media_id: lookup_key,
+                        },
+                    )?;
+                    if let Some(yuv_pipeline) = gpu.yuv_pipelines.get(&params.format) {
+                        pass.set_pipeline(yuv_pipeline);
+                    }
+                    pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                    pass.set_bind_group(1, &cached.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl GpuState {
@@ -472,6 +945,10 @@ impl GpuState {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zonda-render layer shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
+        });
+        let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zonda-render yuv420p bt709 shader"),
+            source: wgpu::ShaderSource::Wgsl(YUV420P_SHADER_SOURCE.into()),
         });
 
         let uniform_min_size = wgpu::BufferSize::new(std::mem::size_of::<LayerUniforms>() as u64);
@@ -511,9 +988,56 @@ impl GpuState {
             ],
         });
 
+        let yuv_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zonda-render yuv420p texture bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zonda-render pipeline layout"),
             bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
+            immediate_size: 0,
+        });
+        let yuv_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zonda-render yuv420p pipeline layout"),
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&yuv_bgl)],
             immediate_size: 0,
         });
 
@@ -565,10 +1089,14 @@ impl GpuState {
 
         Self {
             shader,
+            yuv_shader,
             uniform_bgl,
             texture_bgl,
+            yuv_bgl,
             pipeline_layout,
+            yuv_pipeline_layout,
             pipelines: HashMap::new(),
+            yuv_pipelines: HashMap::new(),
             sampler,
             uniform_buffer,
             uniform_bind_group,
@@ -579,6 +1107,7 @@ impl GpuState {
             white_uploaded: false,
             white_bind_group,
             textures: HashMap::new(),
+            yuv_textures: HashMap::new(),
         }
     }
 
@@ -627,6 +1156,50 @@ impl GpuState {
             bytemuck::bytes_of(uniforms),
         );
         offset
+    }
+
+    fn ensure_rgba_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let _ = self.pipeline_for_format(device, format);
+    }
+
+    fn ensure_yuv_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let shader = &self.yuv_shader;
+        let layout = &self.yuv_pipeline_layout;
+        let _ = self.yuv_pipelines.entry(format).or_insert_with(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("zonda-render yuv420p bt709 pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
     }
 
     fn pipeline_for_format(
@@ -766,16 +1339,34 @@ fn compute_layer_quad_ndc(
     canvas_height: u32,
     params: &ViewportDrawParams,
 ) -> [[f32; 4]; 4] {
+    compute_quad_ndc(
+        layer.transform,
+        layer.source_width,
+        layer.source_height,
+        canvas_width,
+        canvas_height,
+        params,
+    )
+}
+
+fn compute_quad_ndc(
+    transform: Transform2D,
+    source_width: u32,
+    source_height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+) -> [[f32; 4]; 4] {
     let Transform2D {
         x,
         y,
         scale_x,
         scale_y,
         rotation_deg,
-    } = layer.transform;
+    } = transform;
 
-    let half_w = 0.5 * f64::from(layer.source_width) * f64::from(scale_x);
-    let half_h = 0.5 * f64::from(layer.source_height) * f64::from(scale_y);
+    let half_w = 0.5 * f64::from(source_width) * f64::from(scale_x);
+    let half_h = 0.5 * f64::from(source_height) * f64::from(scale_y);
 
     let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
     let cx = f64::from(x);
@@ -796,6 +1387,68 @@ fn compute_layer_quad_ndc(
         *dst = [ndc[0], ndc[1], u, v];
     }
     out
+}
+
+fn required_strided_plane_bytes(width: u32, height: u32, stride: u32) -> Result<usize, RenderError> {
+    if height == 0 || width == 0 {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+    let prefix_rows = (height as usize).saturating_sub(1);
+    prefix_rows
+        .checked_mul(stride as usize)
+        .and_then(|n| n.checked_add(width as usize))
+        .ok_or(RenderError::InvalidDimensions { width, height })
+}
+
+fn create_r8_plane_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn write_r8_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(stride),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 /// Computes `(sin(deg), cos(deg))` with exact values on cardinal multiples of 90 degrees so

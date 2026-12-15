@@ -6,19 +6,22 @@ import ael.ref
 
 ael.Decision("downward_crate_dag") {
     title = "Fixed downward crate DAG and first-use Rune isolation (ADR-0001)"
-    statement = "Zonda enforces a strict downward crate DAG where anomalyco/rune is isolated exclusively to zonda-ui and zonda-doc contains zero UI, Engine/SQLite, Render, Media, ACP, or marketing/Brand Kit concepts."
-    rationale = "Compile-time and AEL layer firewalls prevent Rune leakage, circular dependencies, and marketing-domain coupling inside Core document persistence."
+    statement = "Zonda enforces a strict downward crate DAG where zonda-time is L0, zonda-doc is L1 (holding pure eval(doc, t)), zonda-engine is L2, zonda-render and zonda-media are isolated L3 peers, zonda-proto is L4, and anomalyco/rune is isolated exclusively to L6 zonda-ui."
+    rationale = "Compile-time and AEL layer firewalls prevent Rune leakage, circular dependencies, SQLite/Engine coupling in render/media, and marketing-domain coupling inside Core."
     governs = [
         ref.component("zonda_non_ui")
+        ref.component("zonda_time")
         ref.component("zonda_doc")
         ref.component("zonda_proto")
         ref.component("zonda_engine")
         ref.component("zonda_render")
+        ref.component("zonda_media")
         ref.component("zonda_cli")
     ]
     rejected_alternatives = {
-        shared_rune_in_core = "Importing rune outside zonda-ui couples headless CLI, render, engine, proto, and document crates to desktop UI and winit."
+        shared_rune_in_core = "Importing rune outside zonda-ui couples headless CLI, render, media, engine, proto, and document crates to desktop UI and winit."
         marketing_concepts_in_doc = "Modeling Brand Kits or platform presets directly in zonda-doc violates general-purpose Core boundaries."
+        eval_in_engine = "Placing eval(doc, t) in zonda-engine forces zonda-render and zonda-media to depend on SQLite and transaction machinery."
     }
 }
 
@@ -27,13 +30,15 @@ ael.Decision("downward_crate_dag") {
 ael.Invariant("strict_layer_firewall") {
     category = "safety"
     title = "Strict layer firewall"
-    statement = "No crate outside zonda-ui may import rune; zonda-doc never imports upward layers or marketing/Brand Kit crates; zonda-proto never imports zonda-engine or heavy substrates; zonda-engine never imports render, media, UI, or ACP."
+    statement = "No crate outside zonda-ui may import rune; zonda-time has zero workspace dependencies; zonda-doc imports only zonda-time; zonda-proto never imports zonda-engine or heavy substrates; zonda-engine never imports render, media, UI, or ACP; zonda-render and zonda-media are isolated L3 peers with zero zonda-engine, SQLite, or ACP imports."
     scope = [
         ref.component("zonda_non_ui")
+        ref.component("zonda_time")
         ref.component("zonda_doc")
         ref.component("zonda_proto")
         ref.component("zonda_engine")
         ref.component("zonda_render")
+        ref.component("zonda_media")
         ref.component("zonda_cli")
     ]
 }
@@ -41,11 +46,12 @@ ael.Invariant("strict_layer_firewall") {
 ael.Invariant("bounded_untrusted_parsing") {
     category = "security"
     title = "Pre-decode size and nesting-depth bounds"
-    statement = "Untrusted zonda.json, projects.json, zonda-proto payloads, and undo_history.json inputs enforce pre-decode byte-size and JSON nesting-depth limits before deserialization and return structured errors without panicking."
+    statement = "Untrusted zonda.json, projects.json, zonda-proto payloads, undo_history.json, and media inputs enforce pre-decode bounds and validation before deserialization or allocation and return structured errors without panicking."
     scope = [
         ref.component("zonda_doc")
         ref.component("zonda_proto")
         ref.component("zonda_engine")
+        ref.component("zonda_media")
         ref.component("zonda_cli")
     ]
 }
@@ -53,10 +59,12 @@ ael.Invariant("bounded_untrusted_parsing") {
 ael.Invariant("canonical_path_boundaries") {
     category = "security"
     title = "Canonical path-traversal and symlink-escape guards"
-    statement = "Project creation, opening, saving, undo history persistence, and registry I/O reject parent-directory traversal (..) and symlink escapes outside the canonical root directory."
+    statement = "Project creation, opening, saving, undo history persistence, Smart Media Import, export, and registry I/O reject parent-directory traversal (..) and symlink escapes outside canonical roots."
     scope = [
         ref.component("zonda_doc")
         ref.component("zonda_engine")
+        ref.component("zonda_render")
+        ref.component("zonda_media")
         ref.component("zonda_cli")
     ]
 }
@@ -66,6 +74,27 @@ ael.Invariant("deterministic_project_persistence") {
     title = "Deterministic zonda.json serialization"
     statement = "zonda.json serializes pretty-printed with stable key order and a trailing newline so loading and re-saving an unmodified Project is byte-identical, while .zonda/ internals remain gitignored."
     scope = [ref.component("zonda_doc")]
+}
+
+ael.Invariant("exact_rational_time") {
+    category = "consistency"
+    title = "Exact integer/rational time without floating-point drift"
+    statement = "All timed Timeline, Track, Clip, and eval(doc, t) calculations use exact zonda-time integer ticks and reduced rationals with zero floating-point drift."
+    scope = [
+        ref.component("zonda_time")
+        ref.component("zonda_doc")
+    ]
+}
+
+ael.Invariant("non_destructive_smart_media") {
+    category = "safety"
+    title = "Non-destructive Smart Media Import"
+    statement = "Source media files on disk are never mutated; small or AI-generated assets copy into assets/, large assets try OS CoW reflink on the same FS, and fallback stores a canonical path reference (never hardlink or symlink)."
+    scope = [
+        ref.component("zonda_doc")
+        ref.component("zonda_media")
+        ref.component("zonda_cli")
+    ]
 }
 
 ael.Invariant("atomic_transactions_and_undo_redo") {
@@ -90,7 +119,7 @@ ael.Component("rune") {
 ael.Component("zonda_upward_layers") {
     external = True
     title = "Upward Zonda layers and heavy runtime substrates"
-    statement = "Higher-layer Zonda crates and heavy substrates (SQLite, wgpu, FFmpeg) forbidden inside L1 zonda-doc."
+    statement = "Higher-layer Zonda crates and heavy substrates (SQLite, wgpu, FFmpeg) forbidden inside L0 zonda-time and L1 zonda-doc."
 }
 
 ael.Component("marketing_brand_kit") {
@@ -108,13 +137,19 @@ ael.Component("zonda_render_forbidden") {
 ael.Component("zonda_proto_forbidden") {
     external = True
     title = "Substrates and upward layers forbidden inside L4 zonda-proto"
-    statement = "zonda-media, zonda-plugin, zonda-acp, zondad, zonda-ui, SQLite, wgpu, and FFmpeg are forbidden inside zonda-proto (ADR-0001)."
+    statement = "zonda-plugin, zonda-acp, zondad, zonda-ui, SQLite, wgpu, and FFmpeg are forbidden inside zonda-proto (ADR-0001)."
 }
 
 ael.Component("zonda_engine_forbidden") {
     external = True
     title = "Substrates and upward layers forbidden inside L2 zonda-engine"
-    statement = "zonda-media, zonda-plugin, zonda-acp, zondad, zonda-ui, wgpu, and FFmpeg are forbidden inside zonda-engine (ADR-0001)."
+    statement = "zonda-plugin, zonda-acp, zondad, zonda-ui, wgpu, and FFmpeg are forbidden inside zonda-engine (ADR-0001)."
+}
+
+ael.Component("zonda_media_forbidden") {
+    external = True
+    title = "Substrates and upward layers forbidden inside L3 zonda-media"
+    statement = "SQLite, zondad, zonda-acp, zonda-ui, and wgpu are forbidden inside zonda-media (ADR-0001, ADR-0004)."
 }
 
 # --- Internal workspace components ---
@@ -131,11 +166,57 @@ ael.Component("zonda_non_ui") {
     preserves = [ref.invariant("strict_layer_firewall")]
 }
 
+ael.Component("zonda_time") {
+    parent = ref.component("zonda_non_ui")
+    runtime = "in_process_rust_crate"
+    title = "zonda-time (L0 exact rational/integer time)"
+    statement = "Exact integer ticks (705_600_000/s), reduced Rational arithmetic, FrameRate conversions (24/30/60/120 fps), and half-open TimeRange operations with zero workspace dependencies."
+    forbids = [
+        ael.Forbid(ref.component("zonda_doc")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must have zero workspace dependencies."
+        }
+        ael.Forbid(ref.component("zonda_proto")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must have zero workspace dependencies."
+        }
+        ael.Forbid(ref.component("zonda_engine")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must have zero workspace dependencies."
+        }
+        ael.Forbid(ref.component("zonda_render")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must have zero workspace dependencies."
+        }
+        ael.Forbid(ref.component("zonda_media")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must have zero workspace dependencies."
+        }
+        ael.Forbid(ref.component("zonda_cli")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must have zero workspace dependencies."
+        }
+        ael.Forbid(ref.component("zonda_upward_layers")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L0 zonda-time must not depend on any upward crate or runtime substrate."
+        }
+    ]
+    preserves = [
+        ref.invariant("strict_layer_firewall")
+        ref.invariant("exact_rational_time")
+    ]
+}
+
 ael.Component("zonda_doc") {
     parent = ref.component("zonda_non_ui")
     runtime = "in_process_rust_crate"
     title = "zonda-doc (L1 Core document model)"
-    statement = "Owns Project metadata, static Compositions, bounded pre-decode JSON validation, path-traversal guards, and canonical zonda.json + .zonda/ persistence."
+    statement = "Owns Project metadata, static and timed Compositions (Timeline/Track/Clip), pure eval(doc, t), bounded pre-decode JSON validation, path-traversal guards, and canonical zonda.json + .zonda/ persistence."
+    uses = [
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Represent Timeline, Track, Clip, and eval(doc, t) timestamps in exact rational/integer ticks."
+        }
+    ]
     forbids = [
         ael.Forbid(ref.component("zonda_cli")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
@@ -153,6 +234,10 @@ ael.Component("zonda_doc") {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L1 zonda-doc must not depend upward on L3 zonda-render."
         }
+        ael.Forbid(ref.component("zonda_media")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L1 zonda-doc must not depend upward on L3 zonda-media."
+        }
         ael.Forbid(ref.component("zonda_upward_layers")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L1 zonda-doc must contain zero UI, SQLite, Render, Media, Plugin, ACP, or daemon imports."
@@ -167,6 +252,8 @@ ael.Component("zonda_doc") {
         ref.invariant("bounded_untrusted_parsing")
         ref.invariant("canonical_path_boundaries")
         ref.invariant("deterministic_project_persistence")
+        ref.invariant("exact_rational_time")
+        ref.invariant("non_destructive_smart_media")
     ]
 }
 
@@ -193,9 +280,13 @@ ael.Component("zonda_proto") {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L4 zonda-proto must not depend on L3 zonda-render."
         }
+        ael.Forbid(ref.component("zonda_media")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L4 zonda-proto must not depend on L3 zonda-media."
+        }
         ael.Forbid(ref.component("zonda_proto_forbidden")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
-            reason = "L4 zonda-proto must contain zero media, plugin, ACP, daemon, UI, SQLite, wgpu, or FFmpeg imports."
+            reason = "L4 zonda-proto must contain zero plugin, ACP, daemon, UI, SQLite, wgpu, or FFmpeg imports."
         }
     ]
     preserves = [
@@ -227,6 +318,10 @@ ael.Component("zonda_engine") {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L2 zonda-engine must not depend on L3 zonda-render."
         }
+        ael.Forbid(ref.component("zonda_media")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L2 zonda-engine must not depend on L3 zonda-media."
+        }
         ael.Forbid(ref.component("zonda_engine_forbidden")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L2 zonda-engine must contain zero UI, Render, Media, Network, Plugin, ACP, or daemon imports."
@@ -244,16 +339,20 @@ ael.Component("zonda_render") {
     parent = ref.component("zonda_non_ui")
     runtime = "in_process_rust_crate"
     title = "zonda-render (L3 pure-wgpu renderer)"
-    statement = "Rune-free wgpu scene renderer and offscreen PNG exporter consuming evaluated scenes from zonda-doc."
+    statement = "Rune-free wgpu scene renderer, planar YUV420P -> BT.709 WGSL pipeline, and offscreen PNG exporter consuming evaluated scenes/frames from zonda-doc."
     uses = [
         ael.Use(ref.component("zonda_doc")) {
-            purpose = "Consume EvaluatedScene and resolve validated project asset/export paths."
+            purpose = "Consume EvaluatedScene/EvaluatedFrame and resolve validated project asset/export paths."
         }
     ]
     forbids = [
         ael.Forbid(ref.component("zonda_cli")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "L3 zonda-render must not depend upward on the zonda CLI crate."
+        }
+        ael.Forbid(ref.component("zonda_media")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-render must remain isolated from L3 zonda-media and FFmpeg (ADR-0001, ADR-0004)."
         }
         ael.Forbid(ref.component("zonda_engine")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
@@ -274,14 +373,60 @@ ael.Component("zonda_render") {
     ]
 }
 
+ael.Component("zonda_media") {
+    parent = ref.component("zonda_non_ui")
+    runtime = "in_process_rust_crate"
+    title = "zonda-media (L3 Smart Media Import and async FFmpeg decode)"
+    statement = "Isolates ffmpeg-next 9.1 planar YUV420P async decoding, recycled triple-buffer FrameHandoff, coalesced seek mailbox, and non-destructive Smart Media Import."
+    uses = [
+        ael.Use(ref.component("zonda_doc")) {
+            purpose = "Construct validated SmartMedia records and reuse canonical path/hash helpers."
+        }
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Convert container/codec PTS and seek targets using exact rational/integer Ticks."
+        }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("zonda_cli")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-media must not depend upward on the zonda CLI crate."
+        }
+        ael.Forbid(ref.component("zonda_engine")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-media must not depend on L2 zonda-engine."
+        }
+        ael.Forbid(ref.component("zonda_proto")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-media must not depend on L4 zonda-proto."
+        }
+        ael.Forbid(ref.component("zonda_render")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-media must remain isolated from L3 zonda-render and wgpu (ADR-0001)."
+        }
+        ael.Forbid(ref.component("zonda_media_forbidden")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "L3 zonda-media must contain zero SQLite, zondad, ACP, UI, or wgpu imports."
+        }
+    ]
+    preserves = [
+        ref.invariant("strict_layer_firewall")
+        ref.invariant("bounded_untrusted_parsing")
+        ref.invariant("canonical_path_boundaries")
+        ref.invariant("non_destructive_smart_media")
+    ]
+}
+
 ael.Component("zonda_cli") {
     parent = ref.component("zonda_non_ui")
     runtime = "cli_binary"
     title = "zonda CLI"
-    statement = "Provides zonda project new/open/ls, zonda import, zonda export --png, zonda tx apply, and zonda undo/redo commands plus the Hybrid Project registry."
+    statement = "Provides zonda project new/open/ls, zonda import, zonda export, zonda render-frame --t, zonda tx apply, and zonda undo/redo commands plus the Hybrid Project registry."
     uses = [
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Construct exact Ticks from CLI --t arguments."
+        }
         ael.Use(ref.component("zonda_doc")) {
-            purpose = "Initialize, validate, load, import Smart Media, evaluate scenes, and atomically persist Project folders."
+            purpose = "Initialize, validate, load, evaluate scenes/frames, and atomically persist Project folders."
         }
         ael.Use(ref.component("zonda_proto")) {
             purpose = "Decode bounded Transaction payloads and serialize resulting DocumentDiffs."
@@ -290,13 +435,17 @@ ael.Component("zonda_cli") {
             purpose = "Commit atomic Transactions and replay deterministic Undo/Redo steps."
         }
         ael.Use(ref.component("zonda_render")) {
-            purpose = "Render evaluated static Compositions offscreen via wgpu and export deterministic PNGs."
+            purpose = "Render evaluated static and timed Compositions offscreen via wgpu and export deterministic outputs."
+        }
+        ael.Use(ref.component("zonda_media")) {
+            purpose = "Run Smart Media Import and decode planar YUV420P video frames at exact timestamps."
         }
     ]
     preserves = [
         ref.invariant("strict_layer_firewall")
         ref.invariant("bounded_untrusted_parsing")
         ref.invariant("canonical_path_boundaries")
+        ref.invariant("non_destructive_smart_media")
         ref.invariant("atomic_transactions_and_undo_redo")
     ]
 }
@@ -309,7 +458,6 @@ impl.Bind(ref.component("rune")) {
 
 impl.Bind(ref.component("zonda_upward_layers")) {
     packages = [
-        "zonda_media"
         "zonda_plugin"
         "zonda_acp"
         "zondad"
@@ -341,7 +489,6 @@ impl.Bind(ref.component("zonda_render_forbidden")) {
 
 impl.Bind(ref.component("zonda_proto_forbidden")) {
     packages = [
-        "zonda_media"
         "zonda_plugin"
         "zonda_acp"
         "zondad"
@@ -354,7 +501,6 @@ impl.Bind(ref.component("zonda_proto_forbidden")) {
 
 impl.Bind(ref.component("zonda_engine_forbidden")) {
     packages = [
-        "zonda_media"
         "zonda_plugin"
         "zonda_acp"
         "zondad"
@@ -364,12 +510,35 @@ impl.Bind(ref.component("zonda_engine_forbidden")) {
     ]
 }
 
+impl.Bind(ref.component("zonda_media_forbidden")) {
+    packages = [
+        "rusqlite"
+        "zondad"
+        "zonda_acp"
+        "zonda_ui"
+        "wgpu"
+    ]
+}
+
+impl.Bind(ref.component("zonda_time")) {
+    owns = [impl.glob("crates/zonda-time/src/**")]
+    code = [
+        impl.symbol("ticks::Ticks")
+        impl.symbol("ticks::FrameRate")
+        impl.symbol("ticks::TimeRange")
+        impl.symbol("rational::Rational")
+    ]
+}
+
 impl.Bind(ref.component("zonda_doc")) {
     owns = [impl.glob("crates/zonda-doc/src/**")]
     code = [
         impl.symbol("project::Project")
+        impl.symbol("eval::eval")
         impl.symbol("eval::eval_deliverable")
+        impl.symbol("eval::eval_deliverable_at")
         impl.symbol("media::import_image_copy")
+        impl.symbol("media::resolve_smart_media_path")
         impl.symbol("bounds::validate_json_depth")
         impl.symbol("paths::validate_no_traversal")
     ]
@@ -398,7 +567,19 @@ impl.Bind(ref.component("zonda_render")) {
         impl.symbol("renderer::SceneRenderer")
         impl.symbol("renderer::ViewportDrawParams")
         impl.symbol("renderer::DeviceKey")
+        impl.symbol("renderer::Yuv420pPlaneData")
         impl.symbol("offscreen::OffscreenGpu")
+    ]
+}
+
+impl.Bind(ref.component("zonda_media")) {
+    owns = [impl.glob("crates/zonda-media/src/**")]
+    code = [
+        impl.symbol("import::smart_media_import")
+        impl.symbol("decode::AsyncVideoDecoder")
+        impl.symbol("decode::probe_video")
+        impl.symbol("decode::decode_frame_at")
+        impl.symbol("handoff::FrameHandoff")
     ]
 }
 
@@ -421,6 +602,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-proto/tests/acceptance_proto_and_bounds.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
+        impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
     ]
 }
@@ -429,9 +611,11 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
+        impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs")
     ]
 }
@@ -440,6 +624,22 @@ impl.Bind(ref.invariant("deterministic_project_persistence")) {
     verified_by = [
         impl.file("crates/zonda-doc/tests/acceptance_project_persistence.rs")
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
+    ]
+}
+
+impl.Bind(ref.invariant("exact_rational_time")) {
+    verified_by = [
+        impl.file("crates/zonda-time/tests/acceptance_exact_time.rs")
+        impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
+    ]
+}
+
+impl.Bind(ref.invariant("non_destructive_smart_media")) {
+    verified_by = [
+        impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
+        impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
+        impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
     ]
 }
 

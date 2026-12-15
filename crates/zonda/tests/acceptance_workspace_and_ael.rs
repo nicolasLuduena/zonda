@@ -111,6 +111,10 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
     }
 
     assert!(
+        cargo_toml.contains("crates/zonda-time"),
+        "root Cargo.toml must register crates/zonda-time"
+    );
+    assert!(
         cargo_toml.contains("crates/zonda-doc"),
         "root Cargo.toml must register crates/zonda-doc"
     );
@@ -127,13 +131,15 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         "root Cargo.toml must register crates/zonda-render"
     );
     assert!(
+        cargo_toml.contains("crates/zonda-media"),
+        "root Cargo.toml must register crates/zonda-media"
+    );
+    assert!(
         cargo_toml.contains("crates/zonda"),
         "root Cargo.toml must register crates/zonda"
     );
 
     for unintroduced_crate in [
-        "zonda-time",
-        "zonda-media",
         "zonda-plugin",
         "zonda-acp",
         "zondad",
@@ -162,10 +168,12 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
             "zonda".to_string(),
             "zonda-doc".to_string(),
             "zonda-engine".to_string(),
+            "zonda-media".to_string(),
             "zonda-proto".to_string(),
             "zonda-render".to_string(),
+            "zonda-time".to_string(),
         ],
-        "crates/ must contain only zonda, zonda-doc, zonda-engine, zonda-proto, and zonda-render in A3"
+        "crates/ must contain only zonda, zonda-doc, zonda-engine, zonda-media, zonda-proto, zonda-render, and zonda-time in V1+A3"
     );
 }
 
@@ -306,9 +314,44 @@ fn ael_check_rejects_simulated_forbidden_imports() {
             "upward zonda_render import inside zonda-doc",
         ),
         (
+            "crates/zonda-doc/src/forbidden_media_probe.rs",
+            "use zonda_media::AsyncVideoDecoder;\n",
+            "upward zonda_media import inside zonda-doc",
+        ),
+        (
             "crates/zonda-doc/src/forbidden_proto_probe.rs",
             "use zonda_proto::Command;\n",
             "upward zonda_proto import inside zonda-doc",
+        ),
+        (
+            "crates/zonda-time/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zonda-time",
+        ),
+        (
+            "crates/zonda-time/src/forbidden_doc_probe.rs",
+            "use zonda_doc::Project;\n",
+            "upward zonda_doc import inside zonda-time",
+        ),
+        (
+            "crates/zonda-media/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zonda-media",
+        ),
+        (
+            "crates/zonda-media/src/forbidden_engine_probe.rs",
+            "use zonda_engine::CommandBus;\n",
+            "zonda_engine import inside zonda-media",
+        ),
+        (
+            "crates/zonda-media/src/forbidden_render_probe.rs",
+            "use zonda_render::SceneRenderer;\n",
+            "zonda_render import inside zonda-media",
+        ),
+        (
+            "crates/zonda-media/src/forbidden_acp_probe.rs",
+            "use zonda_acp::AgentHost;\n",
+            "zonda_acp import inside zonda-media",
         ),
         (
             "crates/zonda-proto/src/forbidden_rune_probe.rs",

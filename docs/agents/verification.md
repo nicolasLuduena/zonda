@@ -10,16 +10,21 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 
 - `tests/fixtures/**`
 - `tests/snapshots/**`
+- `crates/zonda-time/tests/acceptance_exact_time.rs`
 - `crates/zonda-doc/tests/acceptance_project_persistence.rs`
 - `crates/zonda-doc/tests/acceptance_static_composition_and_import.rs`
 - `crates/zonda-doc/tests/acceptance_multipage_composition.rs`
+- `crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs`
 - `crates/zonda-proto/tests/acceptance_proto_and_bounds.rs`
 - `crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs`
+- `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
 - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
 - `crates/zonda-render/tests/acceptance_multipage_export_and_parity.rs`
+- `crates/zonda-render/tests/acceptance_yuv420p_bt709.rs`
 - `crates/zonda/tests/acceptance_cli_and_registry.rs`
 - `crates/zonda/tests/acceptance_import_and_export_cli.rs`
 - `crates/zonda/tests/acceptance_multipage_export_cli.rs`
+- `crates/zonda/tests/acceptance_render_frame_cli.rs`
 - `crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs`
 - `crates/zonda/tests/acceptance_workspace_and_ael.rs`
 - `crates/zonda/tests/acceptance_ci_workflow.rs`

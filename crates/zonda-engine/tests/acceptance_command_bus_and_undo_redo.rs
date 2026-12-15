@@ -208,7 +208,9 @@ fn typed_commands_cover_deliverable_page_and_layer_operations_with_monotonic_rev
     assert_eq!(diff2.ops.len(), 5);
     assert_eq!(bus.revision(), 2);
 
-    let CompositionKind::Static { pages } = &bus.project().compositions["comp-main"].body;
+    let CompositionKind::Static { pages } = &bus.project().compositions["comp-main"].body else {
+        panic!("expected static composition");
+    };
     assert_eq!(pages[0].name, "Cover Page");
     assert_eq!(pages[0].layers.len(), 2);
     assert_eq!(pages[0].layers[0].id, "layer-overlay");

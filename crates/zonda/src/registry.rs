@@ -7,8 +7,10 @@ use zonda_doc::{
     verify_existing_child_within_root, write_atomic,
 };
 use zonda_engine::EngineError;
+use zonda_media::MediaError;
 use zonda_proto::ProtoError;
 use zonda_render::RenderError;
+use zonda_time::TimeError;
 
 pub const REGISTRY_FILE_NAME: &str = "projects.json";
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +30,12 @@ pub enum CliError {
     #[error(transparent)]
     Render(#[from] RenderError),
 
+    #[error(transparent)]
+    Media(#[from] MediaError),
+
+    #[error(transparent)]
+    Time(#[from] TimeError),
+
     #[error("missing transaction input; pass --file <path> or --inline <json>")]
     MissingTransactionInput,
 
@@ -42,6 +50,15 @@ pub enum CliError {
 
     #[error("project defines {count} deliverables; pass --deliverable <id>")]
     AmbiguousDeliverable { count: usize },
+
+    #[error("project defines no compositions to render")]
+    NoCompositions,
+
+    #[error("project defines {count} compositions; pass --composition <id> or --deliverable <id>")]
+    AmbiguousComposition { count: usize },
+
+    #[error("cannot specify both --composition and --deliverable")]
+    ConflictingRenderTarget,
 
     #[error("smart media id `{id}` already exists in zonda.json")]
     DuplicateMediaId { id: String },

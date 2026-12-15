@@ -1,6 +1,8 @@
+use zonda_time::Ticks;
+
 use crate::document::{
-    ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, Page, SmartMedia,
-    Transform2D,
+    Clip, ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, MediaStorage,
+    Page, SmartMedia, Timeline, Track, TrackKind, Transform2D,
 };
 use crate::error::DocError;
 use crate::project::Project;
@@ -17,7 +19,29 @@ pub struct EvaluatedImageLayer {
     pub opacity: f32,
 }
 
-/// Pure, deterministic evaluated scene produced at `t = 0` with zero timeline overhead.
+/// Pure evaluated video clip draw call resolved at an exact `zonda-time` source timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedVideoLayer {
+    pub track_id: String,
+    pub clip_id: String,
+    pub media_id: String,
+    pub storage: MediaStorage,
+    pub asset_path: String,
+    pub source_time: Ticks,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub transform: Transform2D,
+    pub opacity: f32,
+}
+
+/// Unified evaluated layer emitted by pure [`eval`] and [`eval_deliverable_at`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum EvaluatedLayer {
+    Image(EvaluatedImageLayer),
+    Video(EvaluatedVideoLayer),
+}
+
+/// Pure, deterministic evaluated scene produced for static Compositions at `t = 0`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvaluatedScene {
     /// Always `0` for static Compositions.
@@ -31,6 +55,105 @@ pub struct EvaluatedScene {
     pub background: ColorRgba,
     /// Visible layers ordered back-to-front (painter's order).
     pub layers: Vec<EvaluatedImageLayer>,
+}
+
+/// Pure, deterministic evaluated frame emitted by [`eval`] for both static (`t = 0` fast path)
+/// and timed (`Timeline`/`Track`/`Clip`) Compositions without depending on `zonda-engine` or SQLite.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedFrame {
+    pub time: Ticks,
+    pub composition_id: String,
+    pub page_id: Option<String>,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub background: ColorRgba,
+    /// Visible layers or active clips ordered back-to-front (painter's order).
+    pub layers: Vec<EvaluatedLayer>,
+}
+
+impl From<&EvaluatedScene> for EvaluatedFrame {
+    fn from(scene: &EvaluatedScene) -> Self {
+        let EvaluatedScene {
+            time_ticks,
+            composition_id,
+            page_id,
+            canvas_width,
+            canvas_height,
+            output_width,
+            output_height,
+            background,
+            layers,
+        } = scene;
+        Self {
+            time: Ticks::new(*time_ticks),
+            composition_id: composition_id.clone(),
+            page_id: Some(page_id.clone()),
+            canvas_width: *canvas_width,
+            canvas_height: *canvas_height,
+            output_width: *output_width,
+            output_height: *output_height,
+            background: *background,
+            layers: layers.iter().cloned().map(EvaluatedLayer::Image).collect(),
+        }
+    }
+}
+
+/// Purely evaluates any static (`t = 0` fast path) or timed [`Composition`] at exact tick `t`.
+pub fn eval(
+    project: &Project,
+    composition_id: &str,
+    t: Ticks,
+) -> Result<EvaluatedFrame, DocError> {
+    project.validate()?;
+    let composition =
+        project
+            .compositions
+            .get(composition_id)
+            .ok_or_else(|| DocError::MissingReference {
+                kind: "composition",
+                id: composition_id.to_string(),
+            })?;
+
+    eval_composition_at_inner(project, composition, t, None)
+}
+
+/// Purely evaluates a [`Deliverable`] referencing any static or timed [`Composition`] at tick `t`.
+pub fn eval_deliverable_at(
+    project: &Project,
+    deliverable_id: &str,
+    t: Ticks,
+) -> Result<EvaluatedFrame, DocError> {
+    project.validate()?;
+    let deliverable =
+        project
+            .deliverables
+            .get(deliverable_id)
+            .ok_or_else(|| DocError::MissingReference {
+                kind: "deliverable",
+                id: deliverable_id.to_string(),
+            })?;
+
+    let Deliverable {
+        id: _,
+        name: _,
+        composition_id,
+        format: _,
+        width,
+        height,
+    } = deliverable;
+
+    let composition =
+        project
+            .compositions
+            .get(composition_id)
+            .ok_or_else(|| DocError::MissingReference {
+                kind: "composition",
+                id: composition_id.clone(),
+            })?;
+
+    eval_composition_at_inner(project, composition, t, Some((*width, *height)))
 }
 
 /// Purely evaluates page 0 of a static [`Composition`] at `t = 0` without I/O or timeline overhead.
@@ -116,9 +239,17 @@ pub fn eval_deliverable_pages(
             })?;
 
     let uniform_page_dims = match &composition.body {
-        CompositionKind::Static { pages } => pages
-            .first()
-            .is_some_and(|first| pages.iter().all(|p| p.width == first.width && p.height == first.height)),
+        CompositionKind::Static { pages } => pages.first().is_some_and(|first| {
+            pages
+                .iter()
+                .all(|p| p.width == first.width && p.height == first.height)
+        }),
+        CompositionKind::Timed { .. } => {
+            return Err(DocError::InvalidField {
+                field: "composition.body",
+                reason: "timed compositions must be evaluated with eval(doc, id, t)",
+            });
+        }
     };
     let output_override = if uniform_page_dims {
         Some((*width, *height))
@@ -127,6 +258,136 @@ pub fn eval_deliverable_pages(
     };
 
     eval_composition_pages_inner(project, composition, output_override)
+}
+
+fn eval_composition_at_inner(
+    project: &Project,
+    composition: &Composition,
+    t: Ticks,
+    output_override: Option<(u32, u32)>,
+) -> Result<EvaluatedFrame, DocError> {
+    if t < Ticks::ZERO {
+        return Err(DocError::InvalidField {
+            field: "time",
+            reason: "evaluation time cannot be negative",
+        });
+    }
+
+    let Composition {
+        id: composition_id,
+        name: _,
+        body,
+    } = composition;
+
+    match body {
+        CompositionKind::Static { pages } => {
+            // Static Composition fast path: evaluate page 0 at `t = 0` without timeline overhead.
+            let page = pages.first().ok_or(DocError::InvalidField {
+                field: "composition.pages",
+                reason: "static composition is missing page 0",
+            })?;
+            let scene = eval_page_inner(project, composition_id, page, output_override)?;
+            Ok(EvaluatedFrame::from(&scene))
+        }
+        CompositionKind::Timed { timeline } => {
+            eval_timed_timeline(project, composition_id, timeline, t, output_override)
+        }
+    }
+}
+
+fn eval_timed_timeline(
+    project: &Project,
+    composition_id: &str,
+    timeline: &Timeline,
+    t: Ticks,
+    output_override: Option<(u32, u32)>,
+) -> Result<EvaluatedFrame, DocError> {
+    let Timeline {
+        width: canvas_width,
+        height: canvas_height,
+        background,
+        frame_rate: _,
+        duration: _,
+        tracks,
+    } = timeline;
+
+    let (output_width, output_height) = output_override.unwrap_or((*canvas_width, *canvas_height));
+    let mut evaluated_layers = Vec::new();
+
+    for track in tracks {
+        let Track {
+            id: track_id,
+            name: _,
+            kind,
+            visible,
+            clips,
+        } = track;
+
+        if !*visible {
+            continue;
+        }
+
+        for clip in clips {
+            let range = clip.timeline_range()?;
+            if !range.contains(t) {
+                continue;
+            }
+
+            let Clip {
+                id: clip_id,
+                name: _,
+                media_id,
+                timeline_in,
+                duration: _,
+                source_in,
+                playback_rate,
+                opacity,
+                transform,
+            } = clip;
+
+            let offset = t.checked_sub(*timeline_in)?;
+            let scaled_offset = offset.checked_mul_rational(*playback_rate)?;
+            let source_time = source_in.checked_add(scaled_offset)?;
+
+            let media: &SmartMedia =
+                project
+                    .media
+                    .get(media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    })?;
+
+            match kind {
+                TrackKind::Video => {
+                    evaluated_layers.push(EvaluatedLayer::Video(EvaluatedVideoLayer {
+                        track_id: track_id.clone(),
+                        clip_id: clip_id.clone(),
+                        media_id: media.id.clone(),
+                        storage: media.storage,
+                        asset_path: media.asset_path.clone(),
+                        source_time,
+                        source_width: media.width,
+                        source_height: media.height,
+                        transform: *transform,
+                        opacity: *opacity,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(EvaluatedFrame {
+        time: t,
+        composition_id: composition_id.to_string(),
+        page_id: None,
+        canvas_width: *canvas_width,
+        canvas_height: *canvas_height,
+        output_width,
+        output_height,
+        background: *background,
+        layers: evaluated_layers,
+    })
 }
 
 fn eval_composition_pages_inner(
@@ -149,6 +410,12 @@ fn eval_composition_pages_inner(
                 });
             }
             pages
+        }
+        CompositionKind::Timed { .. } => {
+            return Err(DocError::InvalidField {
+                field: "composition.body",
+                reason: "timed compositions must be evaluated with eval(doc, id, t)",
+            });
         }
     };
 

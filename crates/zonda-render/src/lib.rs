@@ -21,4 +21,7 @@ pub use image_io::{
 };
 pub use offscreen::{ExportReport, OffscreenGpu};
 pub use pdf::{PdfInspection, PdfPageInfo, encode_pdf_bytes, inspect_pdf_bytes};
-pub use renderer::{DeviceKey, SceneRenderer, ViewportDrawParams, clamp_scissor};
+pub use renderer::{
+    DeviceKey, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
+    clamp_scissor, yuv_layer_cache_key,
+};

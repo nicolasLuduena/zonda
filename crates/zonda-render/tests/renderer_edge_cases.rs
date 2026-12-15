@@ -3,13 +3,16 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind, Page,
-    Transform2D, eval_deliverable, import_image_copy, init_project_in_dir,
+    ColorRgba, Composition, CompositionKind, Deliverable, EvaluatedFrame, EvaluatedLayer,
+    EvaluatedVideoLayer, ExportFormat, Layer, LayerKind, MediaStorage, Page, Transform2D,
+    eval_deliverable, import_image_copy, init_project_in_dir,
 };
 use zonda_render::{
     OffscreenGpu, RenderError, RgbaImageBuffer, SceneRenderer, ViewportDrawParams,
-    compare_rgba_images, encode_png_bytes,
+    Yuv420pPlaneData, YuvColorRange, YuvColorSpace, compare_rgba_images, encode_png_bytes,
+    yuv_layer_cache_key,
 };
+use zonda_time::Ticks;
 
 fn solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
@@ -365,4 +368,146 @@ fn dimensions_exceeding_device_max_texture_dimension_return_render_error_without
         ),
         "expected InvalidDimensions, got: {upload_err:?}"
     );
+}
+
+#[test]
+fn multi_track_yuv_uses_composite_track_clip_key_and_rejects_missing_upload() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, _) =
+        init_project_in_dir(&tmp.path().join("yuv-keys"), "YUV Keys", "2026-12-15T10:00:00Z")
+            .expect("init");
+
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let mut renderer = SceneRenderer::new();
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+
+    let solid_yuv = |y: u8, u: u8, v: u8| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (vec![y; 32 * 32], vec![u; 16 * 16], vec![v; 16 * 16])
+    };
+    // BT.709 limited-range Red (~220,40,40) and Blue (~40,80,221).
+    let (y_r, u_r, v_r) = solid_yuv(83, 110, 207);
+    let (y_b, u_b, v_b) = solid_yuv(86, 194, 105);
+
+    // Upload both clips with the SAME clip_id ("c1") on two distinct tracks using composite keys.
+    renderer
+        .upload_yuv420p(
+            gpu.device(),
+            gpu.queue(),
+            &yuv_layer_cache_key("track-a", "c1"),
+            Yuv420pPlaneData {
+                width: 32,
+                height: 32,
+                y_plane: &y_r,
+                u_plane: &u_r,
+                v_plane: &v_r,
+                y_stride: 32,
+                uv_stride: 16,
+                color_space: YuvColorSpace::Bt709,
+                color_range: YuvColorRange::Limited,
+            },
+        )
+        .expect("upload track-a/c1");
+    renderer
+        .upload_yuv420p(
+            gpu.device(),
+            gpu.queue(),
+            &yuv_layer_cache_key("track-b", "c1"),
+            Yuv420pPlaneData {
+                width: 32,
+                height: 32,
+                y_plane: &y_b,
+                u_plane: &u_b,
+                v_plane: &v_b,
+                y_stride: 32,
+                uv_stride: 16,
+                color_space: YuvColorSpace::Bt709,
+                color_range: YuvColorRange::Limited,
+            },
+        )
+        .expect("upload track-b/c1");
+
+    let two_track_frame = EvaluatedFrame {
+        time: Ticks::ZERO,
+        composition_id: "comp-multi".to_string(),
+        page_id: None,
+        canvas_width: 64,
+        canvas_height: 32,
+        output_width: 64,
+        output_height: 32,
+        background: ColorRgba::from_u8(0, 0, 0, 255),
+        layers: vec![
+            EvaluatedLayer::Video(EvaluatedVideoLayer {
+                track_id: "track-a".to_string(),
+                clip_id: "c1".to_string(),
+                media_id: "shared-vid".to_string(),
+                storage: MediaStorage::CopiedAsset,
+                asset_path: "assets/v.mp4".to_string(),
+                source_time: Ticks::ZERO,
+                source_width: 32,
+                source_height: 32,
+                transform: Transform2D {
+                    x: 16.0,
+                    y: 16.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            }),
+            EvaluatedLayer::Video(EvaluatedVideoLayer {
+                track_id: "track-b".to_string(),
+                clip_id: "c1".to_string(),
+                media_id: "shared-vid".to_string(),
+                storage: MediaStorage::CopiedAsset,
+                asset_path: "assets/v.mp4".to_string(),
+                source_time: Ticks::from_millis(500).expect("500ms"),
+                source_width: 32,
+                source_height: 32,
+                transform: Transform2D {
+                    x: 48.0,
+                    y: 16.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            }),
+        ],
+    };
+
+    let params = ViewportDrawParams::full_target(64, 32, wgpu::TextureFormat::Bgra8Unorm, true);
+    let rendered = gpu
+        .render_frame_offscreen(&mut renderer, &project_dir, &two_track_frame, &params)
+        .expect("render multi-track frame");
+    let left_px = &rendered.pixels[(16 * 64 + 16) * 4..(16 * 64 + 16) * 4 + 4];
+    let right_px = &rendered.pixels[(16 * 64 + 48) * 4..(16 * 64 + 48) * 4 + 4];
+    assert_eq!(left_px, &[220, 40, 40, 255]);
+    assert_eq!(right_px, &[40, 80, 221, 255]);
+
+    // A missing upload must return MissingUploadedTexture rather than silently reusing a bare
+    // `media_id` texture uploaded earlier.
+    let mut fresh_renderer = SceneRenderer::new();
+    fresh_renderer.ensure_device(gpu.device_key(), gpu.device());
+    fresh_renderer
+        .upload_yuv420p(
+            gpu.device(),
+            gpu.queue(),
+            "shared-vid",
+            Yuv420pPlaneData {
+                width: 32,
+                height: 32,
+                y_plane: &y_r,
+                u_plane: &u_r,
+                v_plane: &v_r,
+                y_stride: 32,
+                uv_stride: 16,
+                color_space: YuvColorSpace::Bt709,
+                color_range: YuvColorRange::Limited,
+            },
+        )
+        .expect("upload bare media_id");
+    let err = gpu
+        .render_frame_offscreen(&mut fresh_renderer, &project_dir, &two_track_frame, &params)
+        .expect_err("multi-clip frame missing composite uploads must fail instead of aliasing");
+    assert!(matches!(err, RenderError::MissingUploadedTexture { .. }));
 }
