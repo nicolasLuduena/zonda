@@ -718,7 +718,10 @@ ael.Component("zondad") {
             purpose = "Commit atomic Transactions and replay deterministic Undo/Redo history."
         }
         ael.Use(ref.component("zonda_media")) {
-            purpose = "Extract read-only 16kHz mono PCM16 WAV audio to temp cache files for external Media Tool plugins."
+            purpose = "Extract read-only 16kHz mono PCM16 WAV audio to temp cache files for external Media Tool plugins and decode timed video frames for render_frame visual QA."
+        }
+        ael.Use(ref.component("zonda_render")) {
+            purpose = "Render static Deliverable pages and exact zonda-time frames offscreen to PNG inside .zonda/cache/qa/ for the render_frame visual QA MCP tool."
         }
         ael.Use(ref.component("zonda_plugin")) {
             purpose = "Discover built-in/global/project-local plugins and Media Tools at startup and on explicit Reload, and generate proto::Transactions."
@@ -1024,6 +1027,10 @@ impl.Bind(ref.component("zonda_acp")) {
     code = [
         impl.symbol("client::AcpSession")
         impl.symbol("host::AgentHost")
+        impl.symbol("host::MCP_TOOL_RENDER_FRAME")
+        impl.symbol("host::RenderFrameRequest")
+        impl.symbol("host::RenderFrameResult")
+        impl.symbol("host::RenderFrameTarget")
         impl.symbol("host::build_zonda_mcp_server_config")
         impl.symbol("host::zonda_mcp_tool_descriptors")
         impl.symbol("profile::AgentProfile")
@@ -1075,6 +1082,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda/tests/acceptance_workspace_and_ael.rs")
         impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
+        impl.file("crates/zonda-acp/tests/acceptance_render_frame_host_contract.rs")
     ]
 }
 
@@ -1099,6 +1107,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
@@ -1125,6 +1134,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
         impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_import_and_export_cli.rs")
@@ -1166,6 +1176,7 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
         impl.file("crates/zonda-media/tests/acceptance_audio_mix_and_aac_mp4.rs")
+        impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
         impl.file("crates/zonda/tests/acceptance_render_frame_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_export_cli.rs")
         impl.file("crates/zonda/tests/acceptance_mp4_audio_export_cli.rs")
@@ -1200,6 +1211,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
         impl.file("crates/zondad/tests/acceptance_copy_doc_ws_sync.rs")
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")

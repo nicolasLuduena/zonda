@@ -31,6 +31,7 @@ use zonda_plugin::{
     build_transcript_caption_transaction, parse_whisper_output_bytes,
 };
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
+use zonda_render::{OffscreenGpu, RenderError};
 use zonda_time::Ticks;
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback};
@@ -245,6 +246,7 @@ pub(crate) struct AppState {
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
+    pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     pub(crate) chats: Arc<ChatManager>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
@@ -534,6 +536,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     default_projects_dir: thread_proj_dir,
                     sessions: Arc::new(Mutex::new(BTreeMap::new())),
                     plugins: Arc::new(Mutex::new(initial_plugins)),
+                    offscreen_gpu: Arc::new(Mutex::new(None)),
                     chats,
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
@@ -1726,6 +1729,7 @@ impl IntoResponse for ApiError {
                 PluginError::ManifestTooLarge { .. } | PluginError::OutputTooLarge { .. },
             )
             | DaemonError::Media(MediaError::AudioLimitExceeded { .. })
+            | DaemonError::Render(RenderError::Doc(DocError::FileTooLarge { .. }))
             | DaemonError::Acp(AcpError::FileTooLarge { .. } | AcpError::MessageTooLarge { .. }) => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
@@ -1743,6 +1747,9 @@ impl IntoResponse for ApiError {
             | DaemonError::Engine(EngineError::Doc(DocError::Io { source, .. }))
             | DaemonError::Plugin(PluginError::Io { source, .. })
             | DaemonError::Media(MediaError::Io { source, .. })
+            | DaemonError::Render(
+                RenderError::Io { source, .. } | RenderError::Doc(DocError::Io { source, .. }),
+            )
             | DaemonError::Acp(AcpError::Io { source, .. })
             | DaemonError::Io { source, .. }
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -1761,6 +1768,15 @@ impl IntoResponse for ApiError {
                 | MediaError::OpenFailed { .. }
                 | MediaError::InvalidDimensions { .. }
                 | MediaError::UnsupportedFormat { .. },
+            )
+            | DaemonError::Render(
+                RenderError::Doc(_)
+                | RenderError::InvalidDimensions { .. }
+                | RenderError::InvalidBufferLength { .. }
+                | RenderError::ImageDimensionMismatch { .. }
+                | RenderError::InvalidTextLayer { .. }
+                | RenderError::TextLayoutExceededLimits { .. }
+                | RenderError::ImageDecode { .. },
             )
             | DaemonError::InvalidMediaToolRequest { .. }
             | DaemonError::Acp(
@@ -1797,6 +1813,7 @@ impl IntoResponse for ApiError {
                 | AcpError::Io { .. },
             )
             | DaemonError::Media(_)
+            | DaemonError::Render(_)
             | DaemonError::MediaToolFailed { .. }
             | DaemonError::StartupTimeout { .. }
             | DaemonError::DaemonBinaryNotFound
