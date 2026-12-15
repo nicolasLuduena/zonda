@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use zonda_acp::{
@@ -298,10 +298,35 @@ fn resolve_active_brand_kit_input(
             .unwrap_or_else(|| applied.voice_notes.clone()),
     };
 
+    // Build the set of variable IDs previously declared by `applied`'s manifest so that if a
+    // refreshed manifest (`manifest_opt`) removed a token on Reload, the fallback loop below does
+    // not reinsert the stale binding while still preserving genuinely additional owned variables.
+    let mut applied_manifest_var_ids: BTreeSet<String> = BTreeSet::new();
+    if manifest_opt.is_some() {
+        for key in applied.palette.keys() {
+            applied_manifest_var_ids.insert(format!("color.{key}"));
+        }
+        for key in applied.typography.keys() {
+            applied_manifest_var_ids.insert(format!("font.{key}"));
+        }
+        for key in applied.font_sizes.keys() {
+            applied_manifest_var_ids.insert(format!("font_size.{key}"));
+        }
+        if applied.logo_path.is_some() {
+            applied_manifest_var_ids.insert(BRAND_KIT_LOGO_VARIABLE_ID.to_string());
+        }
+        for bound_id in &applied.bound_variables {
+            applied_manifest_var_ids.insert(bound_id.clone());
+        }
+    }
+
     // Include any additional Core Variables explicitly tagged with this Brand Kit's ownership ext.
     for (var_id, variable) in &project.variables {
         let id_str = var_id.as_str();
-        if id_str == BRAND_KIT_VOICE_NOTES_VARIABLE_ID || tokens.contains_key(id_str) {
+        if id_str == BRAND_KIT_VOICE_NOTES_VARIABLE_ID
+            || tokens.contains_key(id_str)
+            || applied_manifest_var_ids.contains(id_str)
+        {
             continue;
         }
         let owned_by_kit = variable

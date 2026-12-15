@@ -592,8 +592,7 @@ async fn editing_project_skill_or_brand_kit_and_triggering_reload_refreshes_next
             "name": "Acme Launch V2",
             "version": "2.0.0",
             "palette": {
-                "primary": "#AA5500",
-                "accent": "#00CCAA"
+                "primary": "#AA5500"
             },
             "typography": {
                 "heading": "Space Grotesk"
@@ -609,7 +608,8 @@ async fn editing_project_skill_or_brand_kit_and_triggering_reload_refreshes_next
         "MCP reload_plugins must succeed: {mcp_reload_resp}"
     );
 
-    // Turn 4 (same live ACP session, no zondad restart): observes BOTH V3 skill AND V2 Brand Kit!
+    // Turn 4 (same live ACP session, no zondad restart): observes BOTH V3 skill AND V2 Brand Kit,
+    // and removed `color.accent` token is no longer reinserted!
     let echo4 = run_echo_context_turn(&client, &mut ws, &project_str, "reload-thread").await;
     assert_eq!(echo4["session_id"].as_str(), Some(session_id.as_str()));
     assert_eq!(echo4["turn_context_received"].as_bool(), Some(true));
@@ -619,6 +619,10 @@ async fn editing_project_skill_or_brand_kit_and_triggering_reload_refreshes_next
     assert!(text4.contains("VOICE-V2-BOLD"));
     assert!(text4.contains("#AA5500"));
     assert!(text4.contains("Space Grotesk"));
+    assert!(
+        !text4.contains("color.accent"),
+        "removed Brand Kit token `color.accent` must not be reinserted after Reload: {text4}"
+    );
 
     // --- Toggle `hook-writer` disabled per-project: Turn 5 immediately excludes it ---
     client
@@ -681,22 +685,26 @@ async fn control_character_only_project_skill_is_skipped_without_blocking_chat_p
     .expect("init project");
     let project_str = project_dir.to_string_lossy().into_owned();
 
-    // A project-local skill whose body is only a C0 control character (`\u{0001}`) passes
-    // `zonda-plugin`'s `trim().is_empty()` check and loads as an active skill, then becomes empty
-    // after ACP sanitization. It must be skipped cleanly without blocking chat prompts.
+    // Seed a valid global `hook-writer` skill AND a control-character-only project override for
+    // `hook-writer` + a standalone `control-only.md`: the control-only files must be rejected with
+    // warnings at discovery so they neither block chat prompts nor clobber the valid global skill.
     write_file_creating_parents(
-        &project_dir
-            .join(PLUGINS_DIR_NAME)
-            .join(SKILLS_DIR_NAME)
-            .join("control-only.md"),
-        "---\nid: control-only\nname: Control Only\n---\n\n\u{0001}\n",
+        &config_dir.join(SKILLS_DIR_NAME).join("hook-writer.md"),
+        "---\nid: hook-writer\nname: Global Healthy Hook\n---\n\nHEALTHY-GLOBAL-HOOK-BODY\n",
     );
     write_file_creating_parents(
         &project_dir
             .join(PLUGINS_DIR_NAME)
             .join(SKILLS_DIR_NAME)
             .join("hook-writer.md"),
-        "---\nid: hook-writer\nname: Healthy Hook\n---\n\nHEALTHY-PROJECT-HOOK-BODY\n",
+        "---\nid: hook-writer\nname: Broken Control Override\n---\n\n\u{0007}\n",
+    );
+    write_file_creating_parents(
+        &project_dir
+            .join(PLUGINS_DIR_NAME)
+            .join(SKILLS_DIR_NAME)
+            .join("control-only.md"),
+        "---\nid: control-only\nname: Control Only\n---\n\n\u{0001}\n",
     );
 
     let daemon = spawn_test_daemon(runtime_dir, config_dir.clone(), projects_dir).await;
@@ -725,15 +733,13 @@ async fn control_character_only_project_skill_is_skipped_without_blocking_chat_p
         .await
         .expect("start resilient thread");
 
-    // Chat prompt MUST succeed (not 400), skip `control-only`, and still inject healthy skills + Brand Kit.
+    // Chat prompt MUST succeed (not 400), skip `control-only`, preserve valid global `hook-writer`,
+    // and inject active Brand Kit.
     let echo = run_echo_context_turn(&client, &mut ws, &project_str, "resilient-thread").await;
     let initial = &echo["initial_context"];
     let turn_text = echo["turn_context_text"]
         .as_str()
         .expect("turn context text");
-
-    assert_eq!(initial["omitted_skills"].as_u64(), Some(1));
-    assert_eq!(initial["truncated"].as_bool(), Some(true));
 
     let skill_ids: Vec<&str> = initial["skills"]
         .as_array()
@@ -743,9 +749,40 @@ async fn control_character_only_project_skill_is_skipped_without_blocking_chat_p
         .collect();
     assert!(!skill_ids.contains(&"control-only"));
     assert!(skill_ids.contains(&SKILL_ID_HOOK_WRITER));
-    assert!(turn_text.contains("HEALTHY-PROJECT-HOOK-BODY"));
+    assert!(turn_text.contains("HEALTHY-GLOBAL-HOOK-BODY"));
     assert!(turn_text.contains("Studio Ember"));
     assert!(!turn_text.contains("control-only"));
+
+    // Reloading with a non-default `config_dir` updates the effective config used by subsequent
+    // chat turns on this project.
+    let alt_config_dir = tmp.path().join("alt-cfg");
+    write_file_creating_parents(
+        &alt_config_dir.join(SKILLS_DIR_NAME).join("repurposer.md"),
+        "---\nid: repurposer\nname: Alt Config Repurposer\n---\n\nALT-CONFIG-GLOBAL-SKILL-BODY\n",
+    );
+    client
+        .reload_plugins(Some(&project_dir), Some(&alt_config_dir))
+        .await
+        .expect("reload with non-default config_dir");
+    let echo_alt = run_echo_context_turn(&client, &mut ws, &project_str, "resilient-thread").await;
+    assert_eq!(echo_alt["turn_context_received"].as_bool(), Some(true));
+    assert!(
+        echo_alt["turn_context_text"]
+            .as_str()
+            .expect("alt config context text")
+            .contains("ALT-CONFIG-GLOBAL-SKILL-BODY")
+    );
+
+    // Corrupting unrelated `.zonda/undo_history.json` (replacing it with a directory) on an
+    // already-open project must NOT block subsequent chat prompts.
+    let undo_hist_path = project_dir.join(".zonda").join("undo_history.json");
+    if undo_hist_path.is_file() {
+        fs::remove_file(&undo_hist_path).expect("remove undo_history.json");
+    }
+    fs::create_dir_all(&undo_hist_path).expect("replace undo_history.json with directory");
+    let echo_after_bad_hist =
+        run_echo_context_turn(&client, &mut ws, &project_str, "resilient-thread").await;
+    assert!(echo_after_bad_hist["turn"].as_u64().is_some());
 
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown daemon");

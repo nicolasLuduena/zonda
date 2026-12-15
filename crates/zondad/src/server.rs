@@ -250,7 +250,13 @@ fn compute_project_hashes(
     Ok((doc_hash, hist_hash, docs_hash))
 }
 
-type PluginCache = Arc<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>>>;
+#[derive(Default)]
+struct PluginCacheState {
+    generation: u64,
+    entries: BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>,
+}
+
+type PluginCache = Arc<Mutex<PluginCacheState>>;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -259,6 +265,7 @@ pub(crate) struct AppState {
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
+    project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
     pub(crate) chats: Arc<ChatManager>,
@@ -387,28 +394,75 @@ impl AppState {
         cache.insert(key, registry);
     }
 
+    async fn record_project_plugin_config(&self, project_dir: Option<&Path>, cfg_dir: &Path) {
+        let Some(proj) = project_dir else {
+            return;
+        };
+        let mut map = self.project_plugin_configs.lock().await;
+        if !map.contains_key(proj)
+            && map.len() >= MAX_CACHED_PLUGIN_VIEWS
+            && let Some(evict) = map.keys().next().cloned()
+        {
+            let _ = map.remove(&evict);
+        }
+        map.insert(proj.to_path_buf(), cfg_dir.to_path_buf());
+    }
+
+    async fn resolve_project_plugin_config_dir(
+        &self,
+        canonical_dir: &Path,
+    ) -> Result<PathBuf, DaemonError> {
+        {
+            let map = self.project_plugin_configs.lock().await;
+            if let Some(cfg) = map.get(canonical_dir) {
+                return Ok(cfg.clone());
+            }
+        }
+        self.resolve_effective_config_dir(None)
+    }
+
     async fn get_or_load_plugins(
         &self,
         cfg_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PluginRegistry, DaemonError> {
+        self.record_project_plugin_config(project_dir, cfg_dir).await;
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
         let key = (cfg_key, project_dir.map(Path::to_path_buf));
-        {
-            let cache = self.plugins.lock().await;
-            if let Some(existing) = cache.get(&key) {
+
+        const MAX_RELOAD_RACE_RETRIES: usize = 3;
+        for attempt in 0..MAX_RELOAD_RACE_RETRIES {
+            let start_gen = {
+                let cache = self.plugins.lock().await;
+                if let Some(existing) = cache.entries.get(&key) {
+                    return Ok(existing.clone());
+                }
+                cache.generation
+            };
+
+            let discovered = Self::discover_plugins_blocking(
+                cfg_dir.to_path_buf(),
+                project_dir.map(Path::to_path_buf),
+            )
+            .await?;
+
+            let mut cache = self.plugins.lock().await;
+            if let Some(existing) = cache.entries.get(&key) {
                 return Ok(existing.clone());
             }
+            if cache.generation != start_gen {
+                // A Reload completed while we were scanning disk; never publish a stale result.
+                if attempt + 1 < MAX_RELOAD_RACE_RETRIES {
+                    continue;
+                }
+                return Ok(discovered);
+            }
+            Self::insert_bounded_plugin_cache(&mut cache.entries, key, discovered.clone());
+            return Ok(discovered);
         }
-        let discovered =
-            Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
-                .await?;
-        let mut cache = self.plugins.lock().await;
-        if let Some(existing) = cache.get(&key) {
-            return Ok(existing.clone());
-        }
-        Self::insert_bounded_plugin_cache(&mut cache, key, discovered.clone());
-        Ok(discovered)
+
+        Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
+            .await
     }
 
     /// Recomputes per-project skill overrides from the authoritative open session (or `zonda.json`
@@ -462,18 +516,20 @@ impl AppState {
         cfg_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PluginRegistry, DaemonError> {
+        self.record_project_plugin_config(project_dir, cfg_dir).await;
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
         let discovered =
             Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
                 .await?;
         let mut cache = self.plugins.lock().await;
+        cache.generation = cache.generation.saturating_add(1);
         match project_dir {
             Some(proj) => {
                 // Invalidate global-only cached view for this config_dir so any updated global
                 // plugins are also observed on subsequent global-only queries.
-                let _ = cache.remove(&(cfg_key.clone(), None));
+                let _ = cache.entries.remove(&(cfg_key.clone(), None));
                 Self::insert_bounded_plugin_cache(
-                    &mut cache,
+                    &mut cache.entries,
                     (cfg_key, Some(proj.to_path_buf())),
                     discovered.clone(),
                 );
@@ -481,8 +537,14 @@ impl AppState {
             None => {
                 // Global reload invalidates cached project-scoped views for this config_dir so
                 // subsequent requests pick up updated global plugins alongside project overrides.
-                cache.retain(|(cached_cfg, _), _| cached_cfg != &cfg_key);
-                Self::insert_bounded_plugin_cache(&mut cache, (cfg_key, None), discovered.clone());
+                cache
+                    .entries
+                    .retain(|(cached_cfg, _), _| cached_cfg != &cfg_key);
+                Self::insert_bounded_plugin_cache(
+                    &mut cache.entries,
+                    (cfg_key, None),
+                    discovered.clone(),
+                );
             }
         }
         Ok(discovered)
@@ -495,11 +557,11 @@ impl AppState {
     ) -> Result<RenderedSessionContext, DaemonError> {
         let project = {
             let mut session = session_lock.lock().await;
-            self.reload_session_and_notify(canonical_dir, &mut session)?;
+            let _ = self.reload_session_and_notify(canonical_dir, &mut session);
             session.engine.project().clone()
         };
 
-        let cfg_dir = self.resolve_effective_config_dir(None)?;
+        let cfg_dir = self.resolve_project_plugin_config_dir(canonical_dir).await?;
         let mut registry = self.get_or_load_plugins(&cfg_dir, Some(canonical_dir)).await?;
         let project_ext = read_project_skills_ext(&project).ok().flatten();
         registry.apply_project_disable_state(project_ext.as_ref());
@@ -615,7 +677,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     default_config_dir: thread_cfg_dir,
                     default_projects_dir: thread_proj_dir,
                     sessions: Arc::new(Mutex::new(BTreeMap::new())),
-                    plugins: Arc::new(Mutex::new(initial_plugins)),
+                    plugins: Arc::new(Mutex::new(PluginCacheState {
+                        generation: 0,
+                        entries: initial_plugins,
+                    })),
+                    project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
                     chats,
@@ -1554,18 +1620,18 @@ async fn handle_toggle_skill(
 
             // Update all cached views for this config_dir in-place without rescanning `.md` files.
             let mut cache = state.plugins.lock().await;
-            for ((cached_cfg, _), reg) in cache.iter_mut() {
+            for ((cached_cfg, _), reg) in cache.entries.iter_mut() {
                 if cached_cfg == &cfg_key {
                     reg.apply_global_disable_state(&global_state);
                 }
             }
             let view_key = (cfg_key, project_dir.clone());
-            let mut updated = if let Some(existing) = cache.get(&view_key).cloned() {
+            let mut updated = if let Some(existing) = cache.entries.get(&view_key).cloned() {
                 existing
             } else {
                 let mut updated = initial_registry;
                 updated.apply_global_disable_state(&global_state);
-                AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
+                AppState::insert_bounded_plugin_cache(&mut cache.entries, view_key, updated.clone());
                 updated
             };
             drop(cache);
@@ -1622,13 +1688,13 @@ async fn handle_toggle_skill(
 
             let view_key = (cfg_key, Some(canon_dir));
             let mut cache = state.plugins.lock().await;
-            if let Some(existing) = cache.get_mut(&view_key) {
+            if let Some(existing) = cache.entries.get_mut(&view_key) {
                 existing.apply_project_disable_state(project_ext.as_ref());
                 existing.clone()
             } else {
                 let mut updated = initial_registry;
                 updated.apply_project_disable_state(project_ext.as_ref());
-                AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
+                AppState::insert_bounded_plugin_cache(&mut cache.entries, view_key, updated.clone());
                 updated
             }
         }
@@ -2253,17 +2319,10 @@ async fn handle_chat_prompt(
 ) -> Result<Json<ChatPromptResponse>, ApiError> {
     let req: ChatPromptRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-    let session_context = match state
+    let session_context = state
         .assemble_acp_session_context(&canonical_dir, &session_lock)
         .await
-    {
-        Ok(ctx) => Some(ctx),
-        Err(
-            DaemonError::Plugin(_)
-            | DaemonError::Acp(zonda_acp::AcpError::InvalidContext { .. }),
-        ) => None,
-        Err(err) => return Err(err.into()),
-    };
+        .ok();
     let hook_state = state.clone();
     let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
         let st = hook_state.clone();

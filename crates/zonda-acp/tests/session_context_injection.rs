@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use tempfile::TempDir;
 use zonda_acp::{
-    AcpError, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, BrandTokenEntry,
+    AcpError, AcpLimits, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, BrandTokenEntry,
     ContextSkillSource, InjectedBrandKitInput, InjectedSkillInput, RenderedSessionContext,
     SESSION_CONTEXT_SCHEMA_VERSION, SessionContextInput, SessionContextLimits, StopReason,
 };
@@ -117,8 +117,8 @@ fn context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_gen
         assert!(res.rendered_markdown.contains(&format!("Locale: {locale}")));
     }
 
-    // Invalid BCP-47 locales fail cleanly with AcpError::InvalidContext.
-    for bad in ["", "123", "en_US", "../etc/passwd", "es\0"] {
+    // Invalid BCP-47 locales (including duplicate variants) fail cleanly with AcpError::InvalidContext.
+    for bad in ["", "123", "en_US", "../etc/passwd", "es\0", "de-DE-1901-1901"] {
         let err = RenderedSessionContext::assemble_default(SessionContextInput {
             project_title: "Bad Locale".to_string(),
             locale: bad.to_string(),
@@ -421,4 +421,150 @@ fn malformed_untrusted_skills_and_brand_kit_are_skipped_without_failing_context_
     assert_eq!(ctx.skills[0].id, "healthy-skill");
     assert!(ctx.rendered_markdown.contains("HEALTHY-SKILL-CONTENT"));
     assert!(!ctx.rendered_markdown.contains("control-only"));
+}
+
+#[test]
+fn long_skill_ids_deduplicate_by_full_id_and_unusable_project_override_preserves_global_skill() {
+    let shared_prefix = "s".repeat(260);
+    let id_a = format!("{shared_prefix}-alpha");
+    let id_b = format!("{shared_prefix}-beta");
+
+    let ctx = RenderedSessionContext::assemble_default(SessionContextInput {
+        project_title: "Long IDs & Precedence".to_string(),
+        locale: "en".to_string(),
+        brand_kit: None,
+        skills: vec![
+            InjectedSkillInput {
+                id: id_a.clone(),
+                name: "Long A".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: None,
+                body: "BODY-LONG-ALPHA".to_string(),
+            },
+            InjectedSkillInput {
+                id: id_b.clone(),
+                name: "Long B".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: None,
+                body: "BODY-LONG-BETA".to_string(),
+            },
+            // Valid global skill + control-character-only project override with same ID:
+            // usable global skill must survive!
+            InjectedSkillInput {
+                id: "hook-writer".to_string(),
+                name: "Global Hook".to_string(),
+                source: ContextSkillSource::Global,
+                locale: "en".to_string(),
+                description: None,
+                body: "USABLE-GLOBAL-HOOK".to_string(),
+            },
+            InjectedSkillInput {
+                id: "hook-writer".to_string(),
+                name: "Broken Project Hook".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: None,
+                body: "\u{0007}\u{0001}".to_string(),
+            },
+        ],
+    })
+    .expect("assemble long IDs and override fallback");
+
+    let ids: Vec<&str> = ctx.skills.iter().map(|s| s.id.as_str()).collect();
+    assert!(ids.contains(&id_a.as_str()), "long id A must not collide");
+    assert!(ids.contains(&id_b.as_str()), "long id B must not collide");
+    assert!(ctx.rendered_markdown.contains("BODY-LONG-ALPHA"));
+    assert!(ctx.rendered_markdown.contains("BODY-LONG-BETA"));
+
+    let hook = ctx
+        .skills
+        .iter()
+        .find(|s| s.id == "hook-writer")
+        .expect("usable global hook-writer must remain when project override is control-only");
+    assert_eq!(hook.source, ContextSkillSource::Global);
+    assert!(hook.body.contains("USABLE-GLOBAL-HOOK"));
+    assert_eq!(ctx.omitted_skills, 1);
+}
+
+#[tokio::test]
+async fn wire_budget_omits_optional_context_to_preserve_large_prompt_and_retries_next_turn() {
+    let tmp = TempDir::new().expect("tempdir");
+    // Small wire limit: large enough for a ~1500-byte user prompt on its own, or a small prompt
+    // plus context, but NOT large enough for a ~1500-byte user prompt + ~1200-byte context together.
+    let profile = AgentProfile {
+        kind: AgentProfileKind::Mock,
+        program: mock_acp_bin(),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        limits: AcpLimits {
+            max_message_bytes: 4096,
+            ..AcpLimits::default()
+        },
+    };
+
+    let ctx = RenderedSessionContext::assemble(
+        SessionContextInput {
+            project_title: "Wire Budget".to_string(),
+            locale: "en".to_string(),
+            brand_kit: None,
+            skills: vec![InjectedSkillInput {
+                id: "hook-writer".to_string(),
+                name: "Hook Writer".to_string(),
+                source: ContextSkillSource::Project,
+                locale: "en".to_string(),
+                description: None,
+                body: format!("WIRE-CTX-MARKER {}", "x".repeat(400)),
+            }],
+        },
+        SessionContextLimits {
+            max_total_bytes: 768,
+            ..SessionContextLimits::default()
+        },
+    )
+    .expect("assemble small context");
+
+    let session = AcpSession::spawn(&profile, tmp.path(), Vec::new())
+        .await
+        .expect("spawn session");
+
+    // Turn 1: user prompt (~3000 bytes) fits under 4096 bytes alone, but NOT with context.
+    // Must succeed without MessageTooLarge AND must NOT mark context delivered.
+    let big_prompt = format!("[acp-echo-context] {}", "p".repeat(2950));
+    let (events1, stop1) = session
+        .start_prompt_with_context(&big_prompt, Some(&ctx))
+        .await
+        .expect("large prompt must succeed by omitting optional context")
+        .collect_events()
+        .await
+        .expect("collect turn 1");
+    assert_eq!(stop1, StopReason::EndTurn);
+    let echo1: Value = serde_json::from_str(&collect_text(&events1)).expect("parse echo 1");
+    assert_eq!(echo1["turn_context_received"].as_bool(), Some(false));
+    assert_eq!(session.last_delivered_context_fingerprint().await, None);
+
+    // Turn 2: short prompt has headroom, so previously omitted context is now delivered!
+    let (events2, stop2) = session
+        .start_prompt_with_context("[acp-echo-context]", Some(&ctx))
+        .await
+        .expect("short follow-up prompt delivers pending context")
+        .collect_events()
+        .await
+        .expect("collect turn 2");
+    assert_eq!(stop2, StopReason::EndTurn);
+    let echo2: Value = serde_json::from_str(&collect_text(&events2)).expect("parse echo 2");
+    assert_eq!(echo2["turn_context_received"].as_bool(), Some(true));
+    assert!(
+        echo2["turn_context_text"]
+            .as_str()
+            .expect("turn 2 context text")
+            .contains("WIRE-CTX-MARKER")
+    );
+    assert_eq!(
+        session.last_delivered_context_fingerprint().await.as_deref(),
+        Some(ctx.fingerprint.as_str())
+    );
+
+    session.close().await.expect("close session");
 }

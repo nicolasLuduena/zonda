@@ -279,18 +279,22 @@ impl RenderedSessionContext {
         let mut overall_truncated = title_trunc;
         let mut omitted_skills: usize = 0;
 
-        // Deduplicate skills deterministically by ID, keeping highest-precedence source on collision.
-        // Untrusted skills that fail sanitization (invalid id/locale) are skipped and counted rather
-        // than aborting session context assembly for the entire project.
+        // Deduplicate skills deterministically by full validated ID, keeping highest-precedence
+        // usable source on collision. Untrusted skills that fail sanitization (invalid id/locale
+        // or empty body after sanitization) are skipped and counted before precedence selection
+        // so a malformed higher-precedence skill never hides a usable lower-precedence skill.
         let mut dedup_skills: BTreeMap<String, InjectedSkillInput> = BTreeMap::new();
         for skill in skills {
-            let (clean_id, _) = sanitize_single_line(&skill.id, MAX_SINGLE_LINE_META_BYTES);
+            let clean_id = sanitize_single_line_unbounded(&skill.id);
+            let sanitized_body = sanitize_multiline(&skill.body);
+            let body_usable = !neutralize_context_tags(sanitized_body.trim()).is_empty();
             if clean_id.is_empty()
                 || clean_id.contains("..")
                 || clean_id.contains('/')
                 || clean_id.contains('\\')
                 || clean_id.chars().any(char::is_whitespace)
                 || validate_bcp47_locale(&skill.locale).is_err()
+                || !body_usable
             {
                 omitted_skills = omitted_skills.saturating_add(1);
                 overall_truncated = true;
@@ -515,6 +519,7 @@ pub fn validate_bcp47_locale(tag: &str) -> Result<(), AcpError> {
     let mut in_extension = false;
     let mut ext_has_subtag = false;
     let mut seen_singletons: Vec<u8> = Vec::new();
+    let mut seen_variants: Vec<String> = Vec::new();
 
     for sub in subtags {
         if sub.is_empty() || sub.len() > 8 {
@@ -553,13 +558,18 @@ pub fn validate_bcp47_locale(tag: &str) -> Result<(), AcpError> {
             continue;
         }
 
-        // Variant subtag: 5..=8 alphanum OR DIGIT + 3 alphanum.
+        // Variant subtag: 5..=8 alphanum OR DIGIT + 3 alphanum (unique case-insensitively per RFC 5646).
         let is_variant = (5..=8).contains(&sub.len())
             || (sub.len() == 4
                 && sub.as_bytes().first().is_some_and(u8::is_ascii_digit));
         if !is_variant {
             return Err(invalid("invalid BCP-47 variant or subtag ordering"));
         }
+        let lower_variant = sub.to_ascii_lowercase();
+        if seen_variants.contains(&lower_variant) {
+            return Err(invalid("duplicate BCP-47 variant subtag"));
+        }
+        seen_variants.push(lower_variant);
     }
 
     if in_extension && !ext_has_subtag {
@@ -847,8 +857,8 @@ fn render_skill_markdown(skill: &InjectedSkill) -> String {
     out
 }
 
-fn sanitize_single_line(raw: &str, max_bytes: usize) -> (String, bool) {
-    let mut cleaned = String::with_capacity(raw.len().min(max_bytes));
+fn sanitize_single_line_unbounded(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
     let mut prev_space = false;
     for ch in raw.chars() {
         if ch == '\0' {
@@ -871,8 +881,12 @@ fn sanitize_single_line(raw: &str, max_bytes: usize) -> (String, bool) {
             prev_space = false;
         }
     }
-    let trimmed = cleaned.trim();
-    truncate_utf8_bytes(trimmed, max_bytes, INLINE_TRUNCATION_MARKER)
+    cleaned.trim().to_string()
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize) -> (String, bool) {
+    let cleaned = sanitize_single_line_unbounded(raw);
+    truncate_utf8_bytes(&cleaned, max_bytes, INLINE_TRUNCATION_MARKER)
 }
 
 fn sanitize_multiline(raw: &str) -> String {
@@ -1022,6 +1036,7 @@ mod tests {
             "-en",
             "en-a-",
             "en-a-b-a-c",
+            "de-DE-1901-1901",
             "en-x",
             "es\0evil",
         ] {

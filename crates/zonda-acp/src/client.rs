@@ -399,15 +399,35 @@ impl AcpSession {
             obj.insert("_meta".to_string(), json!({ "zondaContext": ctx_val }));
         }
 
-        let msg = json!({
+        let mut msg = json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "method": "session/prompt",
             "params": params
         });
-        let encoded_len = serde_json::to_vec(&msg)
+        let mut encoded_len = serde_json::to_vec(&msg)
             .map_err(|source| AcpError::MalformedJson { source })?
             .len();
+        if encoded_len > self.limits.max_message_bytes && delivered_fingerprint.is_some() {
+            // Preserve the user prompt by omitting optional session context when the combined
+            // message exceeds wire limits; leave `delivered_fingerprint = None` so context is
+            // retried on a subsequent turn once wire headroom allows.
+            msg = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": self.session_id,
+                    "prompt": [
+                        { "type": "text", "text": prompt }
+                    ]
+                }
+            });
+            delivered_fingerprint = None;
+            encoded_len = serde_json::to_vec(&msg)
+                .map_err(|source| AcpError::MalformedJson { source })?
+                .len();
+        }
         if encoded_len > self.limits.max_message_bytes {
             return Err(AcpError::MessageTooLarge {
                 actual: encoded_len,
