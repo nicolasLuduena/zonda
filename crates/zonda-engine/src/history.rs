@@ -150,6 +150,13 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
         | DiffOp::DocumentReplaced {
             previous: _,
             next: _,
+            previous_copy_docs: _,
+            next_copy_docs: _,
+        }
+        | DiffOp::CopyDocCreated {
+            deliverable_id: _,
+            copy_doc: _,
+            content: _,
         }
         | DiffOp::CompositionResized {
             composition_id: _,
@@ -201,6 +208,11 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             composition_id: _,
             index: _,
             track_id: _,
+        }
+        | DiffOp::CopyDocRemoved {
+            deliverable_id: _,
+            copy_doc_id: _,
+            path: _,
         } => false,
     }
 }
@@ -300,10 +312,31 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             old_locked: *new_locked,
             new_locked: *old_locked,
         }),
-        DiffOp::DocumentReplaced { previous, next } => Some(DiffOp::DocumentReplaced {
+        DiffOp::DocumentReplaced {
+            previous,
+            next,
+            previous_copy_docs,
+            next_copy_docs,
+        } => Some(DiffOp::DocumentReplaced {
             previous: next.clone(),
             next: previous.clone(),
+            previous_copy_docs: next_copy_docs.clone(),
+            next_copy_docs: previous_copy_docs.clone(),
         }),
+        DiffOp::CopyDocCreated {
+            deliverable_id,
+            copy_doc,
+            content: _,
+        } => Some(DiffOp::CopyDocRemoved {
+            deliverable_id: deliverable_id.clone(),
+            copy_doc_id: copy_doc.id.clone(),
+            path: copy_doc.path.clone(),
+        }),
+        DiffOp::CopyDocRemoved {
+            deliverable_id: _,
+            copy_doc_id: _,
+            path: _,
+        } => None,
         DiffOp::CompositionResized {
             composition_id,
             old_dimensions,

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, Ticks, TimeError, TimeRange};
 
+use crate::copy_doc::{CopyDoc, MAX_COPY_DOCS_PER_DELIVERABLE};
 use crate::error::DocError;
 use crate::media::{validate_path_reference, validate_relative_asset_path};
 use crate::transcript::TranscriptAsset;
@@ -1215,7 +1216,7 @@ impl ExportFormat {
     }
 }
 
-/// Concrete exportable output unit binding target format and dimensions to a [`Composition`].
+/// Concrete exportable output unit binding target format, dimensions, and attached Copy Docs to a [`Composition`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deliverable {
@@ -1225,6 +1226,8 @@ pub struct Deliverable {
     pub format: ExportFormat,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_docs: Vec<CopyDoc>,
 }
 
 impl Deliverable {
@@ -1239,6 +1242,7 @@ impl Deliverable {
             format,
             width,
             height,
+            copy_docs,
         } = self;
 
         validate_identifier(id, "deliverable.id")?;
@@ -1258,6 +1262,29 @@ impl Deliverable {
             | ExportFormat::Mp4 => {}
         }
         validate_dimensions(*width, *height, "deliverable.dimensions")?;
+        if copy_docs.len() > MAX_COPY_DOCS_PER_DELIVERABLE {
+            return Err(DocError::InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "deliverable exceeds maximum attached copy docs",
+            });
+        }
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_paths = BTreeSet::new();
+        for doc in copy_docs {
+            doc.validate()?;
+            if !seen_ids.insert(doc.id.as_str()) {
+                return Err(DocError::InvalidField {
+                    field: "deliverable.copy_docs",
+                    reason: "duplicate copy doc id within deliverable",
+                });
+            }
+            if !seen_paths.insert(doc.path.as_str()) {
+                return Err(DocError::InvalidField {
+                    field: "deliverable.copy_docs",
+                    reason: "duplicate copy doc path within deliverable",
+                });
+            }
+        }
         Ok(())
     }
 }

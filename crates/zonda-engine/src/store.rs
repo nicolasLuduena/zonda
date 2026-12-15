@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{
-    DocError, ParseLimits, Project, load_project_dir_with_limits, read_copy_docs, save_project_dir,
-    sync_copy_docs_to_disk, validate_copy_doc_sync_targets, validate_json_depth,
+    DocError, ParseLimits, Project, load_project_dir_with_limits, read_copy_doc, read_copy_docs,
+    remove_copy_doc_file, resolve_copy_doc_path, save_project_dir, validate_copy_doc_sync_targets,
+    validate_json_depth, write_copy_doc_atomic,
 };
 use zonda_proto::{Command, DocumentDiff, Transaction};
 
@@ -35,8 +36,8 @@ impl ProjectEngine {
     /// Opens an existing Zonda Project folder with explicit pre-decode [`ParseLimits`].
     pub fn open_with_limits(project_dir: &Path, limits: ParseLimits) -> Result<Self, EngineError> {
         let (canonical_dir, project) = load_project_dir_with_limits(project_dir, limits)?;
-        let copy_docs = read_copy_docs(&canonical_dir)?;
         let history = load_history_file(&canonical_dir, limits)?;
+        let copy_docs = load_project_copy_docs(&canonical_dir, &project)?;
         let PersistedHistory {
             schema_version: _,
             revision,
@@ -65,6 +66,9 @@ impl ProjectEngine {
         self.bus.copy_docs()
     }
 
+    pub fn copy_doc_content(&self, path: &str) -> Option<&str> {
+        self.bus.copy_doc_content(path)
+    }
     pub fn revision(&self) -> u64 {
         self.bus.revision()
     }
@@ -203,32 +207,20 @@ impl ProjectEngine {
 
     /// Restores a Time Travel Snapshot as a single atomic, undoable [`Transaction`].
     ///
-    /// Reverts both `zonda.json` and attached `docs/*.md` Copy Docs to the exact captured state
+    /// Reverts `zonda.json` and all captured `docs/*.md` Copy Docs to the exact checkpoint state
     /// while advancing `revision` and leaving `assets/` and external source media untouched.
     pub fn restore_snapshot(&mut self, snapshot_id: &str) -> Result<DocumentDiff, EngineError> {
         let (meta, captured_project, captured_copy_docs) =
             SnapshotStore::load_snapshot(&self.project_dir, snapshot_id, self.limits)?;
         let restored_updated_at = captured_project.updated_at.clone();
         let tx_label = format!("Restore snapshot {} ({})", meta.snapshot_id, meta.label);
-        let mut commands = vec![Command::RestoreDocument {
-            document: Box::new(captured_project),
-        }];
-        for (path, content) in &captured_copy_docs {
-            if self.bus.copy_docs().get(path) != Some(content) {
-                commands.push(Command::UpsertCopyDoc {
-                    path: path.clone(),
-                    content: content.clone(),
-                });
-            }
-        }
-        for existing_path in self.bus.copy_docs().keys() {
-            if !captured_copy_docs.contains_key(existing_path) {
-                commands.push(Command::DeleteCopyDoc {
-                    path: existing_path.clone(),
-                });
-            }
-        }
-        let tx = Transaction::new(tx_label, commands)?;
+        let tx = Transaction::single(
+            tx_label,
+            Command::RestoreDocument {
+                document: Box::new(captured_project),
+                copy_docs: captured_copy_docs,
+            },
+        )?;
         self.commit(tx, restored_updated_at)
     }
 
@@ -286,7 +278,7 @@ impl ProjectEngine {
             }
         };
 
-        // Pre-verify .zonda/, undo_history.json, and untracked Copy Doc collisions before mutating disk.
+        // Pre-verify .zonda/undo_history.json and Copy Doc write boundaries before mutating disk.
         let _ = verify_history_write_target(&self.project_dir)?;
         let docs_changed = staged.copy_docs() != self.bus.copy_docs();
         if docs_changed {
@@ -297,22 +289,104 @@ impl ProjectEngine {
             )?;
         }
 
-        let _ = save_project_dir(&self.project_dir, staged.project())?;
-        if docs_changed && let Err(err) = sync_copy_docs_to_disk(&self.project_dir, staged.copy_docs()) {
-            let _ = save_project_dir(&self.project_dir, self.bus.project());
-            let _ = sync_copy_docs_to_disk(&self.project_dir, self.bus.copy_docs());
-            return Err(err.into());
+        let prev_copy_docs = self.bus.copy_docs();
+        let next_copy_docs = staged.copy_docs();
+
+        let to_write: Vec<(&str, &str)> = next_copy_docs
+            .iter()
+            .filter_map(|(path, content)| match prev_copy_docs.get(path) {
+                Some(prev) if prev == content => None,
+                _ => Some((path.as_str(), content.as_str())),
+            })
+            .collect();
+        let to_remove: Vec<&str> = prev_copy_docs
+            .keys()
+            .filter(|path| !next_copy_docs.contains_key(path.as_str()))
+            .map(String::as_str)
+            .collect();
+
+        for (path, _) in &to_write {
+            let _ = resolve_copy_doc_path(&self.project_dir, path)?;
         }
+        for path in &to_remove {
+            let _ = resolve_copy_doc_path(&self.project_dir, path)?;
+        }
+
+        // Write changed/created Copy Docs atomically first, recording backups for rollback.
+        let mut written_backups: Vec<(String, Option<String>)> = Vec::with_capacity(to_write.len());
+        for (path, content) in &to_write {
+            let prior_content = prev_copy_docs.get(*path).cloned();
+            if let Err(err) = write_copy_doc_atomic(&self.project_dir, path, content) {
+                rollback_copy_doc_writes(&self.project_dir, &written_backups);
+                return Err(EngineError::Doc(err));
+            }
+            written_backups.push(((*path).to_string(), prior_content));
+        }
+
+        if let Err(err) = save_project_dir(&self.project_dir, staged.project()) {
+            rollback_copy_doc_writes(&self.project_dir, &written_backups);
+            return Err(EngineError::Doc(err));
+        }
+
         if let Err(err) = save_history_file(&self.project_dir, &history_json) {
             // Best-effort restore of previous zonda.json and Copy Docs if persisting undo history fails.
             let _ = save_project_dir(&self.project_dir, self.bus.project());
-            if docs_changed {
-                let _ = sync_copy_docs_to_disk(&self.project_dir, self.bus.copy_docs());
-            }
+            rollback_copy_doc_writes(&self.project_dir, &written_backups);
             return Err(err);
+        }
+
+        let mut removed_paths: Vec<String> = Vec::with_capacity(to_remove.len());
+        for path in &to_remove {
+            if let Err(err) = remove_copy_doc_file(&self.project_dir, path) {
+                for removed in &removed_paths {
+                    if let Some(prev) = prev_copy_docs.get(removed) {
+                        let _ = write_copy_doc_atomic(&self.project_dir, removed, prev);
+                    }
+                }
+                let _ = save_project_dir(&self.project_dir, self.bus.project());
+                if let Ok(prev_hist) = PersistedHistoryRef::new(
+                    self.bus.revision(),
+                    self.bus.undo_stack(),
+                    self.bus.redo_stack(),
+                )
+                .and_then(|h| h.to_json_pretty())
+                {
+                    let _ = save_history_file(&self.project_dir, &prev_hist);
+                }
+                rollback_copy_doc_writes(&self.project_dir, &written_backups);
+                return Err(EngineError::Doc(err));
+            }
+            removed_paths.push((*path).to_string());
         }
 
         self.bus = staged;
         Ok(())
+    }
+}
+
+fn load_project_copy_docs(
+    canonical_dir: &Path,
+    project: &Project,
+) -> Result<BTreeMap<String, String>, EngineError> {
+    let mut map = read_copy_docs(canonical_dir)?;
+    for deliverable in project.deliverables.values() {
+        for doc in &deliverable.copy_docs {
+            let content = read_copy_doc(canonical_dir, &doc.path)?;
+            map.insert(doc.path.clone(), content);
+        }
+    }
+    Ok(map)
+}
+
+fn rollback_copy_doc_writes(project_dir: &Path, backups: &[(String, Option<String>)]) {
+    for (path, prior) in backups.iter().rev() {
+        match prior {
+            Some(prev_content) => {
+                let _ = write_copy_doc_atomic(project_dir, path, prev_content);
+            }
+            None => {
+                let _ = remove_copy_doc_file(project_dir, path);
+            }
+        }
     }
 }

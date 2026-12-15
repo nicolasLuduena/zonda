@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
+    CopyDoc, Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
     Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
-    validate_copy_doc_path, validate_identifier, validate_label,
+    validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_canvas_dimensions, validate_deliverable_static, validate_ext_map_proto,
-    validate_ext_namespace, validate_json_value_depth, validate_layer_static,
-    validate_variable_proto,
+    validate_canvas_dimensions, validate_copy_docs_map, validate_deliverable_static,
+    validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
+    validate_layer_static, validate_variable_proto,
 };
 use crate::error::ProtoError;
 
@@ -147,6 +147,20 @@ pub enum DiffOp {
     DocumentReplaced {
         previous: Box<Project>,
         next: Box<Project>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        previous_copy_docs: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        next_copy_docs: BTreeMap<String, String>,
+    },
+    CopyDocCreated {
+        deliverable_id: String,
+        copy_doc: CopyDoc,
+        content: String,
+    },
+    CopyDocRemoved {
+        deliverable_id: String,
+        copy_doc_id: String,
+        path: String,
     },
     CompositionResized {
         composition_id: String,
@@ -318,9 +332,36 @@ impl DiffOp {
                 validate_identifier(layer_id, "diff.layer_id")?;
                 Ok(())
             }
-            Self::DocumentReplaced { previous, next } => {
+            Self::DocumentReplaced {
+                previous,
+                next,
+                previous_copy_docs,
+                next_copy_docs,
+            } => {
                 previous.validate()?;
                 next.validate()?;
+                validate_copy_docs_map(previous, previous_copy_docs)?;
+                validate_copy_docs_map(next, next_copy_docs)?;
+                Ok(())
+            }
+            Self::CopyDocCreated {
+                deliverable_id,
+                copy_doc,
+                content,
+            } => {
+                validate_identifier(deliverable_id, "diff.deliverable_id")?;
+                copy_doc.validate()?;
+                validate_copy_doc_content(content)?;
+                Ok(())
+            }
+            Self::CopyDocRemoved {
+                deliverable_id,
+                copy_doc_id,
+                path,
+            } => {
+                validate_identifier(deliverable_id, "diff.deliverable_id")?;
+                validate_identifier(copy_doc_id, "diff.copy_doc_id")?;
+                let _ = validate_copy_doc_rel_path(path)?;
                 Ok(())
             }
             Self::CompositionResized {

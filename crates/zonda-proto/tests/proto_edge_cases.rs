@@ -87,6 +87,7 @@ fn static_validation_rejects_non_finite_transforms_bad_opacity_and_bad_dimension
             format: ExportFormat::Png,
             width: 0,
             height: 64,
+            copy_docs: Vec::new(),
         },
     };
     assert!(bad_deliv_zero.validate().is_err());
@@ -99,6 +100,7 @@ fn static_validation_rejects_non_finite_transforms_bad_opacity_and_bad_dimension
             format: ExportFormat::Png,
             width: MAX_CANVAS_DIMENSION + 1,
             height: 64,
+            copy_docs: Vec::new(),
         },
     };
     assert!(bad_deliv_huge.validate().is_err());
@@ -203,4 +205,54 @@ fn custom_max_commands_limit_is_enforced_during_json_decode() {
         diff_err,
         ProtoError::TooManyCommands { actual: 3, max: 2 }
     ));
+}
+
+#[test]
+fn copy_doc_commands_and_diffs_roundtrip_json_and_enforce_bounds() {
+    use zonda_doc::{CopyDoc, MAX_COPY_DOC_BYTES};
+
+    let create_cmd = Command::CreateCopyDoc {
+        deliverable_id: "deliv-1".to_string(),
+        copy_doc: CopyDoc {
+            id: "doc-es".to_string(),
+            title: "Guion ES".to_string(),
+            path: "docs/es/guion.md".to_string(),
+            language: Some("es-419".to_string()),
+        },
+        content: "# ¡Hola!\n\nTexto con áéíóúñ¿¡.\n".to_string(),
+    };
+    let rendered = create_cmd.to_json_pretty().expect("serialize create");
+    let decoded = Command::from_json_str(&rendered).expect("decode create");
+    assert_eq!(decoded, create_cmd);
+
+    let update_cmd = Command::UpdateCopyDoc {
+        deliverable_id: "deliv-1".to_string(),
+        copy_doc_id: "doc-es".to_string(),
+        content: "# Actualizado\n".to_string(),
+    };
+    let rendered_upd = update_cmd.to_json_pretty().expect("serialize update");
+    assert_eq!(
+        Command::from_json_str(&rendered_upd).expect("decode update"),
+        update_cmd
+    );
+
+    let oversized = Command::UpdateCopyDoc {
+        deliverable_id: "deliv-1".to_string(),
+        copy_doc_id: "doc-es".to_string(),
+        content: "x".repeat(MAX_COPY_DOC_BYTES + 1),
+    };
+    assert!(oversized.validate().is_err());
+
+    let bad_diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: DiffKind::Commit,
+        label: "Bad path diff".to_string(),
+        ops: vec![DiffOp::CopyDocRemoved {
+            deliverable_id: "deliv-1".to_string(),
+            copy_doc_id: "doc-es".to_string(),
+            path: "../escape.md".to_string(),
+        }],
+    };
+    assert!(bad_diff.validate().is_err());
 }

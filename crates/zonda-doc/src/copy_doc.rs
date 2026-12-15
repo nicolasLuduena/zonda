@@ -3,9 +3,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use crate::bounds::{ParseLimits, read_bounded_file};
+use serde::{Deserialize, Serialize};
+
+use crate::bounds::{DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file};
+use crate::document::{validate_bcp47_language_tag, validate_identifier, validate_label};
 use crate::error::DocError;
-use crate::paths::validate_no_traversal;
+use crate::paths::{validate_no_traversal, verify_existing_child_within_root};
 use crate::project::write_atomic;
 
 /// Project subdirectory holding attached Markdown Copy Docs.
@@ -14,18 +17,67 @@ pub const DOCS_DIR_NAME: &str = "docs";
 /// Maximum UTF-8 byte length accepted for a single Markdown Copy Doc (512 KiB).
 pub const MAX_COPY_DOC_BYTES: usize = 512 * 1024;
 
+/// Maximum UTF-8 byte length accepted for a project-relative Copy Doc path.
+pub const MAX_COPY_DOC_PATH_BYTES: usize = 512;
+
+/// Maximum number of attached [`CopyDoc`] records allowed on a single [`crate::Deliverable`].
+pub const MAX_COPY_DOCS_PER_DELIVERABLE: usize = 64;
+
 /// Maximum number of Markdown Copy Docs retained or scanned inside a Project's `docs/` folder.
 pub const MAX_COPY_DOCS_PER_PROJECT: usize = 256;
 
-const MAX_COPY_DOC_PATH_BYTES: usize = 512;
 const MAX_COPY_DOC_DIR_DEPTH: usize = 8;
 
+/// First-class attached Markdown document record referenced by a [`crate::Deliverable`].
+///
+/// The Markdown body itself is stored as plain UTF-8 text on disk strictly under `<project>/docs/`
+/// at `path` (for example `"docs/script.md"` or `"docs/es/caption.md"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyDoc {
+    pub id: String,
+    pub title: String,
+    /// Project-relative POSIX path strictly inside `docs/` ending with `.md`.
+    pub path: String,
+    /// Optional generic BCP-47 language tag (for example `"en"`, `"es"`, `"es-419"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl CopyDoc {
+    /// Validates all fields of this [`CopyDoc`] record exhaustively without touching the filesystem.
+    pub fn validate(&self) -> Result<(), DocError> {
+        let Self {
+            id,
+            title,
+            path,
+            language,
+        } = self;
+
+        validate_identifier(id, "copy_doc.id")?;
+        validate_label(title, "copy_doc.title")?;
+        let _ = validate_copy_doc_rel_path(path)?;
+        if let Some(tag) = language {
+            validate_bcp47_language_tag(tag).map_err(|_| DocError::InvalidField {
+                field: "copy_doc.language",
+                reason: "invalid BCP-47 language tag",
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Validates a project-relative POSIX Copy Doc path strictly under `docs/` ending with `.md`.
+///
+/// Rejects empty paths, NUL bytes, backslashes, absolute paths, `..` / `.` segments, hidden
+/// dotfiles, paths outside `docs/`, excessive nesting depth, and non-`.md` files.
 pub fn validate_copy_doc_path(rel_path: &str) -> Result<String, DocError> {
     if rel_path.is_empty()
-        || rel_path.len() > MAX_COPY_DOC_PATH_BYTES
         || rel_path.contains('\0')
         || rel_path.contains('\\')
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains("//")
         || rel_path.chars().any(char::is_control)
     {
         return Err(DocError::PathTraversal {
@@ -40,6 +92,21 @@ pub fn validate_copy_doc_path(rel_path: &str) -> Result<String, DocError> {
         });
     }
 
+    // Check raw `/`-delimited segments first because `Path::components()` normalizes away
+    // interior `.` segments (such as `docs/./caption.md`).
+    for raw_seg in rel_path.split('/') {
+        if raw_seg.is_empty()
+            || raw_seg == "."
+            || raw_seg == ".."
+            || raw_seg.starts_with('.')
+            || raw_seg.chars().any(char::is_control)
+        {
+            return Err(DocError::PathTraversal {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+
     let mut segments: Vec<&str> = Vec::new();
     for component in path.components() {
         match component {
@@ -47,13 +114,15 @@ pub fn validate_copy_doc_path(rel_path: &str) -> Result<String, DocError> {
                 let seg_str = seg.to_str().ok_or_else(|| DocError::PathTraversal {
                     path: path.to_path_buf(),
                 })?;
-                if seg_str.is_empty()
-                    || seg_str.starts_with('.')
-                    || seg_str.ends_with(' ')
-                    || seg_str.starts_with(' ')
-                {
+                if seg_str.is_empty() || seg_str.starts_with('.') {
                     return Err(DocError::PathTraversal {
                         path: path.to_path_buf(),
+                    });
+                }
+                if seg_str.trim().is_empty() || seg_str.starts_with(' ') || seg_str.ends_with(' ') {
+                    return Err(DocError::InvalidField {
+                        field: "copy_doc.path",
+                        reason: "Copy Doc path segments cannot have leading or trailing whitespace",
                     });
                 }
                 segments.push(seg_str);
@@ -78,6 +147,13 @@ pub fn validate_copy_doc_path(rel_path: &str) -> Result<String, DocError> {
         });
     }
 
+    if rel_path.len() > MAX_COPY_DOC_PATH_BYTES {
+        return Err(DocError::InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc path exceeds maximum allowed length",
+        });
+    }
+
     let Some(file_name) = segments.last().copied() else {
         return Err(DocError::PathTraversal {
             path: path.to_path_buf(),
@@ -89,7 +165,7 @@ pub fn validate_copy_doc_path(rel_path: &str) -> Result<String, DocError> {
             reason: "Copy Doc path must end with `.md`",
         });
     };
-    if stem.is_empty() {
+    if stem.trim().is_empty() || stem == "." || stem == ".." {
         return Err(DocError::InvalidField {
             field: "copy_doc.path",
             reason: "Copy Doc filename stem cannot be empty",
@@ -97,6 +173,17 @@ pub fn validate_copy_doc_path(rel_path: &str) -> Result<String, DocError> {
     }
 
     Ok(segments.join("/"))
+}
+
+/// Validates a project-relative POSIX Markdown path strictly under `docs/` and returns a
+/// normalized [`PathBuf`] without touching disk.
+pub fn validate_copy_doc_rel_path(rel_path: &str) -> Result<PathBuf, DocError> {
+    let normalized = validate_copy_doc_path(rel_path)?;
+    let mut path = PathBuf::new();
+    for seg in normalized.split('/') {
+        path.push(seg);
+    }
+    Ok(path)
 }
 
 /// Validates Markdown Copy Doc content bounds and rejects NUL bytes.
@@ -114,6 +201,93 @@ pub fn validate_copy_doc_content(content: &str) -> Result<(), DocError> {
         });
     }
     Ok(())
+}
+
+/// Validates and resolves a project-relative `docs/...md` path strictly inside canonical
+/// `<project>/docs/` without creating any directories or files.
+///
+/// Rejects traversal (`..`), absolute paths, backslashes, non-`.md` paths, and any symlink along
+/// `<project>/docs/` or its descendants.
+pub fn resolve_copy_doc_path(
+    project_dir: &Path,
+    copy_doc_rel_path: &str,
+) -> Result<PathBuf, DocError> {
+    validate_no_traversal(project_dir)?;
+    let rel = validate_copy_doc_rel_path(copy_doc_rel_path)?;
+
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_project,
+        });
+    }
+
+    let docs_candidate = canonical_project.join(DOCS_DIR_NAME);
+    let docs_root = match check_existing_non_symlink(&canonical_project, DOCS_DIR_NAME)? {
+        Some(existing) => {
+            if !existing.is_dir() {
+                return Err(DocError::NotADirectory { path: existing });
+            }
+            existing
+        }
+        None => docs_candidate,
+    };
+
+    let tail_segments: Vec<&str> = rel
+        .components()
+        .skip(1)
+        .map(|component| match component {
+            Component::Normal(seg) => seg.to_str().ok_or_else(|| DocError::PathTraversal {
+                path: PathBuf::from(copy_doc_rel_path),
+            }),
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => Err(DocError::PathTraversal {
+                path: PathBuf::from(copy_doc_rel_path),
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let last_idx = tail_segments.len().saturating_sub(1);
+    let mut current = docs_root.clone();
+    let mut missing_ancestor = !docs_root.exists();
+
+    for (idx, seg) in tail_segments.iter().enumerate() {
+        if missing_ancestor {
+            current = current.join(seg);
+            continue;
+        }
+        match check_existing_non_symlink(&current, seg)? {
+            Some(existing) => {
+                if !existing.starts_with(&docs_root) {
+                    return Err(DocError::PathTraversal {
+                        path: PathBuf::from(copy_doc_rel_path),
+                    });
+                }
+                if idx < last_idx {
+                    if !existing.is_dir() {
+                        return Err(DocError::NotADirectory { path: existing });
+                    }
+                } else if !existing.is_file() {
+                    return Err(DocError::InvalidField {
+                        field: "copy_doc.path",
+                        reason: "Copy Doc target must be a regular file",
+                    });
+                }
+                current = existing;
+            }
+            None => {
+                missing_ancestor = true;
+                current = current.join(seg);
+            }
+        }
+    }
+
+    Ok(current)
 }
 
 /// Reads all valid Markdown Copy Docs under canonical `<project>/docs/` into a deterministic map
@@ -160,7 +334,7 @@ pub fn read_copy_docs(project_dir: &Path) -> Result<BTreeMap<String, String>, Do
     let mut out = BTreeMap::new();
     let limits = ParseLimits {
         max_bytes: MAX_COPY_DOC_BYTES,
-        max_depth: 1,
+        max_depth: DEFAULT_MAX_JSON_DEPTH,
     };
     scan_copy_docs_recursive(
         &canonical_docs,
@@ -225,7 +399,10 @@ fn scan_copy_docs_recursive(
 
         let child_rel = format!("{rel_prefix}/{name_str}");
         if sym_meta.is_dir() {
-            if name_str.starts_with(' ') || name_str.ends_with(' ') || name_str.chars().any(char::is_control) {
+            if name_str.starts_with(' ')
+                || name_str.ends_with(' ')
+                || name_str.chars().any(char::is_control)
+            {
                 continue;
             }
             scan_copy_docs_recursive(
@@ -256,27 +433,17 @@ fn scan_copy_docs_recursive(
     Ok(())
 }
 
-/// Reads a single validated Markdown Copy Doc strictly inside `<project>/docs/`.
+/// Safely reads and validates a single UTF-8 Markdown Copy Doc strictly inside `<project>/docs/`.
 pub fn read_copy_doc(project_dir: &Path, rel_path: &str) -> Result<String, DocError> {
-    let normalized = validate_copy_doc_path(rel_path)?;
-    let (canonical_docs, parent_dir, file_name) =
-        resolve_copy_doc_target(project_dir, &normalized, false)?;
-    let target = parent_dir.join(&file_name);
-    let sym_meta = fs::symlink_metadata(&target).map_err(|source| DocError::Io {
-        path: target.clone(),
+    let resolved = resolve_copy_doc_path(project_dir, rel_path)?;
+    let sym_meta = fs::symlink_metadata(&resolved).map_err(|source| DocError::Io {
+        path: resolved.clone(),
         source,
     })?;
     if sym_meta.file_type().is_symlink() {
-        return Err(DocError::PathTraversal { path: target });
+        return Err(DocError::PathTraversal { path: resolved });
     }
-    let canonical_target = fs::canonicalize(&target).map_err(|source| DocError::Io {
-        path: target.clone(),
-        source,
-    })?;
-    if !canonical_target.starts_with(&canonical_docs) {
-        return Err(DocError::PathTraversal { path: target });
-    }
-    if !canonical_target.is_file() {
+    if !sym_meta.is_file() {
         return Err(DocError::InvalidField {
             field: "copy_doc.path",
             reason: "Copy Doc target must be a regular file",
@@ -284,30 +451,107 @@ pub fn read_copy_doc(project_dir: &Path, rel_path: &str) -> Result<String, DocEr
     }
     let limits = ParseLimits {
         max_bytes: MAX_COPY_DOC_BYTES,
-        max_depth: 1,
+        max_depth: DEFAULT_MAX_JSON_DEPTH,
     };
-    let bytes = read_bounded_file(&canonical_target, limits)?;
+    let bytes = read_bounded_file(&resolved, limits)?;
     let text = std::str::from_utf8(&bytes).map_err(|source| DocError::InvalidUtf8 { source })?;
     validate_copy_doc_content(text)?;
     Ok(text.to_string())
 }
 
-/// Atomically writes a validated Markdown Copy Doc strictly inside `<project>/docs/`.
+/// Atomically writes UTF-8 Markdown `content` to `<project>/<rel_path>`, creating
+/// `<project>/docs/` and nested subdirectories safely without following symlinks.
 pub fn write_copy_doc_atomic(
     project_dir: &Path,
     rel_path: &str,
     content: &str,
 ) -> Result<PathBuf, DocError> {
-    let normalized = validate_copy_doc_path(rel_path)?;
+    let rel = validate_copy_doc_rel_path(rel_path)?;
     validate_copy_doc_content(content)?;
-    let (canonical_docs, parent_dir, file_name) =
-        resolve_copy_doc_target(project_dir, &normalized, true)?;
+    let resolved = resolve_copy_doc_path(project_dir, rel_path)?;
 
-    let target = parent_dir.join(&file_name);
-    match fs::symlink_metadata(&target) {
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+
+    let segments: Vec<&str> = rel
+        .components()
+        .map(|component| match component {
+            Component::Normal(seg) => seg.to_str().ok_or_else(|| DocError::PathTraversal {
+                path: PathBuf::from(rel_path),
+            }),
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => Err(DocError::PathTraversal {
+                path: PathBuf::from(rel_path),
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let Some((file_name, dir_segments)) = segments.split_last() else {
+        return Err(DocError::PathTraversal {
+            path: PathBuf::from(rel_path),
+        });
+    };
+
+    let mut parent = canonical_project.clone();
+    for seg in dir_segments {
+        parent = match check_existing_non_symlink(&parent, seg)? {
+            Some(existing) => {
+                if !existing.is_dir() {
+                    return Err(DocError::NotADirectory { path: existing });
+                }
+                existing
+            }
+            None => {
+                let next_dir = parent.join(seg);
+                fs::create_dir(&next_dir).map_err(|source| DocError::Io {
+                    path: next_dir.clone(),
+                    source,
+                })?;
+                let verified =
+                    check_existing_non_symlink(&parent, seg)?.ok_or_else(|| DocError::Io {
+                        path: next_dir,
+                        source: std::io::Error::new(
+                            ErrorKind::NotFound,
+                            "created docs subdirectory missing",
+                        ),
+                    })?;
+                if !verified.starts_with(&canonical_project) || !verified.is_dir() {
+                    return Err(DocError::PathTraversal {
+                        path: PathBuf::from(rel_path),
+                    });
+                }
+                verified
+            }
+        };
+    }
+
+    // Re-verify the target file slot is not a symlink or directory right before atomic rename.
+    if let Some(existing_target) = check_existing_non_symlink(&parent, file_name)?
+        && !existing_target.is_file()
+    {
+        return Err(DocError::InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc target must be a regular file",
+        });
+    }
+
+    let written = write_atomic(&parent, file_name, content.as_bytes())?;
+    debug_assert_eq!(written, resolved);
+    Ok(written)
+}
+
+/// Removes an existing Markdown Copy Doc strictly inside `<project>/docs/` if it exists, and
+/// prunes any newly empty intermediate subdirectories under `<project>/docs/`.
+pub fn remove_copy_doc_file(project_dir: &Path, rel_path: &str) -> Result<(), DocError> {
+    let resolved = resolve_copy_doc_path(project_dir, rel_path)?;
+    match fs::symlink_metadata(&resolved) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(DocError::PathTraversal { path: target });
+                return Err(DocError::PathTraversal { path: resolved });
             }
             if !meta.is_file() {
                 return Err(DocError::InvalidField {
@@ -315,68 +559,43 @@ pub fn write_copy_doc_atomic(
                     reason: "Copy Doc target must be a regular file",
                 });
             }
-            let canonical_target = fs::canonicalize(&target).map_err(|source| DocError::Io {
-                path: target.clone(),
+            fs::remove_file(&resolved).map_err(|source| DocError::Io {
+                path: resolved.clone(),
                 source,
             })?;
-            if !canonical_target.starts_with(&canonical_docs) {
-                return Err(DocError::PathTraversal { path: target });
-            }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(source) => {
             return Err(DocError::Io {
-                path: target,
+                path: resolved,
                 source,
             });
         }
     }
 
-    write_atomic(&parent_dir, &file_name, content.as_bytes())
+    // Best-effort cleanup of empty nested subdirectories strictly inside `<project>/docs/`.
+    if let Ok(canonical_project) = fs::canonicalize(project_dir)
+        && let Ok(Some(canonical_docs)) =
+            check_existing_non_symlink(&canonical_project, DOCS_DIR_NAME)
+    {
+        let mut cursor = resolved.parent();
+        while let Some(dir) = cursor {
+            if dir == canonical_docs || !dir.starts_with(&canonical_docs) {
+                break;
+            }
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    Ok(())
 }
 
 /// Safely removes a Markdown Copy Doc strictly inside `<project>/docs/` if it exists.
 pub fn remove_copy_doc(project_dir: &Path, rel_path: &str) -> Result<(), DocError> {
-    let normalized = validate_copy_doc_path(rel_path)?;
-    let (canonical_docs, parent_dir, file_name) =
-        match resolve_copy_doc_target(project_dir, &normalized, false) {
-            Ok(parts) => parts,
-            Err(DocError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                return Ok(());
-            }
-            Err(err) => return Err(err),
-        };
-
-    let target = parent_dir.join(&file_name);
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(DocError::PathTraversal { path: target });
-            }
-            let canonical_target = fs::canonicalize(&target).map_err(|source| DocError::Io {
-                path: target.clone(),
-                source,
-            })?;
-            if !canonical_target.starts_with(&canonical_docs) {
-                return Err(DocError::PathTraversal { path: target });
-            }
-            if !canonical_target.is_file() {
-                return Err(DocError::InvalidField {
-                    field: "copy_doc.path",
-                    reason: "Copy Doc target must be a regular file",
-                });
-            }
-            fs::remove_file(&canonical_target).map_err(|source| DocError::Io {
-                path: canonical_target,
-                source,
-            })
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(DocError::Io {
-            path: target,
-            source,
-        }),
-    }
+    remove_copy_doc_file(project_dir, rel_path)
 }
 
 /// Pre-validates that synchronizing `desired` against tracked `current` Copy Docs will not
@@ -406,30 +625,24 @@ pub fn validate_copy_doc_sync_targets(
         if current.contains_key(rel_path) {
             continue;
         }
-        match resolve_copy_doc_target(project_dir, rel_path, false) {
-            Ok((_canonical_docs, parent_dir, file_name)) => {
-                let target = parent_dir.join(&file_name);
-                match fs::symlink_metadata(&target) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(DocError::PathTraversal { path: target });
-                        }
-                        return Err(DocError::InvalidField {
-                            field: "copy_doc.path",
-                            reason: "refusing to overwrite untracked or skipped file on disk",
-                        });
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(DocError::Io {
-                            path: target,
-                            source,
-                        });
-                    }
+        let target = resolve_copy_doc_path(project_dir, rel_path)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DocError::PathTraversal { path: target });
                 }
+                return Err(DocError::InvalidField {
+                    field: "copy_doc.path",
+                    reason: "refusing to overwrite untracked or skipped file on disk",
+                });
             }
-            Err(DocError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(DocError::Io {
+                    path: target,
+                    source,
+                });
+            }
         }
     }
 
@@ -456,129 +669,31 @@ pub fn sync_copy_docs_to_disk(
 
     for existing_path in current.keys() {
         if !desired.contains_key(existing_path) {
-            remove_copy_doc(project_dir, existing_path)?;
+            remove_copy_doc_file(project_dir, existing_path)?;
         }
     }
 
     Ok(())
 }
 
-fn resolve_copy_doc_target(
-    project_dir: &Path,
-    normalized_rel: &str,
-    create_parents: bool,
-) -> Result<(PathBuf, PathBuf, String), DocError> {
-    validate_no_traversal(project_dir)?;
-    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
-        path: project_dir.to_path_buf(),
-        source,
-    })?;
-    if !canonical_project.is_dir() {
-        return Err(DocError::NotADirectory {
-            path: canonical_project,
-        });
-    }
-
-    let docs_path = canonical_project.join(DOCS_DIR_NAME);
-    let canonical_docs = match fs::symlink_metadata(&docs_path) {
+fn check_existing_non_symlink(
+    root_canonical: &Path,
+    child_name: &str,
+) -> Result<Option<PathBuf>, DocError> {
+    let candidate = root_canonical.join(child_name);
+    match fs::symlink_metadata(&candidate) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(DocError::PathTraversal { path: docs_path });
+                return Err(DocError::PathTraversal { path: candidate });
             }
-            let canon = fs::canonicalize(&docs_path).map_err(|source| DocError::Io {
-                path: docs_path.clone(),
-                source,
-            })?;
-            if !canon.starts_with(&canonical_project) {
-                return Err(DocError::PathTraversal { path: docs_path });
-            }
-            if !canon.is_dir() {
-                return Err(DocError::NotADirectory { path: canon });
-            }
-            canon
+            verify_existing_child_within_root(root_canonical, child_name)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if !create_parents {
-                return Err(DocError::Io {
-                    path: docs_path,
-                    source: err,
-                });
-            }
-            fs::create_dir(&docs_path).map_err(|source| DocError::Io {
-                path: docs_path.clone(),
-                source,
-            })?;
-            fs::canonicalize(&docs_path).map_err(|source| DocError::Io {
-                path: docs_path,
-                source,
-            })?
-        }
-        Err(source) => {
-            return Err(DocError::Io {
-                path: docs_path,
-                source,
-            });
-        }
-    };
-
-    let segments: Vec<&str> = normalized_rel.split('/').collect();
-    let Some((&file_name, dir_segments)) = segments.split_last() else {
-        return Err(DocError::PathTraversal {
-            path: PathBuf::from(normalized_rel),
-        });
-    };
-
-    let mut current = canonical_docs.clone();
-    // Skip leading `docs` segment.
-    for seg in dir_segments.iter().skip(1) {
-        let next_path = current.join(seg);
-        match fs::symlink_metadata(&next_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(DocError::PathTraversal { path: next_path });
-                }
-                let canon = fs::canonicalize(&next_path).map_err(|source| DocError::Io {
-                    path: next_path.clone(),
-                    source,
-                })?;
-                if !canon.starts_with(&canonical_docs) {
-                    return Err(DocError::PathTraversal { path: next_path });
-                }
-                if !canon.is_dir() {
-                    return Err(DocError::NotADirectory { path: canon });
-                }
-                current = canon;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                if !create_parents {
-                    return Err(DocError::Io {
-                        path: next_path,
-                        source: err,
-                    });
-                }
-                fs::create_dir(&next_path).map_err(|source| DocError::Io {
-                    path: next_path.clone(),
-                    source,
-                })?;
-                let canon = fs::canonicalize(&next_path).map_err(|source| DocError::Io {
-                    path: next_path.clone(),
-                    source,
-                })?;
-                if !canon.starts_with(&canonical_docs) {
-                    return Err(DocError::PathTraversal { path: next_path });
-                }
-                current = canon;
-            }
-            Err(source) => {
-                return Err(DocError::Io {
-                    path: next_path,
-                    source,
-                });
-            }
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(DocError::Io {
+            path: candidate,
+            source,
+        }),
     }
-
-    Ok((canonical_docs, current, file_name.to_string()))
 }
 
 #[cfg(test)]
@@ -588,7 +703,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn copy_doc_path_validation_enforces_docs_md_and_blocks_traversal() {
+    fn valid_copy_doc_paths_normalize_cleanly() {
         assert_eq!(
             validate_copy_doc_path("docs/caption.md").ok().as_deref(),
             Some("docs/caption.md")
@@ -599,23 +714,59 @@ mod tests {
                 .as_deref(),
             Some("docs/campaign/script.md")
         );
+        assert_eq!(
+            validate_copy_doc_rel_path("docs/script.md").expect("valid top-level"),
+            PathBuf::from("docs/script.md")
+        );
+        assert_eq!(
+            validate_copy_doc_rel_path("docs/es/launch-caption.md").expect("valid nested"),
+            PathBuf::from("docs/es/launch-caption.md")
+        );
+    }
 
+    #[test]
+    fn invalid_copy_doc_paths_are_rejected_with_structured_errors() {
         for bad in [
             "",
             "caption.md",
+            "docs",
             "docs/",
+            "../secret.md",
+            "docs/../secret.md",
+            "docs/../../etc/passwd.md",
+            "docs/./a.md",
+            "docs//a.md",
+            "/docs/a.md",
+            "/etc/passwd.md",
+            "assets/a.md",
+            "docs\\a.md",
             "docs/.md",
             "docs/.hidden.md",
-            "docs/caption.txt",
-            "docs/../zonda.json",
-            "docs/../../etc/passwd.md",
-            "/etc/passwd.md",
-            "docs\\caption.md",
-            "docs/cap\0tion.md",
+            "docs/sub/.hidden/a.md",
+            "docs/a\0b.md",
         ] {
             assert!(
-                validate_copy_doc_path(bad).is_err(),
-                "expected error for bad path `{bad:?}`"
+                matches!(
+                    validate_copy_doc_rel_path(bad),
+                    Err(DocError::PathTraversal { .. })
+                ),
+                "expected PathTraversal for {bad:?}"
+            );
+        }
+
+        for bad_ext in [
+            "docs/readme.txt",
+            "docs/readme.MD",
+            "docs/readme",
+            "docs/ .md",
+            "docs/ leading-space.md",
+        ] {
+            assert!(
+                matches!(
+                    validate_copy_doc_rel_path(bad_ext),
+                    Err(DocError::InvalidField { .. })
+                ),
+                "expected InvalidField for {bad_ext:?}"
             );
         }
     }

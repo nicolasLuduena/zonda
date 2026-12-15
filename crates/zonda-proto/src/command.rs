@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty, MAX_CANVAS_DIMENSION,
+    CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty,
+    MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT,
     MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D, Variable, VariableId,
     VariableValue, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
@@ -73,8 +74,28 @@ pub enum Command {
         locked: bool,
     },
 
-    /// Atomically replaces the full [`Project`] document state (used by Time Travel Snapshot restore).
-    RestoreDocument { document: Box<Project> },
+    /// Atomically replaces the full [`Project`] document state and its attached Copy Docs
+    /// (used by Time Travel Snapshot restore).
+    RestoreDocument {
+        document: Box<Project>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        copy_docs: BTreeMap<String, String>,
+    },
+
+    /// Creates a new attached Markdown [`CopyDoc`] on an existing [`Deliverable`] and writes its
+    /// initial UTF-8 Markdown content strictly inside `<project>/docs/`.
+    CreateCopyDoc {
+        deliverable_id: String,
+        copy_doc: CopyDoc,
+        content: String,
+    },
+
+    /// Updates the UTF-8 Markdown content of an existing attached [`CopyDoc`] on a [`Deliverable`].
+    UpdateCopyDoc {
+        deliverable_id: String,
+        copy_doc_id: String,
+        content: String,
+    },
 
     /// Resizes all pages of a static [`zonda_doc::Composition`] or the timeline canvas of a timed
     /// [`zonda_doc::Composition`] to `(width, height)`.
@@ -215,8 +236,32 @@ impl Command {
                 validate_identifier(layer_id, "command.layer_id")?;
                 Ok(())
             }
-            Self::RestoreDocument { document } => {
+            Self::RestoreDocument {
+                document,
+                copy_docs,
+            } => {
                 document.validate()?;
+                validate_copy_docs_map(document, copy_docs)?;
+                Ok(())
+            }
+            Self::CreateCopyDoc {
+                deliverable_id,
+                copy_doc,
+                content,
+            } => {
+                validate_identifier(deliverable_id, "command.deliverable_id")?;
+                copy_doc.validate()?;
+                validate_copy_doc_content(content)?;
+                Ok(())
+            }
+            Self::UpdateCopyDoc {
+                deliverable_id,
+                copy_doc_id,
+                content,
+            } => {
+                validate_identifier(deliverable_id, "command.deliverable_id")?;
+                validate_identifier(copy_doc_id, "command.copy_doc_id")?;
+                validate_copy_doc_content(content)?;
                 Ok(())
             }
             Self::ResizeComposition {
@@ -485,6 +530,41 @@ pub(crate) fn validate_variable_proto(variable: &Variable) -> Result<(), ProtoEr
         })
 }
 
+pub(crate) fn validate_copy_docs_map(
+    project: &Project,
+    copy_docs: &BTreeMap<String, String>,
+) -> Result<(), ProtoError> {
+    if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
+        return Err(ProtoError::InvalidField {
+            field: "copy_docs",
+            reason: "project exceeds maximum allowed Copy Docs",
+        });
+    }
+    for (path, content) in copy_docs {
+        let normalized = validate_copy_doc_path(path)?;
+        if normalized != *path {
+            return Err(ProtoError::InvalidField {
+                field: "copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            });
+        }
+        validate_copy_doc_content(content)?;
+    }
+
+    for deliverable in project.deliverables.values() {
+        for doc in &deliverable.copy_docs {
+            if !copy_docs.contains_key(doc.path.as_str()) {
+                return Err(ProtoError::InvalidField {
+                    field: "copy_docs",
+                    reason: "copy_docs map must contain all attached CopyDoc paths in project",
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(), ProtoError> {
     let Deliverable {
         id,
@@ -493,6 +573,7 @@ pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(
         format,
         width,
         height,
+        copy_docs,
     } = deliverable;
 
     validate_identifier(id, "deliverable.id")?;
@@ -516,6 +597,29 @@ pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(
             field: "deliverable.dimensions",
             reason: "dimensions exceed maximum supported canvas size",
         });
+    }
+    if copy_docs.len() > MAX_COPY_DOCS_PER_DELIVERABLE {
+        return Err(ProtoError::InvalidField {
+            field: "deliverable.copy_docs",
+            reason: "deliverable exceeds maximum attached copy docs",
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for doc in copy_docs {
+        doc.validate()?;
+        if !seen_ids.insert(doc.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "duplicate copy doc id within deliverable",
+            });
+        }
+        if !seen_paths.insert(doc.path.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "duplicate copy doc path within deliverable",
+            });
+        }
     }
     Ok(())
 }

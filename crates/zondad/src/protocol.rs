@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
 use zonda_doc::{Project, TranscriptAsset};
@@ -86,6 +88,8 @@ pub struct ProjectSnapshot {
     pub can_undo: bool,
     pub can_redo: bool,
     pub project: Project,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copy_docs: BTreeMap<String, String>,
 }
 
 /// Response returned by `POST /v1/projects/tx`, `POST /v1/projects/undo`, and `POST /v1/projects/redo`.

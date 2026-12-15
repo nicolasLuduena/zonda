@@ -88,6 +88,7 @@ fn sample_project() -> Project {
             format: ExportFormat::Png,
             width: 128,
             height: 96,
+            copy_docs: Vec::new(),
         },
     );
     project

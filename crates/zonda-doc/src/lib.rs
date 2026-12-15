@@ -28,8 +28,10 @@ pub use bounds::{
     validate_json_depth, validate_json_value_depth,
 };
 pub use copy_doc::{
-    DOCS_DIR_NAME, MAX_COPY_DOC_BYTES, MAX_COPY_DOCS_PER_PROJECT, read_copy_doc, read_copy_docs,
-    remove_copy_doc, sync_copy_docs_to_disk, validate_copy_doc_content, validate_copy_doc_path,
+    CopyDoc, DOCS_DIR_NAME, MAX_COPY_DOC_BYTES, MAX_COPY_DOC_PATH_BYTES,
+    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, read_copy_doc, read_copy_docs,
+    remove_copy_doc, remove_copy_doc_file, resolve_copy_doc_path, sync_copy_docs_to_disk,
+    validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
     validate_copy_doc_sync_targets, write_copy_doc_atomic,
 };
 pub use document::{

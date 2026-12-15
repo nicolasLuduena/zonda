@@ -112,6 +112,7 @@ fn cli_import_and_export_work_hermetically_without_home_and_auto_select_sole_del
             format: ExportFormat::Png,
             width: 32,
             height: 32,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &doc).expect("save");
@@ -152,6 +153,7 @@ fn cli_import_and_export_work_hermetically_without_home_and_auto_select_sole_del
             format: ExportFormat::Png,
             width: 32,
             height: 32,
+            copy_docs: Vec::new(),
         },
     );
     save_project_dir(&canonical_dir, &doc).expect("save");
