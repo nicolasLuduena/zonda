@@ -1036,32 +1036,6 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                 }
                 let _ = deliv.copy_docs.remove(pos);
             }
-            DiffOp::CopyDocUpdated {
-                deliverable_id,
-                copy_doc_id,
-                path,
-                old_content: _,
-                new_content: _,
-            } => {
-                let deliv = project
-                    .deliverables
-                    .get(deliverable_id)
-                    .ok_or_else(|| DaemonError::MirrorApply {
-                        reason: format!("deliverable `{deliverable_id}` not found"),
-                    })?;
-                let found = deliv
-                    .copy_docs
-                    .iter()
-                    .find(|existing| existing.id == *copy_doc_id)
-                    .ok_or_else(|| DaemonError::MirrorApply {
-                        reason: format!("copy doc `{copy_doc_id}` not found"),
-                    })?;
-                if found.path != *path {
-                    return Err(DaemonError::MirrorApply {
-                        reason: format!("copy doc `{copy_doc_id}` path mismatch"),
-                    });
-                }
-            }
             DiffOp::CompositionResized {
                 composition_id,
                 old_dimensions: _,

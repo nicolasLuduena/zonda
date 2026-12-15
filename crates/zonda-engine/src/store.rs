@@ -112,7 +112,7 @@ impl ProjectEngine {
         let mut staged = self.bus.clone();
         let diff = staged.commit(tx, ts.clone())?;
         if staged.copy_docs() != self.bus.copy_docs() {
-            validate_copy_doc_sync_targets(
+            preflight_copy_doc_targets(
                 &self.project_dir,
                 self.bus.copy_docs(),
                 staged.copy_docs(),
@@ -280,17 +280,11 @@ impl ProjectEngine {
 
         // Pre-verify .zonda/undo_history.json and Copy Doc write boundaries before mutating disk.
         let _ = verify_history_write_target(&self.project_dir)?;
-        let docs_changed = staged.copy_docs() != self.bus.copy_docs();
-        if docs_changed {
-            validate_copy_doc_sync_targets(
-                &self.project_dir,
-                self.bus.copy_docs(),
-                staged.copy_docs(),
-            )?;
-        }
-
         let prev_copy_docs = self.bus.copy_docs();
         let next_copy_docs = staged.copy_docs();
+        if prev_copy_docs != next_copy_docs {
+            preflight_copy_doc_targets(&self.project_dir, prev_copy_docs, next_copy_docs)?;
+        }
 
         let to_write: Vec<(&str, &str)> = next_copy_docs
             .iter()
@@ -305,28 +299,6 @@ impl ProjectEngine {
             .map(String::as_str)
             .collect();
 
-        for (path, _) in &to_write {
-            let resolved = resolve_copy_doc_path(&self.project_dir, path)?;
-            if !prev_copy_docs.contains_key(*path) {
-                // Never overwrite an unattached file already occupying this path on disk:
-                // committing would replace it and a later undo would permanently delete it.
-                match std::fs::symlink_metadata(&resolved) {
-                    Ok(_) => {
-                        return Err(EngineError::DuplicateId {
-                            kind: "copy_doc_path",
-                            id: (*path).to_string(),
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(EngineError::Doc(DocError::Io {
-                            path: resolved,
-                            source,
-                        }));
-                    }
-                }
-            }
-        }
         for path in &to_remove {
             let _ = resolve_copy_doc_path(&self.project_dir, path)?;
         }
@@ -381,6 +353,40 @@ impl ProjectEngine {
         self.bus = staged;
         Ok(())
     }
+}
+
+fn preflight_copy_doc_targets(
+    project_dir: &Path,
+    prev_copy_docs: &BTreeMap<String, String>,
+    next_copy_docs: &BTreeMap<String, String>,
+) -> Result<(), EngineError> {
+    for path in next_copy_docs.keys() {
+        let resolved = resolve_copy_doc_path(project_dir, path)?;
+        if !prev_copy_docs.contains_key(path) {
+            // Never overwrite an unattached/skipped file already occupying this path on disk:
+            // committing would replace it and a later undo would permanently delete it.
+            match std::fs::symlink_metadata(&resolved) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(EngineError::Doc(DocError::PathTraversal { path: resolved }));
+                    }
+                    return Err(EngineError::DuplicateId {
+                        kind: "copy_doc_path",
+                        id: path.clone(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(EngineError::Doc(DocError::Io {
+                        path: resolved,
+                        source,
+                    }));
+                }
+            }
+        }
+    }
+    validate_copy_doc_sync_targets(project_dir, prev_copy_docs, next_copy_docs)?;
+    Ok(())
 }
 
 fn load_project_copy_docs(

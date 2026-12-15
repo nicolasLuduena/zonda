@@ -575,12 +575,32 @@ pub(crate) fn validate_document_replaced_copy_docs(
     previous_copy_docs: &BTreeMap<String, String>,
     next_copy_docs: &BTreeMap<String, String>,
 ) -> Result<(), ProtoError> {
+    if previous_copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT
+        || next_copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT
+    {
+        return Err(ProtoError::InvalidField {
+            field: "diff.copy_docs",
+            reason: "copy_docs delta exceeds maximum allowed Copy Docs",
+        });
+    }
     for (path, content) in previous_copy_docs {
-        let _ = validate_copy_doc_rel_path(path)?;
+        let normalized = validate_copy_doc_path(path)?;
+        if normalized != *path {
+            return Err(ProtoError::InvalidField {
+                field: "diff.previous_copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            });
+        }
         validate_copy_doc_content(content)?;
     }
     for (path, content) in next_copy_docs {
-        let _ = validate_copy_doc_rel_path(path)?;
+        let normalized = validate_copy_doc_path(path)?;
+        if normalized != *path {
+            return Err(ProtoError::InvalidField {
+                field: "diff.next_copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            });
+        }
         validate_copy_doc_content(content)?;
     }
 
@@ -595,27 +615,7 @@ pub(crate) fn validate_document_replaced_copy_docs(
         .flat_map(|d| d.copy_docs.iter().map(|c| c.path.as_str()))
         .collect();
 
-    // Every recorded key must belong to its respective project's attached Copy Docs.
-    if previous_copy_docs
-        .keys()
-        .any(|path| !prev_attached.contains(path.as_str()))
-    {
-        return Err(ProtoError::InvalidField {
-            field: "diff.previous_copy_docs",
-            reason: "previous_copy_docs contains a path not attached in previous project",
-        });
-    }
-    if next_copy_docs
-        .keys()
-        .any(|path| !next_attached.contains(path.as_str()))
-    {
-        return Err(ProtoError::InvalidField {
-            field: "diff.next_copy_docs",
-            reason: "next_copy_docs contains a path not attached in next project",
-        });
-    }
-
-    // Every removed path (in prev_attached \ next_attached) must carry its old content.
+    // Every removed attached path (in prev_attached \ next_attached) must carry its old content.
     for path in prev_attached.difference(&next_attached) {
         if !previous_copy_docs.contains_key(*path) {
             return Err(ProtoError::InvalidField {
@@ -625,7 +625,7 @@ pub(crate) fn validate_document_replaced_copy_docs(
         }
     }
 
-    // Every added path (in next_attached \ prev_attached) must carry its new content.
+    // Every added attached path (in next_attached \ prev_attached) must carry its new content.
     for path in next_attached.difference(&prev_attached) {
         if !next_copy_docs.contains_key(*path) {
             return Err(ProtoError::InvalidField {
