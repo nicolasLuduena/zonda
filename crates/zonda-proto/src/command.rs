@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty, MAX_CANVAS_DIMENSION,
-    MAX_TEXT_LAYER_BYTES, Project, Transform2D, Variable, VariableId, VariableValue,
-    validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
+    MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D, Variable, VariableId,
+    VariableValue, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
     validate_json_value_depth as doc_validate_json_value_depth, validate_label,
 };
@@ -119,6 +119,17 @@ pub enum Command {
 
     /// Deletes a Markdown Copy Doc strictly under `<project>/docs/*.md`.
     DeleteCopyDoc { path: String },
+
+    /// Registers a persisted [`TranscriptAsset`] under `Project.transcripts`.
+    RegisterTranscript { transcript: TranscriptAsset },
+
+    /// Adds a validated [`Track`] (video, overlay, or caption) to a timed Composition's Timeline.
+    AddTrack {
+        composition_id: String,
+        track: Track,
+        #[serde(default)]
+        index: Option<usize>,
+    },
 }
 
 impl Command {
@@ -281,6 +292,20 @@ impl Command {
                         reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
                     });
                 }
+                Ok(())
+            }
+            Self::RegisterTranscript { transcript } => {
+                transcript.validate_structure()?;
+                Ok(())
+            }
+            Self::AddTrack {
+                composition_id,
+                track,
+                index,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                track.validate_structure()?;
                 Ok(())
             }
         }

@@ -18,13 +18,20 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits, init_project_in_dir,
-    init_project_in_root, read_bounded_file, read_copy_docs, sha256_bytes, validate_no_traversal,
+    CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
+    init_project_in_dir, init_project_in_root, read_bounded_file, read_copy_docs,
+    resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset, sha256_bytes,
+    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
-use zonda_plugin::{PluginError, PluginRegistry};
+use zonda_media::{MediaError, extract_audio_to_wav};
+use zonda_plugin::{
+    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, MediaToolKind, PluginError, PluginRegistry,
+    build_transcript_caption_transaction, parse_whisper_output_bytes,
+};
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
+use zonda_time::Ticks;
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback};
 use crate::client::DaemonClient;
@@ -35,13 +42,15 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
+use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
     ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
     ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
     ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TxDispatchRequest, TxResponse, WsServerMessage,
+    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -560,6 +569,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         "/v1/plugins/presets/apply",
                         post(handle_apply_platform_preset),
                     )
+                    .route(
+                        "/v1/plugins/tools/transcribe",
+                        post(handle_transcribe_media),
+                    )
                     .route("/v1/chats/start", post(handle_chat_start))
                     .route("/v1/chats/list", post(handle_chat_list))
                     .route("/v1/chats/get", post(handle_chat_get))
@@ -1066,6 +1079,318 @@ async fn handle_apply_platform_preset(
     }))
 }
 
+async fn handle_transcribe_media(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TranscribeMediaResponse>, ApiError> {
+    let req: TranscribeMediaRequest = read_bounded_body_json(body).await?;
+
+    validate_identifier(&req.composition_id, "composition_id")?;
+    validate_bcp47_language_tag(&req.language)?;
+
+    let model_path: Option<PathBuf> = match &req.model_path {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            validate_no_traversal(&path)?;
+            Some(path)
+        }
+        None => None,
+    };
+
+    if req.media_id.is_none() && req.source_path.is_none() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "either media_id or source_path must be provided",
+        }
+        .into());
+    }
+    if req.media_id.is_some() && req.source_path.is_some() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "provide either media_id or source_path, not both",
+        }
+        .into());
+    }
+    if let Some(media_id) = &req.media_id {
+        validate_identifier(media_id, "media_id")?;
+    }
+
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let tool_id = req
+        .tool_id
+        .as_deref()
+        .unwrap_or(BUILTIN_WHISPER_TOOL_ID);
+    validate_identifier(tool_id, "tool_id")?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+    let resolved_tool =
+        registry
+            .media_tool(tool_id)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: tool_id.to_string(),
+            })?;
+    match resolved_tool.tool.kind {
+        MediaToolKind::Transcribe => {}
+    }
+
+    let transcript_id = match &req.transcript_id {
+        Some(explicit) => {
+            validate_identifier(explicit, "transcript_id")?;
+            explicit.clone()
+        }
+        None => generate_default_transcript_id(&req.language),
+    };
+    let track_id = match &req.track_id {
+        Some(explicit) => {
+            validate_identifier(explicit, "track_id")?;
+            explicit.clone()
+        }
+        None => format!("captions-{transcript_id}"),
+    };
+    let track_name = match &req.track_name {
+        Some(explicit) => {
+            validate_label(explicit, "track_name")?;
+            explicit.clone()
+        }
+        None => format!("Captions ({})", req.language),
+    };
+
+    // Short-locked pre-flight: verify timed composition, target IDs, and read-only source media path.
+    let source_media_path: PathBuf = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        let project = session.engine.project();
+
+        let comp =
+            project
+                .compositions
+                .get(&req.composition_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "composition",
+                    id: req.composition_id.clone(),
+                })?;
+        let timeline = match &comp.body {
+            CompositionKind::Timed { timeline } => timeline,
+            CompositionKind::Static { .. } => {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "transcription requires a timed composition",
+                }
+                .into());
+            }
+        };
+
+        if project.transcripts.contains_key(&transcript_id) {
+            return Err(EngineError::DuplicateId {
+                kind: "transcript",
+                id: transcript_id,
+            }
+            .into());
+        }
+        if timeline.tracks.iter().any(|t| t.id == track_id) {
+            return Err(EngineError::DuplicateId {
+                kind: "track",
+                id: track_id,
+            }
+            .into());
+        }
+
+        if let Some(media_id) = &req.media_id {
+            let media = project
+                .media
+                .get(media_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "smart_media",
+                    id: media_id.clone(),
+                })?;
+            resolve_smart_media_path(&canonical_dir, media)?
+        } else if let Some(raw_source) = &req.source_path {
+            let path = PathBuf::from(raw_source);
+            validate_no_traversal(&path)?;
+            let sym_meta = fs::symlink_metadata(&path).map_err(|source| DaemonError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(DaemonError::Doc(DocError::PathTraversal { path }).into());
+            }
+            if !sym_meta.is_file() {
+                return Err(DaemonError::NotAFile { path }.into());
+            }
+            fs::canonicalize(&path).map_err(|source| DaemonError::Io { path, source })?
+        } else {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "either media_id or source_path must be provided",
+            }
+            .into());
+        }
+    };
+
+    // Extract read-only 16kHz mono PCM16 WAV into `<project>/.zonda/cache/audio/` (RAII cleaned up).
+    let temp_wav = allocate_temp_audio_wav_path(&canonical_dir, &source_media_path)?;
+    let extract_src = source_media_path.clone();
+    let extract_dst = temp_wav.path().to_path_buf();
+    let _extract_report =
+        tokio::task::spawn_blocking(move || extract_audio_to_wav(&extract_src, &extract_dst))
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("audio extraction task failed: {err}"),
+            })?
+            .map_err(DaemonError::Media)?;
+
+    // Execute external Whisper binary directly via OS argv (no shell), bounded timeout & stdout.
+    let stdout_bytes = run_media_tool_subprocess(
+        &resolved_tool.tool,
+        temp_wav.path(),
+        &req.language,
+        model_path.as_deref(),
+    )
+    .await?;
+    drop(temp_wav);
+
+    // Parse bounded JSON output into exact `zonda-time` ticks.
+    let transcript_doc = parse_whisper_output_bytes(
+        &stdout_bytes,
+        resolved_tool.tool.max_output_bytes,
+        &req.language,
+        &transcript_id,
+        req.media_id.as_deref(),
+    )?;
+    let clip_count = transcript_doc.words.len();
+
+    // Commit atomically inside the project session lock; roll back new transcript file on failure.
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let (canvas_width, canvas_height, timeline_duration) = {
+        let project = session.engine.project();
+        let comp =
+            project
+                .compositions
+                .get(&req.composition_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "composition",
+                    id: req.composition_id.clone(),
+                })?;
+        let timeline = match &comp.body {
+            CompositionKind::Timed { timeline } => timeline,
+            CompositionKind::Static { .. } => {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "transcription requires a timed composition",
+                }
+                .into());
+            }
+        };
+        if project.transcripts.contains_key(&transcript_id) {
+            return Err(EngineError::DuplicateId {
+                kind: "transcript",
+                id: transcript_id,
+            }
+            .into());
+        }
+        if timeline.tracks.iter().any(|t| t.id == track_id) {
+            return Err(EngineError::DuplicateId {
+                kind: "track",
+                id: track_id,
+            }
+            .into());
+        }
+        (timeline.width, timeline.height, timeline.duration)
+    };
+
+    if transcript_doc.duration() > timeline_duration {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "transcript word timestamps exceed composition timeline duration",
+        }
+        .into());
+    }
+
+    let expected_rel_path = format!("assets/transcripts/{transcript_id}.json");
+    let existed_before = resolve_project_asset_path(&canonical_dir, &expected_rel_path).is_ok();
+    let transcript_asset = save_transcript_asset(&canonical_dir, &transcript_doc, None)?;
+
+    let layout = CaptionLayoutOptions {
+        track_id: track_id.clone(),
+        track_name,
+        clip_id_prefix: format!("cap-{transcript_id}"),
+        canvas_width,
+        canvas_height,
+        timeline_offset: Ticks::ZERO,
+    };
+    let tx_result = build_transcript_caption_transaction(
+        &req.composition_id,
+        &transcript_asset,
+        &transcript_doc,
+        &layout,
+    );
+    let tx = match tx_result {
+        Ok(tx) => tx,
+        Err(err) => {
+            if !existed_before
+                && let Ok(saved_path) =
+                    resolve_project_asset_path(&canonical_dir, &transcript_asset.asset_path)
+            {
+                let _ = fs::remove_file(saved_path);
+            }
+            return Err(err.into());
+        }
+    };
+
+    let diff = match session.engine.commit(tx, now_rfc3339()) {
+        Ok(diff) => diff,
+        Err(err) => {
+            if !existed_before
+                && let Ok(saved_path) =
+                    resolve_project_asset_path(&canonical_dir, &transcript_asset.asset_path)
+            {
+                let _ = fs::remove_file(saved_path);
+            }
+            return Err(err.into());
+        }
+    };
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TranscribeMediaResponse {
+        project_dir: project_dir_str,
+        transcript: transcript_asset,
+        track_id,
+        clip_count,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+fn generate_default_transcript_id(language: &str) -> String {
+    let mut rand_bytes = [0u8; 4];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let suffix = u32::from_le_bytes(rand_bytes);
+    let lang_slug: String = language
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(16)
+        .collect();
+    if lang_slug.is_empty() {
+        format!("tr-{suffix:08x}")
+    } else {
+        format!("tr-{lang_slug}-{suffix:08x}")
+    }
+}
+
 async fn handle_chat_start(
     State(state): State<AppState>,
     body: Body,
@@ -1349,13 +1674,20 @@ impl IntoResponse for ApiError {
 
         let status = match &self.0 {
             DaemonError::PayloadTooLarge { .. }
+            | DaemonError::MediaToolOutputTooLarge { .. }
             | DaemonError::Doc(DocError::FileTooLarge { .. })
             | DaemonError::Engine(EngineError::Doc(DocError::FileTooLarge { .. }))
-            | DaemonError::Plugin(PluginError::ManifestTooLarge { .. })
+            | DaemonError::Plugin(
+                PluginError::ManifestTooLarge { .. } | PluginError::OutputTooLarge { .. },
+            )
+            | DaemonError::Media(MediaError::AudioLimitExceeded { .. })
             | DaemonError::Acp(AcpError::FileTooLarge { .. } | AcpError::MessageTooLarge { .. }) => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            DaemonError::Plugin(PluginError::PresetNotFound { .. })
+            DaemonError::MediaToolTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+            DaemonError::Plugin(
+                PluginError::PresetNotFound { .. } | PluginError::ToolNotFound { .. },
+            )
             | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
             | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {
                 StatusCode::NOT_FOUND
@@ -1363,6 +1695,7 @@ impl IntoResponse for ApiError {
             DaemonError::Doc(DocError::Io { source, .. })
             | DaemonError::Engine(EngineError::Doc(DocError::Io { source, .. }))
             | DaemonError::Plugin(PluginError::Io { source, .. })
+            | DaemonError::Media(MediaError::Io { source, .. })
             | DaemonError::Acp(AcpError::Io { source, .. })
             | DaemonError::Io { source, .. }
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -1373,6 +1706,16 @@ impl IntoResponse for ApiError {
             | DaemonError::Proto(_)
             | DaemonError::Engine(_)
             | DaemonError::Plugin(_)
+            | DaemonError::Media(
+                MediaError::Doc(_)
+                | MediaError::Time(_)
+                | MediaError::NoVideoStream { .. }
+                | MediaError::NoAudioStream { .. }
+                | MediaError::OpenFailed { .. }
+                | MediaError::InvalidDimensions { .. }
+                | MediaError::UnsupportedFormat { .. },
+            )
+            | DaemonError::InvalidMediaToolRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
                 | AcpError::InvalidThreadId { .. }
@@ -1406,6 +1749,8 @@ impl IntoResponse for ApiError {
                 | AcpError::RandomFailure { .. }
                 | AcpError::Io { .. },
             )
+            | DaemonError::Media(_)
+            | DaemonError::MediaToolFailed { .. }
             | DaemonError::StartupTimeout { .. }
             | DaemonError::DaemonBinaryNotFound
             | DaemonError::UnsupportedProtocolVersion { .. }

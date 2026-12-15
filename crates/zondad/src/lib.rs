@@ -13,6 +13,7 @@ pub mod client;
 pub mod discovery;
 pub mod error;
 pub mod mcp;
+pub mod media_tool;
 pub mod mirror;
 pub mod protocol;
 pub mod registry;
@@ -29,6 +30,7 @@ pub use discovery::{
 };
 pub use error::DaemonError;
 pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
+pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
     ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
@@ -36,7 +38,8 @@ pub use protocol::{
     ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TxDispatchRequest, TxResponse, WsServerMessage,
+    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
 pub use security::{RequestAuth, SecurityState, validate_loopback_bind};

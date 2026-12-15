@@ -181,6 +181,12 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             path: _,
             old_content: _,
             new_content: _,
+        }
+        | DiffOp::TranscriptRegistered { transcript: _ }
+        | DiffOp::TrackAdded {
+            composition_id: _,
+            index: _,
+            track: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::LayerRemoved {
@@ -189,7 +195,13 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             index: _,
             layer_id: _,
         }
-        | DiffOp::VariableRemoved { variable_id: _ } => false,
+        | DiffOp::VariableRemoved { variable_id: _ }
+        | DiffOp::TranscriptRemoved { transcript_id: _ }
+        | DiffOp::TrackRemoved {
+            composition_id: _,
+            index: _,
+            track_id: _,
+        } => false,
     }
 }
 
@@ -351,6 +363,24 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             old_content: new_content.clone(),
             new_content: old_content.clone(),
         }),
+        DiffOp::TranscriptRegistered { transcript } => Some(DiffOp::TranscriptRemoved {
+            transcript_id: transcript.id.clone(),
+        }),
+        DiffOp::TranscriptRemoved { transcript_id: _ } => None,
+        DiffOp::TrackAdded {
+            composition_id,
+            index,
+            track,
+        } => Some(DiffOp::TrackRemoved {
+            composition_id: composition_id.clone(),
+            index: *index,
+            track_id: track.id.clone(),
+        }),
+        DiffOp::TrackRemoved {
+            composition_id: _,
+            index: _,
+            track_id: _,
+        } => None,
     }
 }
 

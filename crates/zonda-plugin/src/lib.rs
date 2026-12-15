@@ -11,11 +11,13 @@
 mod builtin;
 mod error;
 mod manifest;
+mod media_tool;
 mod registry;
 
 pub use builtin::{
-    BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16,
-    PRESET_ID_16_9, builtin_platform_presets_manifest,
+    BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, BUILTIN_WHISPER_TOOL_ID,
+    PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16, PRESET_ID_16_9,
+    builtin_platform_presets_manifest, builtin_whisper_media_tool_manifest,
 };
 pub use error::PluginError;
 pub use manifest::{
@@ -25,7 +27,13 @@ pub use manifest::{
     PluginManifest, PluginParseLimits, SafeZoneGuides, composition_preset_ext_key,
     read_applied_platform_preset,
 };
+pub use media_tool::{
+    CaptionLayoutOptions, DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES, DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+    MAX_MEDIA_TOOL_OUTPUT_BYTES, MAX_MEDIA_TOOL_TIMEOUT_MS, MEDIA_TOOL_MANIFEST_FILE_NAME,
+    MediaToolKind, MediaToolManifest, MediaToolOutputFormat, build_transcript_caption_commands,
+    build_transcript_caption_transaction, find_mock_whisper_binary, parse_whisper_output_bytes,
+};
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,
-    PluginWarning, PluginWarningCode, ResolvedPlatformPreset,
+    PluginWarning, PluginWarningCode, ResolvedMediaTool, ResolvedPlatformPreset,
 };

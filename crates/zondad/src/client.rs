@@ -27,7 +27,8 @@ use crate::protocol::{
     ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TxDispatchRequest, TxResponse, WsServerMessage,
+    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -361,6 +362,14 @@ impl DaemonClient {
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
         self.request_json(Method::POST, "/v1/plugins/presets/apply", &req)
+            .await
+    }
+
+    pub async fn transcribe_media(
+        &self,
+        req: &TranscribeMediaRequest,
+    ) -> Result<TranscribeMediaResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/plugins/tools/transcribe", req)
             .await
     }
 

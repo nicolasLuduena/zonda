@@ -21,8 +21,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
-    CompositionKind, DocError, Page, ParseLimits, Project, read_bounded_file, validate_json_depth,
-    validate_no_traversal, verify_existing_child_within_root,
+    CompositionKind, DocError, Page, ParseLimits, Project, Timeline, read_bounded_file,
+    validate_json_depth, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_proto::{CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff};
 
@@ -800,6 +800,25 @@ fn find_page_mut<'a>(
     }
 }
 
+fn find_timeline_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+) -> Result<&'a mut Timeline, DaemonError> {
+    let comp =
+        project
+            .compositions
+            .get_mut(composition_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("composition `{composition_id}` not found"),
+            })?;
+    match &mut comp.body {
+        CompositionKind::Timed { timeline } => Ok(timeline),
+        CompositionKind::Static { pages: _ } => Err(DaemonError::MirrorApply {
+            reason: format!("composition `{composition_id}` is static"),
+        }),
+    }
+}
+
 fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
     for op in ops {
         match op {
@@ -1078,6 +1097,45 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                 old_content: _,
                 new_content: _,
             } => {}
+            DiffOp::TranscriptRegistered { transcript } => {
+                project
+                    .transcripts
+                    .insert(transcript.id.clone(), transcript.clone());
+            }
+            DiffOp::TranscriptRemoved { transcript_id } => {
+                let _ = project.transcripts.remove(transcript_id);
+            }
+            DiffOp::TrackAdded {
+                composition_id,
+                index,
+                track,
+            } => {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                if *index > timeline.tracks.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("track insert index {index} out of bounds"),
+                    });
+                }
+                timeline.tracks.insert(*index, track.clone());
+            }
+            DiffOp::TrackRemoved {
+                composition_id,
+                index,
+                track_id,
+            } => {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                let Some(existing) = timeline.tracks.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("track remove index {index} out of bounds"),
+                    });
+                };
+                if existing.id != *track_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("track id mismatch at index {index}"),
+                    });
+                }
+                let _ = timeline.tracks.remove(*index);
+            }
         }
     }
     Ok(())

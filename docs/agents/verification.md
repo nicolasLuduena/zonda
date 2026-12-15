@@ -25,6 +25,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
 - `crates/zonda-media/tests/acceptance_h264_mp4_encode.rs`
 - `crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs`
+- `crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs`
 - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
 - `crates/zonda-render/tests/acceptance_multipage_export_and_parity.rs`
 - `crates/zonda-render/tests/acceptance_safe_zone_guides.rs`
@@ -53,6 +54,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_headless_shell.rs`
 - `crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs`
 - `crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs`
+- `crates/zondad/tests/acceptance_whisper_media_tool.rs`
 
 ## Threat model and adversarial checks
 

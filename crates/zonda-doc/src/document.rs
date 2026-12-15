@@ -5,6 +5,7 @@ use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, Ticks, TimeError, TimeRa
 
 use crate::error::DocError;
 use crate::media::{validate_path_reference, validate_relative_asset_path};
+use crate::transcript::TranscriptAsset;
 
 /// Maximum canvas or image pixel dimension accepted by `zonda-doc`.
 pub const MAX_CANVAS_DIMENSION: u32 = 16_384;
@@ -643,6 +644,7 @@ impl Page {
 pub enum TrackKind {
     Video,
     Overlay,
+    Caption,
 }
 
 /// Bounded temporal segment placed on a [`Track`] mapping a source media interval onto exact
@@ -670,12 +672,7 @@ impl Clip {
         )?)
     }
 
-    pub fn validate(
-        &self,
-        media: &BTreeMap<String, SmartMedia>,
-        timeline_duration: Ticks,
-        track_kind: TrackKind,
-    ) -> Result<TimeRange, DocError> {
+    pub fn validate_structure(&self) -> Result<TimeRange, DocError> {
         let Self {
             id,
             name,
@@ -725,6 +722,30 @@ impl Clip {
         transform.validate()?;
 
         let range = self.timeline_range()?;
+        // Verify source_out computation cannot overflow i64 ticks.
+        let scaled_dur = duration.checked_mul_rational(*playback_rate)?;
+        let _ = source_in.checked_add(scaled_dur)?;
+
+        Ok(range)
+    }
+
+    pub fn validate(
+        &self,
+        media: &BTreeMap<String, SmartMedia>,
+        timeline_duration: Ticks,
+        track_kind: TrackKind,
+    ) -> Result<TimeRange, DocError> {
+        self.validate_with_transcripts(media, &BTreeMap::new(), timeline_duration, track_kind)
+    }
+
+    pub fn validate_with_transcripts(
+        &self,
+        media: &BTreeMap<String, SmartMedia>,
+        transcripts: &BTreeMap<String, TranscriptAsset>,
+        timeline_duration: Ticks,
+        track_kind: TrackKind,
+    ) -> Result<TimeRange, DocError> {
+        let range = self.validate_structure()?;
         if range.end > timeline_duration {
             return Err(DocError::InvalidField {
                 field: "clip.duration",
@@ -732,32 +753,51 @@ impl Clip {
             });
         }
 
-        let Some(asset) = media.get(media_id) else {
-            return Err(DocError::MissingReference {
-                kind: "smart_media",
-                id: media_id.clone(),
-            });
-        };
-        match (track_kind, asset.kind) {
-            (TrackKind::Video, MediaKind::Video) => {}
-            (TrackKind::Video, MediaKind::Image) => {
-                return Err(DocError::InvalidField {
-                    field: "clip.media_id",
-                    reason: "video track clip must reference video SmartMedia",
-                });
+        let media_id = &self.media_id;
+        match track_kind {
+            TrackKind::Video => {
+                let Some(asset) = media.get(media_id) else {
+                    return Err(DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    });
+                };
+                match asset.kind {
+                    MediaKind::Video => {}
+                    MediaKind::Image => {
+                        return Err(DocError::InvalidField {
+                            field: "clip.media_id",
+                            reason: "video track clip must reference video SmartMedia",
+                        });
+                    }
+                }
             }
-            (TrackKind::Overlay, MediaKind::Image) => {}
-            (TrackKind::Overlay, MediaKind::Video) => {
-                return Err(DocError::InvalidField {
-                    field: "clip.media_id",
-                    reason: "overlay track clip must reference image SmartMedia",
-                });
+            TrackKind::Overlay => {
+                let Some(asset) = media.get(media_id) else {
+                    return Err(DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    });
+                };
+                match asset.kind {
+                    MediaKind::Image => {}
+                    MediaKind::Video => {
+                        return Err(DocError::InvalidField {
+                            field: "clip.media_id",
+                            reason: "overlay track clip must reference image SmartMedia",
+                        });
+                    }
+                }
+            }
+            TrackKind::Caption => {
+                if !transcripts.contains_key(media_id) {
+                    return Err(DocError::MissingReference {
+                        kind: "transcript",
+                        id: media_id.clone(),
+                    });
+                }
             }
         }
-
-        // Verify source_out computation cannot overflow i64 ticks.
-        let scaled_dur = duration.checked_mul_rational(*playback_rate)?;
-        let _ = source_in.checked_add(scaled_dur)?;
 
         Ok(range)
     }
@@ -775,9 +815,55 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn validate_structure(&self) -> Result<(), DocError> {
+        let Self {
+            id,
+            name,
+            kind,
+            visible,
+            clips,
+        } = self;
+
+        let _ = (kind, visible);
+        validate_identifier(id, "track.id")?;
+        validate_label(name, "track.name")?;
+
+        let mut seen_clip_ids = BTreeSet::new();
+        let mut ranges: Vec<TimeRange> = Vec::with_capacity(clips.len());
+        for clip in clips {
+            let range = clip.validate_structure()?;
+            if !seen_clip_ids.insert(clip.id.as_str()) {
+                return Err(DocError::InvalidField {
+                    field: "track.clips",
+                    reason: "duplicate clip id within track",
+                });
+            }
+            for prev in &ranges {
+                if prev.intersects(range) {
+                    return Err(DocError::InvalidField {
+                        field: "track.clips",
+                        reason: "clips on the same track must not overlap",
+                    });
+                }
+            }
+            ranges.push(range);
+        }
+
+        Ok(())
+    }
+
     pub fn validate(
         &self,
         media: &BTreeMap<String, SmartMedia>,
+        timeline_duration: Ticks,
+    ) -> Result<(), DocError> {
+        self.validate_with_transcripts(media, &BTreeMap::new(), timeline_duration)
+    }
+
+    pub fn validate_with_transcripts(
+        &self,
+        media: &BTreeMap<String, SmartMedia>,
+        transcripts: &BTreeMap<String, TranscriptAsset>,
         timeline_duration: Ticks,
     ) -> Result<(), DocError> {
         let Self {
@@ -795,7 +881,8 @@ impl Track {
         let mut seen_clip_ids = BTreeSet::new();
         let mut ranges: Vec<TimeRange> = Vec::with_capacity(clips.len());
         for clip in clips {
-            let range = clip.validate(media, timeline_duration, *kind)?;
+            let range =
+                clip.validate_with_transcripts(media, transcripts, timeline_duration, *kind)?;
             if !seen_clip_ids.insert(clip.id.as_str()) {
                 return Err(DocError::InvalidField {
                     field: "track.clips",
@@ -864,6 +951,14 @@ impl Timeline {
     }
 
     pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
+        self.validate_with_transcripts(media, &BTreeMap::new())
+    }
+
+    pub fn validate_with_transcripts(
+        &self,
+        media: &BTreeMap<String, SmartMedia>,
+        transcripts: &BTreeMap<String, TranscriptAsset>,
+    ) -> Result<(), DocError> {
         let Self {
             width,
             height,
@@ -886,7 +981,7 @@ impl Timeline {
         let mut seen_track_ids = BTreeSet::new();
         let mut seen_clip_ids = BTreeSet::new();
         for track in tracks {
-            track.validate(media, *duration)?;
+            track.validate_with_transcripts(media, transcripts, *duration)?;
             if !seen_track_ids.insert(track.id.as_str()) {
                 return Err(DocError::InvalidField {
                     field: "timeline.tracks",
@@ -1034,6 +1129,14 @@ impl Composition {
     }
 
     pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
+        self.validate_with_transcripts(media, &BTreeMap::new())
+    }
+
+    pub fn validate_with_transcripts(
+        &self,
+        media: &BTreeMap<String, SmartMedia>,
+        transcripts: &BTreeMap<String, TranscriptAsset>,
+    ) -> Result<(), DocError> {
         let Self { id, name, body } = self;
 
         validate_identifier(id, "composition.id")?;
@@ -1065,7 +1168,7 @@ impl Composition {
                 }
             }
             CompositionKind::Timed { timeline } => {
-                timeline.validate(media)?;
+                timeline.validate_with_transcripts(media, transcripts)?;
             }
         }
         Ok(())

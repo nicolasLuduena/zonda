@@ -16,6 +16,7 @@ mod eval;
 mod media;
 mod paths;
 mod project;
+mod transcript;
 mod variables;
 
 pub use bounds::{
@@ -51,6 +52,12 @@ pub use project::{
     INTERNALS_DIR_NAME, PROJECT_FILE_NAME, Project, SCHEMA_VERSION, init_project_in_dir,
     init_project_in_root, load_project_dir, load_project_dir_with_limits, save_project_dir,
     write_atomic,
+};
+pub use transcript::{
+    MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_WORD_BYTES, MAX_TRANSCRIPT_WORDS,
+    TRANSCRIPT_SCHEMA_VERSION, TRANSCRIPTS_DIR_NAME, TranscriptAsset, TranscriptDocument,
+    TranscriptWord, load_transcript_asset, load_transcript_asset_with_limits,
+    save_transcript_asset, validate_relative_transcript_asset_path,
 };
 pub use variables::{
     LayerProperty, LayerVariableBinding, MAX_EXT_ENTRIES, MAX_EXT_NAMESPACE_BYTES,

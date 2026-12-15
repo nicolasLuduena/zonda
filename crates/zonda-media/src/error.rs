@@ -21,6 +21,12 @@ pub enum MediaError {
     #[error("no video stream found in {}", path.display())]
     NoVideoStream { path: PathBuf },
 
+    #[error("no audio stream found in {}", path.display())]
+    NoAudioStream { path: PathBuf },
+
+    #[error("extracted audio exceeds maximum byte limit ({actual} bytes > {max} bytes)")]
+    AudioLimitExceeded { actual: u64, max: u64 },
+
     #[error("video decode failed: {message}")]
     DecodeFailed { message: String },
 
