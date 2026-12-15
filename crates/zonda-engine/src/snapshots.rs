@@ -5,6 +5,7 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
@@ -32,6 +33,7 @@ const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 const META_KEY_LAST_SEQ: &str = "last_snapshot_seq";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_DECOMPRESS_CAP_BYTES: usize = 64 * 1024;
+const MAX_METADATA_SQLITE_LENGTH_BYTES: i32 = 64 * 1024;
 
 const SQLITE_SIDECAR_NAMES: [&str; 3] = [
     "history.db-journal",
@@ -221,9 +223,20 @@ impl SnapshotStore {
     pub(crate) fn list_snapshots(
         canonical_project_dir: &Path,
     ) -> Result<Vec<SnapshotMetadata>, EngineError> {
-        let Some(conn) = open_readonly_if_exists(canonical_project_dir)? else {
+        let Some(conn) =
+            open_readonly_if_exists(canonical_project_dir, MAX_METADATA_SQLITE_LENGTH_BYTES)?
+        else {
             return Ok(Vec::new());
         };
+
+        let total_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        if total_count < 0 || total_count > i64::try_from(MAX_SNAPSHOTS).unwrap_or(i64::MAX) {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "snapshot count in history.db exceeds maximum allowed entries",
+            });
+        }
 
         let mut stmt = conn
             .prepare(
@@ -244,7 +257,7 @@ impl SnapshotStore {
         let mut rows = stmt
             .query([])
             .map_err(|source| EngineError::SnapshotDb { source })?;
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(usize::try_from(total_count).unwrap_or(0));
         while let Some(row) = rows
             .next()
             .map_err(|source| EngineError::SnapshotDb { source })?
@@ -262,7 +275,9 @@ impl SnapshotStore {
     ) -> Result<SnapshotMetadata, EngineError> {
         validate_identifier(snapshot_id, "snapshot_id")?;
 
-        let Some(conn) = open_readonly_if_exists(canonical_project_dir)? else {
+        let Some(conn) =
+            open_readonly_if_exists(canonical_project_dir, MAX_METADATA_SQLITE_LENGTH_BYTES)?
+        else {
             return Err(EngineError::SnapshotNotFound {
                 snapshot_id: snapshot_id.to_string(),
             });
@@ -306,13 +321,17 @@ impl SnapshotStore {
     ) -> Result<(SnapshotMetadata, Project), EngineError> {
         validate_identifier(snapshot_id, "snapshot_id")?;
 
-        let Some(conn) = open_readonly_if_exists(canonical_project_dir)? else {
+        let sqlite_len_limit = i32::try_from(limits.max_bytes)
+            .unwrap_or(i32::MAX)
+            .max(MAX_METADATA_SQLITE_LENGTH_BYTES);
+        let Some(conn) = open_readonly_if_exists(canonical_project_dir, sqlite_len_limit)? else {
             return Err(EngineError::SnapshotNotFound {
                 snapshot_id: snapshot_id.to_string(),
             });
         };
 
-        let mut stmt = conn
+        // Pre-verify metadata and SQLite BLOB byte length before loading the BLOB into Rust memory.
+        let mut header_stmt = conn
             .prepare(
                 "SELECT
                     snapshot_id,
@@ -324,23 +343,23 @@ impl SnapshotStore {
                     compressed_bytes,
                     payload_sha256,
                     compression,
-                    payload_compressed
+                    LENGTH(payload_compressed)
                  FROM snapshots
                  WHERE snapshot_id = ?1",
             )
             .map_err(|source| EngineError::SnapshotDb { source })?;
 
-        let maybe_row = stmt
+        let maybe_header = header_stmt
             .query_row([snapshot_id], |row| {
                 let meta_res = parse_metadata_row(row);
                 let compression: String = row.get(8)?;
-                let payload_compressed: Vec<u8> = row.get(9)?;
-                Ok((meta_res, compression, payload_compressed))
+                let blob_len_i64: i64 = row.get(9)?;
+                Ok((meta_res, compression, blob_len_i64))
             })
             .optional()
             .map_err(|source| EngineError::SnapshotDb { source })?;
 
-        let Some((meta_res, compression, payload_compressed)) = maybe_row else {
+        let Some((meta_res, compression, blob_len_i64)) = maybe_header else {
             return Err(EngineError::SnapshotNotFound {
                 snapshot_id: snapshot_id.to_string(),
             });
@@ -352,13 +371,16 @@ impl SnapshotStore {
                 reason: "unsupported snapshot compression codec",
             });
         }
-        if payload_compressed.len() > limits.max_bytes {
+        let blob_len = u64::try_from(blob_len_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative compressed blob length in history.db",
+        })?;
+        if blob_len > limits.max_bytes as u64 {
             return Err(EngineError::Doc(DocError::FileTooLarge {
-                actual: payload_compressed.len() as u64,
+                actual: blob_len,
                 max: limits.max_bytes,
             }));
         }
-        if payload_compressed.len() as u64 != meta.compressed_bytes {
+        if blob_len != meta.compressed_bytes {
             return Err(EngineError::CorruptSnapshot {
                 reason: "compressed snapshot blob length does not match metadata",
             });
@@ -373,6 +395,30 @@ impl SnapshotStore {
                 actual: meta.uncompressed_bytes,
                 max: limits.max_bytes,
             }));
+        }
+
+        let payload_compressed: Vec<u8> = conn
+            .query_row(
+                "SELECT payload_compressed FROM snapshots WHERE snapshot_id = ?1",
+                [snapshot_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|source| EngineError::SnapshotDb { source })?
+            .ok_or_else(|| EngineError::SnapshotNotFound {
+                snapshot_id: snapshot_id.to_string(),
+            })?;
+
+        if payload_compressed.len() > limits.max_bytes {
+            return Err(EngineError::Doc(DocError::FileTooLarge {
+                actual: payload_compressed.len() as u64,
+                max: limits.max_bytes,
+            }));
+        }
+        if payload_compressed.len() as u64 != meta.compressed_bytes {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "compressed snapshot blob length does not match metadata",
+            });
         }
 
         let decompressed = decompress_gzip_bounded(
@@ -501,6 +547,7 @@ fn verified_db_path(
 
 fn open_readonly_if_exists(
     canonical_project_dir: &Path,
+    sqlite_length_limit: i32,
 ) -> Result<Option<Connection>, EngineError> {
     let Some(db_path) = verified_db_path(canonical_project_dir, true)? else {
         return Ok(None);
@@ -512,6 +559,9 @@ fn open_readonly_if_exists(
     )
     .map_err(|source| EngineError::SnapshotDb { source })?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+    let _ = conn
+        .set_limit(Limit::SQLITE_LIMIT_LENGTH, sqlite_length_limit)
         .map_err(|source| EngineError::SnapshotDb { source })?;
 
     validate_existing_schema(&conn)?;
@@ -787,4 +837,100 @@ fn parse_metadata_row(row: &rusqlite::Row<'_>) -> Result<SnapshotMetadata, Engin
         compressed_bytes,
         payload_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use zonda_doc::init_project_in_dir;
+
+    #[test]
+    fn retention_cap_evicts_oldest_auto_snapshots_first_and_never_reuses_ids() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (canonical_dir, project) =
+            init_project_in_dir(&tmp.path().join("cap"), "Cap Studio", "2026-12-15T10:00:00Z")
+                .expect("init");
+        let limits = ParseLimits::default();
+
+        let s1 = SnapshotStore::create_snapshot(
+            &canonical_dir,
+            &project,
+            0,
+            "Auto 1",
+            SnapshotKind::Auto,
+            "2026-12-15T10:01:00Z",
+            limits,
+        )
+        .expect("s1");
+        let s2 = SnapshotStore::create_snapshot(
+            &canonical_dir,
+            &project,
+            1,
+            "Named 1",
+            SnapshotKind::Named,
+            "2026-12-15T10:02:00Z",
+            limits,
+        )
+        .expect("s2");
+        let s3 = SnapshotStore::create_snapshot(
+            &canonical_dir,
+            &project,
+            2,
+            "Auto 2",
+            SnapshotKind::Auto,
+            "2026-12-15T10:03:00Z",
+            limits,
+        )
+        .expect("s3");
+        let s4 = SnapshotStore::create_snapshot(
+            &canonical_dir,
+            &project,
+            3,
+            "Named 2",
+            SnapshotKind::Named,
+            "2026-12-15T10:04:00Z",
+            limits,
+        )
+        .expect("s4");
+
+        // Enforce a small cap of 3: should evict Auto 1 (s1), preserving both Named snapshots and Auto 2.
+        {
+            let conn = open_or_init(&canonical_dir).expect("open db");
+            enforce_retention_cap(&conn, 3).expect("enforce cap 3");
+        }
+        let listed = SnapshotStore::list_snapshots(&canonical_dir).expect("list");
+        let ids: Vec<&str> = listed.iter().map(|m| m.snapshot_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                s4.snapshot_id.as_str(),
+                s3.snapshot_id.as_str(),
+                s2.snapshot_id.as_str(),
+            ]
+        );
+
+        // Enforce cap of 1: evicts Auto 2 (s3) and oldest Named (s2), keeping only s4.
+        {
+            let conn = open_or_init(&canonical_dir).expect("open db");
+            enforce_retention_cap(&conn, 1).expect("enforce cap 1");
+        }
+        let listed_one = SnapshotStore::list_snapshots(&canonical_dir).expect("list one");
+        assert_eq!(listed_one.len(), 1);
+        assert_eq!(listed_one[0].snapshot_id, s4.snapshot_id);
+
+        // Next snapshot still advances strictly to snap-000005 (never reuses deleted IDs).
+        let s5 = SnapshotStore::create_snapshot(
+            &canonical_dir,
+            &project,
+            4,
+            "After Eviction",
+            SnapshotKind::Named,
+            "2026-12-15T10:05:00Z",
+            limits,
+        )
+        .expect("s5");
+        assert_eq!(s5.snapshot_id, "snap-000005");
+        assert_ne!(s5.snapshot_id, s1.snapshot_id);
+    }
 }

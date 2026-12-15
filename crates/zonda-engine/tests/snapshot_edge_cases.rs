@@ -376,3 +376,100 @@ fn timed_composition_with_exact_ticks_roundtrips_through_snapshot_and_restore() 
         .expect("restore timed");
     assert_eq!(engine.project(), &project);
 }
+
+#[test]
+fn restore_document_and_document_replaced_roundtrip_json_and_reject_invalid_doc() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_, project) = make_empty_project(&tmp, "proto-roundtrip");
+
+    let tx = Transaction::single(
+        "Restore full document",
+        Command::RestoreDocument {
+            document: Box::new(project.clone()),
+        },
+    )
+    .expect("build tx");
+    let json = tx.to_json_pretty().expect("serialize tx");
+    let decoded = Transaction::from_json_str(&json).expect("deserialize tx");
+    assert_eq!(decoded, tx);
+
+    let mut bus = CommandBus::new(project.clone()).expect("bus");
+    let diff = bus
+        .commit(tx, "2026-12-15T15:00:00Z")
+        .expect("commit restore doc");
+    let diff_json = diff.to_json_pretty().expect("serialize diff");
+    let decoded_diff =
+        zonda_proto::DocumentDiff::from_json_str(&diff_json).expect("deserialize diff");
+    assert_eq!(decoded_diff, diff);
+
+    // Invalid Project inside RestoreDocument (bad schema_version) fails validation on decode.
+    let mut bad_project = project;
+    bad_project.schema_version = 999;
+    let bad_tx = Transaction {
+        label: "Bad restore".to_string(),
+        commands: vec![Command::RestoreDocument {
+            document: Box::new(bad_project),
+        }],
+    };
+    assert!(bad_tx.validate().is_err());
+}
+
+#[test]
+fn oversized_blob_and_excessive_row_count_in_tampered_db_fail_bounded() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (canonical_dir, _) = make_empty_project(&tmp, "dos-bounds");
+    let db_path = canonical_dir
+        .join(INTERNALS_DIR_NAME)
+        .join(HISTORY_DB_FILE_NAME);
+
+    let mut engine = ProjectEngine::open(&canonical_dir).expect("open");
+    let snap = engine
+        .create_named_snapshot("Small", "2026-12-15T16:00:00Z")
+        .expect("snap");
+
+    // Plant a compressed blob larger than tight max_bytes directly in SQLite.
+    let big_blob = vec![0x42u8; 40 * 1024];
+    {
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute(
+            "UPDATE snapshots SET payload_compressed = ?1, compressed_bytes = ?2 WHERE snapshot_id = ?3",
+            params![big_blob.as_slice(), big_blob.len() as i64, &snap.snapshot_id],
+        )
+        .expect("plant oversized blob");
+    }
+
+    let tight = ParseLimits {
+        max_bytes: 16 * 1024,
+        max_depth: 64,
+    };
+    let mut tight_engine =
+        ProjectEngine::open_with_limits(&canonical_dir, tight).expect("open tight");
+    let err = tight_engine
+        .restore_snapshot(&snap.snapshot_id)
+        .expect_err("oversized blob must fail pre-fetch");
+    assert!(
+        matches!(err, EngineError::Doc(DocError::FileTooLarge { .. })),
+        "expected FileTooLarge for oversized blob, got: {err:?}"
+    );
+
+    // Exceed MAX_SNAPSHOTS directly in SQLite and verify list_snapshots rejects boundedly.
+    {
+        let conn = Connection::open(&db_path).expect("open db");
+        let tx = conn.unchecked_transaction().expect("begin tx");
+        for seq in 2..=(zonda_engine::MAX_SNAPSHOTS as i64 + 5) {
+            tx.execute(
+                "INSERT INTO snapshots (
+                    seq, snapshot_id, label, kind, created_at, revision,
+                    compression, uncompressed_bytes, compressed_bytes, payload_sha256, payload_compressed
+                ) VALUES (?1, ?2, 'Flood', 'auto', '2026-12-15T16:01:00Z', 0, 'gzip', 10, 4, ?3, X'1F8B0800')",
+                params![seq, format!("snap-{seq:06}"), "a".repeat(64)],
+            )
+            .expect("insert flood row");
+        }
+        tx.commit().expect("commit flood");
+    }
+    let list_err = engine
+        .list_snapshots()
+        .expect_err("list_snapshots must reject > MAX_SNAPSHOTS rows");
+    assert!(matches!(list_err, EngineError::CorruptSnapshot { .. }));
+}
