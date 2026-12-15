@@ -264,7 +264,9 @@ fn drain_decoded_audio_frames(
             });
         }
         let in_layout = if decoded.channel_layout().is_empty() {
-            ChannelLayout::default(i32::from(decoded.channels().max(1)))
+            let fallback = ChannelLayout::default(i32::from(decoded.channels().max(1)));
+            decoded.set_channel_layout(fallback);
+            fallback
         } else {
             decoded.channel_layout()
         };
