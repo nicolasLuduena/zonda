@@ -16,9 +16,11 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-doc/tests/acceptance_multipage_composition.rs`
 - `crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs`
 - `crates/zonda-doc/tests/acceptance_text_layer.rs`
+- `crates/zonda-doc/tests/acceptance_variables_and_bindings.rs`
 - `crates/zonda-proto/tests/acceptance_proto_and_bounds.rs`
 - `crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs`
 - `crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs`
+- `crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs`
 - `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
 - `crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs`
 - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
@@ -34,6 +36,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs`
 - `crates/zonda/tests/acceptance_daemon_cli.rs`
 - `crates/zonda/tests/acceptance_text_export_cli.rs`
+- `crates/zonda/tests/acceptance_variables_export_cli.rs`
 - `crates/zonda/tests/acceptance_workspace_and_ael.rs`
 - `crates/zonda/tests/acceptance_ci_workflow.rs`
 - `crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs`
@@ -41,6 +44,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_plugin_reload_and_presets.rs`
 - `crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs`
 - `crates/zondad/tests/acceptance_acp_ws_and_persistence.rs`
+- `crates/zondad/tests/acceptance_variables_mirror_sync.rs`
 
 ## Threat model and adversarial checks
 
