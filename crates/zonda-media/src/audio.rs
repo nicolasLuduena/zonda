@@ -609,22 +609,27 @@ pub fn mix_audio_plan(
                     id: span.media_id.clone(),
                 }))?;
         let canonical_source = resolve_smart_media_path(project_dir, media)?;
-        if !decoded_cache.contains_key(&canonical_source) {
-            match decode_audio_pcm_48k_stereo(&canonical_source) {
+        match decoded_cache.get(&canonical_source) {
+            Some(Some(_)) => {
+                resolved_spans.push((canonical_source, span_idx));
+            }
+            Some(None) => {
+                if !span.optional_video_audio {
+                    return Err(MediaError::NoAudioStream {
+                        path: canonical_source,
+                    });
+                }
+            }
+            None => match decode_audio_pcm_48k_stereo(&canonical_source) {
                 Ok(buf) => {
                     decoded_cache.insert(canonical_source.clone(), Some(buf));
+                    resolved_spans.push((canonical_source, span_idx));
                 }
                 Err(MediaError::NoAudioStream { .. }) if span.optional_video_audio => {
-                    decoded_cache.insert(canonical_source.clone(), None);
+                    decoded_cache.insert(canonical_source, None);
                 }
                 Err(err) => return Err(err),
-            }
-        }
-        if decoded_cache
-            .get(&canonical_source)
-            .is_some_and(Option::is_some)
-        {
-            resolved_spans.push((canonical_source, span_idx));
+            },
         }
     }
 
