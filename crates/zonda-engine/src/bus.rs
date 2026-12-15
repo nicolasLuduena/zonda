@@ -1,0 +1,765 @@
+use zonda_doc::{Composition, CompositionKind, Layer, Page, Project, validate_label};
+use zonda_proto::{Command, DiffKind, DiffOp, DocumentDiff, Transaction};
+
+use crate::error::EngineError;
+use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES};
+
+/// In-memory typed Command Bus owning a [`Project`], monotonic `revision: u64`,
+/// and deterministic Undo/Redo stacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandBus {
+    project: Project,
+    revision: u64,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+}
+
+impl CommandBus {
+    /// Creates a new [`CommandBus`] at `revision = 0` with empty Undo/Redo stacks.
+    pub fn new(project: Project) -> Result<Self, EngineError> {
+        project.validate()?;
+        Ok(Self {
+            project,
+            revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        })
+    }
+
+    /// Reconstructs a [`CommandBus`] from validated state and persisted Undo/Redo stacks.
+    pub fn from_parts(
+        project: Project,
+        revision: u64,
+        undo_stack: Vec<HistoryEntry>,
+        redo_stack: Vec<HistoryEntry>,
+    ) -> Result<Self, EngineError> {
+        project.validate()?;
+        if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
+            return Err(EngineError::CorruptHistory {
+                reason: "non-empty undo/redo history cannot have revision 0",
+            });
+        }
+        if undo_stack.len().saturating_add(redo_stack.len()) > MAX_HISTORY_ENTRIES {
+            return Err(EngineError::CorruptHistory {
+                reason: "persisted undo/redo history exceeds maximum allowed entries",
+            });
+        }
+        for entry in &undo_stack {
+            entry.validate()?;
+        }
+        for entry in &redo_stack {
+            entry.validate()?;
+        }
+        Ok(Self {
+            project,
+            revision,
+            undo_stack,
+            redo_stack,
+        })
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    pub fn undo_stack(&self) -> &[HistoryEntry] {
+        &self.undo_stack
+    }
+
+    pub fn redo_stack(&self) -> &[HistoryEntry] {
+        &self.redo_stack
+    }
+
+    pub(crate) fn drop_oldest_undo_entries(&mut self, count: usize) -> usize {
+        let to_drop = count.min(self.undo_stack.len());
+        if to_drop > 0 {
+            let _ = self.undo_stack.drain(..to_drop);
+        }
+        to_drop
+    }
+
+    /// Validates and executes every [`Command`] in `tx` atomically.
+    ///
+    /// On success, increments `revision` by 1, pushes one undoable step, clears the redo stack,
+    /// and returns the resulting [`DocumentDiff`].
+    /// On any validation or execution error, rolls back completely with zero mutation to `project`,
+    /// `revision`, or Undo/Redo history.
+    pub fn commit(
+        &mut self,
+        tx: Transaction,
+        timestamp: impl Into<String>,
+    ) -> Result<DocumentDiff, EngineError> {
+        tx.validate()?;
+        let next_revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(EngineError::RevisionOverflow)?;
+
+        let next_updated_at = timestamp.into();
+        if next_updated_at.trim().is_empty() || next_updated_at.contains('\0') {
+            return Err(EngineError::Doc(zonda_doc::DocError::InvalidField {
+                field: "updated_at",
+                reason: "timestamp cannot be empty or contain NUL bytes",
+            }));
+        }
+
+        let Transaction { label, commands } = tx;
+        let previous_updated_at = self.project.updated_at.clone();
+
+        let mut candidate = self.project.clone();
+        let mut forward_ops = Vec::with_capacity(commands.len());
+        let mut inverse_ops = Vec::with_capacity(commands.len());
+
+        for cmd in commands {
+            let (fwd, inv) = apply_command(&mut candidate, cmd)?;
+            forward_ops.push(fwd);
+            inverse_ops.push(inv);
+        }
+        inverse_ops.reverse();
+
+        candidate.updated_at = next_updated_at.clone();
+        candidate.validate()?;
+
+        let diff = DocumentDiff {
+            base_revision: self.revision,
+            revision: next_revision,
+            kind: DiffKind::Commit,
+            label: label.clone(),
+            ops: forward_ops.clone(),
+        };
+        diff.validate()?;
+
+        let entry = HistoryEntry {
+            label,
+            forward_ops,
+            inverse_ops,
+            previous_updated_at,
+            next_updated_at,
+        };
+        entry.validate()?;
+
+        self.project = candidate;
+        self.revision = next_revision;
+        self.undo_stack.push(entry);
+        self.redo_stack.clear();
+        if self.undo_stack.len() > MAX_HISTORY_ENTRIES {
+            let overflow = self.undo_stack.len() - MAX_HISTORY_ENTRIES;
+            let _ = self.undo_stack.drain(..overflow);
+        }
+
+        Ok(diff)
+    }
+
+    /// Deterministically reverts the most recent committed [`Transaction`] atomically.
+    pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
+        let entry = self
+            .undo_stack
+            .last()
+            .ok_or(EngineError::NothingToUndo)?
+            .clone();
+        let next_revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(EngineError::RevisionOverflow)?;
+
+        let mut candidate = self.project.clone();
+        for op in &entry.inverse_ops {
+            apply_diff_op(&mut candidate, op)?;
+        }
+        candidate.updated_at = entry.previous_updated_at.clone();
+        candidate.validate()?;
+
+        let diff = DocumentDiff {
+            base_revision: self.revision,
+            revision: next_revision,
+            kind: DiffKind::Undo,
+            label: entry.label.clone(),
+            ops: entry.inverse_ops.clone(),
+        };
+        diff.validate()?;
+
+        let popped = self
+            .undo_stack
+            .pop()
+            .ok_or(EngineError::NothingToUndo)?;
+        self.redo_stack.push(popped);
+        self.project = candidate;
+        self.revision = next_revision;
+
+        Ok(diff)
+    }
+
+    /// Deterministically reapplies the most recently undone [`Transaction`] atomically.
+    pub fn redo(&mut self) -> Result<DocumentDiff, EngineError> {
+        let entry = self
+            .redo_stack
+            .last()
+            .ok_or(EngineError::NothingToRedo)?
+            .clone();
+        let next_revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(EngineError::RevisionOverflow)?;
+
+        let mut candidate = self.project.clone();
+        for op in &entry.forward_ops {
+            apply_diff_op(&mut candidate, op)?;
+        }
+        candidate.updated_at = entry.next_updated_at.clone();
+        candidate.validate()?;
+
+        let diff = DocumentDiff {
+            base_revision: self.revision,
+            revision: next_revision,
+            kind: DiffKind::Redo,
+            label: entry.label.clone(),
+            ops: entry.forward_ops.clone(),
+        };
+        diff.validate()?;
+
+        let popped = self
+            .redo_stack
+            .pop()
+            .ok_or(EngineError::NothingToRedo)?;
+        self.undo_stack.push(popped);
+        self.project = candidate;
+        self.revision = next_revision;
+
+        Ok(diff)
+    }
+}
+
+fn find_page_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a mut Page, EngineError> {
+    let composition =
+        project
+            .compositions
+            .get_mut(composition_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "composition",
+                id: composition_id.to_string(),
+            })?;
+    let Composition {
+        id: _,
+        name: _,
+        body,
+    } = composition;
+    match body {
+        CompositionKind::Static { pages } => pages
+            .iter_mut()
+            .find(|page| page.id == page_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "page",
+                id: page_id.to_string(),
+            }),
+    }
+}
+
+fn find_layer_index(page: &Page, layer_id: &str) -> Result<usize, EngineError> {
+    page.layers
+        .iter()
+        .position(|layer| layer.id == layer_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "layer",
+            id: layer_id.to_string(),
+        })
+}
+
+fn find_layer_mut<'a>(page: &'a mut Page, layer_id: &str) -> Result<&'a mut Layer, EngineError> {
+    page.layers
+        .iter_mut()
+        .find(|layer| layer.id == layer_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "layer",
+            id: layer_id.to_string(),
+        })
+}
+
+fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp), EngineError> {
+    cmd.validate()?;
+
+    match cmd {
+        Command::CreateDeliverable { deliverable } => {
+            if project.deliverables.contains_key(&deliverable.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "deliverable",
+                    id: deliverable.id,
+                });
+            }
+            deliverable.validate(&project.compositions)?;
+            let deliverable_id = deliverable.id.clone();
+            project
+                .deliverables
+                .insert(deliverable_id.clone(), deliverable.clone());
+            Ok((
+                DiffOp::DeliverableCreated { deliverable },
+                DiffOp::DeliverableRemoved { deliverable_id },
+            ))
+        }
+        Command::RenameDeliverable {
+            deliverable_id,
+            name,
+        } => {
+            validate_label(&name, "deliverable.name")?;
+            let deliverable = project
+                .deliverables
+                .get_mut(&deliverable_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "deliverable",
+                    id: deliverable_id.clone(),
+                })?;
+            let old_name = std::mem::replace(&mut deliverable.name, name.clone());
+            Ok((
+                DiffOp::DeliverableRenamed {
+                    deliverable_id: deliverable_id.clone(),
+                    old_name: old_name.clone(),
+                    new_name: name.clone(),
+                },
+                DiffOp::DeliverableRenamed {
+                    deliverable_id,
+                    old_name: name,
+                    new_name: old_name,
+                },
+            ))
+        }
+        Command::RenamePage {
+            composition_id,
+            page_id,
+            name,
+        } => {
+            validate_label(&name, "page.name")?;
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            let old_name = std::mem::replace(&mut page.name, name.clone());
+            Ok((
+                DiffOp::PageRenamed {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    old_name: old_name.clone(),
+                    new_name: name.clone(),
+                },
+                DiffOp::PageRenamed {
+                    composition_id,
+                    page_id,
+                    old_name: name,
+                    new_name: old_name,
+                },
+            ))
+        }
+        Command::AddLayer {
+            composition_id,
+            page_id,
+            layer,
+            index,
+        } => {
+            layer.validate(&project.media)?;
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            if page.layers.iter().any(|existing| existing.id == layer.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "layer",
+                    id: layer.id,
+                });
+            }
+            let len = page.layers.len();
+            let insert_idx = match index {
+                Some(idx) => {
+                    if idx > len {
+                        return Err(EngineError::IndexOutOfBounds { index: idx, len });
+                    }
+                    idx
+                }
+                None => len,
+            };
+            let layer_id = layer.id.clone();
+            page.layers.insert(insert_idx, layer.clone());
+            Ok((
+                DiffOp::LayerAdded {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    index: insert_idx,
+                    layer,
+                },
+                DiffOp::LayerRemoved {
+                    composition_id,
+                    page_id,
+                    index: insert_idx,
+                    layer_id,
+                },
+            ))
+        }
+        Command::TransformLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            transform,
+        } => {
+            transform.validate()?;
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            let layer = find_layer_mut(page, &layer_id)?;
+            if layer.locked {
+                return Err(EngineError::LayerLocked { layer_id });
+            }
+            let old_transform = layer.transform;
+            layer.transform = transform;
+            Ok((
+                DiffOp::LayerTransformed {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    old_transform,
+                    new_transform: transform,
+                },
+                DiffOp::LayerTransformed {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    old_transform: transform,
+                    new_transform: old_transform,
+                },
+            ))
+        }
+        Command::ReorderLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            to_index,
+        } => {
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            let from_index = find_layer_index(page, &layer_id)?;
+            let len = page.layers.len();
+            if to_index >= len {
+                return Err(EngineError::IndexOutOfBounds {
+                    index: to_index,
+                    len,
+                });
+            }
+            let is_locked = page
+                .layers
+                .get(from_index)
+                .map(|layer| layer.locked)
+                .ok_or(EngineError::IndexOutOfBounds {
+                    index: from_index,
+                    len,
+                })?;
+            if is_locked {
+                return Err(EngineError::LayerLocked { layer_id });
+            }
+            let moved = page.layers.remove(from_index);
+            page.layers.insert(to_index, moved);
+            Ok((
+                DiffOp::LayerReordered {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    from_index,
+                    to_index,
+                },
+                DiffOp::LayerReordered {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    from_index: to_index,
+                    to_index: from_index,
+                },
+            ))
+        }
+        Command::SetLayerVisibility {
+            composition_id,
+            page_id,
+            layer_id,
+            visible,
+        } => {
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            let layer = find_layer_mut(page, &layer_id)?;
+            let old_visible = layer.visible;
+            layer.visible = visible;
+            Ok((
+                DiffOp::LayerVisibilityChanged {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    old_visible,
+                    new_visible: visible,
+                },
+                DiffOp::LayerVisibilityChanged {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    old_visible: visible,
+                    new_visible: old_visible,
+                },
+            ))
+        }
+        Command::SetLayerLock {
+            composition_id,
+            page_id,
+            layer_id,
+            locked,
+        } => {
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            let layer = find_layer_mut(page, &layer_id)?;
+            let old_locked = layer.locked;
+            layer.locked = locked;
+            Ok((
+                DiffOp::LayerLockChanged {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    old_locked,
+                    new_locked: locked,
+                },
+                DiffOp::LayerLockChanged {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    old_locked: locked,
+                    new_locked: old_locked,
+                },
+            ))
+        }
+    }
+}
+
+fn apply_diff_op(project: &mut Project, op: &DiffOp) -> Result<(), EngineError> {
+    op.validate()?;
+
+    match op {
+        DiffOp::DeliverableCreated { deliverable } => {
+            if project.deliverables.contains_key(&deliverable.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay DeliverableCreated: deliverable id already exists",
+                });
+            }
+            deliverable.validate(&project.compositions)?;
+            project
+                .deliverables
+                .insert(deliverable.id.clone(), deliverable.clone());
+            Ok(())
+        }
+        DiffOp::DeliverableRemoved { deliverable_id } => {
+            if project.deliverables.remove(deliverable_id).is_none() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay DeliverableRemoved: deliverable not found",
+                });
+            }
+            Ok(())
+        }
+        DiffOp::DeliverableRenamed {
+            deliverable_id,
+            old_name,
+            new_name,
+        } => {
+            let deliverable = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay DeliverableRenamed: deliverable not found",
+                })?;
+            if deliverable.name != *old_name {
+                return Err(EngineError::CorruptHistory {
+                    reason: "deliverable name diverged from undo history",
+                });
+            }
+            deliverable.name = new_name.clone();
+            Ok(())
+        }
+        DiffOp::PageRenamed {
+            composition_id,
+            page_id,
+            old_name,
+            new_name,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay PageRenamed: composition or page not found",
+                }
+            })?;
+            if page.name != *old_name {
+                return Err(EngineError::CorruptHistory {
+                    reason: "page name diverged from undo history",
+                });
+            }
+            page.name = new_name.clone();
+            Ok(())
+        }
+        DiffOp::LayerAdded {
+            composition_id,
+            page_id,
+            index,
+            layer,
+        } => {
+            layer.validate(&project.media)?;
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerAdded: composition or page not found",
+                }
+            })?;
+            if *index > page.layers.len() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerAdded: insertion index out of bounds",
+                });
+            }
+            if page.layers.iter().any(|existing| existing.id == layer.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerAdded: layer id already exists",
+                });
+            }
+            page.layers.insert(*index, layer.clone());
+            Ok(())
+        }
+        DiffOp::LayerRemoved {
+            composition_id,
+            page_id,
+            index,
+            layer_id,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerRemoved: composition or page not found",
+                }
+            })?;
+            let Some(existing) = page.layers.get(*index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerRemoved: index out of bounds",
+                });
+            };
+            if existing.id != *layer_id {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerRemoved: layer id at index diverged",
+                });
+            }
+            let _ = page.layers.remove(*index);
+            Ok(())
+        }
+        DiffOp::LayerTransformed {
+            composition_id,
+            page_id,
+            layer_id,
+            old_transform,
+            new_transform,
+        } => {
+            new_transform.validate()?;
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerTransformed: composition or page not found",
+                }
+            })?;
+            let layer = find_layer_mut(page, layer_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerTransformed: layer not found",
+                }
+            })?;
+            if layer.transform != *old_transform {
+                return Err(EngineError::CorruptHistory {
+                    reason: "layer transform diverged from undo history",
+                });
+            }
+            layer.transform = *new_transform;
+            Ok(())
+        }
+        DiffOp::LayerReordered {
+            composition_id,
+            page_id,
+            layer_id,
+            from_index,
+            to_index,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerReordered: composition or page not found",
+                }
+            })?;
+            let len = page.layers.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerReordered: index out of bounds",
+                });
+            }
+            let Some(existing) = page.layers.get(*from_index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerReordered: source index out of bounds",
+                });
+            };
+            if existing.id != *layer_id {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerReordered: layer id at source index diverged",
+                });
+            }
+            let moved = page.layers.remove(*from_index);
+            page.layers.insert(*to_index, moved);
+            Ok(())
+        }
+        DiffOp::LayerVisibilityChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_visible,
+            new_visible,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerVisibilityChanged: composition or page not found",
+                }
+            })?;
+            let layer = find_layer_mut(page, layer_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerVisibilityChanged: layer not found",
+                }
+            })?;
+            if layer.visible != *old_visible {
+                return Err(EngineError::CorruptHistory {
+                    reason: "layer visibility diverged from undo history",
+                });
+            }
+            layer.visible = *new_visible;
+            Ok(())
+        }
+        DiffOp::LayerLockChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_locked,
+            new_locked,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerLockChanged: composition or page not found",
+                }
+            })?;
+            let layer = find_layer_mut(page, layer_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerLockChanged: layer not found",
+                }
+            })?;
+            if layer.locked != *old_locked {
+                return Err(EngineError::CorruptHistory {
+                    reason: "layer lock state diverged from undo history",
+                });
+            }
+            layer.locked = *new_locked;
+            Ok(())
+        }
+    }
+}

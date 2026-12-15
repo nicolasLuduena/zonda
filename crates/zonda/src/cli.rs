@@ -28,6 +28,15 @@ pub enum TopCommand {
 
     /// Render and export a Deliverable into `<project>/exports/`.
     Export(ExportArgs),
+
+    /// Validate and apply atomic Transactions through `zonda-engine`.
+    Tx(TxArgs),
+
+    /// Deterministically undo the most recent committed Transaction.
+    Undo(HistoryArgs),
+
+    /// Deterministically redo the most recently undone Transaction.
+    Redo(HistoryArgs),
 }
 
 #[derive(Debug, Args)]
@@ -81,6 +90,48 @@ pub struct ExportArgs {
     /// Optional explicit validated output directory (defaults to `<project>/exports/`).
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct TxArgs {
+    #[command(subcommand)]
+    pub command: TxCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TxCommand {
+    /// Apply a JSON-encoded atomic Transaction to a Project.
+    Apply(TxApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TxApplyArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Path to a UTF-8 JSON file containing a `zonda-proto` Transaction.
+    #[arg(long, conflicts_with = "inline", required_unless_present = "inline")]
+    pub file: Option<PathBuf>,
+
+    /// Inline UTF-8 JSON string containing a `zonda-proto` Transaction.
+    #[arg(long, conflicts_with = "file", required_unless_present = "file")]
+    pub inline: Option<String>,
+
+    /// Output the committed `DocumentDiff` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Output the resulting `DocumentDiff` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

@@ -1,0 +1,330 @@
+use serde::{Deserialize, Serialize};
+use zonda_doc::{
+    Deliverable, ExportFormat, Layer, LayerKind, MAX_CANVAS_DIMENSION, Transform2D,
+    validate_identifier, validate_label,
+};
+
+use crate::bounds::{ProtoParseLimits, decode_bounded_json};
+use crate::error::ProtoError;
+
+/// A single typed, validated intent describing one atomic edit operation against a Zonda document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    /// Creates a new [`Deliverable`] referencing an existing [`zonda_doc::Composition`].
+    CreateDeliverable { deliverable: Deliverable },
+
+    /// Renames an existing [`Deliverable`].
+    RenameDeliverable {
+        deliverable_id: String,
+        name: String,
+    },
+
+    /// Renames an existing [`zonda_doc::Page`] within a static Composition.
+    RenamePage {
+        composition_id: String,
+        page_id: String,
+        name: String,
+    },
+
+    /// Adds a new [`Layer`] to a Page (`index: None` appends on top; `Some(i)` inserts at `i`).
+    AddLayer {
+        composition_id: String,
+        page_id: String,
+        layer: Layer,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+
+    /// Replaces the 2D affine [`Transform2D`] of an unlocked [`Layer`].
+    TransformLayer {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        transform: Transform2D,
+    },
+
+    /// Moves an unlocked [`Layer`] to `to_index` in the Page's back-to-front layer order.
+    ReorderLayer {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        to_index: usize,
+    },
+
+    /// Sets the visibility flag of a [`Layer`].
+    SetLayerVisibility {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        visible: bool,
+    },
+
+    /// Sets the lock flag of a [`Layer`].
+    SetLayerLock {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        locked: bool,
+    },
+}
+
+impl Command {
+    /// Validates all static field invariants of this [`Command`] exhaustively.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            Self::CreateDeliverable { deliverable } => validate_deliverable_static(deliverable),
+            Self::RenameDeliverable {
+                deliverable_id,
+                name,
+            } => {
+                validate_identifier(deliverable_id, "command.deliverable_id")?;
+                validate_label(name, "command.name")?;
+                Ok(())
+            }
+            Self::RenamePage {
+                composition_id,
+                page_id,
+                name,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_label(name, "command.name")?;
+                Ok(())
+            }
+            Self::AddLayer {
+                composition_id,
+                page_id,
+                layer,
+                index,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_layer_static(layer)?;
+                Ok(())
+            }
+            Self::TransformLayer {
+                composition_id,
+                page_id,
+                layer_id,
+                transform,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                transform.validate()?;
+                Ok(())
+            }
+            Self::ReorderLayer {
+                composition_id,
+                page_id,
+                layer_id,
+                to_index,
+            } => {
+                let _ = to_index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                Ok(())
+            }
+            Self::SetLayerVisibility {
+                composition_id,
+                page_id,
+                layer_id,
+                visible,
+            } => {
+                let _ = visible;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                Ok(())
+            }
+            Self::SetLayerLock {
+                composition_id,
+                page_id,
+                layer_id,
+                locked,
+            } => {
+                let _ = locked;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Serializes this [`Command`] as deterministic pretty-printed JSON with a trailing newline.
+    pub fn to_json_pretty(&self) -> Result<String, ProtoError> {
+        self.validate()?;
+        let mut rendered = serde_json::to_string_pretty(self)
+            .map_err(|source| ProtoError::MalformedJson { source })?;
+        rendered.push('\n');
+        Ok(rendered)
+    }
+
+    /// Parses and validates a [`Command`] from untrusted bytes using [`ProtoParseLimits::default`].
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Self::from_json_bytes_with_limits(bytes, ProtoParseLimits::default())
+    }
+
+    /// Parses and validates a [`Command`] from untrusted bytes with explicit [`ProtoParseLimits`].
+    pub fn from_json_bytes_with_limits(
+        bytes: &[u8],
+        limits: ProtoParseLimits,
+    ) -> Result<Self, ProtoError> {
+        let cmd: Self = decode_bounded_json(bytes, limits)?;
+        cmd.validate()?;
+        Ok(cmd)
+    }
+
+    /// Parses and validates a [`Command`] from an untrusted UTF-8 JSON string.
+    pub fn from_json_str(input: &str) -> Result<Self, ProtoError> {
+        Self::from_json_bytes(input.as_bytes())
+    }
+}
+
+/// An atomic, all-or-nothing batch of one or more [`Command`]s executed through `zonda-engine`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transaction {
+    pub label: String,
+    pub commands: Vec<Command>,
+}
+
+impl Transaction {
+    /// Constructs and validates a multi-command [`Transaction`] against [`ProtoParseLimits::default`].
+    pub fn new(label: impl Into<String>, commands: Vec<Command>) -> Result<Self, ProtoError> {
+        let tx = Self {
+            label: label.into(),
+            commands,
+        };
+        tx.validate()?;
+        Ok(tx)
+    }
+
+    /// Constructs and validates a single-command [`Transaction`].
+    pub fn single(label: impl Into<String>, command: Command) -> Result<Self, ProtoError> {
+        Self::new(label, vec![command])
+    }
+
+    /// Validates this [`Transaction`] against [`ProtoParseLimits::default`].
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        self.validate_with_limits(ProtoParseLimits::default())
+    }
+
+    /// Validates this [`Transaction`] exhaustively against explicit [`ProtoParseLimits`].
+    pub fn validate_with_limits(&self, limits: ProtoParseLimits) -> Result<(), ProtoError> {
+        let Self { label, commands } = self;
+        let ProtoParseLimits {
+            max_bytes: _,
+            max_depth: _,
+            max_commands,
+        } = limits;
+
+        validate_label(label, "transaction.label")?;
+        if commands.is_empty() {
+            return Err(ProtoError::EmptyTransaction);
+        }
+        if commands.len() > max_commands {
+            return Err(ProtoError::TooManyCommands {
+                actual: commands.len(),
+                max: max_commands,
+            });
+        }
+        for cmd in commands {
+            cmd.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Serializes this [`Transaction`] as deterministic pretty-printed JSON with a trailing newline.
+    pub fn to_json_pretty(&self) -> Result<String, ProtoError> {
+        self.validate()?;
+        let mut rendered = serde_json::to_string_pretty(self)
+            .map_err(|source| ProtoError::MalformedJson { source })?;
+        rendered.push('\n');
+        Ok(rendered)
+    }
+
+    /// Parses and validates a [`Transaction`] from untrusted bytes using [`ProtoParseLimits::default`].
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Self::from_json_bytes_with_limits(bytes, ProtoParseLimits::default())
+    }
+
+    /// Parses and validates a [`Transaction`] from untrusted bytes with explicit [`ProtoParseLimits`].
+    pub fn from_json_bytes_with_limits(
+        bytes: &[u8],
+        limits: ProtoParseLimits,
+    ) -> Result<Self, ProtoError> {
+        let tx: Self = decode_bounded_json(bytes, limits)?;
+        tx.validate_with_limits(limits)?;
+        Ok(tx)
+    }
+
+    /// Parses and validates a [`Transaction`] from an untrusted UTF-8 JSON string.
+    pub fn from_json_str(input: &str) -> Result<Self, ProtoError> {
+        Self::from_json_bytes(input.as_bytes())
+    }
+}
+
+pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(), ProtoError> {
+    let Deliverable {
+        id,
+        name,
+        composition_id,
+        format,
+        width,
+        height,
+    } = deliverable;
+
+    validate_identifier(id, "deliverable.id")?;
+    validate_label(name, "deliverable.name")?;
+    validate_identifier(composition_id, "deliverable.composition_id")?;
+    match format {
+        ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => {}
+    }
+    if *width == 0 || *height == 0 {
+        return Err(ProtoError::InvalidField {
+            field: "deliverable.dimensions",
+            reason: "width and height must be greater than zero",
+        });
+    }
+    if *width > MAX_CANVAS_DIMENSION || *height > MAX_CANVAS_DIMENSION {
+        return Err(ProtoError::InvalidField {
+            field: "deliverable.dimensions",
+            reason: "dimensions exceed maximum supported canvas size",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_layer_static(layer: &Layer) -> Result<(), ProtoError> {
+    let Layer {
+        id,
+        name,
+        visible,
+        locked,
+        opacity,
+        transform,
+        content,
+    } = layer;
+
+    let _ = (visible, locked);
+    validate_identifier(id, "layer.id")?;
+    validate_label(name, "layer.name")?;
+    if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+        return Err(ProtoError::InvalidField {
+            field: "layer.opacity",
+            reason: "opacity must be finite and within [0.0, 1.0]",
+        });
+    }
+    transform.validate()?;
+    match content {
+        LayerKind::Image { media_id } => {
+            validate_identifier(media_id, "layer.content.media_id")?;
+        }
+    }
+    Ok(())
+}

@@ -23,6 +23,7 @@ pub use bounds::{
 pub use document::{
     ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind,
     MAX_CANVAS_DIMENSION, MAX_STATIC_PAGES, MediaKind, MediaStorage, Page, SmartMedia, Transform2D,
+    validate_identifier, validate_label,
 };
 pub use error::DocError;
 pub use eval::{

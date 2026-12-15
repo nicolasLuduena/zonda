@@ -1,0 +1,45 @@
+use zonda_doc::DocError;
+use zonda_proto::ProtoError;
+
+/// Structured errors returned by `zonda-engine` Command Bus, Transactions, and persisted Undo/Redo.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Doc(#[from] DocError),
+
+    #[error(transparent)]
+    Proto(#[from] ProtoError),
+
+    #[error("{kind} `{id}` was not found")]
+    NotFound { kind: &'static str, id: String },
+
+    #[error("{kind} `{id}` already exists")]
+    DuplicateId { kind: &'static str, id: String },
+
+    #[error("layer index {index} is out of bounds for length {len}")]
+    IndexOutOfBounds { index: usize, len: usize },
+
+    #[error("layer `{layer_id}` is locked and cannot be modified")]
+    LayerLocked { layer_id: String },
+
+    #[error("nothing to undo")]
+    NothingToUndo,
+
+    #[error("nothing to redo")]
+    NothingToRedo,
+
+    #[error("document revision counter overflowed u64")]
+    RevisionOverflow,
+
+    #[error("unsupported undo history schema_version {found} (expected {expected})")]
+    UnsupportedHistoryVersion { found: u32, expected: u32 },
+
+    #[error("corrupt or out-of-sync undo history: {reason}")]
+    CorruptHistory { reason: &'static str },
+
+    #[error("invalid UTF-8 in undo history: {source}")]
+    InvalidHistoryUtf8 { source: std::str::Utf8Error },
+
+    #[error("malformed undo history JSON: {source}")]
+    MalformedHistoryJson { source: serde_json::Error },
+}

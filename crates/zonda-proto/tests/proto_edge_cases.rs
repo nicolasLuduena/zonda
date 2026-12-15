@@ -1,0 +1,206 @@
+use zonda_doc::{Deliverable, ExportFormat, Layer, LayerKind, MAX_CANVAS_DIMENSION, Transform2D};
+use zonda_proto::{
+    Command, DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffKind, DiffOp,
+    DocumentDiff, ProtoError, ProtoParseLimits, Transaction,
+};
+
+#[test]
+fn legacy_layer_json_without_locked_field_defaults_to_unlocked() {
+    let legacy_cmd = r#"{
+        "type": "add_layer",
+        "composition_id": "comp-1",
+        "page_id": "page-1",
+        "layer": {
+            "id": "layer-1",
+            "name": "Legacy Layer",
+            "visible": true,
+            "opacity": 1.0,
+            "transform": {
+                "x": 10.0,
+                "y": 20.0,
+                "scale_x": 1.0,
+                "scale_y": 1.0,
+                "rotation_deg": 0.0
+            },
+            "content": {
+                "kind": "image",
+                "media_id": "media-1"
+            }
+        }
+    }"#;
+
+    let decoded = Command::from_json_str(legacy_cmd).expect("legacy layer JSON must decode");
+    match decoded {
+        Command::AddLayer { layer, index, .. } => {
+            assert!(!layer.locked, "missing locked field must default to false");
+            assert_eq!(index, None);
+        }
+        other => panic!("expected AddLayer, got {other:?}"),
+    }
+}
+
+#[test]
+fn static_validation_rejects_non_finite_transforms_bad_opacity_and_bad_dimensions() {
+    let bad_transform = Command::TransformLayer {
+        composition_id: "c1".to_string(),
+        page_id: "p1".to_string(),
+        layer_id: "l1".to_string(),
+        transform: Transform2D {
+            x: f32::NAN,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        },
+    };
+    assert!(bad_transform.validate().is_err());
+
+    let bad_opacity = Command::AddLayer {
+        composition_id: "c1".to_string(),
+        page_id: "p1".to_string(),
+        layer: Layer {
+            id: "l1".to_string(),
+            name: "Bad".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.2,
+            transform: Transform2D {
+                x: 0.0,
+                y: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Image {
+                media_id: "m1".to_string(),
+            },
+        },
+        index: None,
+    };
+    assert!(bad_opacity.validate().is_err());
+
+    let bad_deliv_zero = Command::CreateDeliverable {
+        deliverable: Deliverable {
+            id: "d1".to_string(),
+            name: "Zero".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: 0,
+            height: 64,
+        },
+    };
+    assert!(bad_deliv_zero.validate().is_err());
+
+    let bad_deliv_huge = Command::CreateDeliverable {
+        deliverable: Deliverable {
+            id: "d1".to_string(),
+            name: "Huge".to_string(),
+            composition_id: "c1".to_string(),
+            format: ExportFormat::Png,
+            width: MAX_CANVAS_DIMENSION + 1,
+            height: 64,
+        },
+    };
+    assert!(bad_deliv_huge.validate().is_err());
+}
+
+#[test]
+fn document_diff_validation_enforces_exact_step_and_rejects_overflow_or_empty_ops() {
+    let op = DiffOp::DeliverableRemoved {
+        deliverable_id: "d1".to_string(),
+    };
+
+    let overflow_diff = DocumentDiff {
+        base_revision: u64::MAX,
+        revision: u64::MAX,
+        kind: DiffKind::Commit,
+        label: "Overflow".to_string(),
+        ops: vec![op.clone()],
+    };
+    assert!(overflow_diff.validate().is_err());
+
+    let skipped_rev_diff = DocumentDiff {
+        base_revision: 1,
+        revision: 3,
+        kind: DiffKind::Commit,
+        label: "Skipped".to_string(),
+        ops: vec![op],
+    };
+    assert!(skipped_rev_diff.validate().is_err());
+
+    let empty_ops_diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: DiffKind::Undo,
+        label: "Empty".to_string(),
+        ops: vec![],
+    };
+    assert!(empty_ops_diff.validate().is_err());
+}
+
+#[test]
+fn custom_max_commands_limit_is_enforced_during_json_decode() {
+    let tx = Transaction::new(
+        "Three commands",
+        vec![
+            Command::SetLayerLock {
+                composition_id: "c1".to_string(),
+                page_id: "p1".to_string(),
+                layer_id: "l1".to_string(),
+                locked: true,
+            },
+            Command::SetLayerVisibility {
+                composition_id: "c1".to_string(),
+                page_id: "p1".to_string(),
+                layer_id: "l1".to_string(),
+                visible: false,
+            },
+            Command::SetLayerLock {
+                composition_id: "c1".to_string(),
+                page_id: "p1".to_string(),
+                layer_id: "l1".to_string(),
+                locked: false,
+            },
+        ],
+    )
+    .expect("valid under default limits");
+    let raw = tx.to_json_pretty().expect("serialize");
+
+    let strict = ProtoParseLimits {
+        max_bytes: DEFAULT_MAX_PROTO_JSON_BYTES,
+        max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
+        max_commands: 2,
+    };
+    let err = Transaction::from_json_bytes_with_limits(raw.as_bytes(), strict)
+        .expect_err("must enforce custom max_commands");
+    assert!(matches!(
+        err,
+        ProtoError::TooManyCommands { actual: 3, max: 2 }
+    ));
+
+    // DocumentDiff also enforces custom max_commands on decode and validate_with_limits.
+    let diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: DiffKind::Commit,
+        label: "Three ops".to_string(),
+        ops: vec![
+            DiffOp::DeliverableRemoved {
+                deliverable_id: "d1".to_string(),
+            },
+            DiffOp::DeliverableRemoved {
+                deliverable_id: "d2".to_string(),
+            },
+            DiffOp::DeliverableRemoved {
+                deliverable_id: "d3".to_string(),
+            },
+        ],
+    };
+    let diff_raw = diff.to_json_pretty().expect("serialize diff");
+    let diff_err = DocumentDiff::from_json_bytes_with_limits(diff_raw.as_bytes(), strict)
+        .expect_err("DocumentDiff must enforce custom max_commands");
+    assert!(matches!(
+        diff_err,
+        ProtoError::TooManyCommands { actual: 3, max: 2 }
+    ));
+}

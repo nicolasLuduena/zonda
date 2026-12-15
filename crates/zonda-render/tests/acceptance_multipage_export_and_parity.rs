@@ -70,6 +70,7 @@ fn build_three_page_project(tmp: &TempDir) -> (PathBuf, Vec<zonda_doc::Evaluated
                             id: "layer-1".to_string(),
                             name: "Quad Slide 1".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 1.0,
                             transform: Transform2D {
                                 x: 64.0,
@@ -93,6 +94,7 @@ fn build_three_page_project(tmp: &TempDir) -> (PathBuf, Vec<zonda_doc::Evaluated
                             id: "layer-2".to_string(),
                             name: "Quad Slide 2".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 0.85,
                             transform: Transform2D {
                                 x: 90.0,
@@ -116,6 +118,7 @@ fn build_three_page_project(tmp: &TempDir) -> (PathBuf, Vec<zonda_doc::Evaluated
                             id: "layer-3".to_string(),
                             name: "Quad Slide 3".to_string(),
                             visible: true,
+                            locked: false,
                             opacity: 0.9,
                             transform: Transform2D {
                                 x: 48.0,

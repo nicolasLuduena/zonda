@@ -60,6 +60,7 @@ fn build_golden_project(tmp: &TempDir) -> (PathBuf, EvaluatedScene) {
                         id: "layer-quad".to_string(),
                         name: "Transformed Quad".to_string(),
                         visible: true,
+                        locked: false,
                         opacity: 0.8,
                         transform: Transform2D {
                             x: 72.0,

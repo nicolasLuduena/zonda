@@ -47,6 +47,7 @@ fn make_single_image_project(
                         id: "l1".to_string(),
                         name: "L1".to_string(),
                         visible: true,
+                        locked: false,
                         opacity: 1.0,
                         transform: Transform2D {
                             x: 32.0,

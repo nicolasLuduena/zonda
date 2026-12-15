@@ -6,6 +6,8 @@ use zonda_doc::{
     DocError, ParseLimits, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root, write_atomic,
 };
+use zonda_engine::EngineError;
+use zonda_proto::ProtoError;
 use zonda_render::RenderError;
 
 pub const REGISTRY_FILE_NAME: &str = "projects.json";
@@ -18,7 +20,16 @@ pub enum CliError {
     Doc(#[from] DocError),
 
     #[error(transparent)]
+    Proto(#[from] ProtoError),
+
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+
+    #[error(transparent)]
     Render(#[from] RenderError),
+
+    #[error("missing transaction input; pass --file <path> or --inline <json>")]
+    MissingTransactionInput,
 
     #[error("missing export format flag; pass one of --png, --jpg, --webp, or --pdf")]
     MissingExportFormat,

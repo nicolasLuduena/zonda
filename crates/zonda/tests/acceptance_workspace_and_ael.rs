@@ -115,6 +115,14 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         "root Cargo.toml must register crates/zonda-doc"
     );
     assert!(
+        cargo_toml.contains("crates/zonda-proto"),
+        "root Cargo.toml must register crates/zonda-proto"
+    );
+    assert!(
+        cargo_toml.contains("crates/zonda-engine"),
+        "root Cargo.toml must register crates/zonda-engine"
+    );
+    assert!(
         cargo_toml.contains("crates/zonda-render"),
         "root Cargo.toml must register crates/zonda-render"
     );
@@ -125,9 +133,7 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
 
     for unintroduced_crate in [
         "zonda-time",
-        "zonda-engine",
         "zonda-media",
-        "zonda-proto",
         "zonda-plugin",
         "zonda-acp",
         "zondad",
@@ -155,9 +161,11 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         vec![
             "zonda".to_string(),
             "zonda-doc".to_string(),
+            "zonda-engine".to_string(),
+            "zonda-proto".to_string(),
             "zonda-render".to_string(),
         ],
-        "crates/ must contain only zonda, zonda-doc, and zonda-render in A2"
+        "crates/ must contain only zonda, zonda-doc, zonda-engine, zonda-proto, and zonda-render in A3"
     );
 }
 
@@ -296,6 +304,51 @@ fn ael_check_rejects_simulated_forbidden_imports() {
             "crates/zonda-doc/src/forbidden_render_probe.rs",
             "use zonda_render::SceneRenderer;\n",
             "upward zonda_render import inside zonda-doc",
+        ),
+        (
+            "crates/zonda-doc/src/forbidden_proto_probe.rs",
+            "use zonda_proto::Command;\n",
+            "upward zonda_proto import inside zonda-doc",
+        ),
+        (
+            "crates/zonda-proto/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zonda-proto",
+        ),
+        (
+            "crates/zonda-proto/src/forbidden_engine_probe.rs",
+            "use zonda_engine::CommandBus;\n",
+            "zonda_engine import inside zonda-proto",
+        ),
+        (
+            "crates/zonda-proto/src/forbidden_render_probe.rs",
+            "use zonda_render::SceneRenderer;\n",
+            "zonda_render import inside zonda-proto",
+        ),
+        (
+            "crates/zonda-engine/src/forbidden_rune_probe.rs",
+            "use rune::App;\n",
+            "rune import inside zonda-engine",
+        ),
+        (
+            "crates/zonda-engine/src/forbidden_render_probe.rs",
+            "use zonda_render::SceneRenderer;\n",
+            "zonda_render import inside zonda-engine",
+        ),
+        (
+            "crates/zonda-engine/src/forbidden_wgpu_probe.rs",
+            "use wgpu::Device;\n",
+            "wgpu import inside zonda-engine",
+        ),
+        (
+            "crates/zonda-engine/src/forbidden_ffmpeg_probe.rs",
+            "use ffmpeg_next::format;\n",
+            "ffmpeg_next import inside zonda-engine",
+        ),
+        (
+            "crates/zonda-engine/src/forbidden_acp_probe.rs",
+            "use zonda_acp::Client;\n",
+            "zonda_acp import inside zonda-engine",
         ),
     ];
 
