@@ -35,7 +35,8 @@ pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
     ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
+    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, EvaluateCopyGuideRequest,
+    EvaluateCopyGuideResponse, HealthResponse, InstantiateCopyTemplateRequest, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
     SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,

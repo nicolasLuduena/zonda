@@ -16,7 +16,7 @@ use crate::brand_kit::{
 };
 use crate::builtin::{
     BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
-    builtin_platform_presets_manifest, builtin_starter_skills,
+    builtin_platform_presets_manifest, builtin_social_copy_manifest, builtin_starter_skills,
     builtin_whisper_media_tool_manifest,
 };
 use crate::error::PluginError;
@@ -25,6 +25,10 @@ use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
 use crate::skill::{
     GlobalSkillsState, MarkdownSkill, ProjectSkillsExt, ResolvedSkill, SKILLS_DIR_NAME,
     SKILLS_STATE_FILE_NAME, SkillSource, read_project_skills_ext,
+};
+use crate::social_copy::{
+    CopyGuideEvaluation, CopyTemplate, CopyTemplateInstantiateOptions, PlatformCopyGuide,
+    SOCIAL_COPY_MANIFEST_FILE_NAME, SocialCopyManifest,
 };
 
 /// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
@@ -107,6 +111,28 @@ pub struct ResolvedBrandKit {
     pub manifest_path: Option<String>,
 }
 
+/// Resolved declarative Social Copy platform guide paired with its owning plugin ID and tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedCopyGuide {
+    pub guide: PlatformCopyGuide,
+    pub plugin_id: String,
+    pub source: PluginSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+}
+
+/// Resolved declarative Social Copy starter template paired with its owning plugin ID and tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedCopyTemplate {
+    pub template: CopyTemplate,
+    pub plugin_id: String,
+    pub source: PluginSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+}
+
 /// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs, skills, and warnings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginRegistry {
@@ -115,6 +141,8 @@ pub struct PluginRegistry {
     brand_kits: BTreeMap<String, ResolvedBrandKit>,
     media_tools: BTreeMap<String, ResolvedMediaTool>,
     skills: BTreeMap<String, ResolvedSkill>,
+    copy_guides: BTreeMap<String, ResolvedCopyGuide>,
+    copy_templates: BTreeMap<String, ResolvedCopyTemplate>,
     warnings: Vec<PluginWarning>,
 }
 
@@ -155,6 +183,8 @@ impl PluginRegistry {
             brand_kits: BTreeMap::new(),
             media_tools: BTreeMap::new(),
             skills: BTreeMap::new(),
+            copy_guides: BTreeMap::new(),
+            copy_templates: BTreeMap::new(),
             warnings: Vec::new(),
         };
 
@@ -184,6 +214,10 @@ impl PluginRegistry {
         for skill in builtin_starter_skills()? {
             registry.register_skill(skill, SkillSource::Builtin, None);
         }
+
+        let builtin_social_copy = builtin_social_copy_manifest();
+        builtin_social_copy.validate()?;
+        registry.register_social_copy_manifest(builtin_social_copy, PluginSource::BuiltIn, None);
 
         // 2. Global user plugins (`~/.config/zonda/plugins/`) and skills (`~/.config/zonda/skills/`).
         if let Some(cfg_dir) = global_config_dir {
@@ -322,6 +356,95 @@ impl PluginRegistry {
                 None => !resolved.disabled_by_global,
             };
         }
+    }
+
+    /// Returns all active Social Copy platform guides sorted deterministically by platform ID.
+    pub fn copy_guides(&self) -> Vec<&ResolvedCopyGuide> {
+        self.copy_guides.values().collect()
+    }
+
+    /// Looks up an active Social Copy platform guide by platform ID.
+    pub fn copy_guide(&self, platform_id: &str) -> Option<&ResolvedCopyGuide> {
+        self.copy_guides.get(platform_id)
+    }
+
+    /// Returns all active Social Copy starter templates sorted deterministically by template ID.
+    pub fn copy_templates(&self) -> Vec<&ResolvedCopyTemplate> {
+        self.copy_templates.values().collect()
+    }
+
+    /// Looks up an active Social Copy starter template by template ID.
+    pub fn copy_template(&self, template_id: &str) -> Option<&ResolvedCopyTemplate> {
+        self.copy_templates.get(template_id)
+    }
+
+    /// Evaluates UTF-8/grapheme character limits and copy-lint rules for `content` against
+    /// the resolved platform guide `platform_id`.
+    pub fn evaluate_copy_guide(
+        &self,
+        platform_id: &str,
+        content: &str,
+    ) -> Result<CopyGuideEvaluation, PluginError> {
+        let resolved =
+            self.copy_guides
+                .get(platform_id)
+                .ok_or_else(|| PluginError::CopyGuideNotFound {
+                    platform_id: platform_id.to_string(),
+                })?;
+        resolved
+            .guide
+            .evaluate(&resolved.plugin_id, resolved.source, content)
+    }
+
+    /// Evaluates `content` against all active Social Copy platform guides in deterministic ID order.
+    pub fn evaluate_all_copy_guides(
+        &self,
+        content: &str,
+    ) -> Result<Vec<CopyGuideEvaluation>, PluginError> {
+        let mut results = Vec::with_capacity(self.copy_guides.len());
+        for resolved in self.copy_guides.values() {
+            results.push(resolved.guide.evaluate(
+                &resolved.plugin_id,
+                resolved.source,
+                content,
+            )?);
+        }
+        Ok(results)
+    }
+
+    /// Emits typed `zonda-proto` Commands (`CreateCopyDoc` / `UpdateCopyDoc`) instantiating
+    /// `template_id` onto a Deliverable without mutating `project` directly (ADR-0001).
+    pub fn instantiate_copy_template_commands(
+        &self,
+        template_id: &str,
+        project: &Project,
+        options: &CopyTemplateInstantiateOptions,
+    ) -> Result<Vec<Command>, PluginError> {
+        let resolved =
+            self.copy_templates
+                .get(template_id)
+                .ok_or_else(|| PluginError::CopyTemplateNotFound {
+                    template_id: template_id.to_string(),
+                })?;
+        resolved.template.instantiate_commands(project, options)
+    }
+
+    /// Builds a validated atomic `zonda-proto` [`Transaction`] instantiating `template_id` onto `project`.
+    pub fn build_instantiate_copy_template_transaction(
+        &self,
+        template_id: &str,
+        project: &Project,
+        options: &CopyTemplateInstantiateOptions,
+    ) -> Result<Transaction, PluginError> {
+        let resolved =
+            self.copy_templates
+                .get(template_id)
+                .ok_or_else(|| PluginError::CopyTemplateNotFound {
+                    template_id: template_id.to_string(),
+                })?;
+        resolved
+            .template
+            .build_instantiate_transaction(project, options)
     }
 
     /// Returns structured warnings emitted while loading untrusted global or project-local manifests.
@@ -486,6 +609,50 @@ impl PluginRegistry {
                     disabled_by_project: None,
                 },
             );
+        }
+    }
+
+    fn register_social_copy_manifest(
+        &mut self,
+        manifest: SocialCopyManifest,
+        source: PluginSource,
+        manifest_path: Option<String>,
+    ) {
+        let plugin_id = manifest.id;
+        for guide in manifest.copy_guides {
+            let should_insert = match self.copy_guides.get(&guide.platform_id) {
+                Some(existing) => source >= existing.source,
+                None => true,
+            };
+            if should_insert {
+                self.copy_guides.insert(
+                    guide.platform_id.clone(),
+                    ResolvedCopyGuide {
+                        guide,
+                        plugin_id: plugin_id.clone(),
+                        source,
+                        manifest_path: manifest_path.clone(),
+                    },
+                );
+            }
+        }
+
+        for template in manifest.copy_templates {
+            let should_insert = match self.copy_templates.get(&template.id) {
+                Some(existing) => source >= existing.source,
+                None => true,
+            };
+            if should_insert {
+                self.copy_templates.insert(
+                    template.id.clone(),
+                    ResolvedCopyTemplate {
+                        template,
+                        plugin_id: plugin_id.clone(),
+                        source,
+                        manifest_path: manifest_path.clone(),
+                    },
+                );
+            }
         }
     }
 
@@ -689,6 +856,7 @@ impl PluginRegistry {
                     PLUGIN_MANIFEST_FILE_NAME,
                     MEDIA_TOOL_MANIFEST_FILE_NAME,
                     BRAND_KIT_MANIFEST_FILE_NAME,
+                    SOCIAL_COPY_MANIFEST_FILE_NAME,
                 ] {
                     match verify_existing_child_within_root(&canonical_entry, manifest_file_name) {
                         Ok(Some(manifest_path)) => {
@@ -716,6 +884,8 @@ impl PluginRegistry {
                                         source,
                                         limits,
                                     );
+                                } else if manifest_file_name == SOCIAL_COPY_MANIFEST_FILE_NAME {
+                                    self.load_social_copy_file(&manifest_path, source, limits);
                                 } else {
                                     self.load_manifest_file(
                                         &manifest_path,
@@ -823,6 +993,11 @@ impl PluginRegistry {
 
         if looks_like_brand_kit_manifest(&bytes, limits) {
             self.parse_and_register_brand_kit(manifest_path, &bytes, project_root, source, limits);
+            return;
+        }
+
+        if looks_like_social_copy_manifest(&bytes, limits) {
+            self.parse_and_register_social_copy(manifest_path, &bytes, source, limits);
             return;
         }
 
@@ -963,6 +1138,64 @@ impl PluginRegistry {
         }
     }
 
+    fn load_social_copy_file(
+        &mut self,
+        manifest_path: &Path,
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        let doc_limits = ParseLimits {
+            max_bytes: limits.max_bytes,
+            max_depth: limits.max_depth,
+        };
+        let bytes = match read_bounded_file(manifest_path, doc_limits) {
+            Ok(bytes) => bytes,
+            Err(DocError::FileTooLarge { actual, max }) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::ManifestTooLarge,
+                    message: format!(
+                        "social copy manifest exceeds size limit ({actual} bytes > {max} bytes)"
+                    ),
+                });
+                return;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        self.parse_and_register_social_copy(manifest_path, &bytes, source, limits);
+    }
+
+    fn parse_and_register_social_copy(
+        &mut self,
+        manifest_path: &Path,
+        bytes: &[u8],
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        match SocialCopyManifest::from_json_bytes_with_limits(bytes, limits) {
+            Ok(manifest) => {
+                self.register_social_copy_manifest(
+                    manifest,
+                    source,
+                    Some(manifest_path.to_string_lossy().into_owned()),
+                );
+            }
+            Err(err) => {
+                self.push_manifest_warning(manifest_path, source, err);
+            }
+        }
+    }
+
     fn push_manifest_warning(
         &mut self,
         manifest_path: &Path,
@@ -984,6 +1217,8 @@ impl PluginRegistry {
             | PluginError::VariableTypeMismatch { .. }
             | PluginError::ToolNotFound { .. }
             | PluginError::SkillNotFound { .. }
+            | PluginError::CopyGuideNotFound { .. }
+            | PluginError::CopyTemplateNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
             PluginError::SkillTooLarge { .. } => PluginWarningCode::SkillTooLarge,
@@ -1419,6 +1654,8 @@ impl PluginRegistry {
             | PluginError::VariableTypeMismatch { .. }
             | PluginError::ToolNotFound { .. }
             | PluginError::SkillNotFound { .. }
+            | PluginError::CopyGuideNotFound { .. }
+            | PluginError::CopyTemplateNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_)
             | PluginError::Doc(DocError::InvalidField { .. })
@@ -1456,6 +1693,14 @@ struct TopLevelBrandKitProbe {
     voice_notes: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+struct TopLevelSocialCopyProbe {
+    #[serde(default)]
+    copy_guides: Option<serde_json::Value>,
+    #[serde(default)]
+    copy_templates: Option<serde_json::Value>,
+}
+
 fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
     if bytes.len() > limits.max_bytes {
         return false;
@@ -1489,5 +1734,20 @@ fn looks_like_brand_kit_manifest(bytes: &[u8], limits: PluginParseLimits) -> boo
                 || probe.logo_path.is_some()
                 || probe.voice_notes.is_some()
         })
+        .unwrap_or(false)
+}
+
+fn looks_like_social_copy_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
+    if bytes.len() > limits.max_bytes {
+        return false;
+    }
+    if validate_json_depth(bytes, limits.max_depth).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    serde_json::from_str::<TopLevelSocialCopyProbe>(text)
+        .map(|probe| probe.copy_guides.is_some() || probe.copy_templates.is_some())
         .unwrap_or(false)
 }

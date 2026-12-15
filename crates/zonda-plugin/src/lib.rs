@@ -15,6 +15,7 @@ mod manifest;
 mod media_tool;
 mod registry;
 mod skill;
+mod social_copy;
 
 pub use brand_kit::{
     AppliedBrandKitMetadata, BRAND_KIT_EXT_NAMESPACE, BRAND_KIT_LOGO_VARIABLE_ID,
@@ -26,9 +27,14 @@ pub use brand_kit::{
 };
 pub use builtin::{
     BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID, BUILTIN_BRAND_KITS_PLUGIN_ID,
-    BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, BUILTIN_WHISPER_TOOL_ID,
+    BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, BUILTIN_SOCIAL_COPY_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID,
+    BUILTIN_WHISPER_TOOL_ID, COPY_GUIDE_CAROUSEL_ID, COPY_GUIDE_LINKEDIN_ID, COPY_GUIDE_REELS_ID,
+    COPY_GUIDE_SHORTS_ID, COPY_GUIDE_TIKTOK_ID, COPY_GUIDE_X_POST_ID,
+    COPY_TEMPLATE_CAROUSEL_SLIDES_ID, COPY_TEMPLATE_LINKEDIN_POST_ID,
+    COPY_TEMPLATE_REELS_CAPTION_ID, COPY_TEMPLATE_SHORTS_POST_ID, COPY_TEMPLATE_TIKTOK_HOOK_ID,
     PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16, PRESET_ID_16_9, builtin_brand_kit_manifests,
-    builtin_platform_presets_manifest, builtin_starter_skills, builtin_whisper_media_tool_manifest,
+    builtin_platform_presets_manifest, builtin_social_copy_manifest, builtin_starter_skills,
+    builtin_whisper_media_tool_manifest,
 };
 pub use error::PluginError;
 pub use manifest::{
@@ -46,7 +52,16 @@ pub use media_tool::{
 };
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,
-    PluginWarning, PluginWarningCode, ResolvedBrandKit, ResolvedMediaTool, ResolvedPlatformPreset,
+    PluginWarning, PluginWarningCode, ResolvedBrandKit, ResolvedCopyGuide, ResolvedCopyTemplate,
+    ResolvedMediaTool, ResolvedPlatformPreset,
+};
+pub use social_copy::{
+    CopyGuideEvaluation, CopyLimitStatus, CopyLintCode, CopyLintDiagnostic, CopyLintSeverity,
+    CopyTemplate, CopyTemplateInstantiateOptions, CopyTemplateKind, DEFAULT_COPY_WARN_PERCENT,
+    MAX_COPY_GUIDE_CHAR_LIMIT, MAX_COPY_GUIDE_HASHTAG_LIMIT, MAX_COPY_GUIDES_PER_MANIFEST,
+    MAX_COPY_HELPER_NOTES_BYTES, MAX_COPY_TEMPLATE_BODY_BYTES, MAX_COPY_TEMPLATE_LOCALES,
+    MAX_COPY_TEMPLATES_PER_MANIFEST, PlatformCopyGuide, SOCIAL_COPY_MANIFEST_FILE_NAME,
+    SocialCopyManifest, count_graphemes, count_hashtags, detect_cta, measure_hook_graphemes,
 };
 pub use skill::{
     BUILTIN_STARTER_SKILL_IDS, DEFAULT_MAX_DISABLED_SKILLS, DEFAULT_MAX_SKILL_BYTES,

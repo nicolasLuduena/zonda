@@ -16,6 +16,9 @@ use crate::skill::{
     LocalizedSkillVariant, MarkdownSkill, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER,
     SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA,
 };
+use crate::social_copy::{
+    CopyTemplate, CopyTemplateKind, PlatformCopyGuide, SocialCopyManifest,
+};
 
 /// Canonical plugin ID for Zonda's built-in Platform Presets pack.
 pub const BUILTIN_PLATFORM_PRESETS_PLUGIN_ID: &str = "zonda.builtin.platform-presets";
@@ -34,6 +37,42 @@ pub const BUILTIN_WHISPER_PLUGIN_ID: &str = "zonda.builtin.whisper";
 
 /// Canonical Media Tool ID for Zonda's built-in local Whisper transcription tool (ADR-0003).
 pub const BUILTIN_WHISPER_TOOL_ID: &str = "zonda.tool.whisper";
+
+/// Canonical plugin ID for Zonda's built-in Social Copy Helpers pack.
+pub const BUILTIN_SOCIAL_COPY_PLUGIN_ID: &str = "zonda.builtin.social-copy";
+
+/// Canonical platform copy guide ID for TikTok captions.
+pub const COPY_GUIDE_TIKTOK_ID: &str = "tiktok";
+
+/// Canonical platform copy guide ID for Instagram Reels captions.
+pub const COPY_GUIDE_REELS_ID: &str = "instagram-reels";
+
+/// Canonical platform copy guide ID for YouTube Shorts descriptions.
+pub const COPY_GUIDE_SHORTS_ID: &str = "youtube-shorts";
+
+/// Canonical platform copy guide ID for LinkedIn posts.
+pub const COPY_GUIDE_LINKEDIN_ID: &str = "linkedin";
+
+/// Canonical platform copy guide ID for Instagram Carousel captions.
+pub const COPY_GUIDE_CAROUSEL_ID: &str = "instagram-carousel";
+
+/// Canonical platform copy guide ID for short-form X posts (280 graphemes).
+pub const COPY_GUIDE_X_POST_ID: &str = "x-post";
+
+/// Canonical starter copy template ID for TikTok hook + caption Markdown Copy Docs.
+pub const COPY_TEMPLATE_TIKTOK_HOOK_ID: &str = "tiktok-hook-caption";
+
+/// Canonical starter copy template ID for Instagram Reels caption Markdown Copy Docs.
+pub const COPY_TEMPLATE_REELS_CAPTION_ID: &str = "reels-caption";
+
+/// Canonical starter copy template ID for YouTube Shorts Markdown Copy Docs.
+pub const COPY_TEMPLATE_SHORTS_POST_ID: &str = "shorts-post";
+
+/// Canonical starter copy template ID for LinkedIn post Markdown Copy Docs.
+pub const COPY_TEMPLATE_LINKEDIN_POST_ID: &str = "linkedin-post";
+
+/// Canonical starter copy template ID for multi-slide Instagram Carousel Markdown Copy Docs.
+pub const COPY_TEMPLATE_CAROUSEL_SLIDES_ID: &str = "carousel-slides";
 
 /// Canonical preset ID for vertical 9:16 social video (TikTok, Instagram Reels, YouTube Shorts).
 pub const PRESET_ID_9_16: &str = "9:16";
@@ -287,4 +326,381 @@ pub fn builtin_starter_skills() -> Result<Vec<MarkdownSkill>, PluginError> {
         skills.push(base);
     }
     Ok(skills)
+}
+
+/// Constructs the built-in declarative Social Copy Helpers manifest providing platform-aware
+/// character-limit guides (TikTok, Instagram Reels, YouTube Shorts, LinkedIn, Instagram Carousel,
+/// X) and starter Markdown templates with `en` and `es` BCP-47 bodies (ADR-0001).
+pub fn builtin_social_copy_manifest() -> SocialCopyManifest {
+    SocialCopyManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_SOCIAL_COPY_PLUGIN_ID.to_string(),
+        name: "Zonda Built-in Social Copy Helpers".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Declarative social platform character-limit guides and starter Markdown copy templates (hooks, captions, carousel slides, LinkedIn/short-form posts)."
+                .to_string(),
+        ),
+        copy_guides: vec![
+            PlatformCopyGuide {
+                platform_id: COPY_GUIDE_TIKTOK_ID.to_string(),
+                name: "TikTok Caption".to_string(),
+                max_graphemes: 2200,
+                warn_at_graphemes: Some(1870),
+                hook_max_graphemes: Some(100),
+                max_hashtags: Some(5),
+                recommend_cta: true,
+                notes: Some(
+                    "Lead with a punchy hook in the first 100 graphemes and keep hashtags focused (3-5)."
+                        .to_string(),
+                ),
+            },
+            PlatformCopyGuide {
+                platform_id: COPY_GUIDE_REELS_ID.to_string(),
+                name: "Instagram Reels".to_string(),
+                max_graphemes: 2200,
+                warn_at_graphemes: Some(1870),
+                hook_max_graphemes: Some(125),
+                max_hashtags: Some(5),
+                recommend_cta: true,
+                notes: Some(
+                    "Keep the opening line under 125 graphemes so the hook lands before the fold."
+                        .to_string(),
+                ),
+            },
+            PlatformCopyGuide {
+                platform_id: COPY_GUIDE_SHORTS_ID.to_string(),
+                name: "YouTube Shorts".to_string(),
+                max_graphemes: 5000,
+                warn_at_graphemes: Some(4250),
+                hook_max_graphemes: Some(100),
+                max_hashtags: Some(3),
+                recommend_cta: true,
+                notes: Some(
+                    "Keep the Shorts title/opening hook tight (<= 100 graphemes) and use up to 3 focused hashtags."
+                        .to_string(),
+                ),
+            },
+            PlatformCopyGuide {
+                platform_id: COPY_GUIDE_LINKEDIN_ID.to_string(),
+                name: "LinkedIn Post".to_string(),
+                max_graphemes: 3000,
+                warn_at_graphemes: Some(2550),
+                hook_max_graphemes: Some(210),
+                max_hashtags: Some(5),
+                recommend_cta: true,
+                notes: Some(
+                    "Front-load the insight within the first 210 graphemes before the 'see more' fold."
+                        .to_string(),
+                ),
+            },
+            PlatformCopyGuide {
+                platform_id: COPY_GUIDE_CAROUSEL_ID.to_string(),
+                name: "Instagram Carousel".to_string(),
+                max_graphemes: 2200,
+                warn_at_graphemes: Some(1870),
+                hook_max_graphemes: Some(125),
+                max_hashtags: Some(5),
+                recommend_cta: true,
+                notes: Some(
+                    "Pair concise slide copy with a clear swipe hook and a save/share CTA."
+                        .to_string(),
+                ),
+            },
+            PlatformCopyGuide {
+                platform_id: COPY_GUIDE_X_POST_ID.to_string(),
+                name: "X Short Post".to_string(),
+                max_graphemes: 280,
+                warn_at_graphemes: Some(240),
+                hook_max_graphemes: Some(120),
+                max_hashtags: Some(2),
+                recommend_cta: false,
+                notes: Some(
+                    "Strict 280-grapheme short-form post limit with 1-2 optional hashtags."
+                        .to_string(),
+                ),
+            },
+        ],
+        copy_templates: vec![
+            CopyTemplate {
+                id: COPY_TEMPLATE_TIKTOK_HOOK_ID.to_string(),
+                name: "TikTok Hook & Caption".to_string(),
+                platform_id: COPY_GUIDE_TIKTOK_ID.to_string(),
+                kind: CopyTemplateKind::Hook,
+                default_path: "docs/tiktok-caption.md".to_string(),
+                default_body: concat!(
+                    "# TikTok Hook & Caption\n\n",
+                    "## Hook\n",
+                    "Stop scrolling — here is the fastest way to ship this cut.\n\n",
+                    "## Caption\n",
+                    "- Key takeaway 1\n",
+                    "- Key takeaway 2\n\n",
+                    "## CTA\n",
+                    "Save this for your next edit and comment your favorite workflow below.\n\n",
+                    "#creative #videoediting #zonda\n"
+                )
+                .to_string(),
+                localized_bodies: BTreeMap::from([
+                    (
+                        "en".to_string(),
+                        concat!(
+                            "# TikTok Hook & Caption\n\n",
+                            "## Hook\n",
+                            "Stop scrolling — here is the fastest way to ship this cut.\n\n",
+                            "## Caption\n",
+                            "- Key takeaway 1\n",
+                            "- Key takeaway 2\n\n",
+                            "## CTA\n",
+                            "Save this for your next edit and comment your favorite workflow below.\n\n",
+                            "#creative #videoediting #zonda\n"
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        "es".to_string(),
+                        concat!(
+                            "# Gancho y Descripción para TikTok\n\n",
+                            "## Gancho\n",
+                            "¡Deja de hacer scroll! Así ahorras horas en tu edición diaria.\n\n",
+                            "## Descripción\n",
+                            "- Punto clave 1\n",
+                            "- Punto clave 2\n\n",
+                            "## Llamada a la acción\n",
+                            "Guarda este video para tu próxima campaña y comenta qué te pareció.\n\n",
+                            "#diseño #edición #campaña\n"
+                        )
+                        .to_string(),
+                    ),
+                ]),
+                description: Some(
+                    "Starter TikTok hook, caption bullets, CTA, and hashtag block.".to_string(),
+                ),
+            },
+            CopyTemplate {
+                id: COPY_TEMPLATE_REELS_CAPTION_ID.to_string(),
+                name: "Instagram Reels Caption".to_string(),
+                platform_id: COPY_GUIDE_REELS_ID.to_string(),
+                kind: CopyTemplateKind::Caption,
+                default_path: "docs/reels-caption.md".to_string(),
+                default_body: concat!(
+                    "# Instagram Reels Caption\n\n",
+                    "## Hook\n",
+                    "One small creative shift that doubles watch time.\n\n",
+                    "## Story\n",
+                    "Share the behind-the-scenes context and clear takeaway in 2-3 short lines.\n\n",
+                    "## CTA\n",
+                    "Share this with a teammate and follow for more studio breakdowns.\n\n",
+                    "#reels #design #contentstudio\n"
+                )
+                .to_string(),
+                localized_bodies: BTreeMap::from([
+                    (
+                        "en".to_string(),
+                        concat!(
+                            "# Instagram Reels Caption\n\n",
+                            "## Hook\n",
+                            "One small creative shift that doubles watch time.\n\n",
+                            "## Story\n",
+                            "Share the behind-the-scenes context and clear takeaway in 2-3 short lines.\n\n",
+                            "## CTA\n",
+                            "Share this with a teammate and follow for more studio breakdowns.\n\n",
+                            "#reels #design #contentstudio\n"
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        "es".to_string(),
+                        concat!(
+                            "# Descripción para Instagram Reels\n\n",
+                            "## Gancho\n",
+                            "¿Sabías que un ajuste simple puede duplicar la retención?\n\n",
+                            "## Historia\n",
+                            "Cuenta el proceso creativo y el resultado en 2 o 3 líneas claras.\n\n",
+                            "## Llamada a la acción\n",
+                            "Comparte este reel con tu equipo y síguenos para más guías.\n\n",
+                            "#reels #creación #diseño\n"
+                        )
+                        .to_string(),
+                    ),
+                ]),
+                description: Some(
+                    "Starter Instagram Reels caption with fold-safe hook, story, and CTA."
+                        .to_string(),
+                ),
+            },
+            CopyTemplate {
+                id: COPY_TEMPLATE_SHORTS_POST_ID.to_string(),
+                name: "YouTube Shorts Copy".to_string(),
+                platform_id: COPY_GUIDE_SHORTS_ID.to_string(),
+                kind: CopyTemplateKind::Post,
+                default_path: "docs/shorts-copy.md".to_string(),
+                default_body: concat!(
+                    "# YouTube Shorts Copy\n\n",
+                    "## Hook\n",
+                    "How to build a reusable campaign workflow in under 60 seconds.\n\n",
+                    "## Summary\n",
+                    "Explain the core step-by-step highlight clearly.\n\n",
+                    "## CTA\n",
+                    "Subscribe for weekly breakdowns and check the link below.\n\n",
+                    "#shorts #creator #workflow\n"
+                )
+                .to_string(),
+                localized_bodies: BTreeMap::from([
+                    (
+                        "en".to_string(),
+                        concat!(
+                            "# YouTube Shorts Copy\n\n",
+                            "## Hook\n",
+                            "How to build a reusable campaign workflow in under 60 seconds.\n\n",
+                            "## Summary\n",
+                            "Explain the core step-by-step highlight clearly.\n\n",
+                            "## CTA\n",
+                            "Subscribe for weekly breakdowns and check the link below.\n\n",
+                            "#shorts #creator #workflow\n"
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        "es".to_string(),
+                        concat!(
+                            "# Copy para YouTube Shorts\n\n",
+                            "## Gancho\n",
+                            "Cómo armar una campaña completa en menos de 60 segundos.\n\n",
+                            "## Resumen\n",
+                            "Explica el paso a paso principal con claridad y ritmo.\n\n",
+                            "## Llamada a la acción\n",
+                            "Suscríbete para más tutoriales y revisa el enlace abajo.\n\n",
+                            "#shorts #producción #video\n"
+                        )
+                        .to_string(),
+                    ),
+                ]),
+                description: Some(
+                    "Starter YouTube Shorts title/hook, summary, and CTA.".to_string(),
+                ),
+            },
+            CopyTemplate {
+                id: COPY_TEMPLATE_LINKEDIN_POST_ID.to_string(),
+                name: "LinkedIn Post".to_string(),
+                platform_id: COPY_GUIDE_LINKEDIN_ID.to_string(),
+                kind: CopyTemplateKind::Post,
+                default_path: "docs/linkedin-post.md".to_string(),
+                default_body: concat!(
+                    "# LinkedIn Post\n\n",
+                    "## Hook\n",
+                    "Most creative teams lose half their week rebuilding the same deliverables.\n\n",
+                    "## Body\n",
+                    "1. Define one source of truth for layout and copy.\n",
+                    "2. Adapt aspect ratios and locales without duplicating effort.\n",
+                    "3. Review every change with deterministic snapshots.\n\n",
+                    "## CTA\n",
+                    "Tell us how your team manages multi-format launches in the comments.\n\n",
+                    "#creativeops #designsystems #marketing\n"
+                )
+                .to_string(),
+                localized_bodies: BTreeMap::from([
+                    (
+                        "en".to_string(),
+                        concat!(
+                            "# LinkedIn Post\n\n",
+                            "## Hook\n",
+                            "Most creative teams lose half their week rebuilding the same deliverables.\n\n",
+                            "## Body\n",
+                            "1. Define one source of truth for layout and copy.\n",
+                            "2. Adapt aspect ratios and locales without duplicating effort.\n",
+                            "3. Review every change with deterministic snapshots.\n\n",
+                            "## CTA\n",
+                            "Tell us how your team manages multi-format launches in the comments.\n\n",
+                            "#creativeops #designsystems #marketing\n"
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        "es".to_string(),
+                        concat!(
+                            "# Publicación de LinkedIn\n\n",
+                            "## Gancho\n",
+                            "¿Por qué tantos equipos creativos pierden horas rehaciendo las mismas piezas?\n\n",
+                            "## Desarrollo\n",
+                            "1. Centraliza el diseño y los textos en un solo proyecto.\n",
+                            "2. Adapta formatos e idiomas sin duplicar trabajo.\n",
+                            "3. Revisa cada cambio con capturas reproducibles.\n\n",
+                            "## Llamada a la acción\n",
+                            "Cuéntanos en los comentarios cómo organiza tu equipo los lanzamientos.\n\n",
+                            "#diseño #marketing #operaciones\n"
+                        )
+                        .to_string(),
+                    ),
+                ]),
+                description: Some(
+                    "Starter LinkedIn post with fold-safe hook, numbered insights, and discussion CTA."
+                        .to_string(),
+                ),
+            },
+            CopyTemplate {
+                id: COPY_TEMPLATE_CAROUSEL_SLIDES_ID.to_string(),
+                name: "Carousel Slide Copy".to_string(),
+                platform_id: COPY_GUIDE_CAROUSEL_ID.to_string(),
+                kind: CopyTemplateKind::Carousel,
+                default_path: "docs/carousel-copy.md".to_string(),
+                default_body: concat!(
+                    "# Carousel Slide Copy\n\n",
+                    "## Slide 1 — Cover Hook\n",
+                    "5 steps to turn one shoot into a full multi-platform campaign.\n\n",
+                    "## Slide 2 — Problem\n",
+                    "Explain the bottleneck your audience feels right now.\n\n",
+                    "## Slide 3 — Framework\n",
+                    "Break down the repeatable system in crisp bullets.\n\n",
+                    "## Slide 4 — Proof\n",
+                    "Share one concrete metric or before/after takeaway.\n\n",
+                    "## Slide 5 — CTA\n",
+                    "Save this carousel for your next launch and share it with your team.\n\n",
+                    "#carousel #socialcopy #branding\n"
+                )
+                .to_string(),
+                localized_bodies: BTreeMap::from([
+                    (
+                        "en".to_string(),
+                        concat!(
+                            "# Carousel Slide Copy\n\n",
+                            "## Slide 1 — Cover Hook\n",
+                            "5 steps to turn one shoot into a full multi-platform campaign.\n\n",
+                            "## Slide 2 — Problem\n",
+                            "Explain the bottleneck your audience feels right now.\n\n",
+                            "## Slide 3 — Framework\n",
+                            "Break down the repeatable system in crisp bullets.\n\n",
+                            "## Slide 4 — Proof\n",
+                            "Share one concrete metric or before/after takeaway.\n\n",
+                            "## Slide 5 — CTA\n",
+                            "Save this carousel for your next launch and share it with your team.\n\n",
+                            "#carousel #socialcopy #branding\n"
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        "es".to_string(),
+                        concat!(
+                            "# Copy para Carrusel\n\n",
+                            "## Diapositiva 1 — Gancho de portada\n",
+                            "5 pasos para convertir una producción en una campaña completa.\n\n",
+                            "## Diapositiva 2 — Problema\n",
+                            "Explica el cuello de botella que enfrenta tu audiencia hoy.\n\n",
+                            "## Diapositiva 3 — Método\n",
+                            "Resume el sistema paso a paso con frases breves.\n\n",
+                            "## Diapositiva 4 — Prueba\n",
+                            "Muestra un resultado concreto o una comparación clara.\n\n",
+                            "## Diapositiva 5 — Llamada a la acción\n",
+                            "Guarda este carrusel para tu próximo lanzamiento y compártelo.\n\n",
+                            "#carrusel #contenido #marca\n"
+                        )
+                        .to_string(),
+                    ),
+                ]),
+                description: Some(
+                    "Starter 5-slide carousel copy outline with cover hook and closing CTA."
+                        .to_string(),
+                ),
+            },
+        ],
+    }
 }

@@ -5,8 +5,9 @@ use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
 use zonda_doc::{Project, TranscriptAsset};
 use zonda_engine::SnapshotMetadata;
 use zonda_plugin::{
-    LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit, ResolvedMediaTool,
-    ResolvedPlatformPreset, ResolvedSkill, SkillStateScope,
+    CopyGuideEvaluation, LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit,
+    ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool, ResolvedPlatformPreset,
+    ResolvedSkill, SkillStateScope,
 };
 use zonda_proto::{DocumentDiff, Transaction};
 
@@ -134,6 +135,62 @@ pub struct ApplyBrandKitRequest {
     pub config_dir: Option<String>,
 }
 
+fn default_overwrite_existing() -> bool {
+    true
+}
+
+/// Request payload for `POST /v1/plugins/social-copy/instantiate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstantiateCopyTemplateRequest {
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub template_id: String,
+    #[serde(default)]
+    pub copy_doc_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "default_overwrite_existing")]
+    pub overwrite_existing: bool,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/plugins/social-copy/evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateCopyGuideRequest {
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    #[serde(default)]
+    pub deliverable_id: Option<String>,
+    #[serde(default)]
+    pub copy_doc_id: Option<String>,
+    #[serde(default)]
+    pub copy_doc_path: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub platform_id: Option<String>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/plugins/social-copy/evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateCopyGuideResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_doc_path: Option<String>,
+    pub evaluations: Vec<CopyGuideEvaluation>,
+}
+
 /// Response returned by `GET /v1/plugins` and `POST /v1/plugins/reload`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +203,10 @@ pub struct PluginsResponse {
     pub media_tools: Vec<ResolvedMediaTool>,
     #[serde(default)]
     pub skills: Vec<ResolvedSkill>,
+    #[serde(default)]
+    pub copy_guides: Vec<ResolvedCopyGuide>,
+    #[serde(default)]
+    pub copy_templates: Vec<ResolvedCopyTemplate>,
     pub warnings: Vec<PluginWarning>,
 }
 
@@ -157,6 +218,8 @@ impl From<&PluginRegistry> for PluginsResponse {
             brand_kits: registry.brand_kits().into_iter().cloned().collect(),
             media_tools: registry.media_tools().into_iter().cloned().collect(),
             skills: registry.skills().into_iter().cloned().collect(),
+            copy_guides: registry.copy_guides().into_iter().cloned().collect(),
+            copy_templates: registry.copy_templates().into_iter().cloned().collect(),
             warnings: registry.warnings().to_vec(),
         }
     }

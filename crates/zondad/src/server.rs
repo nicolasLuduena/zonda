@@ -21,16 +21,17 @@ use zonda_doc::{
     CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
     init_project_in_dir, init_project_in_root, load_project_dir_with_limits, read_bounded_file,
     read_copy_docs, resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
-    sha256_bytes, validate_bcp47_language_tag, validate_identifier, validate_label,
-    validate_no_traversal, verify_existing_child_within_root,
+    sha256_bytes, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
+    validate_identifier, validate_label, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{MediaError, extract_audio_to_wav};
 use zonda_plugin::{
-    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, GlobalSkillsState, MediaToolKind, PluginError,
-    PluginRegistry, ProjectSkillsExt, SkillStateScope,
-    build_set_project_skill_enabled_transaction, build_transcript_caption_transaction,
-    parse_whisper_output_bytes, read_project_skills_ext, validate_skill_id,
+    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, CopyTemplateInstantiateOptions,
+    GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry, ProjectSkillsExt,
+    SkillStateScope, build_set_project_skill_enabled_transaction,
+    build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
+    validate_skill_id,
 };
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
 use zonda_render::{OffscreenGpu, RenderError};
@@ -49,7 +50,8 @@ use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess}
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
+    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, EvaluateCopyGuideRequest,
+    EvaluateCopyGuideResponse, HealthResponse, InstantiateCopyTemplateRequest, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
     SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
@@ -629,6 +631,14 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route(
                         "/v1/plugins/brand-kits/apply",
                         post(handle_apply_brand_kit),
+                    )
+                    .route(
+                        "/v1/plugins/social-copy/instantiate",
+                        post(handle_instantiate_copy_template),
+                    )
+                    .route(
+                        "/v1/plugins/social-copy/evaluate",
+                        post(handle_evaluate_copy_guide),
                     )
                     .route(
                         "/v1/plugins/tools/transcribe",
@@ -1366,6 +1376,180 @@ async fn handle_apply_brand_kit(
     }))
 }
 
+async fn handle_instantiate_copy_template(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: InstantiateCopyTemplateRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let options = CopyTemplateInstantiateOptions {
+        deliverable_id: req.deliverable_id,
+        copy_doc_id: req.copy_doc_id,
+        title: req.title,
+        path: req.path,
+        language: req.language,
+        overwrite_existing: req.overwrite_existing,
+        occupied_paths: session.engine.copy_docs().keys().cloned().collect(),
+    };
+
+    let tx = registry.build_instantiate_copy_template_transaction(
+        &req.template_id,
+        session.engine.project(),
+        &options,
+    )?;
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_evaluate_copy_guide(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<EvaluateCopyGuideResponse>, ApiError> {
+    let req: EvaluateCopyGuideRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+
+    let has_content = req.content.is_some();
+    let has_path = req.copy_doc_path.is_some();
+    let has_deliverable = req.deliverable_id.is_some();
+    let has_copy_doc_id = req.copy_doc_id.is_some();
+
+    if has_deliverable != has_copy_doc_id {
+        return Err(DaemonError::InvalidCopyGuideRequest {
+            reason: "deliverable_id and copy_doc_id must be provided together",
+        }
+        .into());
+    }
+    let has_doc_ref = has_deliverable && has_copy_doc_id;
+    let source_count = usize::from(has_content) + usize::from(has_path) + usize::from(has_doc_ref);
+    if source_count != 1 {
+        return Err(DaemonError::InvalidCopyGuideRequest {
+            reason: "provide exactly one of content, copy_doc_path, or (deliverable_id + copy_doc_id)",
+        }
+        .into());
+    }
+
+    let (canonical_project_dir, resolved_copy_doc_path, content) =
+        if let Some(raw_content) = req.content {
+            validate_copy_doc_content(&raw_content)?;
+            let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
+            (project_dir, None, raw_content)
+        } else if let Some(raw_path) = req.copy_doc_path {
+            let raw_project_dir = req.project_dir.as_deref().ok_or(
+                DaemonError::InvalidCopyGuideRequest {
+                    reason: "project_dir is required when evaluating a Copy Doc by copy_doc_path",
+                },
+            )?;
+            let normalized_path = validate_copy_doc_path(&raw_path)?;
+            let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            let text = session
+                .engine
+                .copy_docs()
+                .get(&normalized_path)
+                .cloned()
+                .ok_or_else(|| DaemonError::CopyDocNotFound {
+                    target: normalized_path.clone(),
+                })?;
+            drop(session);
+            (Some(canonical_dir), Some(normalized_path), text)
+        } else {
+            let raw_project_dir = req.project_dir.as_deref().ok_or(
+                DaemonError::InvalidCopyGuideRequest {
+                    reason: "project_dir is required when evaluating a Copy Doc by deliverable_id and copy_doc_id",
+                },
+            )?;
+            let deliverable_id = req.deliverable_id.as_deref().ok_or(
+                DaemonError::InvalidCopyGuideRequest {
+                    reason: "deliverable_id is required",
+                },
+            )?;
+            let copy_doc_id = req.copy_doc_id.as_deref().ok_or(
+                DaemonError::InvalidCopyGuideRequest {
+                    reason: "copy_doc_id is required",
+                },
+            )?;
+            validate_identifier(deliverable_id, "deliverable_id")?;
+            validate_identifier(copy_doc_id, "copy_doc_id")?;
+
+            let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            let deliverable = session
+                .engine
+                .project()
+                .deliverables
+                .get(deliverable_id)
+                .ok_or_else(|| DaemonError::CopyDocNotFound {
+                    target: format!("{deliverable_id}/{copy_doc_id}"),
+                })?;
+            let copy_doc = deliverable
+                .copy_docs
+                .iter()
+                .find(|doc| doc.id == copy_doc_id)
+                .ok_or_else(|| DaemonError::CopyDocNotFound {
+                    target: format!("{deliverable_id}/{copy_doc_id}"),
+                })?;
+            let path = copy_doc.path.clone();
+            let text = session
+                .engine
+                .copy_docs()
+                .get(&path)
+                .cloned()
+                .ok_or_else(|| DaemonError::CopyDocNotFound {
+                    target: path.clone(),
+                })?;
+            drop(session);
+            (Some(canonical_dir), Some(path), text)
+        };
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, canonical_project_dir.as_deref())
+        .await?;
+
+    let evaluations = match req.platform_id.as_deref() {
+        Some(platform_id) => {
+            validate_identifier(platform_id, "platform_id")?;
+            vec![registry.evaluate_copy_guide(platform_id, &content)?]
+        }
+        None => registry.evaluate_all_copy_guides(&content)?,
+    };
+
+    Ok(Json(EvaluateCopyGuideResponse {
+        project_dir: canonical_project_dir.map(|p| p.to_string_lossy().into_owned()),
+        copy_doc_path: resolved_copy_doc_path,
+        evaluations,
+    }))
+}
+
 async fn handle_transcribe_media(
     State(state): State<AppState>,
     body: Body,
@@ -1979,8 +2163,11 @@ impl IntoResponse for ApiError {
                 PluginError::PresetNotFound { .. }
                 | PluginError::BrandKitNotFound { .. }
                 | PluginError::ToolNotFound { .. }
-                | PluginError::SkillNotFound { .. },
+                | PluginError::SkillNotFound { .. }
+                | PluginError::CopyGuideNotFound { .. }
+                | PluginError::CopyTemplateNotFound { .. },
             )
+            | DaemonError::CopyDocNotFound { .. }
             | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
             | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {
                 StatusCode::NOT_FOUND
@@ -2021,6 +2208,7 @@ impl IntoResponse for ApiError {
                 | RenderError::ImageDecode { .. },
             )
             | DaemonError::InvalidMediaToolRequest { .. }
+            | DaemonError::InvalidCopyGuideRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
                 | AcpError::InvalidThreadId { .. }

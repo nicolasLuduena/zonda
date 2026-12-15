@@ -34,6 +34,12 @@ pub enum PluginError {
     #[error("media tool `{tool_id}` not found")]
     ToolNotFound { tool_id: String },
 
+    #[error("social copy guide `{platform_id}` not found")]
+    CopyGuideNotFound { platform_id: String },
+
+    #[error("social copy template `{template_id}` not found")]
+    CopyTemplateNotFound { template_id: String },
+
     #[error("media tool output exceeds maximum size ({actual} bytes > {max} bytes)")]
     OutputTooLarge { actual: u64, max: usize },
 
