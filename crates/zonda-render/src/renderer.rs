@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
     ColorRgba, EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer,
-    EvaluatedScene, EvaluatedTextLayer, EvaluatedVideoLayer, MAX_CANVAS_DIMENSION, Transform2D,
-    resolve_project_asset_path,
+    EvaluatedScene, EvaluatedShaderPass, EvaluatedTextLayer, EvaluatedTransitionInput,
+    EvaluatedVideoLayer, EvaluatedVisualSource, MAX_CANVAS_DIMENSION, SHADER_EFFECT_UNIFORM_BYTES,
+    ShaderKind, Transform2D, resolve_project_asset_path,
 };
 
 use crate::error::RenderError;
@@ -14,9 +15,16 @@ use crate::text::{
     RasterizedText, TextCacheKey, TextEngine, TextLayoutMetrics, validate_caption_layer,
     validate_text_layer,
 };
+use crate::wgsl_runtime::{
+    EffectUniforms, MAX_CACHED_RUNTIME_MODULES, MAX_CACHED_RUNTIME_PIPELINES, RuntimePipelineKey,
+    RuntimeShaderKey, compile_runtime_module_checked, compile_runtime_pipeline_checked,
+    resolve_and_validate_shader_pass, validate_runtime_wgsl,
+};
 
 const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
+const EFFECT_VS_SHADER_SOURCE: &str = include_str!("effect_vs.wgsl");
+const TICKS_PER_SECOND_F64: f64 = 705_600_000.0;
 const INITIAL_UNIFORM_SLOTS: u32 = 256;
 const MAX_CACHED_TEXT_TEXTURES: usize = 128;
 const MAX_TEXT_LAYERS_PER_SCENE: usize = 256;
@@ -285,22 +293,57 @@ impl CachedTextEntry {
         }
     }
 }
+struct PreparedFilteredDraw {
+    final_shader_hash: String,
+    final_params: [[f32; 4]; 4],
+    _intermediate_texture: Option<wgpu::Texture>,
+    intermediate_bind_group: Option<wgpu::BindGroup>,
+    source_width: u32,
+    source_height: u32,
+    text_box: Option<(f32, f32, f32, f32)>,
+    transform: Transform2D,
+    opacity: f32,
+    direct_media_id: Option<String>,
+    is_empty: bool,
+}
+
+struct PreparedTransitionDraw {
+    shader_hash: String,
+    uniform_params: [[f32; 4]; 4],
+    progress: f32,
+    _from_texture: wgpu::Texture,
+    _to_texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
 struct GpuState {
     shader: wgpu::ShaderModule,
     yuv_shader: wgpu::ShaderModule,
+    effect_vs_shader: wgpu::ShaderModule,
     uniform_bgl: wgpu::BindGroupLayout,
     texture_bgl: wgpu::BindGroupLayout,
     yuv_bgl: wgpu::BindGroupLayout,
+    effect_params_bgl: wgpu::BindGroupLayout,
+    transition_texture_bgl: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     yuv_pipeline_layout: wgpu::PipelineLayout,
+    effect_filter_pipeline_layout: wgpu::PipelineLayout,
+    effect_transition_pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     yuv_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    runtime_modules: HashMap<RuntimeShaderKey, wgpu::ShaderModule>,
+    runtime_pipelines: HashMap<RuntimePipelineKey, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     uniform_stride: u32,
     uniform_capacity: u32,
     next_uniform_slot: u32,
+    effect_uniform_buffer: wgpu::Buffer,
+    effect_uniform_bind_group: wgpu::BindGroup,
+    effect_uniform_stride: u32,
+    effect_uniform_capacity: u32,
+    next_effect_uniform_slot: u32,
     white_texture: wgpu::Texture,
     white_uploaded: bool,
     white_bind_group: wgpu::BindGroup,
@@ -308,6 +351,8 @@ struct GpuState {
     yuv_textures: HashMap<String, CachedYuvTexture>,
     text_textures: HashMap<TextCacheKey, CachedTextEntry>,
     text_cache_bytes: usize,
+    prepared_filtered: HashMap<usize, PreparedFilteredDraw>,
+    prepared_transitions: HashMap<usize, PreparedTransitionDraw>,
 }
 
 /// Rune-free pure-`wgpu` scene renderer supporting per-format pipeline caching, dynamic uniform
@@ -369,6 +414,47 @@ impl SceneRenderer {
             .is_some_and(|gpu| gpu.yuv_pipelines.contains_key(&format))
     }
 
+    /// Returns the number of cached runtime `.wgsl` `(shader_hash, kind, TextureFormat)` pipelines.
+    pub fn cached_runtime_pipeline_count(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, |gpu| gpu.runtime_pipelines.len())
+    }
+
+    /// Returns `true` if a runtime `.wgsl` pipeline is currently cached for `(shader_hash, kind, format)`.
+    pub fn runtime_pipeline_cached_for(
+        &self,
+        shader_hash: &str,
+        kind: ShaderKind,
+        format: wgpu::TextureFormat,
+    ) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| {
+            gpu.runtime_pipelines.contains_key(&RuntimePipelineKey {
+                shader_hash: shader_hash.to_string(),
+                kind,
+                format,
+            })
+        })
+    }
+
+    /// Validates an untrusted runtime `.wgsl` shader via `naga` (enforcing pre-parse byte-size,
+    /// nesting, AST complexity, entry-point, and bind-group bounds), compiles its GPU module and
+    /// pipeline for `format` under `wgpu` error scopes, caches it by `(shader_hash, kind, format)`,
+    /// and returns its lowercase 64-character SHA-256 hex digest.
+    pub fn validate_and_compile_runtime_shader(
+        &mut self,
+        device: &wgpu::Device,
+        kind: ShaderKind,
+        wgsl_source: &str,
+        format: wgpu::TextureFormat,
+    ) -> Result<String, RenderError> {
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+        let hash = validate_runtime_wgsl(wgsl_source, kind, zonda_doc::MAX_WGSL_SHADER_BYTES)?;
+        gpu.ensure_runtime_module(device, &hash, kind, wgsl_source)?;
+        gpu.ensure_runtime_pipeline(device, &hash, kind, format)?;
+        Ok(hash)
+    }
+
     /// Ensures GPU resources are initialized for `device_key`, rebuilding all GPU resources if
     /// `device_key` changed or resources were previously released. Returns `true` when (re)built.
     pub fn ensure_device(&mut self, device_key: DeviceKey, device: &wgpu::Device) -> bool {
@@ -386,10 +472,11 @@ impl SceneRenderer {
         self.device_key = None;
     }
 
-    /// Resets the dynamic uniform buffer slot cursor at the start of a new frame/command submission.
+    /// Resets the dynamic uniform buffer slot cursors at the start of a new frame/command submission.
     pub fn begin_frame(&mut self) {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.next_uniform_slot = 0;
+            gpu.next_effect_uniform_slot = 0;
         }
     }
 
@@ -666,25 +753,390 @@ impl SceneRenderer {
 
         let frame_text_keys = collect_text_keys(&frame.layers)?;
         for layer in &frame.layers {
-            match layer {
-                EvaluatedLayer::Image(img) => {
-                    self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
-                }
-                EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
-                EvaluatedLayer::Text(text) => {
-                    self.prepare_single_text_layer(device, queue, max_dim, text, &frame_text_keys)?;
-                }
-                EvaluatedLayer::Caption(caption) => {
-                    self.prepare_single_caption_layer(
-                        device,
-                        queue,
-                        max_dim,
-                        caption,
-                        &frame_text_keys,
-                    )?;
-                }
+            self.prepare_layer_sources(device, queue, project_dir, layer, max_dim, &frame_text_keys)?;
+        }
+        self.prepare_frame_effects(device, queue, project_dir, frame)?;
+        Ok(())
+    }
+
+    fn prepare_layer_sources(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project_dir: &Path,
+        layer: &EvaluatedLayer,
+        max_dim: u32,
+        protected_text_keys: &HashSet<TextCacheKey>,
+    ) -> Result<(), RenderError> {
+        match layer {
+            EvaluatedLayer::Image(img) => {
+                self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
+            }
+            EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
+            EvaluatedLayer::Text(text) => {
+                self.prepare_single_text_layer(device, queue, max_dim, text, protected_text_keys)?;
+            }
+            EvaluatedLayer::Caption(caption) => {
+                self.prepare_single_caption_layer(
+                    device,
+                    queue,
+                    max_dim,
+                    caption,
+                    protected_text_keys,
+                )?;
+            }
+            EvaluatedLayer::Filtered(filtered) => {
+                self.prepare_visual_source(
+                    device,
+                    queue,
+                    project_dir,
+                    &filtered.source,
+                    max_dim,
+                    protected_text_keys,
+                )?;
+            }
+            EvaluatedLayer::Transition(tr) => {
+                self.prepare_visual_source(
+                    device,
+                    queue,
+                    project_dir,
+                    &tr.from.source,
+                    max_dim,
+                    protected_text_keys,
+                )?;
+                self.prepare_visual_source(
+                    device,
+                    queue,
+                    project_dir,
+                    &tr.to.source,
+                    max_dim,
+                    protected_text_keys,
+                )?;
             }
         }
+        Ok(())
+    }
+
+    fn prepare_visual_source(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project_dir: &Path,
+        source: &EvaluatedVisualSource,
+        max_dim: u32,
+        protected_text_keys: &HashSet<TextCacheKey>,
+    ) -> Result<(), RenderError> {
+        match source {
+            EvaluatedVisualSource::Image(img) => {
+                self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)
+            }
+            EvaluatedVisualSource::Video(_) => Ok(()),
+            EvaluatedVisualSource::Text(text) => {
+                self.prepare_single_text_layer(device, queue, max_dim, text, protected_text_keys)
+            }
+            EvaluatedVisualSource::Caption(caption) => {
+                self.prepare_single_caption_layer(device, queue, max_dim, caption, protected_text_keys)
+            }
+        }
+    }
+
+    /// Validates, compiles, and prepares all runtime `.wgsl` filter and clip-to-clip transition
+    /// shader modules, intermediate offscreen textures (for video/text/chained filters and
+    /// canvas-aligned transition inputs), and bind groups required before calling
+    /// [`Self::render_frame_into_pass`].
+    pub fn prepare_frame_effects(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+    ) -> Result<(), RenderError> {
+        let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
+        gpu.prepared_filtered.clear();
+        gpu.prepared_transitions.clear();
+
+        let has_runtime_effects = frame.layers.iter().any(|l| {
+            matches!(
+                l,
+                EvaluatedLayer::Filtered(_) | EvaluatedLayer::Transition(_)
+            )
+        });
+        if !has_runtime_effects {
+            return Ok(());
+        }
+
+        if frame.canvas_width == 0 || frame.canvas_height == 0 {
+            return Err(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            });
+        }
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CANVAS_DIMENSION);
+        if frame.canvas_width > max_dim || frame.canvas_height > max_dim {
+            return Err(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            });
+        }
+
+        // Count pre-pass uniform slots up front so buffer growth cannot happen mid-encoder.
+        let mut prepass_vertex_slots: u32 = 0;
+        let mut prepass_effect_slots: u32 = 0;
+        for layer in &frame.layers {
+            match layer {
+                EvaluatedLayer::Filtered(filtered) => {
+                    if filtered.filters.is_empty() {
+                        return Err(RenderError::InvalidShaderSyntax {
+                            message: "filtered layer must declare at least one filter pass"
+                                .to_string(),
+                        });
+                    }
+                    let needs_source_prepass =
+                        !matches!(filtered.source, EvaluatedVisualSource::Image(_))
+                            || filtered.filters.len() > 1;
+                    if needs_source_prepass {
+                        let extra_filters = u32::try_from(filtered.filters.len().saturating_sub(1))
+                            .unwrap_or(u32::MAX);
+                        prepass_vertex_slots = prepass_vertex_slots
+                            .saturating_add(1)
+                            .saturating_add(extra_filters);
+                        prepass_effect_slots = prepass_effect_slots.saturating_add(extra_filters);
+                    }
+                }
+                EvaluatedLayer::Transition(tr) => {
+                    let from_f = u32::try_from(tr.from.filters.len()).unwrap_or(u32::MAX);
+                    let to_f = u32::try_from(tr.to.filters.len()).unwrap_or(u32::MAX);
+                    prepass_vertex_slots = prepass_vertex_slots
+                        .saturating_add(2)
+                        .saturating_add(from_f)
+                        .saturating_add(to_f);
+                    prepass_effect_slots = prepass_effect_slots
+                        .saturating_add(from_f)
+                        .saturating_add(to_f);
+                }
+                EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Video(_)
+                | EvaluatedLayer::Text(_)
+                | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Audio(_) => {}
+            }
+        }
+
+        let req_v = gpu
+            .next_uniform_slot
+            .saturating_add(prepass_vertex_slots);
+        let req_e = gpu
+            .next_effect_uniform_slot
+            .saturating_add(prepass_effect_slots);
+        gpu.ensure_uniform_slots(device, req_v)?;
+        gpu.ensure_effect_uniform_slots(device, req_e)?;
+
+        let time_secs = (frame.time.as_i64() as f64 / TICKS_PER_SECOND_F64) as f32;
+        let mut pre_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("zonda-render runtime shader prepass encoder"),
+        });
+        let mut recorded_prepass = false;
+
+        for (layer_idx, layer) in frame.layers.iter().enumerate() {
+            match layer {
+                EvaluatedLayer::Filtered(filtered) => {
+                    let mut validated_hashes: Vec<String> =
+                        Vec::with_capacity(filtered.filters.len());
+                    for pass in &filtered.filters {
+                        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, pass)?;
+                        gpu.ensure_runtime_module(device, &hash, ShaderKind::Filter, &wgsl)?;
+                        validated_hashes.push(hash);
+                    }
+
+                    let Some(final_pass) = filtered.filters.last() else {
+                        return Err(RenderError::InvalidShaderSyntax {
+                            message: "filtered layer has empty filter chain".to_string(),
+                        });
+                    };
+                    let Some(final_hash) = validated_hashes.last().cloned() else {
+                        return Err(RenderError::InvalidShaderSyntax {
+                            message: "filtered layer missing validated shader hash".to_string(),
+                        });
+                    };
+
+                    if filtered.filters.len() == 1
+                        && let EvaluatedVisualSource::Image(img) = &filtered.source
+                    {
+                        if !gpu.textures.contains_key(&img.media_id) {
+                            return Err(RenderError::MissingUploadedTexture {
+                                media_id: img.media_id.clone(),
+                            });
+                        }
+                        gpu.prepared_filtered.insert(
+                            layer_idx,
+                            PreparedFilteredDraw {
+                                final_shader_hash: final_hash,
+                                final_params: final_pass.uniform_params,
+                                _intermediate_texture: None,
+                                intermediate_bind_group: None,
+                                source_width: img.source_width,
+                                source_height: img.source_height,
+                                text_box: None,
+                                transform: img.transform,
+                                opacity: img.opacity,
+                                direct_media_id: Some(img.media_id.clone()),
+                                is_empty: false,
+                            },
+                        );
+                        continue;
+                    }
+
+                    // Render source (and filters 0..n-1) into an Rgba8Unorm intermediate texture.
+                    let source_info = render_source_tight_to_rgba8(
+                        gpu,
+                        device,
+                        queue,
+                        &mut pre_encoder,
+                        frame,
+                        &filtered.source,
+                        max_dim,
+                    )?;
+                    let Some((mut cur_tex, mut cur_bg, src_w, src_h, text_box, transform, opacity)) =
+                        source_info
+                    else {
+                        gpu.prepared_filtered.insert(
+                            layer_idx,
+                            PreparedFilteredDraw {
+                                final_shader_hash: final_hash,
+                                final_params: final_pass.uniform_params,
+                                _intermediate_texture: None,
+                                intermediate_bind_group: None,
+                                source_width: 1,
+                                source_height: 1,
+                                text_box: None,
+                                transform: Transform2D::identity(),
+                                opacity: 1.0,
+                                direct_media_id: None,
+                                is_empty: true,
+                            },
+                        );
+                        continue;
+                    };
+                    recorded_prepass = true;
+
+                    let intermediate_count = filtered.filters.len().saturating_sub(1);
+                    for idx in 0..intermediate_count {
+                        let Some(pass) = filtered.filters.get(idx) else {
+                            continue;
+                        };
+                        let Some(hash) = validated_hashes.get(idx) else {
+                            continue;
+                        };
+                        let (next_tex, next_bg) = run_intermediate_filter_pass(
+                            gpu,
+                            device,
+                            queue,
+                            &mut pre_encoder,
+                            &cur_bg,
+                            hash,
+                            pass,
+                            src_w,
+                            src_h,
+                            time_secs,
+                        )?;
+                        cur_tex = next_tex;
+                        cur_bg = next_bg;
+                    }
+
+                    gpu.prepared_filtered.insert(
+                        layer_idx,
+                        PreparedFilteredDraw {
+                            final_shader_hash: final_hash,
+                            final_params: final_pass.uniform_params,
+                            _intermediate_texture: Some(cur_tex),
+                            intermediate_bind_group: Some(cur_bg),
+                            source_width: src_w,
+                            source_height: src_h,
+                            text_box,
+                            transform,
+                            opacity,
+                            direct_media_id: None,
+                            is_empty: false,
+                        },
+                    );
+                }
+                EvaluatedLayer::Transition(tr) => {
+                    let (tr_wgsl, tr_hash) =
+                        resolve_and_validate_shader_pass(project_dir, &tr.shader)?;
+                    gpu.ensure_runtime_module(device, &tr_hash, ShaderKind::Transition, &tr_wgsl)?;
+
+                    let from_tex = render_transition_input_to_canvas_rgba8(
+                        gpu,
+                        device,
+                        queue,
+                        project_dir,
+                        &mut pre_encoder,
+                        frame,
+                        &tr.from,
+                        time_secs,
+                        max_dim,
+                    )?;
+                    let to_tex = render_transition_input_to_canvas_rgba8(
+                        gpu,
+                        device,
+                        queue,
+                        project_dir,
+                        &mut pre_encoder,
+                        frame,
+                        &tr.to,
+                        time_secs,
+                        max_dim,
+                    )?;
+                    recorded_prepass = true;
+
+                    let from_view = from_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let to_view = to_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("zonda-render transition inputs bind group"),
+                        layout: &gpu.transition_texture_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&from_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&to_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                            },
+                        ],
+                    });
+
+                    gpu.prepared_transitions.insert(
+                        layer_idx,
+                        PreparedTransitionDraw {
+                            shader_hash: tr_hash,
+                            uniform_params: tr.shader.uniform_params,
+                            progress: tr.progress,
+                            _from_texture: from_tex,
+                            _to_texture: to_tex,
+                            bind_group,
+                        },
+                    );
+                }
+                EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Video(_)
+                | EvaluatedLayer::Text(_)
+                | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Audio(_) => {}
+            }
+        }
+
+        if recorded_prepass {
+            queue.submit(Some(pre_encoder.finish()));
+        }
+
         Ok(())
     }
 
@@ -788,6 +1240,52 @@ impl SceneRenderer {
                 EvaluatedLayer::Image(_)
                 | EvaluatedLayer::Video(_)
                 | EvaluatedLayer::Audio(_) => {}
+                EvaluatedLayer::Filtered(filtered) => match &filtered.source {
+                    EvaluatedVisualSource::Text(text_layer) => {
+                        self.prepare_single_text_layer(
+                            device,
+                            queue,
+                            max_dim,
+                            text_layer,
+                            &scene_text_keys,
+                        )?;
+                    }
+                    EvaluatedVisualSource::Caption(caption_layer) => {
+                        self.prepare_single_caption_layer(
+                            device,
+                            queue,
+                            max_dim,
+                            caption_layer,
+                            &scene_text_keys,
+                        )?;
+                    }
+                    EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                },
+                EvaluatedLayer::Transition(tr) => {
+                    for src in [&tr.from.source, &tr.to.source] {
+                        match src {
+                            EvaluatedVisualSource::Text(text_layer) => {
+                                self.prepare_single_text_layer(
+                                    device,
+                                    queue,
+                                    max_dim,
+                                    text_layer,
+                                    &scene_text_keys,
+                                )?;
+                            }
+                            EvaluatedVisualSource::Caption(caption_layer) => {
+                                self.prepare_single_caption_layer(
+                                    device,
+                                    queue,
+                                    max_dim,
+                                    caption_layer,
+                                    &scene_text_keys,
+                                )?;
+                            }
+                            EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                        }
+                    }
+                }
             }
         }
 
@@ -995,25 +1493,10 @@ impl SceneRenderer {
 
         let scene_text_keys = collect_text_keys(&scene.layers)?;
         for layer in &scene.layers {
-            match layer {
-                EvaluatedLayer::Image(img) => {
-                    self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
-                }
-                EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
-                EvaluatedLayer::Text(text) => {
-                    self.prepare_single_text_layer(device, queue, max_dim, text, &scene_text_keys)?;
-                }
-                EvaluatedLayer::Caption(caption) => {
-                    self.prepare_single_caption_layer(
-                        device,
-                        queue,
-                        max_dim,
-                        caption,
-                        &scene_text_keys,
-                    )?;
-                }
-            }
+            self.prepare_layer_sources(device, queue, project_dir, layer, max_dim, &scene_text_keys)?;
         }
+        let frame = EvaluatedFrame::from(scene);
+        self.prepare_frame_effects(device, queue, project_dir, &frame)?;
 
         Ok(())
     }
@@ -1137,6 +1620,28 @@ impl SceneRenderer {
             })?;
         gpu.ensure_uniform_slots(device, required_slots)?;
 
+        let effect_draws_needed = u32::try_from(
+            frame
+                .layers
+                .iter()
+                .filter(|l| {
+                    matches!(
+                        l,
+                        EvaluatedLayer::Filtered(_) | EvaluatedLayer::Transition(_)
+                    )
+                })
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let required_effect_slots = gpu
+            .next_effect_uniform_slot
+            .checked_add(effect_draws_needed)
+            .ok_or(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            })?;
+        gpu.ensure_effect_uniform_slots(device, required_effect_slots)?;
+
         let has_video = frame
             .layers
             .iter()
@@ -1146,10 +1651,46 @@ impl SceneRenderer {
             gpu.ensure_yuv_pipeline(device, params.format);
         }
 
+        // Ensure runtime `.wgsl` pipelines for `params.format` are compiled & cached up front.
+        let mut needed_runtime_pipelines: Vec<(String, ShaderKind)> = Vec::new();
+        for (layer_idx, layer) in frame.layers.iter().enumerate() {
+            match layer {
+                EvaluatedLayer::Filtered(_) => {
+                    let prepared = gpu.prepared_filtered.get(&layer_idx).ok_or_else(|| {
+                        RenderError::MissingPreparedShaderEffect {
+                            key: format!("filtered_layer[{layer_idx}]"),
+                        }
+                    })?;
+                    if !prepared.is_empty {
+                        needed_runtime_pipelines
+                            .push((prepared.final_shader_hash.clone(), ShaderKind::Filter));
+                    }
+                }
+                EvaluatedLayer::Transition(tr) => {
+                    let prepared = gpu.prepared_transitions.get(&layer_idx).ok_or_else(|| {
+                        RenderError::MissingPreparedShaderEffect {
+                            key: format!("transition[{}]", tr.transition_id),
+                        }
+                    })?;
+                    needed_runtime_pipelines
+                        .push((prepared.shader_hash.clone(), ShaderKind::Transition));
+                }
+                EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Video(_)
+                | EvaluatedLayer::Text(_)
+                | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Audio(_) => {}
+            }
+        }
+        for (shader_hash, kind) in needed_runtime_pipelines {
+            gpu.ensure_runtime_pipeline(device, &shader_hash, kind, params.format)?;
+        }
+
         pass.set_scissor_rect(sx, sy, sw, sh);
 
         let srgb_flag = if params.srgb_blend { 1.0 } else { 0.0 };
         let slot_opacity = params.opacity.clamp(0.0, 1.0);
+        let time_secs = (frame.time.as_i64() as f64 / TICKS_PER_SECOND_F64) as f32;
 
         // 1. Background quad covering the viewport slot.
         let bg_corners = compute_canvas_quad_ndc(frame.canvas_width, frame.canvas_height, params);
@@ -1166,8 +1707,8 @@ impl SceneRenderer {
         pass.set_bind_group(1, &gpu.white_bind_group, &[]);
         pass.draw(0..6, 0..1);
 
-        // 2. Visible image and video layers in back-to-front painter's order.
-        for layer in &frame.layers {
+        // 2. Visible image, video, text, caption, filtered, and transition layers in painter's order.
+        for (layer_idx, layer) in frame.layers.iter().enumerate() {
             match layer {
                 EvaluatedLayer::Image(img) => {
                     if !gpu.textures.contains_key(&img.media_id) {
@@ -1391,6 +1932,185 @@ impl SceneRenderer {
                     pass.set_bind_group(1, &cached.bind_group, &[]);
                     pass.draw(0..6, 0..1);
                 }
+                EvaluatedLayer::Filtered(_) => {
+                    let (
+                        final_shader_hash,
+                        final_params,
+                        source_width,
+                        source_height,
+                        text_box,
+                        transform,
+                        opacity,
+                        direct_media_id,
+                        is_empty,
+                    ) = {
+                        let prepared = gpu.prepared_filtered.get(&layer_idx).ok_or_else(|| {
+                            RenderError::MissingPreparedShaderEffect {
+                                key: format!("filtered_layer[{layer_idx}]"),
+                            }
+                        })?;
+                        (
+                            prepared.final_shader_hash.clone(),
+                            prepared.final_params,
+                            prepared.source_width,
+                            prepared.source_height,
+                            prepared.text_box,
+                            prepared.transform,
+                            prepared.opacity,
+                            prepared.direct_media_id.clone(),
+                            prepared.is_empty,
+                        )
+                    };
+                    if is_empty {
+                        continue;
+                    }
+
+                    let corners = if let Some((lw, lh, ox, oy)) = text_box {
+                        compute_text_quad_ndc(
+                            transform,
+                            lw,
+                            lh,
+                            ox,
+                            oy,
+                            source_width,
+                            source_height,
+                            frame.canvas_width,
+                            frame.canvas_height,
+                            params,
+                        )
+                    } else {
+                        compute_quad_ndc(
+                            transform,
+                            source_width,
+                            source_height,
+                            frame.canvas_width,
+                            frame.canvas_height,
+                            params,
+                        )
+                    };
+
+                    let vertex_uniform = LayerUniforms {
+                        corners,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        flags: [
+                            (opacity * slot_opacity).clamp(0.0, 1.0),
+                            srgb_flag,
+                            0.0,
+                            0.0,
+                        ],
+                    };
+                    let effect_uniform = EffectUniforms {
+                        control: [
+                            0.0,
+                            (opacity * slot_opacity).clamp(0.0, 1.0),
+                            srgb_flag,
+                            time_secs,
+                        ],
+                        resolution: [
+                            params.size[0] as f32,
+                            params.size[1] as f32,
+                            source_width as f32,
+                            source_height as f32,
+                        ],
+                        params: final_params,
+                    };
+                    let vertex_offset = gpu.write_uniform_slot(queue, &vertex_uniform);
+                    let effect_offset = gpu.write_effect_uniform_slot(queue, &effect_uniform);
+
+                    let pipeline_key = RuntimePipelineKey {
+                        shader_hash: final_shader_hash,
+                        kind: ShaderKind::Filter,
+                        format: params.format,
+                    };
+                    let Some(pipeline) = gpu.runtime_pipelines.get(&pipeline_key) else {
+                        return Err(RenderError::MissingPreparedShaderEffect {
+                            key: format!("filter_pipeline[{layer_idx}]"),
+                        });
+                    };
+
+                    let source_bg = if let Some(media_id) = direct_media_id.as_deref() {
+                        &gpu.textures
+                            .get(media_id)
+                            .ok_or_else(|| RenderError::MissingUploadedTexture {
+                                media_id: media_id.to_string(),
+                            })?
+                            .bind_group
+                    } else {
+                        let prepared = gpu.prepared_filtered.get(&layer_idx).ok_or_else(|| {
+                            RenderError::MissingPreparedShaderEffect {
+                                key: format!("filtered_layer[{layer_idx}]"),
+                            }
+                        })?;
+                        prepared
+                            .intermediate_bind_group
+                            .as_ref()
+                            .ok_or_else(|| RenderError::MissingPreparedShaderEffect {
+                                key: format!("filtered_intermediate[{layer_idx}]"),
+                            })?
+                    };
+
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &gpu.effect_uniform_bind_group, &[effect_offset]);
+                    pass.set_bind_group(1, source_bg, &[]);
+                    pass.set_bind_group(2, &gpu.uniform_bind_group, &[vertex_offset]);
+                    pass.draw(0..6, 0..1);
+                }
+                EvaluatedLayer::Transition(tr) => {
+                    let (shader_hash, uniform_params, progress) = {
+                        let prepared = gpu.prepared_transitions.get(&layer_idx).ok_or_else(|| {
+                            RenderError::MissingPreparedShaderEffect {
+                                key: format!("transition[{}]", tr.transition_id),
+                            }
+                        })?;
+                        (
+                            prepared.shader_hash.clone(),
+                            prepared.uniform_params,
+                            prepared.progress,
+                        )
+                    };
+
+                    let corners =
+                        compute_canvas_quad_ndc(frame.canvas_width, frame.canvas_height, params);
+                    let vertex_uniform = LayerUniforms {
+                        corners,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        flags: [slot_opacity, srgb_flag, 0.0, 0.0],
+                    };
+                    let effect_uniform = EffectUniforms {
+                        control: [progress.clamp(0.0, 1.0), slot_opacity, srgb_flag, time_secs],
+                        resolution: [
+                            params.size[0] as f32,
+                            params.size[1] as f32,
+                            frame.canvas_width as f32,
+                            frame.canvas_height as f32,
+                        ],
+                        params: uniform_params,
+                    };
+                    let vertex_offset = gpu.write_uniform_slot(queue, &vertex_uniform);
+                    let effect_offset = gpu.write_effect_uniform_slot(queue, &effect_uniform);
+
+                    let pipeline_key = RuntimePipelineKey {
+                        shader_hash,
+                        kind: ShaderKind::Transition,
+                        format: params.format,
+                    };
+                    let Some(pipeline) = gpu.runtime_pipelines.get(&pipeline_key) else {
+                        return Err(RenderError::MissingPreparedShaderEffect {
+                            key: format!("transition_pipeline[{}]", tr.transition_id),
+                        });
+                    };
+                    let prepared = gpu.prepared_transitions.get(&layer_idx).ok_or_else(|| {
+                        RenderError::MissingPreparedShaderEffect {
+                            key: format!("transition[{}]", tr.transition_id),
+                        }
+                    })?;
+
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &gpu.effect_uniform_bind_group, &[effect_offset]);
+                    pass.set_bind_group(1, &prepared.bind_group, &[]);
+                    pass.set_bind_group(2, &gpu.uniform_bind_group, &[vertex_offset]);
+                    pass.draw(0..6, 0..1);
+                }
                 EvaluatedLayer::Audio(_) => {}
             }
         }
@@ -1426,6 +2146,10 @@ impl GpuState {
         let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zonda-render yuv420p bt709 shader"),
             source: wgpu::ShaderSource::Wgsl(YUV420P_SHADER_SOURCE.into()),
+        });
+        let effect_vs_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zonda-render runtime effect vertex shader"),
+            source: wgpu::ShaderSource::Wgsl(EFFECT_VS_SHADER_SOURCE.into()),
         });
 
         let uniform_min_size = wgpu::BufferSize::new(std::mem::size_of::<LayerUniforms>() as u64);
@@ -1507,6 +2231,53 @@ impl GpuState {
             ],
         });
 
+        let effect_params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zonda-render runtime effect params bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let transition_texture_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("zonda-render transition dual texture bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zonda-render pipeline layout"),
             bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
@@ -1517,6 +2288,26 @@ impl GpuState {
             bind_group_layouts: &[Some(&uniform_bgl), Some(&yuv_bgl)],
             immediate_size: 0,
         });
+        let effect_filter_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("zonda-render runtime filter pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&effect_params_bgl),
+                    Some(&texture_bgl),
+                    Some(&uniform_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let effect_transition_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("zonda-render runtime transition pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&effect_params_bgl),
+                    Some(&transition_texture_bgl),
+                    Some(&uniform_bgl),
+                ],
+                immediate_size: 0,
+            });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("zonda-render linear clamp sampler"),
@@ -1533,6 +2324,13 @@ impl GpuState {
         let uniform_stride = align_up_u32(std::mem::size_of::<LayerUniforms>() as u32, alignment);
         let (uniform_buffer, uniform_bind_group) =
             create_uniform_buffer(device, &uniform_bgl, uniform_stride, INITIAL_UNIFORM_SLOTS);
+        let effect_uniform_stride = align_up_u32(SHADER_EFFECT_UNIFORM_BYTES, alignment);
+        let (effect_uniform_buffer, effect_uniform_bind_group) = create_effect_uniform_buffer(
+            device,
+            &effect_params_bgl,
+            effect_uniform_stride,
+            INITIAL_UNIFORM_SLOTS,
+        );
 
         let white_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("zonda-render 1x1 white texture"),
@@ -1567,19 +2365,31 @@ impl GpuState {
         Self {
             shader,
             yuv_shader,
+            effect_vs_shader,
             uniform_bgl,
             texture_bgl,
             yuv_bgl,
+            effect_params_bgl,
+            transition_texture_bgl,
             pipeline_layout,
             yuv_pipeline_layout,
+            effect_filter_pipeline_layout,
+            effect_transition_pipeline_layout,
             pipelines: HashMap::new(),
             yuv_pipelines: HashMap::new(),
+            runtime_modules: HashMap::new(),
+            runtime_pipelines: HashMap::new(),
             sampler,
             uniform_buffer,
             uniform_bind_group,
             uniform_stride,
             uniform_capacity: INITIAL_UNIFORM_SLOTS,
             next_uniform_slot: 0,
+            effect_uniform_buffer,
+            effect_uniform_bind_group,
+            effect_uniform_stride,
+            effect_uniform_capacity: INITIAL_UNIFORM_SLOTS,
+            next_effect_uniform_slot: 0,
             white_texture,
             white_uploaded: false,
             white_bind_group,
@@ -1587,6 +2397,8 @@ impl GpuState {
             yuv_textures: HashMap::new(),
             text_textures: HashMap::new(),
             text_cache_bytes: 0,
+            prepared_filtered: HashMap::new(),
+            prepared_transitions: HashMap::new(),
         }
     }
 
@@ -1635,6 +2447,125 @@ impl GpuState {
             bytemuck::bytes_of(uniforms),
         );
         offset
+    }
+
+    fn ensure_effect_uniform_slots(
+        &mut self,
+        device: &wgpu::Device,
+        required_slots: u32,
+    ) -> Result<(), RenderError> {
+        if required_slots <= self.effect_uniform_capacity {
+            return Ok(());
+        }
+        let mut new_cap = self.effect_uniform_capacity.max(1);
+        while new_cap < required_slots {
+            new_cap = new_cap.checked_mul(2).unwrap_or(required_slots);
+        }
+        let total_size = u64::from(self.effect_uniform_stride)
+            .checked_mul(u64::from(new_cap))
+            .ok_or(RenderError::InvalidBufferLength {
+                expected: usize::MAX,
+                actual: 0,
+            })?;
+        if total_size > device.limits().max_buffer_size {
+            return Err(RenderError::InvalidBufferLength {
+                expected: device.limits().max_buffer_size as usize,
+                actual: total_size as usize,
+            });
+        }
+        let (buffer, bind_group) = create_effect_uniform_buffer(
+            device,
+            &self.effect_params_bgl,
+            self.effect_uniform_stride,
+            new_cap,
+        );
+        self.effect_uniform_buffer = buffer;
+        self.effect_uniform_bind_group = bind_group;
+        self.effect_uniform_capacity = new_cap;
+        self.next_effect_uniform_slot = 0;
+        Ok(())
+    }
+
+    fn write_effect_uniform_slot(
+        &mut self,
+        queue: &wgpu::Queue,
+        uniforms: &EffectUniforms,
+    ) -> u32 {
+        let slot = self.next_effect_uniform_slot;
+        self.next_effect_uniform_slot = self.next_effect_uniform_slot.saturating_add(1);
+        let offset = slot.saturating_mul(self.effect_uniform_stride);
+        queue.write_buffer(
+            &self.effect_uniform_buffer,
+            u64::from(offset),
+            bytemuck::bytes_of(uniforms),
+        );
+        offset
+    }
+
+    fn ensure_runtime_module(
+        &mut self,
+        device: &wgpu::Device,
+        shader_hash: &str,
+        kind: ShaderKind,
+        wgsl_source: &str,
+    ) -> Result<(), RenderError> {
+        let key = RuntimeShaderKey {
+            shader_hash: shader_hash.to_string(),
+            kind,
+        };
+        if self.runtime_modules.contains_key(&key) {
+            return Ok(());
+        }
+        if self.runtime_modules.len() >= MAX_CACHED_RUNTIME_MODULES {
+            self.runtime_modules.clear();
+            self.runtime_pipelines.clear();
+        }
+        let module = compile_runtime_module_checked(device, kind, wgsl_source)?;
+        self.runtime_modules.insert(key, module);
+        Ok(())
+    }
+
+    fn ensure_runtime_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        shader_hash: &str,
+        kind: ShaderKind,
+        format: wgpu::TextureFormat,
+    ) -> Result<(), RenderError> {
+        let pipe_key = RuntimePipelineKey {
+            shader_hash: shader_hash.to_string(),
+            kind,
+            format,
+        };
+        if self.runtime_pipelines.contains_key(&pipe_key) {
+            return Ok(());
+        }
+        let mod_key = RuntimeShaderKey {
+            shader_hash: shader_hash.to_string(),
+            kind,
+        };
+        let fragment_module = self.runtime_modules.get(&mod_key).ok_or_else(|| {
+            RenderError::MissingPreparedShaderEffect {
+                key: format!("shader_module[{shader_hash}]"),
+            }
+        })?;
+        let layout = match kind {
+            ShaderKind::Filter => &self.effect_filter_pipeline_layout,
+            ShaderKind::Transition => &self.effect_transition_pipeline_layout,
+        };
+        if self.runtime_pipelines.len() >= MAX_CACHED_RUNTIME_PIPELINES {
+            self.runtime_pipelines.clear();
+        }
+        let pipeline = compile_runtime_pipeline_checked(
+            device,
+            layout,
+            &self.effect_vs_shader,
+            fragment_module,
+            kind,
+            format,
+        )?;
+        self.runtime_pipelines.insert(pipe_key, pipeline);
+        Ok(())
     }
 
     fn ensure_rgba_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -1726,6 +2657,709 @@ impl GpuState {
     }
 }
 
+fn create_effect_uniform_buffer(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    stride: u32,
+    slots: u32,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let total_size = u64::from(stride).saturating_mul(u64::from(slots));
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("zonda-render runtime effect uniform buffer"),
+        size: total_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zonda-render runtime effect uniform bind group"),
+        layout: bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(u64::from(SHADER_EFFECT_UNIFORM_BYTES)),
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+fn create_intermediate_rgba8_target(
+    device: &wgpu::Device,
+    texture_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zonda-render intermediate rgba8 bind group"),
+        layout: texture_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, view, bind_group)
+}
+
+type TightSourceRender = (
+    wgpu::Texture,
+    wgpu::BindGroup,
+    u32,
+    u32,
+    Option<(f32, f32, f32, f32)>,
+    Transform2D,
+    f32,
+);
+
+fn resolve_yuv_lookup_key(
+    gpu: &GpuState,
+    frame: &EvaluatedFrame,
+    vid: &EvaluatedVideoLayer,
+) -> Result<String, RenderError> {
+    let cache_key = yuv_layer_cache_key(&vid.track_id, &vid.clip_id);
+    if gpu.yuv_textures.contains_key(&cache_key) {
+        return Ok(cache_key);
+    }
+    let has_composite_uploads = gpu.yuv_textures.keys().any(|k| k.contains('/'));
+    let media_video_layer_count = frame
+        .video_layers()
+        .into_iter()
+        .filter(|v| v.media_id == vid.media_id)
+        .count();
+    if !has_composite_uploads
+        && media_video_layer_count == 1
+        && gpu.yuv_textures.contains_key(&vid.media_id)
+    {
+        Ok(vid.media_id.clone())
+    } else {
+        Err(RenderError::MissingUploadedTexture {
+            media_id: cache_key,
+        })
+    }
+}
+
+fn render_source_tight_to_rgba8(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    frame: &EvaluatedFrame,
+    source: &EvaluatedVisualSource,
+    max_dim: u32,
+) -> Result<Option<TightSourceRender>, RenderError> {
+    let full_quad: [[f32; 4]; 4] = [
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 1.0, 1.0],
+    ];
+    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+
+    match source {
+        EvaluatedVisualSource::Image(img) => {
+            if img.source_width == 0
+                || img.source_height == 0
+                || img.source_width > max_dim
+                || img.source_height > max_dim
+            {
+                return Err(RenderError::InvalidDimensions {
+                    width: img.source_width,
+                    height: img.source_height,
+                });
+            }
+            if !gpu.textures.contains_key(&img.media_id) {
+                return Err(RenderError::MissingUploadedTexture {
+                    media_id: img.media_id.clone(),
+                });
+            }
+            gpu.ensure_rgba_pipeline(device, target_fmt);
+            let (tex, view, bg) = create_intermediate_rgba8_target(
+                device,
+                &gpu.texture_bgl,
+                &gpu.sampler,
+                "zonda-render filtered image intermediate",
+                img.source_width,
+                img.source_height,
+            );
+            let uniform = LayerUniforms {
+                corners: full_quad,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                flags: [1.0, 1.0, 0.0, 0.0],
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render filtered image prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                let src_bg = &gpu
+                    .textures
+                    .get(&img.media_id)
+                    .ok_or_else(|| RenderError::MissingUploadedTexture {
+                        media_id: img.media_id.clone(),
+                    })?
+                    .bind_group;
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                pass.set_bind_group(1, src_bg, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            Ok(Some((
+                tex,
+                bg,
+                img.source_width,
+                img.source_height,
+                None,
+                img.transform,
+                img.opacity,
+            )))
+        }
+        EvaluatedVisualSource::Video(vid) => {
+            if vid.source_width == 0
+                || vid.source_height == 0
+                || vid.source_width > max_dim
+                || vid.source_height > max_dim
+            {
+                return Err(RenderError::InvalidDimensions {
+                    width: vid.source_width,
+                    height: vid.source_height,
+                });
+            }
+            let lookup_key = resolve_yuv_lookup_key(gpu, frame, vid)?;
+            let (space_flag, range_flag) = {
+                let cached = gpu.yuv_textures.get(&lookup_key).ok_or_else(|| {
+                    RenderError::MissingUploadedTexture {
+                        media_id: lookup_key.clone(),
+                    }
+                })?;
+                let sf = match cached.color_space {
+                    YuvColorSpace::Bt709 => 0.0,
+                    YuvColorSpace::Bt601 => 1.0,
+                };
+                let rf = match cached.color_range {
+                    YuvColorRange::Limited => 0.0,
+                    YuvColorRange::Full => 1.0,
+                };
+                (sf, rf)
+            };
+            gpu.ensure_yuv_pipeline(device, target_fmt);
+            let (tex, view, bg) = create_intermediate_rgba8_target(
+                device,
+                &gpu.texture_bgl,
+                &gpu.sampler,
+                "zonda-render filtered video yuv->rgba intermediate",
+                vid.source_width,
+                vid.source_height,
+            );
+            let uniform = LayerUniforms {
+                corners: full_quad,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                flags: [1.0, 1.0, space_flag, range_flag],
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render filtered video yuv->rgba prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.yuv_pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                let src_bg = &gpu
+                    .yuv_textures
+                    .get(&lookup_key)
+                    .ok_or_else(|| RenderError::MissingUploadedTexture {
+                        media_id: lookup_key.clone(),
+                    })?
+                    .bind_group;
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                pass.set_bind_group(1, src_bg, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            Ok(Some((
+                tex,
+                bg,
+                vid.source_width,
+                vid.source_height,
+                None,
+                vid.transform,
+                vid.opacity,
+            )))
+        }
+        EvaluatedVisualSource::Text(text) => {
+            let _ = validate_text_layer(text)?;
+            let key = TextCacheKey::from_layer(text);
+            let (w, h, lw, lh, ox, oy, tint) = {
+                let Some(entry) = gpu.text_textures.get(&key) else {
+                    return Err(RenderError::MissingPreparedText {
+                        layer_id: text.layer_id.clone(),
+                    });
+                };
+                let CachedTextEntry::Texture(meta) = entry else {
+                    return Ok(None);
+                };
+                let tint = if meta.is_color {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    color_to_array(text.style.color)
+                };
+                (
+                    meta.width,
+                    meta.height,
+                    meta.layout_width,
+                    meta.layout_height,
+                    meta.offset_x,
+                    meta.offset_y,
+                    tint,
+                )
+            };
+            gpu.ensure_rgba_pipeline(device, target_fmt);
+            let (tex, view, bg) = create_intermediate_rgba8_target(
+                device,
+                &gpu.texture_bgl,
+                &gpu.sampler,
+                "zonda-render filtered text intermediate",
+                w,
+                h,
+            );
+            let uniform = LayerUniforms {
+                corners: full_quad,
+                tint,
+                flags: [1.0, 1.0, 0.0, 0.0],
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render filtered text prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                let Some(CachedTextEntry::Texture(cached)) = gpu.text_textures.get(&key) else {
+                    return Err(RenderError::MissingPreparedText {
+                        layer_id: text.layer_id.clone(),
+                    });
+                };
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                pass.set_bind_group(1, &cached.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            Ok(Some((
+                tex,
+                bg,
+                w,
+                h,
+                Some((lw, lh, ox, oy)),
+                text.transform,
+                text.opacity,
+            )))
+        }
+        EvaluatedVisualSource::Caption(caption) => {
+            let _ = validate_caption_layer(caption)?;
+            let key = TextCacheKey::from_caption_layer(caption);
+            let (w, h, lw, lh, ox, oy) = {
+                let Some(entry) = gpu.text_textures.get(&key) else {
+                    return Err(RenderError::MissingPreparedText {
+                        layer_id: caption.track_id.clone(),
+                    });
+                };
+                let CachedTextEntry::Texture(meta) = entry else {
+                    return Ok(None);
+                };
+                (
+                    meta.width,
+                    meta.height,
+                    meta.layout_width,
+                    meta.layout_height,
+                    meta.offset_x,
+                    meta.offset_y,
+                )
+            };
+            gpu.ensure_rgba_pipeline(device, target_fmt);
+            let (tex, view, bg) = create_intermediate_rgba8_target(
+                device,
+                &gpu.texture_bgl,
+                &gpu.sampler,
+                "zonda-render filtered caption intermediate",
+                w,
+                h,
+            );
+            let uniform = LayerUniforms {
+                corners: full_quad,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                flags: [1.0, 1.0, 0.0, 0.0],
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render filtered caption prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                let Some(CachedTextEntry::Texture(cached)) = gpu.text_textures.get(&key) else {
+                    return Err(RenderError::MissingPreparedText {
+                        layer_id: caption.track_id.clone(),
+                    });
+                };
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                pass.set_bind_group(1, &cached.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            Ok(Some((
+                tex,
+                bg,
+                w,
+                h,
+                Some((lw, lh, ox, oy)),
+                caption.transform,
+                caption.opacity,
+            )))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_intermediate_filter_pass(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    input_bg: &wgpu::BindGroup,
+    shader_hash: &str,
+    pass_spec: &EvaluatedShaderPass,
+    width: u32,
+    height: u32,
+    time_secs: f32,
+) -> Result<(wgpu::Texture, wgpu::BindGroup), RenderError> {
+    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    gpu.ensure_runtime_pipeline(device, shader_hash, ShaderKind::Filter, target_fmt)?;
+    let (out_tex, out_view, out_bg) = create_intermediate_rgba8_target(
+        device,
+        &gpu.texture_bgl,
+        &gpu.sampler,
+        "zonda-render chained filter intermediate",
+        width,
+        height,
+    );
+    let full_quad: [[f32; 4]; 4] = [
+        [-1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 1.0, 1.0],
+    ];
+    let v_uniform = LayerUniforms {
+        corners: full_quad,
+        tint: [1.0, 1.0, 1.0, 1.0],
+        flags: [1.0, 1.0, 0.0, 0.0],
+    };
+    let e_uniform = EffectUniforms {
+        control: [0.0, 1.0, 1.0, time_secs],
+        resolution: [width as f32, height as f32, width as f32, height as f32],
+        params: pass_spec.uniform_params,
+    };
+    let v_offset = gpu.write_uniform_slot(queue, &v_uniform);
+    let e_offset = gpu.write_effect_uniform_slot(queue, &e_uniform);
+    let pipe_key = RuntimePipelineKey {
+        shader_hash: shader_hash.to_string(),
+        kind: ShaderKind::Filter,
+        format: target_fmt,
+    };
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("zonda-render chained filter prepass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let Some(pipeline) = gpu.runtime_pipelines.get(&pipe_key) else {
+            return Err(RenderError::MissingPreparedShaderEffect {
+                key: format!("intermediate_filter[{shader_hash}]"),
+            });
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &gpu.effect_uniform_bind_group, &[e_offset]);
+        pass.set_bind_group(1, input_bg, &[]);
+        pass.set_bind_group(2, &gpu.uniform_bind_group, &[v_offset]);
+        pass.draw(0..6, 0..1);
+    }
+    Ok((out_tex, out_bg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_transition_input_to_canvas_rgba8(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    project_dir: &Path,
+    encoder: &mut wgpu::CommandEncoder,
+    frame: &EvaluatedFrame,
+    input: &EvaluatedTransitionInput,
+    time_secs: f32,
+    max_dim: u32,
+) -> Result<wgpu::Texture, RenderError> {
+    let cw = frame.canvas_width;
+    let ch = frame.canvas_height;
+    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let canvas_params = ViewportDrawParams::full_target(cw, ch, target_fmt, true);
+
+    let (mut cur_tex, view, mut cur_bg) = create_intermediate_rgba8_target(
+        device,
+        &gpu.texture_bgl,
+        &gpu.sampler,
+        "zonda-render transition input canvas target",
+        cw,
+        ch,
+    );
+
+    match &input.source {
+        EvaluatedVisualSource::Image(img) => {
+            if !gpu.textures.contains_key(&img.media_id) {
+                return Err(RenderError::MissingUploadedTexture {
+                    media_id: img.media_id.clone(),
+                });
+            }
+            gpu.ensure_rgba_pipeline(device, target_fmt);
+            let corners = compute_quad_ndc(
+                img.transform,
+                img.source_width,
+                img.source_height,
+                cw,
+                ch,
+                &canvas_params,
+            );
+            let uniform = LayerUniforms {
+                corners,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                flags: [img.opacity.clamp(0.0, 1.0), 1.0, 0.0, 0.0],
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render transition image input prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                let src_bg = &gpu
+                    .textures
+                    .get(&img.media_id)
+                    .ok_or_else(|| RenderError::MissingUploadedTexture {
+                        media_id: img.media_id.clone(),
+                    })?
+                    .bind_group;
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                pass.set_bind_group(1, src_bg, &[]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        EvaluatedVisualSource::Video(vid) => {
+            let lookup_key = resolve_yuv_lookup_key(gpu, frame, vid)?;
+            let (space_flag, range_flag) = {
+                let cached = gpu.yuv_textures.get(&lookup_key).ok_or_else(|| {
+                    RenderError::MissingUploadedTexture {
+                        media_id: lookup_key.clone(),
+                    }
+                })?;
+                let sf = match cached.color_space {
+                    YuvColorSpace::Bt709 => 0.0,
+                    YuvColorSpace::Bt601 => 1.0,
+                };
+                let rf = match cached.color_range {
+                    YuvColorRange::Limited => 0.0,
+                    YuvColorRange::Full => 1.0,
+                };
+                (sf, rf)
+            };
+            gpu.ensure_yuv_pipeline(device, target_fmt);
+            let corners = compute_quad_ndc(
+                vid.transform,
+                vid.source_width,
+                vid.source_height,
+                cw,
+                ch,
+                &canvas_params,
+            );
+            let uniform = LayerUniforms {
+                corners,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                flags: [vid.opacity.clamp(0.0, 1.0), 1.0, space_flag, range_flag],
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render transition video input prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.yuv_pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                let src_bg = &gpu
+                    .yuv_textures
+                    .get(&lookup_key)
+                    .ok_or_else(|| RenderError::MissingUploadedTexture {
+                        media_id: lookup_key.clone(),
+                    })?
+                    .bind_group;
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                pass.set_bind_group(1, src_bg, &[]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+        EvaluatedVisualSource::Text(_) | EvaluatedVisualSource::Caption(_) => {
+            let _ = max_dim;
+            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zonda-render transition clear prepass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+    }
+
+    for filter_pass in &input.filters {
+        let (wgsl, hash) = resolve_and_validate_shader_pass(project_dir, filter_pass)?;
+        gpu.ensure_runtime_module(device, &hash, ShaderKind::Filter, &wgsl)?;
+        let (next_tex, next_bg) = run_intermediate_filter_pass(
+            gpu,
+            device,
+            queue,
+            encoder,
+            &cur_bg,
+            &hash,
+            filter_pass,
+            cw,
+            ch,
+            time_secs,
+        )?;
+        cur_tex = next_tex;
+        cur_bg = next_bg;
+    }
+
+    Ok(cur_tex)
+}
+
 fn create_uniform_buffer(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
@@ -1765,21 +3399,44 @@ fn evict_unprotected_text_cache(gpu: &mut GpuState, protected_keys: &HashSet<Tex
 
 fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>, RenderError> {
     let mut keys = HashSet::new();
+    let mut push_key = |k: TextCacheKey| -> Result<(), RenderError> {
+        keys.insert(k);
+        if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
+            return Err(RenderError::TextLayoutExceededLimits {
+                reason: format!(
+                    "scene exceeds maximum supported distinct text layers ({MAX_TEXT_LAYERS_PER_SCENE})"
+                ),
+            });
+        }
+        Ok(())
+    };
     for layer in layers {
-        let key = match layer {
-            EvaluatedLayer::Text(text) => Some(TextCacheKey::from_layer(text)),
-            EvaluatedLayer::Caption(caption) => Some(TextCacheKey::from_caption_layer(caption)),
-            EvaluatedLayer::Image(_) | EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => None,
-        };
-        if let Some(k) = key {
-            keys.insert(k);
-            if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
-                return Err(RenderError::TextLayoutExceededLimits {
-                    reason: format!(
-                        "scene exceeds maximum supported distinct text layers ({MAX_TEXT_LAYERS_PER_SCENE})"
-                    ),
-                });
+        match layer {
+            EvaluatedLayer::Text(text) => push_key(TextCacheKey::from_layer(text))?,
+            EvaluatedLayer::Caption(caption) => {
+                push_key(TextCacheKey::from_caption_layer(caption))?;
             }
+            EvaluatedLayer::Filtered(filtered) => match &filtered.source {
+                EvaluatedVisualSource::Text(text) => push_key(TextCacheKey::from_layer(text))?,
+                EvaluatedVisualSource::Caption(caption) => {
+                    push_key(TextCacheKey::from_caption_layer(caption))?;
+                }
+                EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+            },
+            EvaluatedLayer::Transition(tr) => {
+                for src in [&tr.from.source, &tr.to.source] {
+                    match src {
+                        EvaluatedVisualSource::Text(text) => {
+                            push_key(TextCacheKey::from_layer(text))?;
+                        }
+                        EvaluatedVisualSource::Caption(caption) => {
+                            push_key(TextCacheKey::from_caption_layer(caption))?;
+                        }
+                        EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                    }
+                }
+            }
+            EvaluatedLayer::Image(_) | EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
         }
     }
     Ok(keys)

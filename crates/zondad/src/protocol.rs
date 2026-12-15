@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
-use zonda_doc::{MissingMedia, Project, TranscriptAsset, TranscriptDocument};
+use zonda_doc::{MissingMedia, Project, ShaderParamValue, TranscriptAsset, TranscriptDocument};
 use zonda_engine::SnapshotMetadata;
 use zonda_media::{ConsolidateEntry, RelinkOutcome};
 use zonda_plugin::{
     CopyGuideEvaluation, LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit,
     ResolvedCaptionStyle, ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool,
-    ResolvedPlatformPreset, ResolvedSkill, SkillStateScope,
+    ResolvedPlatformPreset, ResolvedShaderEffect, ResolvedSkill, ShaderFilterTarget,
+    SkillStateScope,
 };
 use zonda_proto::{DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan};
 use zonda_time::{Ticks, TimeRange};
@@ -229,6 +230,8 @@ pub struct PluginsResponse {
     pub copy_templates: Vec<ResolvedCopyTemplate>,
     #[serde(default)]
     pub caption_styles: Vec<ResolvedCaptionStyle>,
+    #[serde(default)]
+    pub shader_effects: Vec<ResolvedShaderEffect>,
     pub warnings: Vec<PluginWarning>,
 }
 
@@ -243,9 +246,44 @@ impl From<&PluginRegistry> for PluginsResponse {
             copy_guides: registry.copy_guides().into_iter().cloned().collect(),
             copy_templates: registry.copy_templates().into_iter().cloned().collect(),
             caption_styles: registry.caption_styles().into_iter().cloned().collect(),
+            shader_effects: registry.shader_effects().into_iter().cloned().collect(),
             warnings: registry.warnings().to_vec(),
         }
     }
+}
+
+/// Request payload for `POST /v1/plugins/shaders/apply-filter`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyShaderFilterRequest {
+    pub project_dir: String,
+    pub shader_id: String,
+    pub target: ShaderFilterTarget,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, ShaderParamValue>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/plugins/shaders/apply-transition`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyClipTransitionRequest {
+    pub project_dir: String,
+    pub shader_id: String,
+    pub composition_id: String,
+    pub from_track_id: String,
+    pub from_clip_id: String,
+    pub to_track_id: String,
+    pub to_clip_id: String,
+    #[serde(default)]
+    pub transition_id: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, ShaderParamValue>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
 }
 
 /// Response returned by `GET /v1/skills` and `POST /v1/skills/reload`.
