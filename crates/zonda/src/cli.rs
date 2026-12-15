@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Zonda local creative studio CLI.
 #[derive(Debug, Parser)]
@@ -32,6 +32,9 @@ pub enum TopCommand {
 
     /// Inspect missing Smart Media, relink moved sources, and consolidate external assets into `assets/`.
     Media(MediaArgs),
+
+    /// Cut timed clips and captions directly from transcript word or silence spans.
+    Transcript(TranscriptArgs),
 
     /// Render and export a Deliverable into `<project>/exports/`.
     Export(ExportArgs),
@@ -159,6 +162,71 @@ pub struct MediaConsolidateArgs {
     pub ids: Vec<String>,
 
     /// Output structured consolidate report and committed `DocumentDiff` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TranscriptArgs {
+    #[command(subcommand)]
+    pub command: TranscriptCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TranscriptCommand {
+    /// Compile transcript word or silence spans into one atomic, undoable timeline Transaction.
+    Cut(TranscriptCutArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliTranscriptCutMode {
+    DeleteSpans,
+    KeepSpans,
+}
+
+#[derive(Debug, Args)]
+pub struct TranscriptCutArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Target timed Composition ID.
+    #[arg(long)]
+    pub composition: String,
+
+    /// Target registered TranscriptAsset ID.
+    #[arg(long)]
+    pub transcript: String,
+
+    /// Cut mode: `delete-spans` (remove selected spans) or `keep-spans` (keep highlight spans).
+    #[arg(long, value_enum, default_value_t = CliTranscriptCutMode::DeleteSpans)]
+    pub mode: CliTranscriptCutMode,
+
+    /// Inclusive 0-based word index or span (`IDX`, `START..=END`, or `START-END`; repeatable).
+    #[arg(long = "words")]
+    pub words: Vec<String>,
+
+    /// Explicit silence gap target (`leading` for pre-word-0 silence, or 0-based `after_word_index`; repeatable).
+    #[arg(long = "silence")]
+    pub silences: Vec<String>,
+
+    /// Remove all silence gaps with duration >= exact milliseconds (`Ticks::from_millis`).
+    #[arg(long = "silences-over-ms", conflicts_with = "silences_over_ticks")]
+    pub silences_over_ms: Option<i64>,
+
+    /// Remove all silence gaps with duration >= exact `zonda-time` ticks.
+    #[arg(long = "silences-over-ticks", conflicts_with = "silences_over_ms")]
+    pub silences_over_ticks: Option<i64>,
+
+    /// Optional non-negative timeline offset in exact `zonda-time` ticks.
+    #[arg(long = "timeline-offset-ticks", allow_hyphen_values = true)]
+    pub timeline_offset_ticks: Option<i64>,
+
+    /// Optional human-readable Transaction label.
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Output structured `TranscriptCutResponse` and `DocumentDiff` as pretty-printed JSON.
     #[arg(long)]
     pub json: bool,
 }

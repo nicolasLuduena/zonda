@@ -49,6 +49,9 @@ pub enum CliError {
     #[error("failed to serialize media JSON: {source}")]
     MalformedMediaJson { source: serde_json::Error },
 
+    #[error("invalid transcript cut argument `{arg}`: {reason}")]
+    InvalidTranscriptCutArg { arg: String, reason: &'static str },
+
     #[error("missing export format flag; pass one of --png, --jpg, --webp, --pdf, or --mp4")]
     MissingExportFormat,
 

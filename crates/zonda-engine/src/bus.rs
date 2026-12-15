@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use zonda_doc::{
     Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
     MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
-    MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline, validate_copy_doc_content,
-    validate_copy_doc_path, validate_ext_map, validate_label,
+    MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline, TranscriptDocument,
+    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
@@ -17,20 +17,24 @@ use crate::timeline::{
     apply_ripple_delete, apply_split_clip, apply_trim_clip, replay_clip_moved, replay_clip_split,
     replay_clip_split_reverted, replay_clip_trimmed, replay_timeline_ripple_applied,
 };
+use crate::transcript_cut::{
+    TranscriptCutReplay, apply_transcript_cut, replay_transcript_cut_applied,
+};
 
-/// In-memory typed Command Bus owning a [`Project`], attached Copy Doc contents, monotonic
-/// `revision: u64`, and deterministic Undo/Redo stacks.
+/// In-memory typed Command Bus owning a [`Project`], attached Copy Doc contents, loaded
+/// [`TranscriptDocument`]s, monotonic `revision: u64`, and deterministic Undo/Redo stacks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandBus {
     project: Project,
     copy_docs: BTreeMap<String, String>,
+    transcript_docs: BTreeMap<String, TranscriptDocument>,
     revision: u64,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
 }
 
 impl CommandBus {
-    /// Creates a new [`CommandBus`] at `revision = 0` with empty Copy Docs and Undo/Redo stacks.
+    /// Creates a new [`CommandBus`] at `revision = 0` with empty Copy Docs, transcripts, and Undo/Redo stacks.
     pub fn new(project: Project) -> Result<Self, EngineError> {
         Self::new_with_copy_docs(project, BTreeMap::new())
     }
@@ -40,11 +44,23 @@ impl CommandBus {
         project: Project,
         copy_docs: BTreeMap<String, String>,
     ) -> Result<Self, EngineError> {
+        Self::new_with_assets(project, copy_docs, BTreeMap::new())
+    }
+
+    /// Creates a new [`CommandBus`] at `revision = 0` with validated Copy Docs and loaded
+    /// [`TranscriptDocument`]s.
+    pub fn new_with_assets(
+        project: Project,
+        copy_docs: BTreeMap<String, String>,
+        transcript_docs: BTreeMap<String, TranscriptDocument>,
+    ) -> Result<Self, EngineError> {
         project.validate()?;
         validate_copy_docs_consistency(&project, &copy_docs)?;
+        validate_transcript_docs_consistency(&project, &transcript_docs)?;
         Ok(Self {
             project,
             copy_docs,
+            transcript_docs,
             revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -69,8 +85,29 @@ impl CommandBus {
         undo_stack: Vec<HistoryEntry>,
         redo_stack: Vec<HistoryEntry>,
     ) -> Result<Self, EngineError> {
+        Self::from_parts_with_assets(
+            project,
+            copy_docs,
+            BTreeMap::new(),
+            revision,
+            undo_stack,
+            redo_stack,
+        )
+    }
+
+    /// Reconstructs a [`CommandBus`] from validated document, Copy Docs, loaded transcripts, and
+    /// persisted Undo/Redo stacks.
+    pub fn from_parts_with_assets(
+        project: Project,
+        copy_docs: BTreeMap<String, String>,
+        transcript_docs: BTreeMap<String, TranscriptDocument>,
+        revision: u64,
+        undo_stack: Vec<HistoryEntry>,
+        redo_stack: Vec<HistoryEntry>,
+    ) -> Result<Self, EngineError> {
         project.validate()?;
         validate_copy_docs_consistency(&project, &copy_docs)?;
+        validate_transcript_docs_consistency(&project, &transcript_docs)?;
         if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
             return Err(EngineError::CorruptHistory {
                 reason: "non-empty undo/redo history cannot have revision 0",
@@ -90,6 +127,7 @@ impl CommandBus {
         Ok(Self {
             project,
             copy_docs,
+            transcript_docs,
             revision,
             undo_stack,
             redo_stack,
@@ -106,6 +144,24 @@ impl CommandBus {
 
     pub fn copy_doc_content(&self, path: &str) -> Option<&str> {
         self.copy_docs.get(path).map(String::as_str)
+    }
+
+    pub fn transcript_docs(&self) -> &BTreeMap<String, TranscriptDocument> {
+        &self.transcript_docs
+    }
+
+    pub fn transcript_doc(&self, id: &str) -> Option<&TranscriptDocument> {
+        self.transcript_docs.get(id)
+    }
+
+    pub(crate) fn insert_loaded_transcript_doc(
+        &mut self,
+        transcript_id: String,
+        doc: TranscriptDocument,
+    ) -> Result<(), EngineError> {
+        doc.validate()?;
+        self.transcript_docs.insert(transcript_id, doc);
+        Ok(())
     }
     pub fn revision(&self) -> u64 {
         self.revision
@@ -173,11 +229,17 @@ impl CommandBus {
 
         let mut candidate = self.project.clone();
         let mut candidate_copy_docs = self.copy_docs.clone();
+        let mut candidate_transcript_docs = self.transcript_docs.clone();
         let mut forward_ops = Vec::with_capacity(commands.len());
         let mut inverse_ops = Vec::with_capacity(commands.len());
 
         for cmd in commands {
-            let (fwd, inv) = apply_command(&mut candidate, &mut candidate_copy_docs, cmd)?;
+            let (fwd, inv) = apply_command(
+                &mut candidate,
+                &mut candidate_copy_docs,
+                &mut candidate_transcript_docs,
+                cmd,
+            )?;
             forward_ops.push(fwd);
             inverse_ops.push(inv);
         }
@@ -186,6 +248,7 @@ impl CommandBus {
         candidate.updated_at = next_updated_at.clone();
         candidate.validate()?;
         validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
+        validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
         let diff = DocumentDiff {
             base_revision: self.revision,
@@ -212,6 +275,7 @@ impl CommandBus {
 
         self.project = candidate;
         self.copy_docs = candidate_copy_docs;
+        self.transcript_docs = candidate_transcript_docs;
         self.revision = next_revision;
         self.undo_stack.push(entry);
         self.redo_stack.clear();
@@ -238,12 +302,19 @@ impl CommandBus {
         let inverse_ops = entry.resolved_inverse_ops()?;
         let mut candidate = self.project.clone();
         let mut candidate_copy_docs = self.copy_docs.clone();
+        let mut candidate_transcript_docs = self.transcript_docs.clone();
         for op in &inverse_ops {
-            apply_diff_op(&mut candidate, &mut candidate_copy_docs, op)?;
+            apply_diff_op(
+                &mut candidate,
+                &mut candidate_copy_docs,
+                &mut candidate_transcript_docs,
+                op,
+            )?;
         }
         candidate.updated_at = entry.previous_updated_at.clone();
         candidate.validate()?;
         validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
+        validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
         let diff = DocumentDiff {
             base_revision: self.revision,
@@ -261,6 +332,7 @@ impl CommandBus {
         self.redo_stack.push(popped);
         self.project = candidate;
         self.copy_docs = candidate_copy_docs;
+        self.transcript_docs = candidate_transcript_docs;
         self.revision = next_revision;
 
         Ok(diff)
@@ -280,12 +352,19 @@ impl CommandBus {
 
         let mut candidate = self.project.clone();
         let mut candidate_copy_docs = self.copy_docs.clone();
+        let mut candidate_transcript_docs = self.transcript_docs.clone();
         for op in &entry.forward_ops {
-            apply_diff_op(&mut candidate, &mut candidate_copy_docs, op)?;
+            apply_diff_op(
+                &mut candidate,
+                &mut candidate_copy_docs,
+                &mut candidate_transcript_docs,
+                op,
+            )?;
         }
         candidate.updated_at = entry.next_updated_at.clone();
         candidate.validate()?;
         validate_copy_docs_consistency(&candidate, &candidate_copy_docs)?;
+        validate_transcript_docs_consistency(&candidate, &candidate_transcript_docs)?;
 
         let diff = DocumentDiff {
             base_revision: self.revision,
@@ -303,6 +382,7 @@ impl CommandBus {
         self.undo_stack.push(popped);
         self.project = candidate;
         self.copy_docs = candidate_copy_docs;
+        self.transcript_docs = candidate_transcript_docs;
         self.revision = next_revision;
 
         Ok(diff)
@@ -438,6 +518,7 @@ fn find_layer_mut<'a>(page: &'a mut Page, layer_id: &str) -> Result<&'a mut Laye
 fn apply_command(
     project: &mut Project,
     copy_docs: &mut BTreeMap<String, String>,
+    transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
     cmd: Command,
 ) -> Result<(DiffOp, DiffOp), EngineError> {
     cmd.validate()?;
@@ -1337,6 +1418,21 @@ fn apply_command(
             composition_id,
             target,
         } => apply_ripple_delete(project, composition_id, target),
+        Command::TranscriptCut {
+            composition_id,
+            transcript_id,
+            mode,
+            spans,
+            timeline_offset,
+        } => apply_transcript_cut(
+            project,
+            transcript_docs,
+            composition_id,
+            transcript_id,
+            mode,
+            spans,
+            timeline_offset,
+        ),
         Command::UpdateSmartMedia { media } => {
             media.validate()?;
             let existing = project
@@ -1371,6 +1467,7 @@ fn apply_command(
 fn apply_diff_op(
     project: &mut Project,
     copy_docs: &mut BTreeMap<String, String>,
+    transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
     op: &DiffOp,
 ) -> Result<(), EngineError> {
     op.validate()?;
@@ -2003,6 +2100,7 @@ fn apply_diff_op(
                     reason: "cannot replay TranscriptRemoved: transcript not found",
                 });
             }
+            let _ = transcript_docs.remove(transcript_id);
             Ok(())
         }
         DiffOp::TrackAdded {
@@ -2162,6 +2260,34 @@ fn apply_diff_op(
             track_transitions,
             audio_track_transitions,
         ),
+        DiffOp::TranscriptCutApplied {
+            composition_id,
+            transcript_id,
+            removed_ranges: _,
+            old_timeline_duration,
+            new_timeline_duration,
+            track_transitions,
+            audio_track_transitions,
+            old_transcript_asset,
+            new_transcript_asset,
+            old_transcript_doc,
+            new_transcript_doc,
+        } => replay_transcript_cut_applied(
+            project,
+            transcript_docs,
+            &TranscriptCutReplay {
+                composition_id,
+                transcript_id,
+                old_timeline_duration: *old_timeline_duration,
+                new_timeline_duration: *new_timeline_duration,
+                track_transitions,
+                audio_track_transitions,
+                old_transcript_asset,
+                new_transcript_asset,
+                old_transcript_doc,
+                new_transcript_doc,
+            },
+        ),
         DiffOp::SmartMediaUpdated {
             old_media,
             new_media,
@@ -2257,5 +2383,29 @@ pub(crate) fn validate_copy_docs_consistency(
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_transcript_docs_consistency(
+    project: &Project,
+    transcript_docs: &BTreeMap<String, TranscriptDocument>,
+) -> Result<(), EngineError> {
+    for (id, doc) in transcript_docs {
+        doc.validate()?;
+        if doc.id != *id {
+            return Err(EngineError::CorruptHistory {
+                reason: "loaded transcript document key does not match TranscriptDocument.id",
+            });
+        }
+        if let Some(asset) = project.transcripts.get(id)
+            && (doc.language != asset.language
+                || doc.words.len() != asset.word_count as usize
+                || doc.duration() != asset.duration)
+        {
+            return Err(EngineError::CorruptHistory {
+                reason: "loaded transcript document diverged from registered TranscriptAsset",
+            });
+        }
+    }
     Ok(())
 }

@@ -11,7 +11,7 @@ use zonda_time::{Rational, Ticks, TimeError, TimeRange};
 
 use crate::error::EngineError;
 
-fn find_timeline_mut<'a>(
+pub(crate) fn find_timeline_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Timeline, EngineError> {
@@ -58,19 +58,19 @@ fn find_clip_index(track: &Track, clip_id: &str) -> Result<usize, EngineError> {
         })
 }
 
-struct SourceBoundsCheck<'a> {
-    clip_id: &'a str,
-    track_kind: TrackKind,
-    media: &'a BTreeMap<String, SmartMedia>,
-    transcripts: &'a BTreeMap<String, TranscriptAsset>,
-    media_id: &'a str,
-    duration: Ticks,
-    source_in: Ticks,
-    playback_rate: Rational,
-    require_video_duration: bool,
+pub(crate) struct SourceBoundsCheck<'a> {
+    pub(crate) clip_id: &'a str,
+    pub(crate) track_kind: TrackKind,
+    pub(crate) media: &'a BTreeMap<String, SmartMedia>,
+    pub(crate) transcripts: &'a BTreeMap<String, TranscriptAsset>,
+    pub(crate) media_id: &'a str,
+    pub(crate) duration: Ticks,
+    pub(crate) source_in: Ticks,
+    pub(crate) playback_rate: Rational,
+    pub(crate) require_video_duration: bool,
 }
 
-fn validate_clip_source_bounds(check: &SourceBoundsCheck<'_>) -> Result<(), EngineError> {
+pub(crate) fn validate_clip_source_bounds(check: &SourceBoundsCheck<'_>) -> Result<(), EngineError> {
     let SourceBoundsCheck {
         clip_id,
         track_kind,
@@ -669,7 +669,7 @@ fn generate_unique_ripple_clip_id(base_id: &str, used_ids: &mut BTreeSet<String>
     }
 }
 
-fn compute_ripple_deleted_clips_for_range(
+pub(crate) fn compute_ripple_deleted_clips_for_range(
     clips: &[Clip],
     track_kind: TrackKind,
     range: TimeRange,
@@ -894,7 +894,7 @@ fn validate_audio_clip_source_bounds(
     Ok(())
 }
 
-fn compute_ripple_deleted_audio_clips_for_range(
+pub(crate) fn compute_ripple_deleted_audio_clips_for_range(
     clips: &[AudioClip],
     range: TimeRange,
     removed_dur: Ticks,

@@ -4,18 +4,19 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
     MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Page, Project, SmartMedia,
-    Track,
-    TranscriptAsset, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
-    validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
+    Track, TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
+    validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
+    validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_audio_clip_static, validate_canvas_dimensions, validate_clip_bounds_static,
-    validate_clip_static, validate_deliverable_static, validate_document_replaced_copy_docs,
-    validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
-    validate_layer_static, validate_positive_nonnegative_range, validate_variable_proto,
+    MAX_TRANSCRIPT_CUT_SPANS, validate_audio_clip_static, validate_canvas_dimensions,
+    validate_clip_bounds_static, validate_clip_static, validate_deliverable_static,
+    validate_document_replaced_copy_docs, validate_ext_map_proto, validate_ext_namespace,
+    validate_json_value_depth, validate_layer_static, validate_positive_nonnegative_range,
+    validate_variable_proto,
 };
 use crate::error::ProtoError;
 
@@ -393,6 +394,20 @@ pub enum DiffOp {
         track_transitions: Vec<TrackClipsTransition>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio_track_transitions: Vec<AudioTrackClipsTransition>,
+    },
+    TranscriptCutApplied {
+        composition_id: String,
+        transcript_id: String,
+        removed_ranges: Vec<TimeRange>,
+        old_timeline_duration: Ticks,
+        new_timeline_duration: Ticks,
+        track_transitions: Vec<TrackClipsTransition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio_track_transitions: Vec<AudioTrackClipsTransition>,
+        old_transcript_asset: TranscriptAsset,
+        new_transcript_asset: TranscriptAsset,
+        old_transcript_doc: Box<TranscriptDocument>,
+        new_transcript_doc: Box<TranscriptDocument>,
     },
     SmartMediaUpdated {
         old_media: SmartMedia,
@@ -884,6 +899,114 @@ impl DiffOp {
                             reason: "duplicate track_id in timeline ripple diff",
                         });
                     }
+                }
+                Ok(())
+            }
+            Self::TranscriptCutApplied {
+                composition_id,
+                transcript_id,
+                removed_ranges,
+                old_timeline_duration,
+                new_timeline_duration,
+                track_transitions,
+                audio_track_transitions,
+                old_transcript_asset,
+                new_transcript_asset,
+                old_transcript_doc,
+                new_transcript_doc,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(transcript_id, "diff.transcript_id")?;
+                if removed_ranges.is_empty()
+                    || removed_ranges.len() > MAX_TRANSCRIPT_CUT_SPANS.saturating_add(1)
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.removed_ranges",
+                        reason: "transcript cut diff must contain between 1 and MAX_TRANSCRIPT_CUT_SPANS + 1 removed ranges",
+                    });
+                }
+                let mut prev_end: Option<Ticks> = None;
+                for range in removed_ranges {
+                    let _ = validate_positive_nonnegative_range(*range, "diff.removed_ranges")?;
+                    if let Some(prev) = prev_end
+                        && range.start < prev
+                    {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.removed_ranges",
+                            reason: "transcript cut removed_ranges must be sorted and non-overlapping",
+                        });
+                    }
+                    prev_end = Some(range.end);
+                }
+                if *old_timeline_duration <= Ticks::ZERO || *new_timeline_duration <= Ticks::ZERO {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timeline_duration",
+                        reason: "timeline durations must be strictly positive",
+                    });
+                }
+                if audio_track_transitions.len() > MAX_AUDIO_TRACKS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.audio_track_transitions",
+                        reason: "transcript cut diff exceeds maximum allowed audio tracks",
+                    });
+                }
+                let mut seen_tracks = BTreeSet::new();
+                for transition in track_transitions {
+                    transition.validate()?;
+                    if !seen_tracks.insert(transition.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.track_transitions",
+                            reason: "duplicate track_id in transcript cut diff",
+                        });
+                    }
+                }
+                for transition in audio_track_transitions {
+                    transition.validate()?;
+                    if !seen_tracks.insert(transition.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.audio_track_transitions",
+                            reason: "duplicate track_id in transcript cut diff",
+                        });
+                    }
+                }
+                old_transcript_asset.validate_structure()?;
+                new_transcript_asset.validate_structure()?;
+                old_transcript_doc.validate()?;
+                new_transcript_doc.validate()?;
+                if old_transcript_asset.id != *transcript_id
+                    || new_transcript_asset.id != *transcript_id
+                    || old_transcript_doc.id != *transcript_id
+                    || new_transcript_doc.id != *transcript_id
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_id",
+                        reason: "transcript asset and document IDs must match transcript_id",
+                    });
+                }
+                if old_transcript_asset.asset_path != new_transcript_asset.asset_path {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_asset",
+                        reason: "transcript asset_path must remain constant across TranscriptCutApplied",
+                    });
+                }
+                if old_transcript_asset.language != new_transcript_asset.language
+                    || old_transcript_doc.language != old_transcript_asset.language
+                    || new_transcript_doc.language != new_transcript_asset.language
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_language",
+                        reason: "transcript asset and document languages must match across TranscriptCutApplied",
+                    });
+                }
+                if old_transcript_doc.words.len() != old_transcript_asset.word_count as usize
+                    || new_transcript_doc.words.len() != new_transcript_asset.word_count as usize
+                    || old_transcript_doc.duration() != old_transcript_asset.duration
+                    || new_transcript_doc.duration() != new_transcript_asset.duration
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_doc",
+                        reason: "transcript document word_count and duration must match transcript asset metadata",
+                    });
                 }
                 Ok(())
             }

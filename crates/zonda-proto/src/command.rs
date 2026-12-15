@@ -16,6 +16,87 @@ use zonda_time::{Ticks, TimeRange};
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::error::ProtoError;
 
+/// Maximum number of word or silence spans accepted in a single [`Command::TranscriptCut`].
+pub const MAX_TRANSCRIPT_CUT_SPANS: usize = 4_096;
+
+/// Cutting mode for [`Command::TranscriptCut`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptCutMode {
+    /// Remove the selected word/silence spans and ripple-close gaps across linked tracks.
+    DeleteSpans,
+    /// Keep only the selected word spans (highlight clip) and ripple-remove everything outside them.
+    KeepSpans,
+}
+
+/// Exact word-index or silence target within a [`Command::TranscriptCut`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptCutSpan {
+    /// Inclusive 0-based word index range `[start_index, end_index]` (`start_index <= end_index`),
+    /// resolving directly to the transcript's exact `zonda-time` ticks
+    /// `[words[start_index].start, words[end_index].end)`.
+    Words { start_index: u32, end_index: u32 },
+    /// Exact silence gap in the transcript: when `after_word_index` is `None`, targets leading
+    /// silence `[0, words[0].start)`; when `Some(i)`, targets inter-word silence
+    /// `[words[i].end, words[i + 1].start)`. Valid only in [`TranscriptCutMode::DeleteSpans`].
+    Silence {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_word_index: Option<u32>,
+    },
+    /// Automatic silence removal targeting all leading and inter-word silence gaps whose exact
+    /// `zonda-time` duration is `>= min_duration`. Valid only in [`TranscriptCutMode::DeleteSpans`].
+    SilencesOver { min_duration: Ticks },
+}
+
+impl TranscriptCutSpan {
+    /// Validates all static field invariants of this [`TranscriptCutSpan`] exhaustively.
+    pub fn validate(&self, mode: TranscriptCutMode) -> Result<(), ProtoError> {
+        match self {
+            Self::Words {
+                start_index,
+                end_index,
+            } => {
+                if start_index > end_index {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.spans",
+                        reason: "word span start_index must be less than or equal to end_index",
+                    });
+                }
+                Ok(())
+            }
+            Self::Silence { after_word_index } => {
+                let _ = after_word_index;
+                match mode {
+                    TranscriptCutMode::DeleteSpans => Ok(()),
+                    TranscriptCutMode::KeepSpans => Err(ProtoError::InvalidField {
+                        field: "command.spans",
+                        reason: "silence spans are only valid in delete_spans mode",
+                    }),
+                }
+            }
+            Self::SilencesOver { min_duration } => {
+                match mode {
+                    TranscriptCutMode::DeleteSpans => {}
+                    TranscriptCutMode::KeepSpans => {
+                        return Err(ProtoError::InvalidField {
+                            field: "command.spans",
+                            reason: "silences_over spans are only valid in delete_spans mode",
+                        });
+                    }
+                }
+                if *min_duration <= Ticks::ZERO {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.spans",
+                        reason: "silences_over min_duration must be strictly positive",
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Target for [`Command::RippleDelete`]: either a specific [`Clip`] on a track or an exact
 /// half-open [`TimeRange`] (`[start, end)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +330,18 @@ pub enum Command {
     RippleDelete {
         composition_id: String,
         target: RippleDeleteTarget,
+    },
+
+    /// Compiles transcript word and/or silence spans into atomic exact-`zonda-time` split +
+    /// ripple-delete timeline edits across video, audio, and caption tracks while updating
+    /// remaining transcript word timings deterministically.
+    TranscriptCut {
+        composition_id: String,
+        transcript_id: String,
+        mode: TranscriptCutMode,
+        spans: Vec<TranscriptCutSpan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeline_offset: Option<Ticks>,
     },
 
     /// Updates an existing [`SmartMedia`] record in `Project.media` (preserving its `id` and
@@ -546,6 +639,43 @@ impl Command {
             } => {
                 validate_identifier(composition_id, "command.composition_id")?;
                 target.validate()?;
+                Ok(())
+            }
+            Self::TranscriptCut {
+                composition_id,
+                transcript_id,
+                mode,
+                spans,
+                timeline_offset,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(transcript_id, "command.transcript_id")?;
+                match mode {
+                    TranscriptCutMode::DeleteSpans | TranscriptCutMode::KeepSpans => {}
+                }
+                if spans.is_empty() {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.spans",
+                        reason: "transcript cut must specify at least one word or silence span",
+                    });
+                }
+                if spans.len() > MAX_TRANSCRIPT_CUT_SPANS {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.spans",
+                        reason: "transcript cut exceeds maximum allowed span count",
+                    });
+                }
+                for span in spans {
+                    span.validate(*mode)?;
+                }
+                if let Some(offset) = timeline_offset
+                    && *offset < Ticks::ZERO
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.timeline_offset",
+                        reason: "timeline_offset cannot be negative",
+                    });
+                }
                 Ok(())
             }
             Self::UpdateSmartMedia { media } => {

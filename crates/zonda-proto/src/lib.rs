@@ -17,7 +17,10 @@ pub use bounds::{
     DEFAULT_MAX_COMMANDS_PER_TX, DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH,
     ProtoParseLimits,
 };
-pub use command::{Command, RippleDeleteTarget, Transaction};
+pub use command::{
+    Command, MAX_TRANSCRIPT_CUT_SPANS, RippleDeleteTarget, Transaction, TranscriptCutMode,
+    TranscriptCutSpan,
+};
 pub use diff::{
     AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp, DocumentDiff,
     PageDimensions, TrackClipsTransition,

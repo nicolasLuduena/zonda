@@ -51,6 +51,12 @@ pub enum EngineError {
     #[error("invalid timeline edit: {reason}")]
     InvalidTimelineEdit { reason: &'static str },
 
+    #[error("transcript word index {index} is out of bounds for transcript with {word_count} words")]
+    WordIndexOutOfRange { index: u32, word_count: u32 },
+
+    #[error("invalid transcript cut: {reason}")]
+    InvalidTranscriptCut { reason: &'static str },
+
     #[error("nothing to undo")]
     NothingToUndo,
 

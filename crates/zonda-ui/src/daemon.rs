@@ -294,6 +294,8 @@ pub struct ProjectSnapshot {
     pub project: Project,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub copy_docs: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub transcript_docs: std::collections::BTreeMap<String, zonda_doc::TranscriptDocument>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_media: Vec<zonda_doc::MissingMedia>,
 }
@@ -1784,6 +1786,149 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                         audio_track.clips = transition.new_clips.clone();
                     }
                 }
+            }
+            DiffOp::TranscriptCutApplied {
+                composition_id,
+                transcript_id,
+                removed_ranges: _,
+                old_timeline_duration,
+                new_timeline_duration,
+                track_transitions,
+                audio_track_transitions,
+                old_transcript_asset,
+                new_transcript_asset,
+                old_transcript_doc: _,
+                new_transcript_doc: _,
+            } => {
+                op.validate().map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+                let existing_asset = project.transcripts.get(transcript_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("transcript `{transcript_id}` not found in mirror"),
+                    }
+                })?;
+                if existing_asset != old_transcript_asset {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("transcript `{transcript_id}` asset diverged in mirror"),
+                    });
+                }
+
+                let mut track_indices = Vec::with_capacity(track_transitions.len());
+                {
+                    let timeline = find_timeline_mut(project, composition_id)?;
+                    if timeline.duration != *old_timeline_duration {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` timeline duration diverged in mirror"
+                            ),
+                        });
+                    }
+                    for transition in track_transitions {
+                        let track_idx = timeline
+                            .tracks
+                            .iter()
+                            .position(|t| t.id == transition.track_id)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", transition.track_id),
+                            })?;
+                        let track =
+                            timeline
+                                .tracks
+                                .get(track_idx)
+                                .ok_or_else(|| DaemonError::MirrorApply {
+                                    reason: format!("track `{}` not found", transition.track_id),
+                                })?;
+                        if track.clips != transition.old_clips {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "track `{}` clips diverged in mirror during transcript cut",
+                                    transition.track_id
+                                ),
+                            });
+                        }
+                        track_indices.push(track_idx);
+                    }
+                }
+
+                let mut audio_track_indices = Vec::with_capacity(audio_track_transitions.len());
+                if !audio_track_transitions.is_empty() {
+                    let audio_tracks =
+                        project.audio_tracks.get(composition_id).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` audio tracks not found in mirror"
+                                ),
+                            }
+                        })?;
+                    for transition in audio_track_transitions {
+                        let audio_idx = audio_tracks
+                            .iter()
+                            .position(|t| t.id == transition.track_id)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!("audio track `{}` not found", transition.track_id),
+                            })?;
+                        let audio_track =
+                            audio_tracks
+                                .get(audio_idx)
+                                .ok_or_else(|| DaemonError::MirrorApply {
+                                    reason: format!(
+                                        "audio track `{}` not found",
+                                        transition.track_id
+                                    ),
+                                })?;
+                        if audio_track.clips != transition.old_clips {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "audio track `{}` clips diverged in mirror during transcript cut",
+                                    transition.track_id
+                                ),
+                            });
+                        }
+                        audio_track_indices.push(audio_idx);
+                    }
+                }
+
+                {
+                    let timeline = find_timeline_mut(project, composition_id)?;
+                    timeline.duration = *new_timeline_duration;
+                    for (track_idx, transition) in
+                        track_indices.into_iter().zip(track_transitions.iter())
+                    {
+                        let track = timeline.tracks.get_mut(track_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", transition.track_id),
+                            }
+                        })?;
+                        track.clips = transition.new_clips.clone();
+                    }
+                }
+
+                if !audio_track_transitions.is_empty() {
+                    let audio_tracks =
+                        project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` audio tracks not found in mirror"
+                                ),
+                            }
+                        })?;
+                    for (audio_idx, transition) in audio_track_indices
+                        .into_iter()
+                        .zip(audio_track_transitions.iter())
+                    {
+                        let audio_track = audio_tracks.get_mut(audio_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("audio track `{}` not found", transition.track_id),
+                            }
+                        })?;
+                        audio_track.clips = transition.new_clips.clone();
+                    }
+                }
+
+                project
+                    .transcripts
+                    .insert(transcript_id.clone(), new_transcript_asset.clone());
             }
             DiffOp::SmartMediaUpdated {
                 old_media,

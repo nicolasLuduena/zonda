@@ -38,7 +38,7 @@ use zonda_plugin::{
     build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
     validate_skill_id,
 };
-use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, Transaction};
+use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
 use zonda_time::Ticks;
 
@@ -64,7 +64,7 @@ use crate::protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    TranscriptCutRequest, TranscriptCutResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -713,6 +713,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         post(handle_restore_time_travel_snapshot),
                     )
                     .route("/v1/projects/tx", post(handle_tx))
+                    .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
                     .route("/v1/projects/media/status", post(handle_media_status))
@@ -1090,6 +1091,7 @@ async fn build_snapshot(
         can_redo: session.engine.can_redo(),
         project,
         copy_docs: session.engine.copy_docs().clone(),
+        transcript_docs: session.engine.transcript_docs().clone(),
         missing_media,
     }))
 }
@@ -1191,6 +1193,75 @@ async fn handle_tx(
 
     Ok(Json(TxResponse {
         project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_transcript_cut(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TranscriptCutResponse>, ApiError> {
+    let req: TranscriptCutRequest = read_bounded_body_json(body).await?;
+    let label = match req.label {
+        Some(explicit) => {
+            validate_label(&explicit, "label")?;
+            explicit
+        }
+        None => format!("Transcript cut ({})", req.transcript_id),
+    };
+    let tx = Transaction::single(
+        label,
+        Command::TranscriptCut {
+            composition_id: req.composition_id,
+            transcript_id: req.transcript_id.clone(),
+            mode: req.mode,
+            spans: req.spans,
+            timeline_offset: req.timeline_offset,
+        },
+    )?;
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    session.refresh_hashes()?;
+
+    let (transcript, removed_ranges) = match diff.ops.first() {
+        Some(DiffOp::TranscriptCutApplied {
+            new_transcript_asset,
+            removed_ranges,
+            ..
+        }) => (new_transcript_asset.clone(), removed_ranges.clone()),
+        _ => {
+            return Err(DaemonError::Transport {
+                reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
+                    .to_string(),
+            }
+            .into());
+        }
+    };
+    let remaining_word_count = transcript.word_count;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TranscriptCutResponse {
+        project_dir: project_dir_str,
+        transcript,
+        removed_ranges,
+        remaining_word_count,
         base_revision,
         revision,
         diff,

@@ -33,7 +33,7 @@ use crate::protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    TranscriptCutRequest, TranscriptCutResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -558,6 +558,15 @@ impl DaemonClient {
         req: &TranscribeMediaRequest,
     ) -> Result<TranscribeMediaResponse, DaemonError> {
         self.request_json(Method::POST, "/v1/plugins/tools/transcribe", req)
+            .await
+    }
+
+    pub async fn transcript_cut(
+        &self,
+        req: &TranscriptCutRequest,
+    ) -> Result<TranscriptCutResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        self.request_json(Method::POST, "/v1/projects/transcript/cut", req)
             .await
     }
 
