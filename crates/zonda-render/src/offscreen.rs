@@ -232,6 +232,28 @@ impl OffscreenGpu {
         RgbaImageBuffer::new(width, height, pixels)
     }
 
+    /// Renders `scene` offscreen using the canonical headless export target format
+    /// (`Bgra8Unorm`, `srgb_blend = true`) with optional toggleable guide overlays, returning
+    /// straight RGBA8 pixels.
+    ///
+    /// Shared by `export_scene_png_with_guides` (`zonda export --png`) and `zondad`'s `render_frame`
+    /// visual QA tool so same-process, same-format outputs match pixel-for-pixel.
+    pub fn render_scene_rgba_with_guides(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        scene: &EvaluatedScene,
+        guides: Option<&GuideOverlayConfig>,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        let params = ViewportDrawParams::full_target(
+            scene.output_width,
+            scene.output_height,
+            wgpu::TextureFormat::Bgra8Unorm,
+            true,
+        );
+        self.render_scene_offscreen_with_guides(renderer, project_dir, scene, &params, guides)
+    }
+
     /// Renders `scene` offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes deterministic PNG
     /// bytes (without guide overlays), and atomically writes the file strictly inside `<project>/exports/`.
     pub fn export_scene_png(
@@ -270,14 +292,8 @@ impl OffscreenGpu {
                 })
             })?;
 
-        let params = ViewportDrawParams::full_target(
-            scene.output_width,
-            scene.output_height,
-            wgpu::TextureFormat::Bgra8Unorm,
-            true,
-        );
         let rendered =
-            self.render_scene_offscreen_with_guides(renderer, project_dir, scene, &params, guides)?;
+            self.render_scene_rgba_with_guides(renderer, project_dir, scene, guides)?;
         let png_bytes = encode_png_bytes(&rendered)?;
         ensure_export_parent_dirs(project_dir, parent_dir)?;
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;
@@ -456,13 +472,29 @@ impl OffscreenGpu {
         project_dir: &Path,
         frame: &EvaluatedFrame,
     ) -> Result<RgbaImageBuffer, RenderError> {
+        self.render_frame_rgba_with_guides(renderer, project_dir, frame, None)
+    }
+
+    /// Renders an [`EvaluatedFrame`] offscreen using the canonical headless export target format
+    /// (`Bgra8Unorm`, `srgb_blend = true`) with optional toggleable guide overlays, returning
+    /// straight RGBA8 pixels.
+    ///
+    /// Shared by `export_frame_png_with_guides` (`zonda render-frame --t`) and `zondad`'s
+    /// `render_frame` visual QA tool so same-process, same-format outputs match pixel-for-pixel.
+    pub fn render_frame_rgba_with_guides(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+        guides: Option<&GuideOverlayConfig>,
+    ) -> Result<RgbaImageBuffer, RenderError> {
         let params = ViewportDrawParams::full_target(
             frame.output_width,
             frame.output_height,
             wgpu::TextureFormat::Bgra8Unorm,
             true,
         );
-        self.render_frame_offscreen(renderer, project_dir, frame, &params)
+        self.render_frame_offscreen_with_guides(renderer, project_dir, frame, &params, guides)
     }
 
     /// Renders an [`EvaluatedFrame`] offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes
@@ -504,14 +536,8 @@ impl OffscreenGpu {
                 })
             })?;
 
-        let params = ViewportDrawParams::full_target(
-            frame.output_width,
-            frame.output_height,
-            wgpu::TextureFormat::Bgra8Unorm,
-            true,
-        );
         let rendered =
-            self.render_frame_offscreen_with_guides(renderer, project_dir, frame, &params, guides)?;
+            self.render_frame_rgba_with_guides(renderer, project_dir, frame, guides)?;
         let png_bytes = encode_png_bytes(&rendered)?;
         ensure_export_parent_dirs(project_dir, parent_dir)?;
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;

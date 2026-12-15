@@ -7,6 +7,7 @@ use zonda_engine::EngineError;
 use zonda_media::MediaError;
 use zonda_plugin::PluginError;
 use zonda_proto::ProtoError;
+use zonda_render::RenderError;
 
 /// Structured errors for `zondad` lifecycle, transport, security, registry, and client operations.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +26,9 @@ pub enum DaemonError {
 
     #[error(transparent)]
     Media(#[from] MediaError),
+
+    #[error(transparent)]
+    Render(#[from] RenderError),
 
     #[error(transparent)]
     Acp(#[from] AcpError),

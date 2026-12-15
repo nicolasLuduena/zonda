@@ -218,25 +218,24 @@ fn main() {
                 if prompt_text.contains("[mcp-inspect-only]")
                     || prompt_text.contains("[mcp-edit]")
                     || prompt_text.contains("[mcp-multi-tx]")
+                    || prompt_text.contains("[mcp-render-frame]")
                 {
-                    let mode = if prompt_text.contains("[mcp-multi-tx]") {
+                    let mode = if prompt_text.contains("[mcp-render-frame]") {
+                        McpWorkflowMode::RenderFrame
+                    } else if prompt_text.contains("[mcp-multi-tx]") {
                         McpWorkflowMode::MultiTx
                     } else if prompt_text.contains("[mcp-edit]") {
                         McpWorkflowMode::Edit
                     } else {
                         McpWorkflowMode::InspectOnly
                     };
-                    if run_mcp_workflow(
-                        &mut out,
-                        &session_id,
-                        &id,
+                    let ctx = McpWorkflowCtx {
+                        session_id: &session_id,
                         turn_counter,
-                        &session_cwd,
-                        zonda_mcp.as_ref(),
-                        mode,
-                    )
-                    .is_err()
-                    {
+                        cwd: &session_cwd,
+                        prompt_text: &prompt_text,
+                    };
+                    if run_mcp_workflow(&mut out, &id, &ctx, zonda_mcp.as_ref(), mode).is_err() {
                         break;
                     }
                     continue;
@@ -573,10 +572,19 @@ fn extract_prompt_text(req: &Value) -> String {
 }
 
 #[derive(Clone, Copy)]
+struct McpWorkflowCtx<'a> {
+    session_id: &'a str,
+    turn_counter: u64,
+    cwd: &'a str,
+    prompt_text: &'a str,
+}
+
+#[derive(Clone, Copy)]
 enum McpWorkflowMode {
     InspectOnly,
     Edit,
     MultiTx,
+    RenderFrame,
 }
 
 fn extract_zonda_mcp_endpoint(servers: &[Value]) -> Option<HttpMcpEndpoint> {
@@ -615,13 +623,13 @@ fn extract_zonda_mcp_endpoint(servers: &[Value]) -> Option<HttpMcpEndpoint> {
 
 fn run_mcp_workflow(
     out: &mut impl Write,
-    session_id: &str,
     req_id: &Value,
-    turn_counter: u64,
-    cwd: &str,
+    ctx: &McpWorkflowCtx<'_>,
     endpoint: Option<&HttpMcpEndpoint>,
     mode: McpWorkflowMode,
 ) -> io::Result<()> {
+    let session_id = ctx.session_id;
+    let turn_counter = ctx.turn_counter;
     let Some(mcp) = endpoint else {
         let err_resp = json!({
             "jsonrpc": "2.0",
@@ -653,7 +661,7 @@ fn run_mcp_workflow(
         }),
     )?;
 
-    let workflow_res = execute_mcp_steps(out, session_id, turn_counter, cwd, mcp, mode);
+    let workflow_res = execute_mcp_steps(out, ctx, mcp, mode);
     match workflow_res {
         Ok(summary) => {
             write_json(
@@ -729,12 +737,13 @@ fn run_mcp_workflow(
 
 fn execute_mcp_steps(
     out: &mut impl Write,
-    session_id: &str,
-    turn_counter: u64,
-    cwd: &str,
+    ctx: &McpWorkflowCtx<'_>,
     mcp: &HttpMcpEndpoint,
     mode: McpWorkflowMode,
 ) -> Result<String, String> {
+    let session_id = ctx.session_id;
+    let turn_counter = ctx.turn_counter;
+    let cwd = ctx.cwd;
     // 1. MCP initialize
     let _init = call_mcp_rpc(
         mcp,
@@ -777,6 +786,7 @@ fn execute_mcp_steps(
         "dispatch_transaction",
         "run_media_tool",
         "reload_plugins",
+        "render_frame",
     ] {
         if !tool_names.contains(&required) {
             return Err(format!("MCP server missing required tool `{required}`"));
@@ -803,6 +813,10 @@ fn execute_mcp_steps(
             "Discovered {} MCP tools and inspected project '{title}'.",
             tool_names.len()
         ));
+    }
+
+    if matches!(mode, McpWorkflowMode::RenderFrame) {
+        return execute_render_frame_workflow(out, ctx, mcp, &proj_resp, &title);
     }
 
     // 4. inspect_copy_docs
@@ -834,7 +848,7 @@ fn execute_mcp_steps(
     );
 
     match mode {
-        McpWorkflowMode::InspectOnly => Ok(format!(
+        McpWorkflowMode::InspectOnly | McpWorkflowMode::RenderFrame => Ok(format!(
             "Discovered {} MCP tools and inspected project '{title}'.",
             tool_names.len()
         )),
@@ -964,6 +978,194 @@ fn execute_mcp_steps(
     }
 }
 
+fn execute_render_frame_workflow(
+    out: &mut impl Write,
+    ctx: &McpWorkflowCtx<'_>,
+    mcp: &HttpMcpEndpoint,
+    proj_resp: &Value,
+    title: &str,
+) -> Result<String, String> {
+    let session_id = ctx.session_id;
+    let turn_counter = ctx.turn_counter;
+    let cwd = ctx.cwd;
+    let prompt_text = ctx.prompt_text;
+    let project = proj_resp
+        .get("structuredContent")
+        .and_then(|s| s.get("project"))
+        .ok_or_else(|| "inspect_project response missing structuredContent.project".to_string())?;
+    let deliverables = project
+        .get("deliverables")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "project missing deliverables map".to_string())?;
+    let compositions = project
+        .get("compositions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "project missing compositions map".to_string())?;
+
+    let mut static_deliverable: Option<String> = None;
+    let mut timed_deliverable: Option<String> = None;
+    for (deliv_id, deliv_val) in deliverables {
+        let Some(comp_id) = deliv_val.get("composition_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(comp_kind) = compositions
+            .get(comp_id)
+            .and_then(|c| c.get("body"))
+            .and_then(|b| b.get("kind"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if comp_kind == "static" && static_deliverable.is_none() {
+            static_deliverable = Some(deliv_id.clone());
+        } else if comp_kind == "timed" && timed_deliverable.is_none() {
+            timed_deliverable = Some(deliv_id.clone());
+        }
+    }
+
+    let page_index = parse_prompt_u64(prompt_text, "page").unwrap_or(0);
+    let ticks = parse_prompt_i64(prompt_text, "tick").unwrap_or(0);
+    let show_safe_zones = prompt_text.contains("safe_zones");
+
+    let tc_render = format!("tc-{turn_counter}-render-frame");
+    let _ = write_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_render,
+                    "title": "Visual QA render_frame via MCP",
+                    "kind": "read",
+                    "status": "in_progress"
+                }
+            }
+        }),
+    );
+
+    let mut renders = Vec::new();
+    let mut next_rpc_id = 10_u64;
+
+    if let Some(static_id) = static_deliverable {
+        let res = call_mcp_tool(
+            mcp,
+            next_rpc_id,
+            "render_frame",
+            json!({
+                "project_dir": cwd,
+                "deliverable_id": static_id,
+                "target": { "kind": "page", "page_index": page_index },
+                "show_safe_zones": show_safe_zones
+            }),
+        )?;
+        next_rpc_id = next_rpc_id.saturating_add(1);
+        renders.push(summarize_render_tool_result(&res)?);
+    }
+
+    if let Some(timed_id) = timed_deliverable {
+        let res = call_mcp_tool(
+            mcp,
+            next_rpc_id,
+            "render_frame",
+            json!({
+                "project_dir": cwd,
+                "deliverable_id": timed_id,
+                "target": { "kind": "tick", "ticks": ticks },
+                "show_safe_zones": show_safe_zones
+            }),
+        )?;
+        renders.push(summarize_render_tool_result(&res)?);
+    }
+
+    if renders.is_empty() {
+        return Err("no static or timed deliverables found to render".to_string());
+    }
+
+    let _ = write_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_render,
+                    "status": "completed",
+                    "rawOutput": { "renders": renders }
+                }
+            }
+        }),
+    );
+
+    Ok(format!(
+        "Rendered {} visual QA frame(s) for '{title}'.",
+        renders.len()
+    ))
+}
+
+fn summarize_render_tool_result(result: &Value) -> Result<Value, String> {
+    let sc = result
+        .get("structuredContent")
+        .ok_or_else(|| "render_frame result missing structuredContent".to_string())?;
+    let has_image_content = result
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("image")
+                    && item.get("mimeType").and_then(Value::as_str) == Some("image/png")
+                    && item
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| !d.is_empty())
+            })
+        });
+    Ok(json!({
+        "deliverable_id": sc.get("deliverable_id").cloned().unwrap_or(Value::Null),
+        "composition_id": sc.get("composition_id").cloned().unwrap_or(Value::Null),
+        "target": sc.get("target").cloned().unwrap_or(Value::Null),
+        "output_path": sc.get("output_path").cloned().unwrap_or(Value::Null),
+        "relative_path": sc.get("relative_path").cloned().unwrap_or(Value::Null),
+        "width": sc.get("width").cloned().unwrap_or(Value::Null),
+        "height": sc.get("height").cloned().unwrap_or(Value::Null),
+        "mime_type": sc.get("mime_type").cloned().unwrap_or(Value::Null),
+        "sha256": sc.get("sha256").cloned().unwrap_or(Value::Null),
+        "has_image_content": has_image_content
+    }))
+}
+
+fn parse_prompt_u64(prompt: &str, keyword: &str) -> Option<u64> {
+    let mut tokens = prompt.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case(keyword)
+            && let Some(next) = tokens.next()
+            && let Ok(val) = next.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u64>()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_prompt_i64(prompt: &str, keyword: &str) -> Option<i64> {
+    let mut tokens = prompt.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case(keyword)
+            && let Some(next) = tokens.next()
+            && let Ok(val) = next
+                .trim_matches(|c: char| !c.is_ascii_digit() && c != '-')
+                .parse::<i64>()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn call_mcp_tool(
     mcp: &HttpMcpEndpoint,
     id: u64,
@@ -999,8 +1201,8 @@ fn call_mcp_rpc(mcp: &HttpMcpEndpoint, payload: &Value) -> Result<Value, String>
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     let mut stream = TcpStream::connect(&mcp.authority)
         .map_err(|e| format!("failed to connect to MCP endpoint `{}`: {e}", mcp.authority))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",

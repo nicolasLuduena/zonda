@@ -31,9 +31,11 @@ pub const MCP_TOOL_DISPATCH_TRANSACTION: &str = "dispatch_transaction";
 pub const MCP_TOOL_RUN_MEDIA_TOOL: &str = "run_media_tool";
 /// Canonical MCP tool name for reloading declarative plugins and Platform Presets.
 pub const MCP_TOOL_RELOAD_PLUGINS: &str = "reload_plugins";
+/// Canonical MCP tool name for rendering a Deliverable Page or exact `zonda-time` frame to PNG for visual QA.
+pub const MCP_TOOL_RENDER_FRAME: &str = "render_frame";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 7] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 8] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -41,6 +43,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 7] = [
     MCP_TOOL_DISPATCH_TRANSACTION,
     MCP_TOOL_RUN_MEDIA_TOOL,
     MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -59,6 +62,51 @@ pub struct McpToolDescriptor {
 pub struct TurnSnapshotContext {
     pub thread_id: String,
     pub turn_id: String,
+}
+
+/// Target frame selector for [`AgentHost::render_frame`]: either a static Page index (`t = 0`)
+/// or an exact timed `zonda-time` tick (`705_600_000` ticks/sec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum RenderFrameTarget {
+    /// 0-based page index inside a static Composition (`t = 0`).
+    Page { page_index: usize },
+    /// Exact `zonda-time` integer tick inside a timed Composition (`0 <= ticks < duration`).
+    Tick { ticks: i64 },
+}
+
+/// Renderer-agnostic request payload for [`AgentHost::render_frame`] (ADR-0001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderFrameRequest {
+    pub deliverable_id: String,
+    pub target: RenderFrameTarget,
+    #[serde(default)]
+    pub show_safe_zones: bool,
+}
+
+/// Structured result returned by [`AgentHost::render_frame`] with canonical `.zonda/cache/qa/`
+/// path metadata and optional inline base64 PNG payload for MCP image responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderFrameResult {
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub composition_id: String,
+    pub target: RenderFrameTarget,
+    pub show_safe_zones: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Project-relative path strictly under `.zonda/cache/qa/`.
+    pub relative_path: String,
+    /// Canonical absolute path strictly inside `<project>/.zonda/cache/qa/`.
+    pub output_path: String,
+    pub mime_type: String,
+    pub png_bytes: usize,
+    pub sha256: String,
+    /// Standard RFC 4648 base64-encoded PNG bytes for MCP `image` content blocks when within bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
 }
 
 /// Host capability boundary defined in L5 `zonda-acp` and implemented by L5 `zondad` (ADR-0001 §3),
@@ -107,9 +155,17 @@ pub trait AgentHost: Send + Sync {
 
     /// Reloads built-in, global, and project-local declarative plugins and Platform Presets.
     fn reload_plugins<'a>(&'a self, project_dir: Option<&'a Path>) -> HostFuture<'a, Value>;
+
+    /// Renders a static Page or exact timed `zonda-time` frame of a Deliverable to PNG strictly
+    /// inside `<project>/.zonda/cache/qa/` via `zonda-render` / `zonda-media`.
+    fn render_frame<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: RenderFrameRequest,
+    ) -> HostFuture<'a, RenderFrameResult>;
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 7 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 8 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -212,6 +268,63 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "properties": {
                     "project_dir": { "type": "string" }
                 },
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_RENDER_FRAME.to_string(),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
+                    "deliverable_id": {
+                        "type": "string",
+                        "description": "Deliverable identifier to render."
+                    },
+                    "target": {
+                        "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "page" },
+                                    "page_index": { "type": "integer", "minimum": 0 }
+                                },
+                                "required": ["page_index"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "tick" },
+                                    "ticks": { "type": "integer", "minimum": 0 }
+                                },
+                                "required": ["ticks"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "page_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
+                    },
+                    "ticks": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
+                    },
+                    "show_safe_zones": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
+                    }
+                },
+                "required": ["deliverable_id"],
                 "additionalProperties": false
             }),
         },
