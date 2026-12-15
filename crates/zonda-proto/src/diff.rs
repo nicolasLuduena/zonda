@@ -2,18 +2,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Track,
-    TranscriptAsset, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
+    AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
+    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
+    Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
     validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_canvas_dimensions, validate_clip_bounds_static, validate_clip_static,
-    validate_deliverable_static, validate_document_replaced_copy_docs, validate_ext_map_proto,
-    validate_ext_namespace, validate_json_value_depth, validate_layer_static,
-    validate_positive_nonnegative_range, validate_variable_proto,
+    validate_audio_clip_static, validate_canvas_dimensions, validate_clip_bounds_static,
+    validate_clip_static, validate_deliverable_static, validate_document_replaced_copy_docs,
+    validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
+    validate_layer_static, validate_positive_nonnegative_range, validate_variable_proto,
 };
 use crate::error::ProtoError;
 
@@ -120,6 +121,62 @@ fn validate_clip_slice_non_overlapping(clips: &[Clip]) -> Result<(), ProtoError>
             return Err(ProtoError::InvalidField {
                 field: "diff.clips",
                 reason: "clips within track transition must not overlap",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Before/after clip lists for a single [`zonda_doc::AudioTrack`] affected by a ripple timeline edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioTrackClipsTransition {
+    pub track_id: String,
+    pub old_clips: Vec<AudioClip>,
+    pub new_clips: Vec<AudioClip>,
+}
+
+impl AudioTrackClipsTransition {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let Self {
+            track_id,
+            old_clips,
+            new_clips,
+        } = self;
+        validate_identifier(track_id, "diff.track_id")?;
+        validate_audio_clip_slice_non_overlapping(old_clips)?;
+        validate_audio_clip_slice_non_overlapping(new_clips)?;
+        Ok(())
+    }
+}
+
+fn validate_audio_clip_slice_non_overlapping(clips: &[AudioClip]) -> Result<(), ProtoError> {
+    if clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+        return Err(ProtoError::InvalidField {
+            field: "diff.audio_clips",
+            reason: "audio track transition exceeds maximum allowed clip count",
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut ranges: Vec<TimeRange> = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let range = validate_audio_clip_static(clip)?;
+        if !seen_ids.insert(clip.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "diff.audio_clips",
+                reason: "duplicate clip id within audio track transition",
+            });
+        }
+        ranges.push(range);
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    for pair in ranges.windows(2) {
+        if let (Some(prev), Some(next)) = (pair.first(), pair.get(1))
+            && prev.intersects(*next)
+        {
+            return Err(ProtoError::InvalidField {
+                field: "diff.audio_clips",
+                reason: "clips within audio track transition must not overlap",
             });
         }
     }
@@ -317,6 +374,8 @@ pub enum DiffOp {
         composition_id: String,
         removed_range: TimeRange,
         track_transitions: Vec<TrackClipsTransition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio_track_transitions: Vec<AudioTrackClipsTransition>,
     },
 }
 
@@ -745,15 +804,31 @@ impl DiffOp {
                 composition_id,
                 removed_range,
                 track_transitions,
+                audio_track_transitions,
             } => {
                 validate_identifier(composition_id, "diff.composition_id")?;
                 let _ = validate_positive_nonnegative_range(*removed_range, "diff.removed_range")?;
+                if audio_track_transitions.len() > MAX_AUDIO_TRACKS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.audio_track_transitions",
+                        reason: "timeline ripple diff exceeds maximum allowed audio tracks",
+                    });
+                }
                 let mut seen_tracks = BTreeSet::new();
                 for transition in track_transitions {
                     transition.validate()?;
                     if !seen_tracks.insert(transition.track_id.as_str()) {
                         return Err(ProtoError::InvalidField {
                             field: "diff.track_transitions",
+                            reason: "duplicate track_id in timeline ripple diff",
+                        });
+                    }
+                }
+                for transition in audio_track_transitions {
+                    transition.validate()?;
+                    if !seen_tracks.insert(transition.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.audio_track_transitions",
                             reason: "duplicate track_id in timeline ripple diff",
                         });
                     }

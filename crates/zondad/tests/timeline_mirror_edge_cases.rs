@@ -1,8 +1,8 @@
 use zonda_doc::{
-    Clip, ColorRgba, Composition, CompositionKind, MediaKind, MediaStorage, Project, SmartMedia,
-    Timeline, Track, TrackKind, Transform2D,
+    AudioClip, AudioTrack, Clip, ColorRgba, Composition, CompositionKind, MediaKind, MediaStorage,
+    Project, SmartMedia, Timeline, Track, TrackKind, Transform2D,
 };
-use zonda_proto::{DiffOp, TrackClipsTransition};
+use zonda_proto::{AudioTrackClipsTransition, DiffOp, TrackClipsTransition};
 use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 use zondad::apply_diff_ops;
 
@@ -109,6 +109,7 @@ fn mirror_apply_diff_ops_rejects_divergent_timeline_diff_ops() {
             old_clips: Vec::new(),
             new_clips: Vec::new(),
         }],
+        audio_track_transitions: Vec::new(),
     };
     assert!(apply_diff_ops(&mut p, &[bad_ripple]).is_err());
 
@@ -124,4 +125,109 @@ fn mirror_apply_diff_ops_rejects_divergent_timeline_diff_ops() {
         right_clip_id: "c2".to_string(),
     };
     assert!(apply_diff_ops(&mut p, &[bad_revert]).is_err());
+}
+
+#[test]
+fn mirror_apply_diff_ops_syncs_and_guards_audio_track_ripple_transitions() {
+    let one_sec = Ticks::from_seconds(1).expect("1s");
+    let half_sec = Ticks::from_millis(500).expect("500ms");
+
+    let mut p = sample_timed_project();
+    p.media.insert(
+        "a1".to_string(),
+        SmartMedia {
+            id: "a1".to_string(),
+            kind: MediaKind::Audio,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: "assets/a1.wav".to_string(),
+            sha256: "b".repeat(64),
+            size_bytes: 1024,
+            width: 0,
+            height: 0,
+            duration: Some(one_sec),
+        },
+    );
+    let old_audio_clip = AudioClip {
+        id: "ac1".to_string(),
+        name: "A1".to_string(),
+        media_id: "a1".to_string(),
+        timeline_in: half_sec,
+        duration: half_sec,
+        source_in: half_sec,
+        playback_rate: Rational::ONE,
+        gain: 1.0,
+        muted: false,
+    };
+    let mut shifted_audio_clip = old_audio_clip.clone();
+    shifted_audio_clip.timeline_in = Ticks::ZERO;
+
+    p.audio_tracks.insert(
+        "comp".to_string(),
+        vec![AudioTrack {
+            id: "ta1".to_string(),
+            name: "Audio 1".to_string(),
+            gain: 1.0,
+            muted: false,
+            clips: vec![old_audio_clip.clone()],
+        }],
+    );
+
+    let CompositionKind::Timed { timeline } = &p.compositions["comp"].body else {
+        panic!("expected timed comp");
+    };
+    let orig_video_clips = timeline.tracks[0].clips.clone();
+
+    // Divergent audio transition must fail BEFORE mutating the video track.
+    let before_json = p.to_json_pretty().expect("before");
+    let bad_audio_ripple = DiffOp::TimelineRippleApplied {
+        composition_id: "comp".to_string(),
+        removed_range: TimeRange::new(Ticks::ZERO, half_sec).expect("range"),
+        track_transitions: vec![TrackClipsTransition {
+            track_id: "t1".to_string(),
+            old_clips: orig_video_clips.clone(),
+            new_clips: Vec::new(),
+        }],
+        audio_track_transitions: vec![AudioTrackClipsTransition {
+            track_id: "ta1".to_string(),
+            old_clips: Vec::new(), // divergent!
+            new_clips: Vec::new(),
+        }],
+    };
+    assert!(apply_diff_ops(&mut p, &[bad_audio_ripple]).is_err());
+    assert_eq!(p.to_json_pretty().expect("unchanged"), before_json);
+
+    // Valid audio + video ripple transition applies cleanly and reverses cleanly.
+    let fwd = DiffOp::TimelineRippleApplied {
+        composition_id: "comp".to_string(),
+        removed_range: TimeRange::new(Ticks::ZERO, half_sec).expect("range"),
+        track_transitions: vec![TrackClipsTransition {
+            track_id: "t1".to_string(),
+            old_clips: orig_video_clips.clone(),
+            new_clips: Vec::new(),
+        }],
+        audio_track_transitions: vec![AudioTrackClipsTransition {
+            track_id: "ta1".to_string(),
+            old_clips: vec![old_audio_clip.clone()],
+            new_clips: vec![shifted_audio_clip.clone()],
+        }],
+    };
+    apply_diff_ops(&mut p, &[fwd]).expect("apply fwd");
+    assert_eq!(p.audio_tracks("comp")[0].clips[0].timeline_in, Ticks::ZERO);
+
+    let inv = DiffOp::TimelineRippleApplied {
+        composition_id: "comp".to_string(),
+        removed_range: TimeRange::new(Ticks::ZERO, half_sec).expect("range"),
+        track_transitions: vec![TrackClipsTransition {
+            track_id: "t1".to_string(),
+            old_clips: Vec::new(),
+            new_clips: orig_video_clips,
+        }],
+        audio_track_transitions: vec![AudioTrackClipsTransition {
+            track_id: "ta1".to_string(),
+            old_clips: vec![shifted_audio_clip],
+            new_clips: vec![old_audio_clip],
+        }],
+    };
+    apply_diff_ops(&mut p, &[inv]).expect("apply inv");
+    assert_eq!(p.to_json_pretty().expect("restored"), before_json);
 }

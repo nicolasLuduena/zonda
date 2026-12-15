@@ -951,6 +951,7 @@ impl.Bind(ref.component("zonda_proto")) {
         impl.symbol("command::Transaction")
         impl.symbol("diff::DocumentDiff")
         impl.symbol("diff::TrackClipsTransition")
+        impl.symbol("diff::AudioTrackClipsTransition")
     ]
 }
 

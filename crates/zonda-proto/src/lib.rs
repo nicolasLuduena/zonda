@@ -19,6 +19,7 @@ pub use bounds::{
 };
 pub use command::{Command, RippleDeleteTarget, Transaction};
 pub use diff::{
-    CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, TrackClipsTransition,
+    AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp, DocumentDiff,
+    PageDimensions, TrackClipsTransition,
 };
 pub use error::ProtoError;

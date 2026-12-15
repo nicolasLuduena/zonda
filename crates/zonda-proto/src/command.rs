@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty,
-    MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT,
-    MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D, Variable, VariableId,
-    VariableValue, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
-    validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
-    validate_json_value_depth as doc_validate_json_value_depth, validate_label,
+    AudioClip, Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind,
+    LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Project, Track, TranscriptAsset, Transform2D,
+    Variable, VariableId, VariableValue, validate_bcp47_language_tag, validate_copy_doc_content,
+    validate_copy_doc_path, validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace,
+    validate_identifier, validate_json_value_depth as doc_validate_json_value_depth,
+    validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -23,7 +24,8 @@ pub enum RippleDeleteTarget {
     Clip { track_id: String, clip_id: String },
     /// Removes the exact half-open timeline interval `[range.start, range.end)` and shifts
     /// downstream clips left by `range.duration()`. When `track_id` is `Some`, applies only to
-    /// that track; when `None`, applies across all tracks in the timeline.
+    /// that track; when `None`, applies across all timeline tracks and explicit composition
+    /// audio tracks.
     Range {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track_id: Option<String>,
@@ -1004,6 +1006,51 @@ pub(crate) fn validate_clip_static(clip: &Clip) -> Result<TimeRange, ProtoError>
         return Err(ProtoError::InvalidField {
             field: "clip.duration",
             reason: "clip source span must be strictly positive",
+        });
+    }
+    let _ = source_in
+        .checked_add(scaled_dur)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    Ok(range)
+}
+
+pub(crate) fn validate_audio_clip_static(clip: &AudioClip) -> Result<TimeRange, ProtoError> {
+    let AudioClip {
+        id,
+        name,
+        media_id,
+        timeline_in,
+        duration,
+        source_in,
+        playback_rate,
+        gain,
+        muted,
+    } = clip;
+
+    let _ = muted;
+    validate_identifier(id, "audio_clip.id")?;
+    validate_label(name, "audio_clip.name")?;
+    validate_identifier(media_id, "audio_clip.media_id")?;
+    let range = validate_clip_bounds_static(*timeline_in, *duration, *source_in, "audio_clip")?;
+    if !playback_rate.is_positive() {
+        return Err(ProtoError::InvalidField {
+            field: "audio_clip.playback_rate",
+            reason: "audio clip playback_rate must be strictly positive",
+        });
+    }
+    if !gain.is_finite() || !(0.0..=MAX_AUDIO_GAIN).contains(gain) {
+        return Err(ProtoError::InvalidField {
+            field: "audio_clip.gain",
+            reason: "audio gain must be finite and within [0.0, MAX_AUDIO_GAIN]",
+        });
+    }
+    let scaled_dur = duration
+        .checked_mul_rational(*playback_rate)
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    if scaled_dur <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: "audio_clip.duration",
+            reason: "audio clip source span must be strictly positive",
         });
     }
     let _ = source_in

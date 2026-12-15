@@ -1951,7 +1951,13 @@ fn apply_diff_op(
             composition_id,
             removed_range: _,
             track_transitions,
-        } => replay_timeline_ripple_applied(project, composition_id, track_transitions),
+            audio_track_transitions,
+        } => replay_timeline_ripple_applied(
+            project,
+            composition_id,
+            track_transitions,
+            audio_track_transitions,
+        ),
     }
 }
 

@@ -5,7 +5,9 @@ use zonda_doc::{
     DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_json_depth,
     validate_label, verify_existing_child_within_root, write_atomic,
 };
-use zonda_proto::{DEFAULT_MAX_COMMANDS_PER_TX, DiffOp, TrackClipsTransition};
+use zonda_proto::{
+    AudioTrackClipsTransition, DEFAULT_MAX_COMMANDS_PER_TX, DiffOp, TrackClipsTransition,
+};
 
 use crate::error::EngineError;
 
@@ -229,6 +231,7 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             composition_id: _,
             removed_range: _,
             track_transitions: _,
+            audio_track_transitions: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::LayerRemoved {
@@ -528,12 +531,21 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             composition_id,
             removed_range,
             track_transitions,
+            audio_track_transitions,
         } => Some(DiffOp::TimelineRippleApplied {
             composition_id: composition_id.clone(),
             removed_range: *removed_range,
             track_transitions: track_transitions
                 .iter()
                 .map(|t| TrackClipsTransition {
+                    track_id: t.track_id.clone(),
+                    old_clips: t.new_clips.clone(),
+                    new_clips: t.old_clips.clone(),
+                })
+                .collect(),
+            audio_track_transitions: audio_track_transitions
+                .iter()
+                .map(|t| AudioTrackClipsTransition {
                     track_id: t.track_id.clone(),
                     old_clips: t.new_clips.clone(),
                     new_clips: t.old_clips.clone(),
