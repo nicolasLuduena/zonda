@@ -18,6 +18,7 @@ use crate::media::{MissingMedia, inspect_missing_media};
 use crate::paths::{
     validate_no_traversal, validate_project_name, verify_existing_child_within_root,
 };
+use crate::shader::{SHADER_EFFECTS_EXT_NAMESPACE, read_shader_effects_ext};
 use crate::transcript::TranscriptAsset;
 use crate::variables::{
     LayerProperty, LayerVariableBinding, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Variable, VariableId,
@@ -470,6 +471,9 @@ impl Project {
         }
         if ext.contains_key(CAPTION_STYLE_EXT_NAMESPACE) {
             let _ = read_caption_styles_ext(self)?;
+        }
+        if ext.contains_key(SHADER_EFFECTS_EXT_NAMESPACE) {
+            let _ = read_shader_effects_ext(self)?;
         }
         Ok(())
     }

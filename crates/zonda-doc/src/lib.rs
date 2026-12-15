@@ -18,6 +18,7 @@ mod eval;
 mod media;
 mod paths;
 mod project;
+mod shader;
 mod transcript;
 mod variables;
 
@@ -74,6 +75,19 @@ pub use project::{
     init_project_in_root, load_project_dir, load_project_dir_with_diagnostics,
     load_project_dir_with_limits, load_project_dir_with_limits_and_diagnostics, save_project_dir,
     write_atomic,
+};
+pub use shader::{
+    AppliedShaderEffectsExt, ClipTransitionBinding, EvaluatedFilteredLayer, EvaluatedShaderPass,
+    EvaluatedTransitionInput, EvaluatedTransitionLayer, EvaluatedVisualSource, MAX_FILTER_TARGETS,
+    MAX_FILTERS_PER_TARGET, MAX_SHADER_ASSETS, MAX_SHADER_PARAMS, MAX_TRANSITIONS_PER_COMPOSITION,
+    MAX_WGSL_AST_CONSTANTS, MAX_WGSL_AST_EXPRESSIONS, MAX_WGSL_AST_FUNCTIONS,
+    MAX_WGSL_AST_GLOBALS, MAX_WGSL_AST_STATEMENTS, MAX_WGSL_AST_TYPES, MAX_WGSL_NESTING_DEPTH,
+    MAX_WGSL_SHADER_BYTES, MAX_WGSL_SHADER_LINES, PLUGINS_SHADER_ROOT_NAME,
+    SHADER_EFFECT_UNIFORM_BYTES, SHADER_EFFECTS_EXT_NAMESPACE, SHADER_EFFECTS_EXT_SCHEMA_VERSION,
+    SHADER_FILTER_ENTRY_POINT, SHADER_TRANSITION_ENTRY_POINT, ShaderAsset, ShaderFilterBinding,
+    ShaderKind, ShaderParamSpec, ShaderParamValue, ShaderSource, read_bounded_wgsl_file,
+    read_shader_effects_ext, resolve_project_shader_path, validate_relative_shader_path,
+    validate_wgsl_text_bounds, write_shader_effects_ext,
 };
 pub use transcript::{
     MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_WORD_BYTES, MAX_TRANSCRIPT_WORDS,

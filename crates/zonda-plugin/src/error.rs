@@ -43,6 +43,15 @@ pub enum PluginError {
     #[error("caption style preset `{preset_id}` not found")]
     CaptionStyleNotFound { preset_id: String },
 
+    #[error("shader effect `{shader_id}` not found")]
+    ShaderNotFound { shader_id: String },
+
+    #[error("WGSL shader exceeds maximum size ({actual} bytes > {max} bytes)")]
+    ShaderTooLarge { actual: u64, max: usize },
+
+    #[error("WGSL shader failed validation: {reason}")]
+    InvalidShader { reason: String },
+
     #[error("media tool output exceeds maximum size ({actual} bytes > {max} bytes)")]
     OutputTooLarge { actual: u64, max: usize },
 

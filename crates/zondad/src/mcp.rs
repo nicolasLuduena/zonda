@@ -17,7 +17,7 @@ use zonda_acp::{
     RenderFrameResult, RenderFrameTarget, TurnSnapshotContext, zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
-    ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedLayer, EvaluatedScene,
+    ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene,
     INTERNALS_DIR_NAME, MAX_COPY_DOC_BYTES, ParseLimits, eval_deliverable_at,
     eval_deliverable_pages, read_bounded_file, read_copy_doc, read_copy_docs,
     resolve_project_asset_path, resolve_smart_media_path, sha256_bytes, sha256_file,
@@ -611,57 +611,51 @@ impl AgentHost for DaemonAgentHost {
                         })?,
                     EvaluatedRenderTarget::TimedFrame(frame) => {
                         renderer.ensure_device(gpu.device_key(), gpu.device());
-                        for layer in &frame.layers {
-                            if let EvaluatedLayer::Video(vlayer) = layer {
-                                let Some(media) = project.media.get(&vlayer.media_id) else {
-                                    return Err(AcpError::HostNotFound {
-                                        reason: format!(
-                                            "Smart Media `{}` not found",
-                                            vlayer.media_id
-                                        ),
-                                    });
-                                };
-                                let source_path =
-                                    resolve_smart_media_path(&canonical_dir, media).map_err(
-                                        |err| AcpError::HostRejected {
-                                            reason: err.to_string(),
-                                        },
-                                    )?;
-                                let decoded = decode_frame_at(&source_path, vlayer.source_time)
-                                    .map_err(|err| AcpError::HostRejected {
+                        for vlayer in frame.video_layers() {
+                            let Some(media) = project.media.get(&vlayer.media_id) else {
+                                return Err(AcpError::HostNotFound {
+                                    reason: format!("Smart Media `{}` not found", vlayer.media_id),
+                                });
+                            };
+                            let source_path =
+                                resolve_smart_media_path(&canonical_dir, media).map_err(|err| {
+                                    AcpError::HostRejected {
                                         reason: err.to_string(),
-                                    })?;
-                                let color_space = match decoded.color_space {
-                                    ColorSpace::Bt709 => YuvColorSpace::Bt709,
-                                    ColorSpace::Bt601 => YuvColorSpace::Bt601,
-                                };
-                                let color_range = match decoded.color_range {
-                                    ColorRange::Limited => YuvColorRange::Limited,
-                                    ColorRange::Full => YuvColorRange::Full,
-                                };
-                                let yuv_key =
-                                    yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
-                                renderer
-                                    .upload_yuv420p(
-                                        gpu.device(),
-                                        gpu.queue(),
-                                        &yuv_key,
-                                        Yuv420pPlaneData {
-                                            width: decoded.width,
-                                            height: decoded.height,
-                                            y_plane: &decoded.y_plane,
-                                            u_plane: &decoded.u_plane,
-                                            v_plane: &decoded.v_plane,
-                                            y_stride: decoded.y_stride,
-                                            uv_stride: decoded.uv_stride,
-                                            color_space,
-                                            color_range,
-                                        },
-                                    )
-                                    .map_err(|err| AcpError::HostRejected {
-                                        reason: err.to_string(),
-                                    })?;
-                            }
+                                    }
+                                })?;
+                            let decoded = decode_frame_at(&source_path, vlayer.source_time)
+                                .map_err(|err| AcpError::HostRejected {
+                                    reason: err.to_string(),
+                                })?;
+                            let color_space = match decoded.color_space {
+                                ColorSpace::Bt709 => YuvColorSpace::Bt709,
+                                ColorSpace::Bt601 => YuvColorSpace::Bt601,
+                            };
+                            let color_range = match decoded.color_range {
+                                ColorRange::Limited => YuvColorRange::Limited,
+                                ColorRange::Full => YuvColorRange::Full,
+                            };
+                            let yuv_key = yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
+                            renderer
+                                .upload_yuv420p(
+                                    gpu.device(),
+                                    gpu.queue(),
+                                    &yuv_key,
+                                    Yuv420pPlaneData {
+                                        width: decoded.width,
+                                        height: decoded.height,
+                                        y_plane: &decoded.y_plane,
+                                        u_plane: &decoded.u_plane,
+                                        v_plane: &decoded.v_plane,
+                                        y_stride: decoded.y_stride,
+                                        uv_stride: decoded.uv_stride,
+                                        color_space,
+                                        color_range,
+                                    },
+                                )
+                                .map_err(|err| AcpError::HostRejected {
+                                    reason: err.to_string(),
+                                })?;
                         }
                         gpu.render_frame_rgba_with_guides(
                             &mut renderer,

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    DocError, PROJECT_FILE_NAME, ParseLimits, Project, load_project_dir_with_limits,
-    read_bounded_file, validate_json_depth, validate_no_traversal,
+    DocError, MAX_WGSL_SHADER_BYTES, PROJECT_FILE_NAME, ParseLimits, Project,
+    load_project_dir_with_limits, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_proto::{Command, Transaction};
@@ -17,7 +17,8 @@ use crate::brand_kit::{
 use crate::builtin::{
     BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
     builtin_caption_styles_manifest, builtin_platform_presets_manifest,
-    builtin_social_copy_manifest, builtin_starter_skills, builtin_whisper_media_tool_manifest,
+    builtin_shader_pack_manifest, builtin_social_copy_manifest, builtin_starter_skills,
+    builtin_whisper_media_tool_manifest,
 };
 use crate::caption_style::{
     ApplyCaptionStyleOptions, CAPTION_STYLE_MANIFEST_FILE_NAME, CaptionStylePackManifest,
@@ -26,6 +27,11 @@ use crate::caption_style::{
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
 use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
+use crate::shader_pack::{
+    ApplyClipTransitionOptions, ApplyShaderFilterOptions, SHADER_PACK_MANIFEST_FILE_NAME,
+    ShaderPackEntry, ShaderPackManifest, build_apply_clip_transition_commands,
+    build_apply_shader_filter_commands, build_shader_effects_transaction,
+};
 use crate::skill::{
     GlobalSkillsState, MarkdownSkill, ProjectSkillsExt, ResolvedSkill, SKILLS_DIR_NAME,
     SKILLS_STATE_FILE_NAME, SkillSource, read_project_skills_ext,
@@ -61,6 +67,8 @@ pub enum PluginWarningCode {
     SkillTooLarge,
     MalformedSkill,
     InvalidSkill,
+    ShaderTooLarge,
+    InvalidShader,
     PathTraversal,
     TooManyFiles,
     IoError,
@@ -148,6 +156,20 @@ pub struct ResolvedCaptionStyle {
     pub manifest_path: Option<String>,
 }
 
+/// Resolved declarative WGSL runtime shader effect (filter or transition) paired with its owning
+/// plugin ID, winning discovery tier, validated WGSL source, and lowercase SHA-256 hex digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedShaderEffect {
+    pub shader: ShaderPackEntry,
+    pub plugin_id: String,
+    pub source: PluginSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+    pub wgsl_source: String,
+    pub sha256: String,
+}
+
 /// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs, skills, and warnings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginRegistry {
@@ -159,6 +181,7 @@ pub struct PluginRegistry {
     copy_guides: BTreeMap<String, ResolvedCopyGuide>,
     copy_templates: BTreeMap<String, ResolvedCopyTemplate>,
     caption_styles: BTreeMap<String, ResolvedCaptionStyle>,
+    shader_effects: BTreeMap<String, ResolvedShaderEffect>,
     warnings: Vec<PluginWarning>,
 }
 
@@ -202,6 +225,7 @@ impl PluginRegistry {
             copy_guides: BTreeMap::new(),
             copy_templates: BTreeMap::new(),
             caption_styles: BTreeMap::new(),
+            shader_effects: BTreeMap::new(),
             warnings: Vec::new(),
         };
 
@@ -239,6 +263,10 @@ impl PluginRegistry {
         let builtin_caption_styles = builtin_caption_styles_manifest();
         builtin_caption_styles.validate()?;
         registry.register_caption_style_pack(builtin_caption_styles, PluginSource::BuiltIn, None);
+
+        let builtin_shaders = builtin_shader_pack_manifest();
+        builtin_shaders.validate()?;
+        registry.register_shader_pack(builtin_shaders, None, PluginSource::BuiltIn, None);
 
         // 2. Global user plugins (`~/.config/zonda/plugins/`), optional top-level
         //    `~/.config/zonda/caption-styles.json`, and skills (`~/.config/zonda/skills/`).
@@ -515,6 +543,84 @@ impl PluginRegistry {
         resolved
             .preset
             .build_apply_transaction(&resolved.plugin_id, project, options)
+    }
+
+    /// Returns all resolved WGSL runtime shader effects (filters and transitions) in deterministic ID order.
+    pub fn shader_effects(&self) -> Vec<&ResolvedShaderEffect> {
+        self.shader_effects.values().collect()
+    }
+
+    /// Looks up a resolved WGSL runtime shader effect by ID.
+    pub fn shader_effect(&self, shader_id: &str) -> Option<&ResolvedShaderEffect> {
+        self.shader_effects.get(shader_id)
+    }
+
+    /// Emits typed `zonda-proto::Command`s applying a validated runtime `.wgsl` filter shader onto
+    /// a static Page Layer or timed Track Clip without mutating `project` directly (ADR-0001).
+    pub fn apply_shader_filter_commands(
+        &self,
+        shader_id: &str,
+        project: &Project,
+        options: &ApplyShaderFilterOptions,
+    ) -> Result<Vec<Command>, PluginError> {
+        let resolved =
+            self.shader_effects
+                .get(shader_id)
+                .ok_or_else(|| PluginError::ShaderNotFound {
+                    shader_id: shader_id.to_string(),
+                })?;
+        build_apply_shader_filter_commands(
+            &resolved.shader,
+            &resolved.wgsl_source,
+            &resolved.sha256,
+            project,
+            options,
+        )
+    }
+
+    /// Builds a validated atomic `zonda-proto::Transaction` applying a runtime `.wgsl` filter shader.
+    pub fn build_apply_shader_filter_transaction(
+        &self,
+        shader_id: &str,
+        project: &Project,
+        options: &ApplyShaderFilterOptions,
+    ) -> Result<Transaction, PluginError> {
+        let commands = self.apply_shader_filter_commands(shader_id, project, options)?;
+        build_shader_effects_transaction(format!("Apply WGSL Filter {shader_id}"), commands)
+    }
+
+    /// Emits typed `zonda-proto::Command`s applying a validated runtime `.wgsl` clip-to-clip
+    /// transition shader without mutating `project` directly (ADR-0001).
+    pub fn apply_clip_transition_commands(
+        &self,
+        shader_id: &str,
+        project: &Project,
+        options: &ApplyClipTransitionOptions,
+    ) -> Result<Vec<Command>, PluginError> {
+        let resolved =
+            self.shader_effects
+                .get(shader_id)
+                .ok_or_else(|| PluginError::ShaderNotFound {
+                    shader_id: shader_id.to_string(),
+                })?;
+        build_apply_clip_transition_commands(
+            &resolved.shader,
+            &resolved.wgsl_source,
+            &resolved.sha256,
+            project,
+            options,
+        )
+    }
+
+    /// Builds a validated atomic `zonda-proto::Transaction` applying a runtime `.wgsl` clip transition.
+    pub fn build_apply_clip_transition_transaction(
+        &self,
+        shader_id: &str,
+        project: &Project,
+        options: &ApplyClipTransitionOptions,
+    ) -> Result<Transaction, PluginError> {
+        let commands = self.apply_clip_transition_commands(shader_id, project, options)?;
+        build_shader_effects_transaction(format!("Apply WGSL Transition {shader_id}"), commands)
     }
 
     /// Returns structured warnings emitted while loading untrusted global or project-local manifests.
@@ -1003,6 +1109,7 @@ impl PluginRegistry {
                     BRAND_KIT_MANIFEST_FILE_NAME,
                     SOCIAL_COPY_MANIFEST_FILE_NAME,
                     CAPTION_STYLE_MANIFEST_FILE_NAME,
+                    SHADER_PACK_MANIFEST_FILE_NAME,
                 ] {
                     match verify_existing_child_within_root(&canonical_entry, manifest_file_name) {
                         Ok(Some(manifest_path)) => {
@@ -1034,6 +1141,13 @@ impl PluginRegistry {
                                     self.load_social_copy_file(&manifest_path, source, limits);
                                 } else if manifest_file_name == CAPTION_STYLE_MANIFEST_FILE_NAME {
                                     self.load_caption_style_file(&manifest_path, source, limits);
+                                } else if manifest_file_name == SHADER_PACK_MANIFEST_FILE_NAME {
+                                    self.load_shader_pack_file(
+                                        &manifest_path,
+                                        &canonical_entry,
+                                        source,
+                                        limits,
+                                    );
                                 } else {
                                     self.load_manifest_file(
                                         &manifest_path,
@@ -1151,6 +1265,18 @@ impl PluginRegistry {
 
         if looks_like_caption_style_manifest(&bytes, limits) {
             self.parse_and_register_caption_styles(manifest_path, &bytes, source, limits);
+            return;
+        }
+
+        if looks_like_shader_pack_manifest(&bytes, limits) {
+            let pack_dir = manifest_path.parent().map(Path::to_path_buf);
+            self.parse_and_register_shader_pack(
+                manifest_path,
+                pack_dir.as_deref(),
+                &bytes,
+                source,
+                limits,
+            );
             return;
         }
 
@@ -1407,6 +1533,114 @@ impl PluginRegistry {
         }
     }
 
+    fn load_shader_pack_file(
+        &mut self,
+        manifest_path: &Path,
+        pack_dir_canonical: &Path,
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        let doc_limits = ParseLimits {
+            max_bytes: limits.max_bytes,
+            max_depth: limits.max_depth,
+        };
+        let bytes = match read_bounded_file(manifest_path, doc_limits) {
+            Ok(bytes) => bytes,
+            Err(DocError::FileTooLarge { actual, max }) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::ManifestTooLarge,
+                    message: format!(
+                        "shader pack manifest exceeds size limit ({actual} bytes > {max} bytes)"
+                    ),
+                });
+                return;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        self.parse_and_register_shader_pack(
+            manifest_path,
+            Some(pack_dir_canonical),
+            &bytes,
+            source,
+            limits,
+        );
+    }
+
+    fn parse_and_register_shader_pack(
+        &mut self,
+        manifest_path: &Path,
+        pack_dir_canonical: Option<&Path>,
+        bytes: &[u8],
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        match ShaderPackManifest::from_json_bytes_with_limits(bytes, limits) {
+            Ok(manifest) => {
+                self.register_shader_pack(
+                    manifest,
+                    pack_dir_canonical,
+                    source,
+                    Some(manifest_path.to_string_lossy().into_owned()),
+                );
+            }
+            Err(err) => {
+                self.push_manifest_warning(manifest_path, source, err);
+            }
+        }
+    }
+
+    fn register_shader_pack(
+        &mut self,
+        manifest: ShaderPackManifest,
+        pack_dir_canonical: Option<&Path>,
+        source: PluginSource,
+        manifest_path: Option<String>,
+    ) {
+        let plugin_id = manifest.id;
+        for entry in manifest.shaders {
+            match entry.load_and_validate_wgsl(pack_dir_canonical, MAX_WGSL_SHADER_BYTES) {
+                Ok((wgsl_source, sha256)) => {
+                    let should_insert = match self.shader_effects.get(&entry.id) {
+                        Some(existing) => source >= existing.source,
+                        None => true,
+                    };
+                    if should_insert {
+                        self.shader_effects.insert(
+                            entry.id.clone(),
+                            ResolvedShaderEffect {
+                                shader: entry,
+                                plugin_id: plugin_id.clone(),
+                                source,
+                                manifest_path: manifest_path.clone(),
+                                wgsl_source,
+                                sha256,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    let warn_path = match (&entry.wgsl_file, pack_dir_canonical, &manifest_path) {
+                        (Some(rel), Some(dir), _) => dir.join(rel).to_string_lossy().into_owned(),
+                        (_, _, Some(mp)) => mp.clone(),
+                        _ => format!("{plugin_id}/{}", entry.id),
+                    };
+                    self.push_manifest_warning(Path::new(&warn_path), source, err);
+                }
+            }
+        }
+    }
+
     fn push_manifest_warning(
         &mut self,
         manifest_path: &Path,
@@ -1431,8 +1665,11 @@ impl PluginRegistry {
             | PluginError::CopyGuideNotFound { .. }
             | PluginError::CopyTemplateNotFound { .. }
             | PluginError::CaptionStyleNotFound { .. }
+            | PluginError::ShaderNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
+            PluginError::ShaderTooLarge { .. } => PluginWarningCode::ShaderTooLarge,
+            PluginError::InvalidShader { .. } => PluginWarningCode::InvalidShader,
             PluginError::SkillTooLarge { .. } => PluginWarningCode::SkillTooLarge,
             PluginError::MalformedSkill { .. } => PluginWarningCode::MalformedSkill,
             PluginError::PathTraversal { .. } => PluginWarningCode::PathTraversal,
@@ -1852,6 +2089,8 @@ impl PluginRegistry {
             | PluginError::ManifestTooLarge { .. }
             | PluginError::OutputTooLarge { .. }
             | PluginError::Doc(DocError::FileTooLarge { .. }) => PluginWarningCode::SkillTooLarge,
+            PluginError::ShaderTooLarge { .. } => PluginWarningCode::ShaderTooLarge,
+            PluginError::InvalidShader { .. } => PluginWarningCode::InvalidShader,
             PluginError::NestingTooDeep { .. }
             | PluginError::Doc(DocError::NestingTooDeep { .. }) => PluginWarningCode::NestingTooDeep,
             PluginError::MalformedSkill { .. }
@@ -1869,6 +2108,7 @@ impl PluginRegistry {
             | PluginError::CopyGuideNotFound { .. }
             | PluginError::CopyTemplateNotFound { .. }
             | PluginError::CaptionStyleNotFound { .. }
+            | PluginError::ShaderNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_)
             | PluginError::Doc(DocError::InvalidField { .. })
@@ -1918,6 +2158,12 @@ struct TopLevelSocialCopyProbe {
 struct TopLevelCaptionStyleProbe {
     #[serde(default)]
     caption_styles: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct TopLevelShaderPackProbe {
+    #[serde(default)]
+    shaders: Option<serde_json::Value>,
 }
 
 fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
@@ -1983,5 +2229,20 @@ fn looks_like_caption_style_manifest(bytes: &[u8], limits: PluginParseLimits) ->
     };
     serde_json::from_str::<TopLevelCaptionStyleProbe>(text)
         .map(|probe| probe.caption_styles.is_some())
+        .unwrap_or(false)
+}
+
+fn looks_like_shader_pack_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
+    if bytes.len() > limits.max_bytes {
+        return false;
+    }
+    if validate_json_depth(bytes, limits.max_depth).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    serde_json::from_str::<TopLevelShaderPackProbe>(text)
+        .map(|probe| probe.shaders.is_some())
         .unwrap_or(false)
 }

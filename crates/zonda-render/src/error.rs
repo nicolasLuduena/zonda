@@ -38,6 +38,27 @@ pub enum RenderError {
     #[error("text layer exceeded layout or rasterization limits: {reason}")]
     TextLayoutExceededLimits { reason: String },
 
+    #[error("runtime WGSL shader exceeds maximum allowed size ({actual} bytes > {max} bytes)")]
+    ShaderTooLarge { actual: u64, max: usize },
+
+    #[error("runtime WGSL shader syntax or semantic validation failed: {message}")]
+    InvalidShaderSyntax { message: String },
+
+    #[error("runtime WGSL shader exceeded AST complexity limits: {reason}")]
+    ShaderComplexityExceeded { reason: String },
+
+    #[error("runtime WGSL shader violated entry-point or bind-group contract: {reason}")]
+    ShaderContractMismatch { reason: String },
+
+    #[error("runtime WGSL shader SHA-256 mismatch (expected `{expected}`, got `{actual}`)")]
+    ShaderHashMismatch { expected: String, actual: String },
+
+    #[error("runtime WGSL shader GPU compilation failed: {reason}")]
+    ShaderCompile { reason: String },
+
+    #[error("missing prepared runtime shader effect for `{key}`")]
+    MissingPreparedShaderEffect { key: String },
+
     #[error("unsupported offscreen readback texture format: {format:?}")]
     UnsupportedTargetFormat { format: wgpu::TextureFormat },
 

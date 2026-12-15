@@ -24,8 +24,8 @@ use crate::commands::CommandRegistryResponse;
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
-    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyPlatformPresetRequest, ChatCancelResponse,
-    ChatCloseResponse,
+    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
@@ -552,6 +552,30 @@ impl DaemonClient {
             validate_no_traversal(Path::new(dir))?;
         }
         self.request_json(Method::POST, "/v1/plugins/caption-styles/apply", req)
+            .await
+    }
+
+    pub async fn apply_shader_filter(
+        &self,
+        req: &ApplyShaderFilterRequest,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(dir) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(dir))?;
+        }
+        self.request_json(Method::POST, "/v1/plugins/shaders/apply-filter", req)
+            .await
+    }
+
+    pub async fn apply_clip_transition(
+        &self,
+        req: &ApplyClipTransitionRequest,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(dir) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(dir))?;
+        }
+        self.request_json(Method::POST, "/v1/plugins/shaders/apply-transition", req)
             .await
     }
 

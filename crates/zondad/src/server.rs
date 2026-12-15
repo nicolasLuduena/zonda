@@ -32,9 +32,10 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media,
 };
 use zonda_plugin::{
-    ApplyCaptionStyleOptions, BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions,
-    CopyTemplateInstantiateOptions, GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry,
-    ProjectSkillsExt, SkillStateScope, build_set_project_skill_enabled_transaction,
+    ApplyCaptionStyleOptions, ApplyClipTransitionOptions, ApplyShaderFilterOptions,
+    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, CopyTemplateInstantiateOptions,
+    GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry, ProjectSkillsExt,
+    SkillStateScope, build_set_project_skill_enabled_transaction,
     build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
     validate_skill_id,
 };
@@ -55,8 +56,8 @@ use crate::error::DaemonError;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
-    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyPlatformPresetRequest, ChatCancelResponse,
-    ChatCloseResponse,
+    ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
@@ -741,6 +742,14 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route(
                         "/v1/plugins/caption-styles/apply",
                         post(handle_apply_caption_style),
+                    )
+                    .route(
+                        "/v1/plugins/shaders/apply-filter",
+                        post(handle_apply_shader_filter),
+                    )
+                    .route(
+                        "/v1/plugins/shaders/apply-transition",
+                        post(handle_apply_clip_transition),
                     )
                     .route(
                         "/v1/plugins/social-copy/instantiate",
@@ -1947,6 +1956,106 @@ async fn handle_apply_caption_style(
     }))
 }
 
+async fn handle_apply_shader_filter(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ApplyShaderFilterRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let options = ApplyShaderFilterOptions {
+        target: req.target,
+        binding_id: req.binding_id,
+        params: req.params,
+    };
+    let tx = registry.build_apply_shader_filter_transaction(
+        &req.shader_id,
+        session.engine.project(),
+        &options,
+    )?;
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    let _ = session.refresh_hashes();
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_apply_clip_transition(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ApplyClipTransitionRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let options = ApplyClipTransitionOptions {
+        composition_id: req.composition_id,
+        from_track_id: req.from_track_id,
+        from_clip_id: req.from_clip_id,
+        to_track_id: req.to_track_id,
+        to_clip_id: req.to_clip_id,
+        transition_id: req.transition_id,
+        params: req.params,
+    };
+    let tx = registry.build_apply_clip_transition_transaction(
+        &req.shader_id,
+        session.engine.project(),
+        &options,
+    )?;
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    let _ = session.refresh_hashes();
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
 async fn handle_instantiate_copy_template(
     State(state): State<AppState>,
     body: Body,
@@ -2729,10 +2838,14 @@ impl IntoResponse for ApiError {
             | DaemonError::Plugin(
                 PluginError::ManifestTooLarge { .. }
                 | PluginError::OutputTooLarge { .. }
-                | PluginError::SkillTooLarge { .. },
+                | PluginError::SkillTooLarge { .. }
+                | PluginError::ShaderTooLarge { .. },
             )
             | DaemonError::Media(MediaError::AudioLimitExceeded { .. })
-            | DaemonError::Render(RenderError::Doc(DocError::FileTooLarge { .. }))
+            | DaemonError::Render(
+                RenderError::Doc(DocError::FileTooLarge { .. })
+                | RenderError::ShaderTooLarge { .. },
+            )
             | DaemonError::Acp(AcpError::FileTooLarge { .. } | AcpError::MessageTooLarge { .. }) => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
@@ -2744,7 +2857,8 @@ impl IntoResponse for ApiError {
                 | PluginError::SkillNotFound { .. }
                 | PluginError::CopyGuideNotFound { .. }
                 | PluginError::CopyTemplateNotFound { .. }
-                | PluginError::CaptionStyleNotFound { .. },
+                | PluginError::CaptionStyleNotFound { .. }
+                | PluginError::ShaderNotFound { .. },
             )
             | DaemonError::CopyDocNotFound { .. }
             | DaemonError::Media(

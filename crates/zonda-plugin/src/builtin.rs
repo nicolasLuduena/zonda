@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     CaptionAnimationMode, CaptionEasing, CaptionOutlineStyle, CaptionPillScope, CaptionPillStyle,
-    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat, TextAlignment,
+    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat, ShaderKind,
+    ShaderParamSpec, ShaderParamValue, TextAlignment,
 };
 use zonda_time::FrameRate;
 
@@ -16,6 +17,7 @@ use crate::media_tool::{
     DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES, DEFAULT_MEDIA_TOOL_TIMEOUT_MS, MediaToolKind,
     MediaToolManifest, MediaToolOutputFormat,
 };
+use crate::shader_pack::{ShaderPackEntry, ShaderPackManifest};
 use crate::skill::{
     LocalizedSkillVariant, MarkdownSkill, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER,
     SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA,
@@ -56,6 +58,21 @@ pub const CAPTION_STYLE_WORD_HIGHLIGHT_ID: &str = "word-highlight";
 
 /// Canonical preset ID for Zonda's built-in Pop emphasis animated caption style.
 pub const CAPTION_STYLE_POP_ID: &str = "pop";
+
+/// Canonical plugin ID for Zonda's built-in WGSL Shader Effects & Transitions Pack.
+pub const BUILTIN_SHADER_PACK_PLUGIN_ID: &str = "zonda.builtin.shader-effects";
+
+/// Canonical built-in WGSL color-grading & tint filter shader ID.
+pub const SHADER_FILTER_COLOR_GRADE_ID: &str = "color-grade";
+
+/// Canonical built-in WGSL radial vignette filter shader ID.
+pub const SHADER_FILTER_VIGNETTE_ID: &str = "vignette";
+
+/// Canonical built-in WGSL clip-to-clip crossfade transition shader ID.
+pub const SHADER_TRANSITION_CROSSFADE_ID: &str = "crossfade";
+
+/// Canonical built-in WGSL clip-to-clip horizontal wipe transition shader ID.
+pub const SHADER_TRANSITION_WIPE_HORIZONTAL_ID: &str = "wipe-horizontal";
 
 /// Canonical platform copy guide ID for TikTok captions.
 pub const COPY_GUIDE_TIKTOK_ID: &str = "tiktok";
@@ -871,6 +888,331 @@ pub fn builtin_caption_styles_manifest() -> CaptionStylePackManifest {
                         blur_px: 3.0,
                     }),
                 },
+            },
+        ],
+    }
+}
+
+/// Built-in color grading & tint WGSL filter shader (`@fragment fn fs_filter`).
+pub const BUILTIN_COLOR_GRADE_WGSL: &str = r#"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+
+@group(1) @binding(0)
+var input_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var input_sampler: sampler;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    let brightness = params.p1.x;
+    let contrast = params.p1.y;
+    let saturation = params.p1.z;
+    let tint_strength = clamp(params.p1.w, 0.0, 1.0);
+
+    var rgb = texel.rgb + vec3<f32>(brightness);
+    rgb = (rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = mix(vec3<f32>(luma), rgb, saturation);
+    rgb = mix(rgb, rgb * params.p0.rgb, tint_strength);
+    let rgb_srgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(texel.a * params.control.y, 0.0, 1.0);
+    let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
+    return vec4<f32>(out_rgb * alpha, alpha);
+}
+"#;
+
+/// Built-in radial vignette WGSL filter shader (`@fragment fn fs_filter`).
+pub const BUILTIN_VIGNETTE_WGSL: &str = r#"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+
+@group(1) @binding(0)
+var input_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var input_sampler: sampler;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    let strength = clamp(params.p0.x, 0.0, 1.0);
+    let radius = max(params.p0.y, 0.05);
+    let softness = max(params.p0.z, 0.01);
+    let delta = (uv - vec2<f32>(0.5, 0.5)) * 2.0;
+    let dist = length(delta);
+    let vig = smoothstep(radius, radius + softness, dist) * strength;
+    let rgb_srgb = clamp(mix(texel.rgb, params.p1.rgb, vig), vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(texel.a * params.control.y, 0.0, 1.0);
+    let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
+    return vec4<f32>(out_rgb * alpha, alpha);
+}
+"#;
+
+/// Built-in two-input clip-to-clip crossfade WGSL transition shader (`@fragment fn fs_transition`).
+pub const BUILTIN_CROSSFADE_WGSL: &str = r#"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+
+@group(1) @binding(0)
+var from_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var to_tex: texture_2d<f32>;
+
+@group(1) @binding(2)
+var input_sampler: sampler;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let progress = clamp(params.control.x, 0.0, 1.0);
+    let from_px = textureSample(from_tex, input_sampler, uv);
+    let to_px = textureSample(to_tex, input_sampler, uv);
+    let rgb_srgb = clamp(mix(from_px.rgb, to_px.rgb, progress), vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(mix(from_px.a, to_px.a, progress) * params.control.y, 0.0, 1.0);
+    let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
+    return vec4<f32>(out_rgb * alpha, alpha);
+}
+"#;
+
+/// Built-in two-input clip-to-clip horizontal wipe WGSL transition shader (`@fragment fn fs_transition`).
+pub const BUILTIN_WIPE_HORIZONTAL_WGSL: &str = r#"
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> params: EffectUniforms;
+
+@group(1) @binding(0)
+var from_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var to_tex: texture_2d<f32>;
+
+@group(1) @binding(2)
+var input_sampler: sampler;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let progress = clamp(params.control.x, 0.0, 1.0);
+    let softness = clamp(params.p0.x, 0.0, 0.5);
+    let from_px = textureSample(from_tex, input_sampler, uv);
+    let to_px = textureSample(to_tex, input_sampler, uv);
+
+    var mask: f32;
+    if progress <= 0.0 {
+        mask = 0.0;
+    } else if progress >= 1.0 {
+        mask = 1.0;
+    } else if softness <= 0.0001 {
+        mask = select(0.0, 1.0, uv.x <= progress);
+    } else {
+        mask = 1.0 - smoothstep(progress - softness, progress + softness, uv.x);
+    }
+
+    let rgb_srgb = clamp(mix(from_px.rgb, to_px.rgb, mask), vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(mix(from_px.a, to_px.a, mask) * params.control.y, 0.0, 1.0);
+    let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
+    return vec4<f32>(out_rgb * alpha, alpha);
+}
+"#;
+
+/// Returns the built-in declarative WGSL Shader Effects & Transitions Pack manifest.
+pub fn builtin_shader_pack_manifest() -> ShaderPackManifest {
+    ShaderPackManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_SHADER_PACK_PLUGIN_ID.to_string(),
+        name: "Zonda Built-in WGSL Shader Effects".to_string(),
+        version: "1.0.0".to_string(),
+        description: Some(
+            "Validated starter runtime .wgsl filters (color-grade, vignette) and clip-to-clip transitions (crossfade, wipe-horizontal)."
+                .to_string(),
+        ),
+        shaders: vec![
+            ShaderPackEntry {
+                id: SHADER_FILTER_COLOR_GRADE_ID.to_string(),
+                name: "Color Grade & Tint".to_string(),
+                description: Some(
+                    "Single-input brightness, contrast, saturation, and RGB tint filter."
+                        .to_string(),
+                ),
+                kind: ShaderKind::Filter,
+                wgsl_file: None,
+                wgsl_inline: Some(BUILTIN_COLOR_GRADE_WGSL.to_string()),
+                params: vec![
+                    ShaderParamSpec {
+                        name: "tint".to_string(),
+                        slot: 0,
+                        component: 0,
+                        default: ShaderParamValue::Color(ColorRgba::from_u8(255, 255, 255, 255)),
+                        min: Some(0.0),
+                        max: Some(1.0),
+                    },
+                    ShaderParamSpec {
+                        name: "brightness".to_string(),
+                        slot: 1,
+                        component: 0,
+                        default: ShaderParamValue::Float(0.0),
+                        min: Some(-1.0),
+                        max: Some(1.0),
+                    },
+                    ShaderParamSpec {
+                        name: "contrast".to_string(),
+                        slot: 1,
+                        component: 1,
+                        default: ShaderParamValue::Float(1.0),
+                        min: Some(0.0),
+                        max: Some(4.0),
+                    },
+                    ShaderParamSpec {
+                        name: "saturation".to_string(),
+                        slot: 1,
+                        component: 2,
+                        default: ShaderParamValue::Float(1.0),
+                        min: Some(0.0),
+                        max: Some(4.0),
+                    },
+                    ShaderParamSpec {
+                        name: "tint_strength".to_string(),
+                        slot: 1,
+                        component: 3,
+                        default: ShaderParamValue::Float(0.0),
+                        min: Some(0.0),
+                        max: Some(1.0),
+                    },
+                ],
+            },
+            ShaderPackEntry {
+                id: SHADER_FILTER_VIGNETTE_ID.to_string(),
+                name: "Radial Vignette".to_string(),
+                description: Some("Single-input radial vignette darkening filter.".to_string()),
+                kind: ShaderKind::Filter,
+                wgsl_file: None,
+                wgsl_inline: Some(BUILTIN_VIGNETTE_WGSL.to_string()),
+                params: vec![
+                    ShaderParamSpec {
+                        name: "strength".to_string(),
+                        slot: 0,
+                        component: 0,
+                        default: ShaderParamValue::Float(0.6),
+                        min: Some(0.0),
+                        max: Some(1.0),
+                    },
+                    ShaderParamSpec {
+                        name: "radius".to_string(),
+                        slot: 0,
+                        component: 1,
+                        default: ShaderParamValue::Float(0.75),
+                        min: Some(0.05),
+                        max: Some(1.5),
+                    },
+                    ShaderParamSpec {
+                        name: "softness".to_string(),
+                        slot: 0,
+                        component: 2,
+                        default: ShaderParamValue::Float(0.45),
+                        min: Some(0.01),
+                        max: Some(1.5),
+                    },
+                    ShaderParamSpec {
+                        name: "color".to_string(),
+                        slot: 1,
+                        component: 0,
+                        default: ShaderParamValue::Color(ColorRgba::from_u8(0, 0, 0, 255)),
+                        min: Some(0.0),
+                        max: Some(1.0),
+                    },
+                ],
+            },
+            ShaderPackEntry {
+                id: SHADER_TRANSITION_CROSSFADE_ID.to_string(),
+                name: "Crossfade Transition".to_string(),
+                description: Some(
+                    "Two-input clip-to-clip linear dissolve driven by exact zonda-time overlap progress."
+                        .to_string(),
+                ),
+                kind: ShaderKind::Transition,
+                wgsl_file: None,
+                wgsl_inline: Some(BUILTIN_CROSSFADE_WGSL.to_string()),
+                params: vec![],
+            },
+            ShaderPackEntry {
+                id: SHADER_TRANSITION_WIPE_HORIZONTAL_ID.to_string(),
+                name: "Horizontal Wipe Transition".to_string(),
+                description: Some(
+                    "Two-input left-to-right clip wipe with configurable edge softness driven by exact zonda-time overlap progress."
+                        .to_string(),
+                ),
+                kind: ShaderKind::Transition,
+                wgsl_file: None,
+                wgsl_inline: Some(BUILTIN_WIPE_HORIZONTAL_WGSL.to_string()),
+                params: vec![ShaderParamSpec {
+                    name: "softness".to_string(),
+                    slot: 0,
+                    component: 0,
+                    default: ShaderParamValue::Float(0.02),
+                    min: Some(0.0),
+                    max: Some(0.5),
+                }],
             },
         ],
     }

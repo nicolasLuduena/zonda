@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use zonda_time::{Rational, Ticks};
 
 use crate::audio::{AudioClip, AudioTrack};
@@ -13,6 +15,10 @@ use crate::document::{
 };
 use crate::error::DocError;
 use crate::project::Project;
+use crate::shader::{
+    ClipTransitionBinding, EvaluatedFilteredLayer, EvaluatedTransitionInput,
+    EvaluatedTransitionLayer, EvaluatedVisualSource, read_shader_effects_ext,
+};
 use crate::variables::{LayerProperty, VariableType, VariableValue};
 
 /// Pure evaluated image draw call emitted by static Composition evaluation at `t = 0`.
@@ -77,6 +83,10 @@ pub enum EvaluatedLayer {
     Text(EvaluatedTextLayer),
     Audio(EvaluatedAudioLayer),
     Caption(EvaluatedCaptionLayer),
+    /// A visual layer/clip wrapped with one or more validated runtime `.wgsl` filter passes.
+    Filtered(Box<EvaluatedFilteredLayer>),
+    /// Two overlapping visual clips composited through a validated runtime `.wgsl` transition pass.
+    Transition(Box<EvaluatedTransitionLayer>),
 }
 
 /// Pure evaluated audio clip span across a timed Composition's Timeline for deterministic mixing.
@@ -136,6 +146,37 @@ pub struct EvaluatedFrame {
     pub background: ColorRgba,
     /// Visible layers or active clips ordered back-to-front (painter's order).
     pub layers: Vec<EvaluatedLayer>,
+}
+
+impl EvaluatedFrame {
+    /// Returns every active [`EvaluatedVideoLayer`] referenced by this frame, including video
+    /// clips wrapped inside runtime `.wgsl` filters or participating in clip-to-clip transitions.
+    pub fn video_layers(&self) -> Vec<&EvaluatedVideoLayer> {
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            match layer {
+                EvaluatedLayer::Video(v) => out.push(v),
+                EvaluatedLayer::Filtered(filtered) => {
+                    if let EvaluatedVisualSource::Video(v) = &filtered.source {
+                        out.push(v);
+                    }
+                }
+                EvaluatedLayer::Transition(tr) => {
+                    if let EvaluatedVisualSource::Video(v) = &tr.from.source {
+                        out.push(v);
+                    }
+                    if let EvaluatedVisualSource::Video(v) = &tr.to.source {
+                        out.push(v);
+                    }
+                }
+                EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Text(_)
+                | EvaluatedLayer::Audio(_)
+                | EvaluatedLayer::Caption(_) => {}
+            }
+        }
+        out
+    }
 }
 
 impl From<&EvaluatedScene> for EvaluatedFrame {
@@ -535,7 +576,96 @@ fn eval_timed_timeline(
 
     let (output_width, output_height) = output_override.unwrap_or((*canvas_width, *canvas_height));
     let caption_styles_ext = read_caption_styles_ext(project)?;
+    let shader_effects_ext = read_shader_effects_ext(project)?;
     let mut evaluated_layers = Vec::new();
+
+    // Collect active clip-to-clip transitions at tick `t` (both tracks must be visible).
+    struct ActiveTransition<'a> {
+        binding: &'a ClipTransitionBinding,
+        from_track: &'a Track,
+        from_clip: &'a Clip,
+        to_track: &'a Track,
+        to_clip: &'a Clip,
+        overlap_start: Ticks,
+        overlap_duration: Ticks,
+        elapsed_ticks: Ticks,
+    }
+    let mut transition_emit_map: BTreeMap<(&str, &str), ActiveTransition<'_>> = BTreeMap::new();
+    let mut transition_skip_set: BTreeSet<(&str, &str)> = BTreeSet::new();
+
+    if let Some(shader_ext) = shader_effects_ext.as_ref()
+        && let Some(comp_transitions) = shader_ext.transitions.get(composition_id)
+    {
+        for tr in comp_transitions {
+            if !tr.enabled {
+                continue;
+            }
+            let Some((from_idx, from_track)) = tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.id == tr.from_track_id)
+            else {
+                continue;
+            };
+            let Some((to_idx, to_track)) = tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.id == tr.to_track_id)
+            else {
+                continue;
+            };
+            if !from_track.visible || !to_track.visible {
+                continue;
+            }
+            if !matches!(from_track.kind, TrackKind::Video | TrackKind::Overlay)
+                || !matches!(to_track.kind, TrackKind::Video | TrackKind::Overlay)
+            {
+                continue;
+            }
+            let Some(from_clip) = from_track.clips.iter().find(|c| c.id == tr.from_clip_id) else {
+                continue;
+            };
+            let Some(to_clip) = to_track.clips.iter().find(|c| c.id == tr.to_clip_id) else {
+                continue;
+            };
+            let Ok(overlap) = ClipTransitionBinding::overlap_range(from_clip, to_clip) else {
+                continue;
+            };
+            if !overlap.contains(t) {
+                continue;
+            }
+            let from_key = (from_track.id.as_str(), from_clip.id.as_str());
+            let to_key = (to_track.id.as_str(), to_clip.id.as_str());
+            if transition_skip_set.contains(&from_key)
+                || transition_skip_set.contains(&to_key)
+                || transition_emit_map.contains_key(&from_key)
+                || transition_emit_map.contains_key(&to_key)
+            {
+                continue;
+            }
+            let elapsed_ticks = t.checked_sub(overlap.start)?;
+            let overlap_duration = overlap.end.checked_sub(overlap.start)?;
+            let (emit_key, skip_key) = if to_idx >= from_idx {
+                (to_key, from_key)
+            } else {
+                (from_key, to_key)
+            };
+            transition_skip_set.insert(skip_key);
+            transition_emit_map.insert(
+                emit_key,
+                ActiveTransition {
+                    binding: tr,
+                    from_track,
+                    from_clip,
+                    to_track,
+                    to_clip,
+                    overlap_start: overlap.start,
+                    overlap_duration,
+                    elapsed_ticks,
+                },
+            );
+        }
+    }
 
     for track in tracks {
         let Track {
@@ -576,93 +706,85 @@ fn eval_timed_timeline(
                 continue;
             }
 
-            let Clip {
-                id: clip_id,
-                name: clip_name,
-                media_id,
-                timeline_in,
-                duration: _,
-                source_in,
-                playback_rate,
-                opacity,
-                transform,
-            } = clip;
-
-            let offset = t.checked_sub(*timeline_in)?;
-            let scaled_offset = offset.checked_mul_rational(*playback_rate)?;
-            let source_time = source_in.checked_add(scaled_offset)?;
-
-            match kind {
-                TrackKind::Video => {
-                    let media: &SmartMedia =
-                        project
-                            .media
-                            .get(media_id)
-                            .ok_or_else(|| DocError::MissingReference {
-                                kind: "smart_media",
-                                id: media_id.clone(),
-                            })?;
-                    evaluated_layers.push(EvaluatedLayer::Video(EvaluatedVideoLayer {
-                        track_id: track_id.clone(),
-                        clip_id: clip_id.clone(),
-                        media_id: media.id.clone(),
-                        storage: media.storage,
-                        asset_path: media.asset_path.clone(),
-                        source_time,
-                        source_width: media.width,
-                        source_height: media.height,
-                        transform: *transform,
-                        opacity: *opacity,
-                    }));
-                }
-                TrackKind::Overlay => {
-                    let media: &SmartMedia =
-                        project
-                            .media
-                            .get(media_id)
-                            .ok_or_else(|| DocError::MissingReference {
-                                kind: "smart_media",
-                                id: media_id.clone(),
-                            })?;
-                    evaluated_layers.push(EvaluatedLayer::Image(EvaluatedImageLayer {
-                        layer_id: clip_id.clone(),
-                        media_id: media.id.clone(),
-                        asset_path: media.asset_path.clone(),
-                        source_width: media.width,
-                        source_height: media.height,
-                        transform: *transform,
-                        opacity: *opacity,
-                    }));
-                }
-                TrackKind::Caption => {
-                    let transcript =
-                        project
-                            .transcripts
-                            .get(media_id)
-                            .ok_or_else(|| DocError::MissingReference {
-                                kind: "transcript",
-                                id: media_id.clone(),
-                            })?;
-                    let font_size =
-                        ((*canvas_height as f32) * 0.045).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                    let max_width = ((*canvas_width as f32) * 0.90).clamp(1.0, *canvas_width as f32);
-                    evaluated_layers.push(EvaluatedLayer::Text(EvaluatedTextLayer {
-                        layer_id: clip_id.clone(),
-                        text: clip_name.clone(),
-                        language: transcript.language.clone(),
-                        style: TextStyle {
-                            font_family: "Liberation Sans".to_string(),
-                            font_size,
-                            font_weight: 700,
-                            color: ColorRgba::from_u8(255, 255, 255, 255),
-                            alignment: TextAlignment::Center,
-                            max_width: Some(max_width),
-                        },
-                        transform: *transform,
-                        opacity: *opacity,
-                    }));
-                }
+            let clip_key = (track_id.as_str(), clip.id.as_str());
+            if transition_skip_set.contains(&clip_key) {
+                continue;
             }
+
+            if let Some(active_tr) = transition_emit_map.get(&clip_key)
+                && let Some(shader_ext) = shader_effects_ext.as_ref()
+            {
+                let from_source = eval_timed_clip_visual_source(
+                    project,
+                    &active_tr.from_track.id,
+                    active_tr.from_track.kind,
+                    active_tr.from_clip,
+                    t,
+                    *canvas_width,
+                    *canvas_height,
+                )?;
+                let to_source = eval_timed_clip_visual_source(
+                    project,
+                    &active_tr.to_track.id,
+                    active_tr.to_track.kind,
+                    active_tr.to_clip,
+                    t,
+                    *canvas_width,
+                    *canvas_height,
+                )?;
+                let from_filters = shader_ext.evaluate_clip_filters(
+                    composition_id,
+                    &active_tr.from_track.id,
+                    &active_tr.from_clip.id,
+                )?;
+                let to_filters = shader_ext.evaluate_clip_filters(
+                    composition_id,
+                    &active_tr.to_track.id,
+                    &active_tr.to_clip.id,
+                )?;
+                let shader_pass = shader_ext.evaluate_transition_pass(active_tr.binding)?;
+                let progress_bps =
+                    progress_bps_from_ticks(active_tr.elapsed_ticks, active_tr.overlap_duration);
+                let progress =
+                    progress_f32_from_ticks(active_tr.elapsed_ticks, active_tr.overlap_duration);
+
+                evaluated_layers.push(EvaluatedLayer::Transition(Box::new(
+                    EvaluatedTransitionLayer {
+                        transition_id: active_tr.binding.id.clone(),
+                        from: EvaluatedTransitionInput {
+                            source: from_source,
+                            filters: from_filters,
+                        },
+                        to: EvaluatedTransitionInput {
+                            source: to_source,
+                            filters: to_filters,
+                        },
+                        shader: shader_pass,
+                        overlap_start: active_tr.overlap_start,
+                        overlap_duration: active_tr.overlap_duration,
+                        elapsed_ticks: active_tr.elapsed_ticks,
+                        progress_bps,
+                        progress,
+                    },
+                )));
+                continue;
+            }
+
+            let source = eval_timed_clip_visual_source(
+                project,
+                track_id,
+                *kind,
+                clip,
+                t,
+                *canvas_width,
+                *canvas_height,
+            )?;
+
+            let filters = match shader_effects_ext.as_ref() {
+                Some(ext) => ext.evaluate_clip_filters(composition_id, track_id, &clip.id)?,
+                None => Vec::new(),
+            };
+            evaluated_layers.push(wrap_visual_source_with_filters(source, filters));
         }
     }
 
@@ -1103,6 +1225,7 @@ fn eval_page_inner(
     } = page;
 
     let (output_width, output_height) = output_override.unwrap_or((*canvas_width, *canvas_height));
+    let shader_effects_ext = read_shader_effects_ext(project)?;
     let mut evaluated_layers = Vec::with_capacity(layers.len());
 
     for layer in layers {
@@ -1129,7 +1252,7 @@ fn eval_page_inner(
         )?
         .unwrap_or(*opacity);
 
-        match content {
+        let visual_source = match content {
             LayerKind::Image { media_id } => {
                 let media: &SmartMedia =
                     project
@@ -1139,7 +1262,7 @@ fn eval_page_inner(
                             kind: "smart_media",
                             id: media_id.clone(),
                         })?;
-                evaluated_layers.push(EvaluatedLayer::Image(EvaluatedImageLayer {
+                EvaluatedVisualSource::Image(EvaluatedImageLayer {
                     layer_id: layer_id.clone(),
                     media_id: media.id.clone(),
                     asset_path: media.asset_path.clone(),
@@ -1147,7 +1270,7 @@ fn eval_page_inner(
                     source_height: media.height,
                     transform: *transform,
                     opacity: resolved_opacity,
-                }));
+                })
             }
             LayerKind::Text {
                 text,
@@ -1193,16 +1316,22 @@ fn eval_page_inner(
                 }
                 resolved_style.validate()?;
 
-                evaluated_layers.push(EvaluatedLayer::Text(EvaluatedTextLayer {
+                EvaluatedVisualSource::Text(EvaluatedTextLayer {
                     layer_id: layer_id.clone(),
                     text: resolved_text,
                     language: language.clone(),
                     style: resolved_style,
                     transform: *transform,
                     opacity: resolved_opacity,
-                }));
+                })
             }
-        }
+        };
+
+        let filters = match shader_effects_ext.as_ref() {
+            Some(ext) => ext.evaluate_layer_filters(composition_id, page_id, layer_id)?,
+            None => Vec::new(),
+        };
+        evaluated_layers.push(wrap_visual_source_with_filters(visual_source, filters));
     }
 
     Ok(EvaluatedScene {
@@ -1322,5 +1451,118 @@ fn resolve_bound_scalar(
             expected: VariableType::Scalar,
             actual: other.value_type(),
         }),
+    }
+}
+
+fn eval_timed_clip_visual_source(
+    project: &Project,
+    track_id: &str,
+    kind: TrackKind,
+    clip: &Clip,
+    t: Ticks,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Result<EvaluatedVisualSource, DocError> {
+    let Clip {
+        id: clip_id,
+        name: clip_name,
+        media_id,
+        timeline_in,
+        duration: _,
+        source_in,
+        playback_rate,
+        opacity,
+        transform,
+    } = clip;
+
+    let offset = t.checked_sub(*timeline_in)?;
+    let scaled_offset = offset.checked_mul_rational(*playback_rate)?;
+    let source_time = source_in.checked_add(scaled_offset)?;
+
+    match kind {
+        TrackKind::Video => {
+            let media: &SmartMedia =
+                project
+                    .media
+                    .get(media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    })?;
+            Ok(EvaluatedVisualSource::Video(EvaluatedVideoLayer {
+                track_id: track_id.to_string(),
+                clip_id: clip_id.clone(),
+                media_id: media.id.clone(),
+                storage: media.storage,
+                asset_path: media.asset_path.clone(),
+                source_time,
+                source_width: media.width,
+                source_height: media.height,
+                transform: *transform,
+                opacity: *opacity,
+            }))
+        }
+        TrackKind::Overlay => {
+            let media: &SmartMedia =
+                project
+                    .media
+                    .get(media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "smart_media",
+                        id: media_id.clone(),
+                    })?;
+            Ok(EvaluatedVisualSource::Image(EvaluatedImageLayer {
+                layer_id: clip_id.clone(),
+                media_id: media.id.clone(),
+                asset_path: media.asset_path.clone(),
+                source_width: media.width,
+                source_height: media.height,
+                transform: *transform,
+                opacity: *opacity,
+            }))
+        }
+        TrackKind::Caption => {
+            let transcript =
+                project
+                    .transcripts
+                    .get(media_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "transcript",
+                        id: media_id.clone(),
+                    })?;
+            let font_size = ((canvas_height as f32) * 0.045).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            let max_width = ((canvas_width as f32) * 0.90).clamp(1.0, canvas_width as f32);
+            Ok(EvaluatedVisualSource::Text(EvaluatedTextLayer {
+                layer_id: clip_id.clone(),
+                text: clip_name.clone(),
+                language: transcript.language.clone(),
+                style: TextStyle {
+                    font_family: "Liberation Sans".to_string(),
+                    font_size,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: Some(max_width),
+                },
+                transform: *transform,
+                opacity: *opacity,
+            }))
+        }
+    }
+}
+
+fn wrap_visual_source_with_filters(
+    source: EvaluatedVisualSource,
+    filters: Vec<crate::shader::EvaluatedShaderPass>,
+) -> EvaluatedLayer {
+    if filters.is_empty() {
+        match source {
+            EvaluatedVisualSource::Image(img) => EvaluatedLayer::Image(img),
+            EvaluatedVisualSource::Video(vid) => EvaluatedLayer::Video(vid),
+            EvaluatedVisualSource::Text(txt) => EvaluatedLayer::Text(txt),
+            EvaluatedVisualSource::Caption(cap) => EvaluatedLayer::Caption(cap),
+        }
+    } else {
+        EvaluatedLayer::Filtered(Box::new(EvaluatedFilteredLayer { source, filters }))
     }
 }
