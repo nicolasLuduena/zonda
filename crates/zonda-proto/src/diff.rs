@@ -1,13 +1,8 @@
-<<<<<<< HEAD
-use serde::{Deserialize, Serialize};
-use zonda_doc::{Deliverable, Layer, Project, Transform2D, validate_identifier, validate_label};
-=======
 use std::collections::BTreeSet;
->>>>>>> cc8aac3 (feat(32): implement zonda-plugin registry, zondad Reload, and Platform Presets with safe-zone render guides)
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, Layer, MAX_STATIC_PAGES, Transform2D, validate_identifier, validate_label,
+    Deliverable, Layer, MAX_STATIC_PAGES, Project, Transform2D, validate_identifier, validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
