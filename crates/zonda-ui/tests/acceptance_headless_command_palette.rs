@@ -185,13 +185,17 @@ fn prepare_undoable_project(
         PathBuf::from(created.project_dir)
     });
 
-    // Apply a RenameProject transaction through `zonda tx apply` so Undo is enabled in zondad
+    // Apply a RestoreDocument transaction through `zonda tx apply` changing the Project title
+    // from "Initial Cut" to "Edited Cut" so Undo is enabled in zondad and observable in the UI.
+    let mut edited_doc = load_project_from_dir(&project_dir).expect("load initial project");
+    edited_doc.title = "Edited Cut".to_string();
     let tx = Transaction::new(
         "rename-to-edited",
-        vec![DocCommand::RenameProject {
-            title: "Edited Cut".to_string(),
+        vec![DocCommand::RestoreDocument {
+            document: Box::new(edited_doc),
         }],
-    );
+    )
+    .expect("construct valid tx");
     let tx_json = serde_json::to_string(&tx).expect("serialize tx");
     let tx_file = runtime_dir.join("rename_tx.json");
     fs::write(&tx_file, tx_json).expect("write tx file");

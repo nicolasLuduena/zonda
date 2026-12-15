@@ -176,17 +176,19 @@ async fn command_registry_endpoint_returns_first_use_commands_dynamic_state_and_
         "edit.undo must be disabled when project has no undo history"
     );
 
-    // Commit a RenameProject transaction so Undo becomes available
+    // Commit a SetProjectExt transaction so Undo becomes available
     let tx = Transaction::new(
-        "rename-1",
-        vec![Command::RenameProject {
-            title: "Launch Cut v2".to_string(),
+        "ext-update-1",
+        vec![Command::SetProjectExt {
+            namespace: "studio.u2b".to_string(),
+            value: Some(serde_json::json!({ "marker": "edited" })),
         }],
-    );
+    )
+    .expect("construct valid tx");
     client
         .dispatch_tx(&proj_a_path, tx)
         .await
-        .expect("dispatch rename tx");
+        .expect("dispatch ext tx");
 
     let after_tx = client
         .list_commands(Some(&proj_a_path), Some(&config_dir))
