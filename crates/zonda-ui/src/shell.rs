@@ -271,9 +271,14 @@ impl ShellState {
             BridgeEvent::CommandsLoaded { registry } => {
                 self.command_registry = Some(registry);
             }
-            BridgeEvent::MirrorSynced { mirror, ws_live } => {
+            BridgeEvent::MirrorSynced {
+                mirror,
+                ws_live,
+                command_registry,
+            } => {
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
+                self.command_registry = command_registry;
             }
             BridgeEvent::ActionError { kind, reason } => {
                 let mut args = FluentArgs::new();

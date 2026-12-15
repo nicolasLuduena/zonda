@@ -1675,6 +1675,7 @@ pub enum BridgeEvent {
     MirrorSynced {
         mirror: ReadOnlyMirror,
         ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
     },
     ActionError {
         kind: BridgeActionErrorKind,
@@ -1898,12 +1899,20 @@ impl DaemonBridge {
                                         if let (Some(c), Some(mirror)) = (conn.as_ref(), active_mirror.as_mut()) {
                                             match mirror.reconcile_ws_event(c, &ws_ev).await {
                                                 Ok(true) => {
+                                                    let command_registry = c
+                                                        .list_commands(
+                                                            Some(mirror.project_dir()),
+                                                            Some(&paths.config_dir),
+                                                        )
+                                                        .await
+                                                        .ok();
                                                     push_event(
                                                         &inbox_bg,
                                                         &waker_bg,
                                                         BridgeEvent::MirrorSynced {
                                                             mirror: mirror.clone(),
                                                             ws_live: true,
+                                                            command_registry,
                                                         },
                                                     );
                                                 }
@@ -2049,6 +2058,10 @@ async fn handle_ws_disconnect(
         let project_dir = mirror.project_dir().to_path_buf();
         match ReadOnlyMirror::baseline(c, &project_dir).await {
             Ok(fresh) => {
+                let command_registry = c
+                    .list_commands(Some(fresh.project_dir()), Some(&paths.config_dir))
+                    .await
+                    .ok();
                 *active_mirror = Some(fresh.clone());
                 push_event(
                     inbox,
@@ -2056,6 +2069,7 @@ async fn handle_ws_disconnect(
                     BridgeEvent::MirrorSynced {
                         mirror: fresh,
                         ws_live,
+                        command_registry,
                     },
                 );
             }
@@ -2077,6 +2091,7 @@ async fn handle_ws_disconnect(
                     BridgeEvent::MirrorSynced {
                         mirror: mirror.clone(),
                         ws_live,
+                        command_registry: None,
                     },
                 );
             }
