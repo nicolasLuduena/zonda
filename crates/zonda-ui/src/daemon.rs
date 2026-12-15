@@ -837,6 +837,32 @@ impl ReadOnlyMirror {
         &self.project
     }
 
+    /// Attempts to reconcile a committed [`TxResult`] directly in memory without an HTTP round-trip.
+    ///
+    /// Returns `true` when `tx` targets this project, is contiguous with `self.revision`, and
+    /// applies cleanly to the local mirror.
+    pub fn apply_tx_result(&mut self, tx: &TxResult) -> bool {
+        if Path::new(&tx.project_dir) != self.project_dir.as_path() {
+            return false;
+        }
+        let contiguous = tx.base_revision == self.revision
+            && tx.diff.base_revision == tx.base_revision
+            && tx.diff.revision == tx.revision
+            && tx.revision == tx.base_revision.saturating_add(1)
+            && tx.diff.validate().is_ok();
+        if !contiguous {
+            return false;
+        }
+        let mut staged = self.project.clone();
+        if apply_diff_ops(&mut staged, &tx.diff.ops).is_ok() {
+            self.project = staged;
+            self.revision = tx.revision;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reconciles an incoming [`WsEvent`], returning `Ok(true)` if the local mirror changed.
     pub async fn reconcile_ws_event(
         &mut self,
@@ -2280,13 +2306,36 @@ async fn handle_bridge_command(
             };
 
             match res {
-                Ok(_tx) => {
+                Ok(tx) => {
                     let fresh_mirror = match ReadOnlyMirror::baseline(c, &project_dir).await {
                         Ok(m) => {
                             *active_mirror = Some(m.clone());
                             Some(m)
                         }
-                        Err(_) => active_mirror.clone(),
+                        Err(baseline_err) => {
+                            if let Some(mirror) = active_mirror.as_mut()
+                                && mirror.apply_tx_result(&tx)
+                            {
+                                Some(mirror.clone())
+                            } else {
+                                let reason = baseline_err.to_string();
+                                let transport_lost =
+                                    if matches!(baseline_err, DaemonError::Transport { .. }) {
+                                        *conn = None;
+                                        *ws_stream = None;
+                                        Some(reason.clone())
+                                    } else {
+                                        None
+                                    };
+                                return (
+                                    BridgeEvent::ActionError {
+                                        kind: err_kind,
+                                        reason,
+                                    },
+                                    transport_lost,
+                                );
+                            }
+                        }
                     };
                     let recent_projects = c
                         .list_projects(Some(&paths.config_dir))
@@ -2558,4 +2607,65 @@ fn percent_encode_query_value(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use zonda_proto::DiffKind;
+
+    #[test]
+    fn apply_tx_result_reconciles_contiguous_diff_and_rejects_gaps() {
+        let initial =
+            Project::new("Initial Cut", "2026-12-15T00:00:00Z").expect("create empty project");
+        let mut mirror = ReadOnlyMirror::from_parts(PathBuf::from("/tmp/demo"), 1, initial.clone());
+
+        let mut reverted = initial.clone();
+        reverted.title = "Reverted Cut".to_string();
+
+        let contiguous_tx = TxResult {
+            project_dir: "/tmp/demo".to_string(),
+            base_revision: 1,
+            revision: 2,
+            diff: DocumentDiff {
+                kind: DiffKind::Undo,
+                label: "undo".to_string(),
+                base_revision: 1,
+                revision: 2,
+                ops: vec![DiffOp::DocumentReplaced {
+                    previous: Box::new(initial.clone()),
+                    next: Box::new(reverted.clone()),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }],
+            },
+        };
+        assert!(mirror.apply_tx_result(&contiguous_tx));
+        assert_eq!(mirror.revision(), 2);
+        assert_eq!(mirror.project().title, "Reverted Cut");
+
+        // Revision gap must be rejected without mutating the mirror.
+        let gap_tx = TxResult {
+            project_dir: "/tmp/demo".to_string(),
+            base_revision: 5,
+            revision: 6,
+            diff: DocumentDiff {
+                kind: DiffKind::Redo,
+                label: "redo".to_string(),
+                base_revision: 5,
+                revision: 6,
+                ops: vec![DiffOp::DocumentReplaced {
+                    previous: Box::new(reverted),
+                    next: Box::new(initial),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }],
+            },
+        };
+        assert!(!mirror.apply_tx_result(&gap_tx));
+        assert_eq!(mirror.revision(), 2);
+        assert_eq!(mirror.project().title, "Reverted Cut");
+    }
 }
