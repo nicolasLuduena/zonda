@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -197,6 +197,19 @@ impl BrandKitManifest {
     ///
     /// Inspects `project.variables` read-only to choose [`Command::DefineVariable`] for new tokens
     /// and [`Command::SetVariable`] for existing tokens (preserving unrelated `Variable.ext` keys).
+    ///
+    /// **Detachment policy on kit switch**:
+    /// - Any token previously bound by an active Brand Kit (`Project.ext["zonda.brand_kit"]` or
+    ///   carrying `Variable.ext["zonda.brand_kit"]`) that is NOT defined by the new Brand Kit has
+    ///   its `zonda.brand_kit` metadata entry stripped in the same atomic Transaction via
+    ///   [`Command::SetVariable`]:
+    ///   - `palette`, `typography`, and `font_sizes` tokens retain their last concrete value so
+    ///     existing layer bindings remain valid and non-destructive, while explicitly detaching
+    ///     them from the previous Brand Kit.
+    ///   - `asset.logo` and `voice.notes` are cleared to `""` and detached when omitted by the
+    ///     new Brand Kit.
+    /// - Because all upserts, detachments, and `SetProjectExt` execute in one atomic Transaction,
+    ///   a single `Undo` reverts every token value and `zonda.brand_kit` tag back to the prior kit.
     pub fn apply_commands(
         &self,
         plugin_id: &str,
@@ -207,6 +220,7 @@ impl BrandKitManifest {
 
         let mut commands = Vec::new();
         let mut bound_variables = Vec::new();
+        let mut touched_ids = BTreeSet::new();
 
         for (key, color) in &self.palette {
             let var_id = brand_kit_color_variable_id(key)?;
@@ -221,6 +235,7 @@ impl BrandKitManifest {
                 &format!("palette.{key}"),
             )?;
             bound_variables.push(var_id.as_str().to_string());
+            touched_ids.insert(var_id);
             commands.push(cmd);
         }
 
@@ -237,6 +252,7 @@ impl BrandKitManifest {
                 &format!("typography.{key}"),
             )?;
             bound_variables.push(var_id.as_str().to_string());
+            touched_ids.insert(var_id);
             commands.push(cmd);
         }
 
@@ -253,6 +269,7 @@ impl BrandKitManifest {
                 &format!("font_size.{key}"),
             )?;
             bound_variables.push(var_id.as_str().to_string());
+            touched_ids.insert(var_id);
             commands.push(cmd);
         }
 
@@ -269,18 +286,12 @@ impl BrandKitManifest {
                     "logo",
                 )?;
                 bound_variables.push(logo_var_id.as_str().to_string());
+                touched_ids.insert(logo_var_id);
                 commands.push(cmd);
             }
             None if project.variables.contains_key(&logo_var_id) => {
-                let cmd = build_upsert_variable_command(
-                    project,
-                    logo_var_id,
-                    format!("{} Logo", self.name),
-                    VariableValue::String(String::new()),
-                    &self.id,
-                    plugin_id,
-                    "logo",
-                )?;
+                let cmd = build_clear_and_detach_string_command(project, logo_var_id.clone())?;
+                touched_ids.insert(logo_var_id);
                 commands.push(cmd);
             }
             None => {}
@@ -299,21 +310,48 @@ impl BrandKitManifest {
                     "voice_notes",
                 )?;
                 bound_variables.push(voice_var_id.as_str().to_string());
+                touched_ids.insert(voice_var_id);
                 commands.push(cmd);
             }
             None if project.variables.contains_key(&voice_var_id) => {
-                let cmd = build_upsert_variable_command(
-                    project,
-                    voice_var_id,
-                    format!("{} Voice Notes", self.name),
-                    VariableValue::String(String::new()),
-                    &self.id,
-                    plugin_id,
-                    "voice_notes",
-                )?;
+                let cmd = build_clear_and_detach_string_command(project, voice_var_id.clone())?;
+                touched_ids.insert(voice_var_id);
                 commands.push(cmd);
             }
             None => {}
+        }
+
+        // Detach any remaining tokens from a previously applied Brand Kit that this kit omits
+        // so stale `Variable.ext["zonda.brand_kit"]` ownership tags never linger after switching.
+        let mut stale_ids = BTreeSet::new();
+        if let Ok(Some(prior)) = read_applied_brand_kit(project) {
+            for raw_id in prior.bound_variables {
+                if let Ok(var_id) = VariableId::new(raw_id)
+                    && !touched_ids.contains(&var_id)
+                {
+                    stale_ids.insert(var_id);
+                }
+            }
+        }
+        for (var_id, variable) in &project.variables {
+            if variable.ext.contains_key(BRAND_KIT_EXT_NAMESPACE) && !touched_ids.contains(var_id) {
+                stale_ids.insert(var_id.clone());
+            }
+        }
+        for stale_id in stale_ids {
+            if let Some(existing) = project.variables.get(&stale_id)
+                && existing.ext.contains_key(BRAND_KIT_EXT_NAMESPACE)
+            {
+                let mut cleaned_ext = existing.ext.clone();
+                let _ = cleaned_ext.remove(BRAND_KIT_EXT_NAMESPACE);
+                let cmd = Command::SetVariable {
+                    variable_id: stale_id,
+                    value: existing.value.clone(),
+                    ext: Some(cleaned_ext),
+                };
+                cmd.validate()?;
+                commands.push(cmd);
+            }
         }
 
         let metadata = AppliedBrandKitMetadata {
@@ -610,6 +648,12 @@ fn parse_hex_byte(pair: Option<&[u8]>) -> Result<u8, PluginError> {
         field: "brand_kit.palette",
         reason: "invalid hex color length",
     })?;
+    if slice.len() != 2 || !slice.iter().all(u8::is_ascii_hexdigit) {
+        return Err(PluginError::InvalidField {
+            field: "brand_kit.palette",
+            reason: "hex color contains non-hexadecimal characters",
+        });
+    }
     let text = std::str::from_utf8(slice).map_err(|_| PluginError::InvalidField {
         field: "brand_kit.palette",
         reason: "hex color must be ASCII",
@@ -770,6 +814,36 @@ fn build_upsert_variable_command(
                 },
             }
         }
+    };
+    cmd.validate()?;
+    Ok(cmd)
+}
+
+fn build_clear_and_detach_string_command(
+    project: &Project,
+    variable_id: VariableId,
+) -> Result<Command, PluginError> {
+    let existing = project
+        .variables
+        .get(&variable_id)
+        .ok_or(PluginError::InvalidField {
+            field: "brand_kit.variable",
+            reason: "expected existing string variable to clear",
+        })?;
+    let actual = existing.value_type();
+    if actual != zonda_doc::VariableType::String {
+        return Err(PluginError::VariableTypeMismatch {
+            variable_id: variable_id.as_str().to_string(),
+            expected: zonda_doc::VariableType::String,
+            actual,
+        });
+    }
+    let mut cleaned_ext = existing.ext.clone();
+    let _ = cleaned_ext.remove(BRAND_KIT_EXT_NAMESPACE);
+    let cmd = Command::SetVariable {
+        variable_id,
+        value: VariableValue::String(String::new()),
+        ext: Some(cleaned_ext),
     };
     cmd.validate()?;
     Ok(cmd)

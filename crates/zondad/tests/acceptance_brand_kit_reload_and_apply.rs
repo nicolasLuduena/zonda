@@ -17,11 +17,12 @@ use zonda_doc::{
     save_project_dir,
 };
 use zonda_plugin::{
-    BRAND_KIT_LOGO_VARIABLE_ID, BRAND_KIT_MANIFEST_FILE_NAME, BRAND_KIT_VOICE_NOTES_VARIABLE_ID,
-    BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID, DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
-    DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH, PLUGIN_MANIFEST_SCHEMA_VERSION, PLUGINS_DIR_NAME,
-    PluginSource, PluginWarningCode, brand_kit_color_variable_id, brand_kit_font_size_variable_id,
-    brand_kit_font_variable_id, read_applied_brand_kit,
+    BRAND_KIT_EXT_NAMESPACE, BRAND_KIT_LOGO_VARIABLE_ID, BRAND_KIT_MANIFEST_FILE_NAME,
+    BRAND_KIT_VOICE_NOTES_VARIABLE_ID, BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID,
+    DEFAULT_MAX_PLUGIN_MANIFEST_BYTES, DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+    PLUGIN_MANIFEST_SCHEMA_VERSION, PLUGINS_DIR_NAME, PluginSource, PluginWarningCode,
+    brand_kit_color_variable_id, brand_kit_font_size_variable_id, brand_kit_font_variable_id,
+    read_applied_brand_kit,
 };
 use zonda_proto::{Command, Transaction};
 use zonda_render::{
@@ -108,6 +109,7 @@ fn seed_project_with_text_card(dir: &Path) -> PathBuf {
             format: ExportFormat::Png,
             width: 320,
             height: 160,
+            copy_docs: Vec::new(),
         },
     );
 
@@ -604,6 +606,159 @@ async fn switching_brand_kits_updates_exported_png_and_single_undo_and_snapshot_
     );
 
     ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn switching_between_disjoint_brand_kits_detaches_stale_tokens_and_single_undo_restores_them()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let (daemon, config_dir, projects_dir) = spawn_test_daemon(tmp.path()).await;
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let project_dir = seed_project_with_text_card(&projects_dir.join("disjoint-brand-kits"));
+    let plugins_dir = project_dir.join(PLUGINS_DIR_NAME);
+
+    // Kit A defines extra tokens (`highlight` color, `display` font, `caption` font_size, logo, voice).
+    write_json(
+        &plugins_dir.join("kit-a.json"),
+        &format!(
+            r##"{{
+                "schema_version": {PLUGIN_MANIFEST_SCHEMA_VERSION},
+                "id": "custom.kit-a",
+                "name": "Kit A Extended",
+                "version": "1.0.0",
+                "palette": {{
+                    "primary": "#E02020",
+                    "highlight": "#FFD000"
+                }},
+                "typography": {{
+                    "heading": "Inter",
+                    "display": "Playfair Display"
+                }},
+                "font_sizes": {{
+                    "caption": 14.0
+                }},
+                "logo_path": "assets/kit-a-logo.png",
+                "voice_notes": "Kit A voice."
+            }}"##
+        ),
+    );
+    // Kit B defines only `primary` and `accent`, omitting Kit A's extra tokens.
+    write_json(
+        &plugins_dir.join("kit-b.json"),
+        &format!(
+            r##"{{
+                "schema_version": {PLUGIN_MANIFEST_SCHEMA_VERSION},
+                "id": "custom.kit-b",
+                "name": "Kit B Minimal",
+                "version": "1.0.0",
+                "palette": {{
+                    "primary": "#2050F0",
+                    "accent": "#10B981"
+                }}
+            }}"##
+        ),
+    );
+
+    let reloaded = client
+        .reload_plugins(Some(&project_dir), Some(&config_dir))
+        .await
+        .expect("reload disjoint kits");
+    assert!(reloaded.warnings.is_empty());
+
+    // Apply Kit A.
+    let _ = client
+        .apply_brand_kit(&project_dir, "custom.kit-a", Some(&config_dir))
+        .await
+        .expect("apply kit-a");
+    let snap_a = client.snapshot(&project_dir).await.expect("snap kit-a");
+    assert_eq!(
+        snap_a
+            .project
+            .variable("color.highlight")
+            .and_then(|v| v.ext.get(BRAND_KIT_EXT_NAMESPACE))
+            .and_then(|v| v.get("brand_kit_id"))
+            .and_then(|v| v.as_str()),
+        Some("custom.kit-a")
+    );
+    assert_eq!(
+        snap_a
+            .project
+            .variable("font_size.caption")
+            .and_then(|v| v.ext.get(BRAND_KIT_EXT_NAMESPACE))
+            .and_then(|v| v.get("brand_kit_id"))
+            .and_then(|v| v.as_str()),
+        Some("custom.kit-a")
+    );
+
+    // Switch to Kit B: omitted tokens from Kit A lose stale `zonda.brand_kit` tags,
+    // `asset.logo` and `voice.notes` clear & detach, and Kit B's tokens are tagged with `custom.kit-b`.
+    let _ = client
+        .apply_brand_kit(&project_dir, "custom.kit-b", Some(&config_dir))
+        .await
+        .expect("apply kit-b");
+    let snap_b = client.snapshot(&project_dir).await.expect("snap kit-b");
+    let meta_b = read_applied_brand_kit(&snap_b.project)
+        .expect("read ext b")
+        .expect("meta b");
+    assert_eq!(meta_b.brand_kit_id, "custom.kit-b");
+    assert!(
+        !snap_b
+            .project
+            .variable("color.highlight")
+            .expect("highlight still valid")
+            .ext
+            .contains_key(BRAND_KIT_EXT_NAMESPACE),
+        "omitted color.highlight must not keep stale kit-a tag"
+    );
+    assert!(
+        !snap_b
+            .project
+            .variable("font.display")
+            .expect("display still valid")
+            .ext
+            .contains_key(BRAND_KIT_EXT_NAMESPACE),
+        "omitted font.display must not keep stale kit-a tag"
+    );
+    assert!(
+        !snap_b
+            .project
+            .variable("font_size.caption")
+            .expect("caption still valid")
+            .ext
+            .contains_key(BRAND_KIT_EXT_NAMESPACE),
+        "omitted font_size.caption must not keep stale kit-a tag"
+    );
+    assert_eq!(
+        snap_b
+            .project
+            .variable(BRAND_KIT_LOGO_VARIABLE_ID)
+            .map(|v| (&v.value, v.ext.contains_key(BRAND_KIT_EXT_NAMESPACE))),
+        Some((&VariableValue::String(String::new()), false))
+    );
+    assert_eq!(
+        snap_b
+            .project
+            .variable(BRAND_KIT_VOICE_NOTES_VARIABLE_ID)
+            .map(|v| (&v.value, v.ext.contains_key(BRAND_KIT_EXT_NAMESPACE))),
+        Some((&VariableValue::String(String::new()), false))
+    );
+    assert_eq!(
+        snap_b
+            .project
+            .variable("color.accent")
+            .and_then(|v| v.ext.get(BRAND_KIT_EXT_NAMESPACE))
+            .and_then(|v| v.get("brand_kit_id"))
+            .and_then(|v| v.as_str()),
+        Some("custom.kit-b")
+    );
+
+    // Single Undo atomically restores ALL Kit A tokens, values, and `zonda.brand_kit` tags!
+    let _ = client.undo(&project_dir).await.expect("undo kit-b");
+    let snap_after_undo = client.snapshot(&project_dir).await.expect("snap undo");
+    assert_eq!(snap_after_undo.project.variables, snap_a.project.variables);
+    assert_eq!(snap_after_undo.project.ext, snap_a.project.ext);
+
     daemon.shutdown().await.expect("shutdown daemon");
 }
 
