@@ -514,7 +514,7 @@ pub fn build_apply_shader_filter_commands(
         }
     }
 
-    ext_state.validate_for_project(project)?;
+    ext_state.validate_structure()?;
     build_set_shader_effects_command(&ext_state)
 }
 
@@ -586,6 +586,28 @@ pub fn build_apply_clip_transition_commands(
         }
     }
 
+    let from_clip = from_track
+        .clips
+        .iter()
+        .find(|c| c.id == options.from_clip_id)
+        .ok_or_else(|| {
+            PluginError::Doc(DocError::MissingReference {
+                kind: "clip",
+                id: options.from_clip_id.clone(),
+            })
+        })?;
+    let to_clip = to_track
+        .clips
+        .iter()
+        .find(|c| c.id == options.to_clip_id)
+        .ok_or_else(|| {
+            PluginError::Doc(DocError::MissingReference {
+                kind: "clip",
+                id: options.to_clip_id.clone(),
+            })
+        })?;
+    let new_overlap = ClipTransitionBinding::overlap_range(from_clip, to_clip)?;
+
     let mut ext_state = read_shader_effects_ext(project)?.unwrap_or_default();
     let asset = ShaderAsset {
         id: entry.id.clone(),
@@ -615,18 +637,58 @@ pub fn build_apply_clip_transition_commands(
         enabled: true,
         params: options.params.clone(),
     };
+    binding.validate_structure()?;
 
     let list = ext_state
         .transitions
         .entry(options.composition_id.clone())
         .or_default();
+
+    // Ensure the new/updated transition does not conflict with any other active overlapping
+    // transition sharing either endpoint clip.
+    for existing in list.iter() {
+        if existing.id == binding.id || !existing.enabled {
+            continue;
+        }
+        let shares_endpoint = (existing.from_track_id == binding.from_track_id
+            && existing.from_clip_id == binding.from_clip_id)
+            || (existing.from_track_id == binding.to_track_id
+                && existing.from_clip_id == binding.to_clip_id)
+            || (existing.to_track_id == binding.from_track_id
+                && existing.to_clip_id == binding.from_clip_id)
+            || (existing.to_track_id == binding.to_track_id
+                && existing.to_clip_id == binding.to_clip_id);
+        if !shares_endpoint {
+            continue;
+        }
+        let existing_from = timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == existing.from_track_id)
+            .and_then(|t| t.clips.iter().find(|c| c.id == existing.from_clip_id));
+        let existing_to = timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == existing.to_track_id)
+            .and_then(|t| t.clips.iter().find(|c| c.id == existing.to_clip_id));
+        if let (Some(ef), Some(et)) = (existing_from, existing_to)
+            && let Ok(existing_overlap) = ClipTransitionBinding::overlap_range(ef, et)
+            && existing_overlap.intersects(new_overlap)
+        {
+            return Err(PluginError::Doc(DocError::InvalidField {
+                field: "ext.zonda.shader_effects.transitions",
+                reason: "conflicting overlapping transitions reference the same clip",
+            }));
+        }
+    }
+
     if let Some(existing) = list.iter_mut().find(|tr| tr.id == binding.id) {
         *existing = binding;
     } else {
         list.push(binding);
     }
 
-    ext_state.validate_for_project(project)?;
+    ext_state.validate_structure()?;
     build_set_shader_effects_command(&ext_state)
 }
 

@@ -999,7 +999,12 @@ fn evaluate_filter_bindings(
     Ok(out)
 }
 
-/// Reads and validates `Project.ext["zonda.shader_effects"]` against `project`, if present.
+/// Reads and structurally validates `Project.ext["zonda.shader_effects"]`, if present.
+///
+/// Validates schema version, shader asset bounds/hashes/params, filter/transition structure, and
+/// shader-kind integrity without requiring every previously-bound layer/clip/overlap to still
+/// exist (so timeline edits like `MoveClip`, `TrimClip`, and `RippleDelete` remain valid).
+/// Call [`AppliedShaderEffectsExt::validate_for_project`] when authoring or applying new bindings.
 pub fn read_shader_effects_ext(
     project: &Project,
 ) -> Result<Option<AppliedShaderEffectsExt>, DocError> {
@@ -1011,7 +1016,7 @@ pub fn read_shader_effects_ext(
             field: "ext.zonda.shader_effects",
             reason: "malformed shader_effects extension payload",
         })?;
-    parsed.validate_for_project(project)?;
+    parsed.validate_structure()?;
     Ok(Some(parsed))
 }
 

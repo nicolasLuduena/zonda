@@ -374,6 +374,33 @@ fn runtime_wgsl_filters_and_transitions_roundtrip_and_evaluate_deterministically
     let resolved = resolve_project_shader_path(&proj_dir, "assets/shaders/tint.wgsl")
         .expect("resolve valid shader path");
     assert_eq!(resolved, fs::canonicalize(&shader_file).expect("canonical"));
+
+    // 7. Subsequent timeline/layer edits that end a transition overlap or delete a filtered layer
+    // remain valid for Project::validate, persistence/reload, and pure eval(doc, t).
+    let mut edited = reloaded.clone();
+    if let CompositionKind::Timed { ref mut timeline } =
+        edited.compositions.get_mut("comp-timed").expect("timed").body
+    {
+        // Trim clip-a to [0, 400ms), ending its overlap with clip-b [500ms, 2000ms).
+        timeline.tracks[0].clips[0].duration = ms(400);
+    }
+    if let CompositionKind::Static { ref mut pages } =
+        edited.compositions.get_mut("comp-static").expect("static").body
+    {
+        // Remove the filtered static layer.
+        pages[0].layers.clear();
+    }
+    edited
+        .validate()
+        .expect("stale transition overlap or deleted filtered layer must not fail Project::validate");
+    save_project_dir(&proj_dir, &edited).expect("save edited project");
+    let (_, edited_reloaded) = load_project_dir(&proj_dir).expect("reload edited project");
+    let f_no_overlap = eval(&edited_reloaded, "comp-timed", ms(250)).expect("eval trimmed clip-a");
+    assert!(matches!(&f_no_overlap.layers[0], EvaluatedLayer::Filtered(_)));
+    let f_after_gap = eval(&edited_reloaded, "comp-timed", ms(600)).expect("eval non-overlapping clip-b");
+    assert!(matches!(&f_after_gap.layers[0], EvaluatedLayer::Image(img) if img.media_id == "img-b"));
+    let empty_static = eval_static_composition(&edited_reloaded, "comp-static").expect("eval empty static");
+    assert!(empty_static.layers.is_empty());
 }
 
 #[test]

@@ -7,12 +7,13 @@ use zonda_doc::{
     Clip, ColorRgba, Composition, CompositionKind, EvaluatedLayer, Layer, LayerKind,
     MAX_WGSL_SHADER_BYTES, MediaKind, MediaStorage, Page, ShaderParamValue, SmartMedia, Timeline,
     Track, TrackKind, Transform2D, eval, eval_static_composition, init_project_in_dir,
-    save_project_dir,
+    load_project_dir, save_project_dir,
 };
 use zonda_plugin::{
     PLUGINS_DIR_NAME, PluginSource, PluginWarningCode, SHADER_FILTER_COLOR_GRADE_ID,
     SHADER_PACK_MANIFEST_FILE_NAME, SHADER_TRANSITION_WIPE_HORIZONTAL_ID, ShaderFilterTarget,
 };
+use zonda_proto::{Command, RippleDeleteTarget, Transaction};
 use zonda_time::{FrameRate, Rational, Ticks};
 use zondad::{
     ApplyClipTransitionRequest, ApplyShaderFilterRequest, DaemonClient, DaemonConfig,
@@ -340,6 +341,123 @@ async fn zondad_reloads_wgsl_shader_packs_applies_undoable_filters_and_transitio
         .expect("mirror redo 2");
     let f_mid_redone = eval(mirror.project(), "comp-timed", ms(1_000)).expect("eval redone");
     assert!(matches!(f_mid_redone.layers.first(), Some(EvaluatedLayer::Transition(_))));
+
+    // 6. Apply a filter to timed clip `c1`, then run timeline edits (`TrimClip` ending the
+    // transition overlap and `RippleDelete` removing the filtered clip) through `zondad` —
+    // commits, reloads from disk, evals, and subsequent filter applies must all succeed.
+    let clip_filter_res = client
+        .apply_shader_filter(&ApplyShaderFilterRequest {
+            project_dir: proj_dir.to_string_lossy().into_owned(),
+            shader_id: SHADER_FILTER_COLOR_GRADE_ID.to_string(),
+            target: ShaderFilterTarget::TrackClip {
+                composition_id: "comp-timed".to_string(),
+                track_id: "t1".to_string(),
+                clip_id: "c1".to_string(),
+            },
+            binding_id: Some("fx-c1".to_string()),
+            params: BTreeMap::new(),
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("apply clip filter to c1");
+    mirror
+        .apply_ws_diff(
+            &client,
+            clip_filter_res.base_revision,
+            clip_filter_res.revision,
+            &clip_filter_res.diff,
+        )
+        .await
+        .expect("mirror clip filter");
+
+    let trim_tx = Transaction::single(
+        "Trim c1 to end transition overlap",
+        Command::TrimClip {
+            composition_id: "comp-timed".to_string(),
+            track_id: "t1".to_string(),
+            clip_id: "c1".to_string(),
+            timeline_in: ms(0),
+            duration: ms(400),
+            source_in: Ticks::ZERO,
+        },
+    )
+    .expect("build trim tx");
+    let trim_res = client
+        .dispatch_tx(&proj_dir, trim_tx)
+        .await
+        .expect("TrimClip ending transition overlap must commit cleanly");
+    mirror
+        .apply_ws_diff(
+            &client,
+            trim_res.base_revision,
+            trim_res.revision,
+            &trim_res.diff,
+        )
+        .await
+        .expect("mirror trim");
+    let f_trimmed = eval(mirror.project(), "comp-timed", ms(1_000)).expect("eval after trim");
+    assert!(
+        matches!(f_trimmed.layers.first(), Some(EvaluatedLayer::Image(img)) if img.media_id == "img-b"),
+        "non-overlapping transition must be skipped cleanly in eval"
+    );
+
+    let ripple_tx = Transaction::single(
+        "Ripple delete filtered clip c1",
+        Command::RippleDelete {
+            composition_id: "comp-timed".to_string(),
+            target: RippleDeleteTarget::Clip {
+                track_id: "t1".to_string(),
+                clip_id: "c1".to_string(),
+            },
+        },
+    )
+    .expect("build ripple delete tx");
+    let ripple_res = client
+        .dispatch_tx(&proj_dir, ripple_tx)
+        .await
+        .expect("RippleDelete of filtered/transitioned clip must commit cleanly");
+    mirror
+        .apply_ws_diff(
+            &client,
+            ripple_res.base_revision,
+            ripple_res.revision,
+            &ripple_res.diff,
+        )
+        .await
+        .expect("mirror ripple delete");
+
+    // Project persisted on disk with stale bindings must reload cleanly.
+    let (_, reloaded_from_disk) =
+        load_project_dir(&proj_dir).expect("project with stale bindings must reload from disk");
+    let _ = eval(&reloaded_from_disk, "comp-timed", ms(1_000)).expect("eval reloaded");
+
+    // Applying a new filter to remaining clip `c2` succeeds despite prior stale bindings.
+    let c2_filter_res = client
+        .apply_shader_filter(&ApplyShaderFilterRequest {
+            project_dir: proj_dir.to_string_lossy().into_owned(),
+            shader_id: SHADER_FILTER_COLOR_GRADE_ID.to_string(),
+            target: ShaderFilterTarget::TrackClip {
+                composition_id: "comp-timed".to_string(),
+                track_id: "t2".to_string(),
+                clip_id: "c2".to_string(),
+            },
+            binding_id: Some("fx-c2".to_string()),
+            params: BTreeMap::new(),
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("applying new filter after stale bindings must succeed");
+    mirror
+        .apply_ws_diff(
+            &client,
+            c2_filter_res.base_revision,
+            c2_filter_res.revision,
+            &c2_filter_res.diff,
+        )
+        .await
+        .expect("mirror c2 filter");
+    let f_c2 = eval(mirror.project(), "comp-timed", ms(1_000)).expect("eval filtered c2");
+    assert!(matches!(f_c2.layers.first(), Some(EvaluatedLayer::Filtered(_))));
 
     daemon.shutdown().await.expect("shutdown zondad");
 }

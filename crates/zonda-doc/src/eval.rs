@@ -617,28 +617,38 @@ fn eval_timed_timeline(
             if !from_track.visible || !to_track.visible {
                 continue;
             }
+            if !matches!(from_track.kind, TrackKind::Video | TrackKind::Overlay)
+                || !matches!(to_track.kind, TrackKind::Video | TrackKind::Overlay)
+            {
+                continue;
+            }
             let Some(from_clip) = from_track.clips.iter().find(|c| c.id == tr.from_clip_id) else {
                 continue;
             };
             let Some(to_clip) = to_track.clips.iter().find(|c| c.id == tr.to_clip_id) else {
                 continue;
             };
-            let overlap = ClipTransitionBinding::overlap_range(from_clip, to_clip)?;
+            let Ok(overlap) = ClipTransitionBinding::overlap_range(from_clip, to_clip) else {
+                continue;
+            };
             if !overlap.contains(t) {
+                continue;
+            }
+            let from_key = (from_track.id.as_str(), from_clip.id.as_str());
+            let to_key = (to_track.id.as_str(), to_clip.id.as_str());
+            if transition_skip_set.contains(&from_key)
+                || transition_skip_set.contains(&to_key)
+                || transition_emit_map.contains_key(&from_key)
+                || transition_emit_map.contains_key(&to_key)
+            {
                 continue;
             }
             let elapsed_ticks = t.checked_sub(overlap.start)?;
             let overlap_duration = overlap.end.checked_sub(overlap.start)?;
             let (emit_key, skip_key) = if to_idx >= from_idx {
-                (
-                    (to_track.id.as_str(), to_clip.id.as_str()),
-                    (from_track.id.as_str(), from_clip.id.as_str()),
-                )
+                (to_key, from_key)
             } else {
-                (
-                    (from_track.id.as_str(), from_clip.id.as_str()),
-                    (to_track.id.as_str(), to_clip.id.as_str()),
-                )
+                (from_key, to_key)
             };
             transition_skip_set.insert(skip_key);
             transition_emit_map.insert(
