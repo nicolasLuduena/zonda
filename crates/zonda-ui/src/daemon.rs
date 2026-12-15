@@ -292,6 +292,68 @@ pub struct ProjectSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxResult {
+    pub project_dir: String,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandArgKind {
+    String,
+    Path,
+    Bcp47Locale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandArgSpec {
+    pub name: String,
+    pub label_key: String,
+    pub kind: CommandArgKind,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandDescriptor {
+    pub id: String,
+    pub title_key: String,
+    pub category_key: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+    pub requires_project: bool,
+    #[serde(default)]
+    pub args: Vec<CommandArgSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchableProject {
+    pub path: String,
+    pub title: String,
+    pub last_opened: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandRegistryResponse {
+    pub schema_version: u32,
+    pub active_project: Option<String>,
+    pub commands: Vec<CommandDescriptor>,
+    pub projects: Vec<SearchableProject>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WsEvent {
     Hello {
@@ -545,6 +607,52 @@ impl DaemonConnection {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/snapshot", &body)
+            .await
+    }
+
+    pub async fn list_commands(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<CommandRegistryResponse, DaemonError> {
+        let mut params = Vec::new();
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        let uri = if params.is_empty() {
+            "/v1/commands".to_string()
+        } else {
+            format!("/v1/commands?{}", params.join("&"))
+        };
+        self.request_no_body(Method::GET, &uri).await
+    }
+
+    pub async fn undo(&self, project_dir: &Path) -> Result<TxResult, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/undo", &body)
+            .await
+    }
+
+    pub async fn redo(&self, project_dir: &Path) -> Result<TxResult, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/redo", &body)
             .await
     }
 
@@ -1510,6 +1618,9 @@ pub enum BridgeCommand {
     OpenFolder { path: PathBuf },
     SwitchProject { path: PathBuf },
     RefreshProjects,
+    FetchCommands,
+    Undo,
+    Redo,
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -1521,6 +1632,7 @@ pub enum BridgeEvent {
         recent_projects: Vec<RegistryEntry>,
         active_mirror: Option<ReadOnlyMirror>,
         ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
     },
     Disconnected {
         reason: String,
@@ -1529,6 +1641,10 @@ pub enum BridgeEvent {
         recent_projects: Vec<RegistryEntry>,
         active_mirror: Option<ReadOnlyMirror>,
         ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
+    },
+    CommandsLoaded {
+        registry: CommandRegistryResponse,
     },
     MirrorSynced {
         mirror: ReadOnlyMirror,
@@ -1544,6 +1660,9 @@ pub enum BridgeEvent {
 pub enum BridgeActionErrorKind {
     CreateProject,
     OpenProject,
+    Undo,
+    Redo,
+    FetchCommands,
 }
 
 struct BridgeRequest {
@@ -1662,6 +1781,14 @@ impl DaemonBridge {
                             ws_stream = Some(ws);
                         }
 
+                        let command_registry = c
+                            .list_commands(
+                                active_mirror.as_ref().map(|m| m.project_dir()),
+                                Some(&paths.config_dir),
+                            )
+                            .await
+                            .ok();
+
                         let disc = c.discovery();
                         let boot_ev = BridgeEvent::Connected {
                             pid: disc.pid,
@@ -1669,6 +1796,7 @@ impl DaemonBridge {
                             recent_projects,
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
+                            command_registry,
                         };
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
@@ -1690,6 +1818,10 @@ impl DaemonBridge {
                                     let ws_target =
                                         active_mirror.as_ref().map(|m| m.project_dir());
                                     ws_stream = reconnected.connect_ws(ws_target).await.ok();
+                                    let command_registry = reconnected
+                                        .list_commands(ws_target, Some(&paths.config_dir))
+                                        .await
+                                        .ok();
                                     let disc = reconnected.discovery();
                                     push_event(
                                         &inbox_bg,
@@ -1700,6 +1832,7 @@ impl DaemonBridge {
                                             recent_projects,
                                             active_mirror: active_mirror.clone(),
                                             ws_live: ws_stream.is_some(),
+                                            command_registry,
                                         },
                                     );
                                     conn = Some(reconnected);
@@ -1928,6 +2061,10 @@ async fn handle_ws_disconnect(
             .await
             .map(|r| r.projects)
             .unwrap_or_default();
+        let command_registry = c
+            .list_commands(None, Some(&paths.config_dir))
+            .await
+            .ok();
         push_event(
             inbox,
             waker,
@@ -1935,6 +2072,7 @@ async fn handle_ws_disconnect(
                 recent_projects,
                 active_mirror: None,
                 ws_live,
+                command_registry,
             },
         );
     }
@@ -1975,11 +2113,19 @@ async fn handle_bridge_command(
                         .await
                         .map(|r| r.projects)
                         .unwrap_or_default();
+                    let command_registry = c
+                        .list_commands(
+                            active_mirror.as_ref().map(|m| m.project_dir()),
+                            Some(&paths.config_dir),
+                        )
+                        .await
+                        .ok();
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
+                            command_registry,
                         },
                         None,
                     )
@@ -2018,11 +2164,19 @@ async fn handle_bridge_command(
                         .await
                         .map(|r| r.projects)
                         .unwrap_or_default();
+                    let command_registry = c
+                        .list_commands(
+                            active_mirror.as_ref().map(|m| m.project_dir()),
+                            Some(&paths.config_dir),
+                        )
+                        .await
+                        .ok();
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
+                            command_registry,
                         },
                         None,
                     )
@@ -2047,14 +2201,24 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::RefreshProjects => match c.list_projects(Some(&paths.config_dir)).await {
-            Ok(reg) => (
-                BridgeEvent::ProjectsUpdated {
-                    recent_projects: reg.projects,
-                    active_mirror: active_mirror.clone(),
-                    ws_live: ws_stream.is_some(),
-                },
-                None,
-            ),
+            Ok(reg) => {
+                let command_registry = c
+                    .list_commands(
+                        active_mirror.as_ref().map(|m| m.project_dir()),
+                        Some(&paths.config_dir),
+                    )
+                    .await
+                    .ok();
+                (
+                    BridgeEvent::ProjectsUpdated {
+                        recent_projects: reg.projects,
+                        active_mirror: active_mirror.clone(),
+                        ws_live: ws_stream.is_some(),
+                        command_registry,
+                    },
+                    None,
+                )
+            }
             Err(err) => {
                 if matches!(err, DaemonError::Transport { .. }) {
                     *conn = None;
@@ -2068,6 +2232,100 @@ async fn handle_bridge_command(
                 )
             }
         },
+        BridgeCommand::FetchCommands => {
+            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            match c.list_commands(active_dir, Some(&paths.config_dir)).await {
+                Ok(registry) => (BridgeEvent::CommandsLoaded { registry }, None),
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::FetchCommands,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::Undo | BridgeCommand::Redo => {
+            let is_undo = matches!(cmd, BridgeCommand::Undo);
+            let err_kind = if is_undo {
+                BridgeActionErrorKind::Undo
+            } else {
+                BridgeActionErrorKind::Redo
+            };
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: err_kind,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+
+            let res = if is_undo {
+                c.undo(&project_dir).await
+            } else {
+                c.redo(&project_dir).await
+            };
+
+            match res {
+                Ok(_tx) => {
+                    let fresh_mirror = match ReadOnlyMirror::baseline(c, &project_dir).await {
+                        Ok(m) => {
+                            *active_mirror = Some(m.clone());
+                            Some(m)
+                        }
+                        Err(_) => active_mirror.clone(),
+                    };
+                    let recent_projects = c
+                        .list_projects(Some(&paths.config_dir))
+                        .await
+                        .map(|r| r.projects)
+                        .unwrap_or_default();
+                    let command_registry = c
+                        .list_commands(Some(&project_dir), Some(&paths.config_dir))
+                        .await
+                        .ok();
+                    (
+                        BridgeEvent::ProjectsUpdated {
+                            recent_projects,
+                            active_mirror: fresh_mirror,
+                            ws_live: ws_stream.is_some(),
+                            command_registry,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: err_kind,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
     }
 }
 

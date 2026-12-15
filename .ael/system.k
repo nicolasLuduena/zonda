@@ -1058,6 +1058,7 @@ impl.Bind(ref.component("zondad")) {
     owns = [impl.glob("crates/zondad/src/**")]
     code = [
         impl.symbol("chat::ChatManager")
+        impl.symbol("commands::CommandRegistry")
         impl.symbol("media_tool::run_media_tool_subprocess")
         impl.symbol("discovery::DiscoveryInfo")
         impl.symbol("mcp::DaemonAgentHost")
@@ -1087,6 +1088,9 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("theme::DirectionCTheme")
         impl.symbol("daemon::DaemonConnection")
         impl.symbol("daemon::ReadOnlyMirror")
+        impl.symbol("palette::PaletteState")
+        impl.symbol("palette::build_palette_items")
+        impl.symbol("palette::filter_palette_items")
         impl.symbol("shell::run_shell")
     ]
 }
@@ -1120,6 +1124,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
+        impl.file("crates/zondad/tests/acceptance_command_registry.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_social_copy_helpers.rs")
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
@@ -1151,6 +1156,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
+        impl.file("crates/zondad/tests/acceptance_command_registry.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_social_copy_helpers.rs")
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
@@ -1235,6 +1241,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_social_copy_helpers.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
+        impl.file("crates/zondad/tests/acceptance_command_registry.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
@@ -1243,6 +1250,8 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda/tests/acceptance_daemon_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_command_palette.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
     ]
 }
 
@@ -1251,6 +1260,8 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_shell.rs")
         impl.file("crates/zonda-ui/tests/acceptance_workspace_layout.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_command_palette.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
     ]
 }
 

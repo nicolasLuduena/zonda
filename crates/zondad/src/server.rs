@@ -39,6 +39,7 @@ use zonda_time::Ticks;
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback};
 use crate::client::DaemonClient;
+use crate::commands::{CommandRegistry, CommandRegistryResponse, SearchableProject};
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
     generate_bearer_token, remove_discovery_if_owned, resolve_config_dir, resolve_projects_dir,
@@ -254,6 +255,7 @@ pub(crate) struct AppState {
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
     pub(crate) chats: Arc<ChatManager>,
+    command_registry: Arc<CommandRegistry>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -591,12 +593,14 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
                     chats,
+                    command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
                 };
 
                 let router = Router::new()
                     .route("/v1/health", get(handle_health))
+                    .route("/v1/commands", get(handle_list_commands))
                     .route("/v1/projects", get(handle_list_projects))
                     .route("/v1/projects/new", post(handle_new_project))
                     .route("/v1/projects/open", post(handle_open_project))
@@ -809,12 +813,65 @@ struct SkillsQuery {
     locale: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandsQuery {
+    project: Option<String>,
+    config_dir: Option<String>,
+}
+
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_string(),
         pid: state.pid,
         protocol_version: DAEMON_PROTOCOL_VERSION,
     })
+}
+
+async fn handle_list_commands(
+    State(state): State<AppState>,
+    Query(query): Query<CommandsQuery>,
+) -> Result<Json<CommandRegistryResponse>, ApiError> {
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let project_registry = ProjectRegistry::load(&cfg_dir)?;
+
+    let (active_project, can_undo, can_redo) = match query.project.as_deref() {
+        Some(raw) => {
+            let (canonical_dir, session_lock) = state.get_or_open_session(raw).await?;
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            let can_undo = session.engine.can_undo();
+            let can_redo = session.engine.can_redo();
+            drop(session);
+            (
+                Some(canonical_dir.to_string_lossy().into_owned()),
+                can_undo,
+                can_redo,
+            )
+        }
+        None => (None, false, false),
+    };
+
+    let projects = project_registry
+        .projects
+        .into_iter()
+        .map(|entry| {
+            let is_active = active_project.as_deref() == Some(entry.path.as_str());
+            SearchableProject {
+                path: entry.path,
+                title: entry.title,
+                last_opened: entry.last_opened,
+                is_active,
+            }
+        })
+        .collect();
+
+    Ok(Json(state.command_registry.snapshot(
+        active_project,
+        can_undo,
+        can_redo,
+        projects,
+    )))
 }
 
 async fn handle_list_projects(
@@ -2229,6 +2286,7 @@ impl IntoResponse for ApiError {
             | DaemonError::InvalidUtf8 { .. }
             | DaemonError::UnsupportedRegistryVersion { .. }
             | DaemonError::InvalidRegistryEntry { .. }
+            | DaemonError::InvalidCommandDescriptor { .. }
             | DaemonError::MissingHomeDir => StatusCode::BAD_REQUEST,
             DaemonError::NonLoopbackBind { .. } => StatusCode::FORBIDDEN,
             DaemonError::AlreadyRunning { .. }

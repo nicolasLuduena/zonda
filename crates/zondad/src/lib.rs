@@ -10,6 +10,7 @@
 
 pub mod chat;
 pub mod client;
+pub mod commands;
 pub mod discovery;
 pub mod error;
 pub mod mcp;
@@ -23,6 +24,10 @@ mod time;
 
 pub use chat::ChatManager;
 pub use client::{DaemonClient, WsEventStream, find_zondad_binary};
+pub use commands::{
+    COMMAND_REGISTRY_SCHEMA_VERSION, CommandArgKind, CommandArgSpec, CommandDescriptor,
+    CommandRegistry, CommandRegistryResponse, SearchableProject,
+};
 pub use discovery::{
     DAEMON_PROTOCOL_VERSION, DISCOVERY_FILE_NAME, DiscoveryInfo, InstanceLock, LOCK_FILE_NAME,
     ensure_runtime_dir_0700, generate_bearer_token, resolve_config_dir, resolve_projects_dir,
