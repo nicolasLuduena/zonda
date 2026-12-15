@@ -853,8 +853,13 @@ struct CommandsQuery {
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let status = if *state.shutdown_tx.borrow() {
+        "shutting_down"
+    } else {
+        "ok"
+    };
     Json(HealthResponse {
-        status: "ok".to_string(),
+        status: status.to_string(),
         pid: state.pid,
         protocol_version: DAEMON_PROTOCOL_VERSION,
     })
