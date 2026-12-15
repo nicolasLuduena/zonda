@@ -602,3 +602,172 @@ async fn external_disk_edit_broadcasts_resync_required_before_tx_and_mirror_resy
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn unfiltered_ws_stream_ignores_other_project_events_and_handles_lagged_empty_resync() {
+    let tmp = TempDir::new().expect("tempdir");
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let dir_a = tmp.path().join("proj-a");
+    let dir_b = tmp.path().join("proj-b");
+    let created_a = client
+        .new_project("Project A", Some(&dir_a), None, None)
+        .await
+        .expect("create A");
+    let created_b = client
+        .new_project("Project B", Some(&dir_b), None, None)
+        .await
+        .expect("create B");
+    let canonical_a = PathBuf::from(&created_a.project_dir);
+    let canonical_b = PathBuf::from(&created_b.project_dir);
+
+    for canonical in [&canonical_a, &canonical_b] {
+        let (_, mut doc) = load_project_dir(canonical).expect("load");
+        doc.compositions.insert(
+            "c1".to_string(),
+            Composition {
+                id: "c1".to_string(),
+                name: "Main".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "p1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        layers: vec![],
+                    }],
+                },
+            },
+        );
+        save_project_dir(canonical, &doc).expect("save");
+    }
+
+    let mut mirror_a = DocumentMirror::baseline(&client, &canonical_a)
+        .await
+        .expect("baseline A");
+    let _ = client.snapshot(&canonical_b).await.expect("baseline B");
+    assert_eq!(mirror_a.revision(), 0);
+
+    // Connect an UNFILTERED WebSocket stream (`None`) receiving events for both A and B.
+    let mut ws = client.connect_ws(None).await.expect("connect unfiltered ws");
+    let _ = ws.next_message().await; // Hello
+
+    // 1. Dispatch a transaction on project B (revision 0 -> 1).
+    let tx_b = Transaction::single(
+        "Create B deliverable",
+        ProtoCommand::CreateDeliverable {
+            deliverable: Deliverable {
+                id: "deliv-b".to_string(),
+                name: "From Project B".to_string(),
+                composition_id: "c1".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 64,
+            },
+        },
+    )
+    .expect("tx_b");
+    let _ = client
+        .dispatch_tx(&canonical_b, tx_b)
+        .await
+        .expect("dispatch B");
+
+    let ws_b = tokio::time::timeout(Duration::from_millis(100), ws.next_message())
+        .await
+        .expect("timeout ws_b")
+        .expect("ws open")
+        .expect("valid ws_b");
+    let outcome_b = mirror_a
+        .apply_ws_message(&client, &ws_b)
+        .await
+        .expect("apply_ws_message for B");
+    assert_eq!(
+        outcome_b, None,
+        "mirror_a must ignore Diff messages targeting project B"
+    );
+    assert_eq!(mirror_a.revision(), 0);
+    assert!(!mirror_a.project().deliverables.contains_key("deliv-b"));
+
+    // 2. Unrelated project B ResyncRequired must also be ignored without resyncing A.
+    let resync_b = WsServerMessage::ResyncRequired {
+        project_dir: created_b.project_dir.clone(),
+        latest_revision: 1,
+    };
+    let outcome_resync_b = mirror_a
+        .apply_ws_message(&client, &resync_b)
+        .await
+        .expect("apply_ws_message for B ResyncRequired");
+    assert_eq!(
+        outcome_resync_b, None,
+        "mirror_a must ignore ResyncRequired targeting project B"
+    );
+
+    // 3. Project A's own diff (0 -> 1) applies cleanly incrementally without spurious resync.
+    let tx_a = Transaction::single(
+        "Create A deliverable",
+        ProtoCommand::CreateDeliverable {
+            deliverable: Deliverable {
+                id: "deliv-a".to_string(),
+                name: "From Project A".to_string(),
+                composition_id: "c1".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 64,
+            },
+        },
+    )
+    .expect("tx_a");
+    let _ = client
+        .dispatch_tx(&canonical_a, tx_a)
+        .await
+        .expect("dispatch A");
+
+    let ws_a = tokio::time::timeout(Duration::from_millis(100), ws.next_message())
+        .await
+        .expect("timeout ws_a")
+        .expect("ws open")
+        .expect("valid ws_a");
+    let outcome_a = mirror_a
+        .apply_ws_message(&client, &ws_a)
+        .await
+        .expect("apply_ws_message for A");
+    assert_eq!(
+        outcome_a,
+        Some(MirrorSyncOutcome::Applied { revision: 1 }),
+        "mirror_a must apply its own diff incrementally"
+    );
+    assert_eq!(mirror_a.revision(), 1);
+    assert!(mirror_a.project().deliverables.contains_key("deliv-a"));
+    assert!(!mirror_a.project().deliverables.contains_key("deliv-b"));
+
+    // 4. Empty project_dir on lagged unfiltered ResyncRequired DOES resync mirror_a.
+    let lagged_resync = WsServerMessage::ResyncRequired {
+        project_dir: String::new(),
+        latest_revision: 0,
+    };
+    let outcome_lagged = mirror_a
+        .apply_ws_message(&client, &lagged_resync)
+        .await
+        .expect("apply lagged ResyncRequired");
+    assert_eq!(
+        outcome_lagged,
+        Some(MirrorSyncOutcome::Resynced {
+            expected_base_revision: 1,
+            observed_base_revision: 0,
+            revision: 1,
+        })
+    );
+    let snap_a = client.snapshot(&canonical_a).await.expect("snap A");
+    assert_eq!(mirror_a.project(), &snap_a.project);
+
+    daemon.shutdown().await.expect("shutdown");
+}

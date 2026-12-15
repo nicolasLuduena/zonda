@@ -99,6 +99,10 @@ impl DocumentMirror {
     }
 
     /// Reconciles any incoming [`WsServerMessage`] (`Diff`, `ResyncRequired`, or `Hello`).
+    ///
+    /// Returns `Ok(None)` for `Hello` or messages targeting a different project than `self.project_dir`.
+    /// A `ResyncRequired` with an empty `project_dir` (emitted on an unfiltered lagged WebSocket)
+    /// always triggers a full-state snapshot resync.
     pub async fn apply_ws_message(
         &mut self,
         client: &DaemonClient,
@@ -107,20 +111,26 @@ impl DocumentMirror {
         match message {
             WsServerMessage::Hello { .. } => Ok(None),
             WsServerMessage::Diff {
-                project_dir: _,
+                project_dir,
                 base_revision,
                 revision,
                 diff,
             } => {
+                if Path::new(project_dir) != self.project_dir.as_path() {
+                    return Ok(None);
+                }
                 let outcome = self
                     .apply_ws_diff(client, *base_revision, *revision, diff)
                     .await?;
                 Ok(Some(outcome))
             }
             WsServerMessage::ResyncRequired {
-                project_dir: _,
+                project_dir,
                 latest_revision,
             } => {
+                if !project_dir.is_empty() && Path::new(project_dir) != self.project_dir.as_path() {
+                    return Ok(None);
+                }
                 let local_revision = self.revision;
                 let snapshot = client.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
