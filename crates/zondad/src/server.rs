@@ -201,13 +201,15 @@ fn compute_project_hashes(canonical_dir: &Path) -> Result<(String, Option<String
     Ok((doc_hash, hist_hash))
 }
 
+type PluginCache = Arc<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>>>;
+
 #[derive(Clone)]
 struct AppState {
     pid: u32,
     default_config_dir: Option<PathBuf>,
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
-    plugins: Arc<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>>>,
+    plugins: PluginCache,
     ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
 }

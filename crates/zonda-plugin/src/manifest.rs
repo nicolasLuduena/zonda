@@ -287,13 +287,13 @@ impl PluginManifest {
         validate_plugin_identifier(id, "manifest.id")?;
         validate_label(name, "manifest.name")?;
         validate_label(version, "manifest.version")?;
-        if let Some(desc) = description {
-            if desc.contains('\0') {
-                return Err(PluginError::InvalidField {
-                    field: "manifest.description",
-                    reason: "description cannot contain NUL bytes",
-                });
-            }
+        if let Some(desc) = description
+            && desc.contains('\0')
+        {
+            return Err(PluginError::InvalidField {
+                field: "manifest.description",
+                reason: "description cannot contain NUL bytes",
+            });
         }
         if platform_presets.len() > DEFAULT_MAX_PRESETS_PER_MANIFEST {
             return Err(PluginError::InvalidField {
