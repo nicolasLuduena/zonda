@@ -1,0 +1,528 @@
+use std::env;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use zonda_doc::{validate_json_depth, validate_no_traversal};
+use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
+
+use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
+use crate::error::DaemonError;
+use crate::protocol::{
+    ErrorResponse, HealthResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest,
+    ProjectOpenRequest, ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse,
+    WsServerMessage,
+};
+use crate::registry::ProjectRegistry;
+
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Authenticated loopback HTTP + WebSocket client for `zondad`.
+#[derive(Clone)]
+pub struct DaemonClient {
+    discovery: DiscoveryInfo,
+}
+
+impl fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("discovery", &self.discovery)
+            .finish()
+    }
+}
+
+/// Authenticated WebSocket stream receiving [`WsServerMessage`] frames from `zondad`.
+pub struct WsEventStream {
+    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl fmt::Debug for WsEventStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsEventStream").finish_non_exhaustive()
+    }
+}
+
+impl WsEventStream {
+    /// Reads the next decoded [`WsServerMessage`], transparently answering WebSocket Ping frames.
+    pub async fn next_message(&mut self) -> Option<Result<WsServerMessage, DaemonError>> {
+        loop {
+            let frame = self.inner.next().await?;
+            match frame {
+                Ok(WsMessage::Text(text)) => {
+                    let bytes = text.as_bytes();
+                    if bytes.len() > MAX_RESPONSE_BYTES {
+                        return Some(Err(DaemonError::PayloadTooLarge {
+                            actual: bytes.len(),
+                            max: MAX_RESPONSE_BYTES,
+                        }));
+                    }
+                    if let Err(err) = validate_json_depth(bytes, DEFAULT_MAX_PROTO_JSON_DEPTH) {
+                        return Some(Err(DaemonError::Doc(err)));
+                    }
+                    let parsed = serde_json::from_str::<WsServerMessage>(text.as_str())
+                        .map_err(|source| DaemonError::MalformedJson { source });
+                    return Some(parsed);
+                }
+                Ok(WsMessage::Ping(payload)) => {
+                    if let Err(err) = self.inner.send(WsMessage::Pong(payload)).await {
+                        return Some(Err(DaemonError::Transport {
+                            reason: err.to_string(),
+                        }));
+                    }
+                }
+                Ok(WsMessage::Pong(_)) => continue,
+                Ok(WsMessage::Close(_)) => return None,
+                Ok(WsMessage::Binary(_)) => {
+                    return Some(Err(DaemonError::Transport {
+                        reason: "unexpected binary WebSocket frame".to_string(),
+                    }));
+                }
+                Ok(WsMessage::Frame(_)) => continue,
+                Err(err) => {
+                    return Some(Err(DaemonError::Transport {
+                        reason: err.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    pub async fn close(mut self) -> Result<(), DaemonError> {
+        let _ = self.inner.close(None).await;
+        Ok(())
+    }
+}
+
+impl DaemonClient {
+    pub fn from_discovery(discovery: DiscoveryInfo) -> Self {
+        Self { discovery }
+    }
+
+    pub fn discovery(&self) -> &DiscoveryInfo {
+        &self.discovery
+    }
+
+    /// Connects to an already-running healthy `zondad` in `runtime_dir`, or auto-spawns a detached
+    /// `zondad` process and waits for it to publish a healthy `daemon.json` (ADR-0002).
+    pub async fn connect_or_spawn(
+        runtime_dir: &Path,
+        config_dir: Option<&Path>,
+        projects_dir: Option<&Path>,
+    ) -> Result<Self, DaemonError> {
+        validate_no_traversal(runtime_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        if let Some(proj) = projects_dir {
+            validate_no_traversal(proj)?;
+        }
+
+        if let Some(client) = try_connect_healthy(runtime_dir).await {
+            return Ok(client);
+        }
+
+        spawn_detached_daemon(runtime_dir, config_dir, projects_dir)?;
+
+        let deadline = Instant::now() + AUTO_SPAWN_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(client) = try_connect_healthy(runtime_dir).await {
+                return Ok(client);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+
+        Err(DaemonError::StartupTimeout {
+            runtime_dir: runtime_dir.to_path_buf(),
+        })
+    }
+
+    /// Connects to an already-running healthy `zondad` in `runtime_dir` without spawning one.
+    pub async fn connect_existing(runtime_dir: &Path) -> Result<Self, DaemonError> {
+        let info = DiscoveryInfo::read_from_dir(runtime_dir)?;
+        let client = Self::from_discovery(info);
+        let health = client.health().await?;
+        if health.status != "ok" || health.protocol_version != DAEMON_PROTOCOL_VERSION {
+            return Err(DaemonError::Transport {
+                reason: "daemon health probe returned unexpected status or protocol_version"
+                    .to_string(),
+            });
+        }
+        Ok(client)
+    }
+
+    pub async fn health(&self) -> Result<HealthResponse, DaemonError> {
+        self.request_no_body(Method::GET, "/v1/health").await
+    }
+
+    pub async fn list_projects(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<ProjectRegistry, DaemonError> {
+        let path_and_query = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/projects?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/projects".to_string(),
+        };
+        self.request_no_body(Method::GET, &path_and_query).await
+    }
+
+    pub async fn new_project(
+        &self,
+        name: &str,
+        dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        projects_dir: Option<&Path>,
+    ) -> Result<ProjectInfoResponse, DaemonError> {
+        let req = ProjectNewRequest {
+            name: name.to_string(),
+            dir: dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+            projects_dir: projects_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/projects/new", &req)
+            .await
+    }
+
+    pub async fn open_project(
+        &self,
+        path: &Path,
+        config_dir: Option<&Path>,
+    ) -> Result<ProjectInfoResponse, DaemonError> {
+        let req = ProjectOpenRequest {
+            path: path.to_string_lossy().into_owned(),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/projects/open", &req)
+            .await
+    }
+
+    pub async fn snapshot(&self, project_dir: &Path) -> Result<ProjectSnapshot, DaemonError> {
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshot", &req)
+            .await
+    }
+
+    pub async fn dispatch_tx(
+        &self,
+        project_dir: &Path,
+        transaction: Transaction,
+    ) -> Result<TxResponse, DaemonError> {
+        let req = TxDispatchRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            transaction,
+        };
+        self.request_json(Method::POST, "/v1/projects/tx", &req)
+            .await
+    }
+
+    pub async fn undo(&self, project_dir: &Path) -> Result<TxResponse, DaemonError> {
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/undo", &req)
+            .await
+    }
+
+    pub async fn redo(&self, project_dir: &Path) -> Result<TxResponse, DaemonError> {
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/redo", &req)
+            .await
+    }
+
+    pub async fn shutdown(&self) -> Result<(), DaemonError> {
+        let _: ShutdownResponse = self.request_no_body(Method::POST, "/v1/shutdown").await?;
+        Ok(())
+    }
+
+    /// Opens an authenticated loopback WebSocket event stream (optionally scoped to `project_dir`).
+    pub async fn connect_ws(
+        &self,
+        project_dir: Option<&Path>,
+    ) -> Result<WsEventStream, DaemonError> {
+        let query = match project_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!("?project={}", percent_encode_query_value(&dir.to_string_lossy()))
+            }
+            None => String::new(),
+        };
+
+        let (_, host_str) = connect_loopback_stream(self.discovery.port).await?;
+        let url = format!("ws://{host_str}/v1/ws{query}");
+
+        let mut request = url
+            .into_client_request()
+            .map_err(|err| DaemonError::Transport {
+                reason: err.to_string(),
+            })?;
+        let host_val = host_str.parse().map_err(|_| DaemonError::Transport {
+            reason: "invalid loopback Host header".to_string(),
+        })?;
+        let auth_val = format!("Bearer {}", self.discovery.token)
+            .parse()
+            .map_err(|_| DaemonError::Transport {
+                reason: "invalid bearer token header".to_string(),
+            })?;
+        request.headers_mut().insert(HOST, host_val);
+        request.headers_mut().insert(AUTHORIZATION, auth_val);
+
+        let (ws_stream, _resp) =
+            tokio_tungstenite::connect_async(request)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("WebSocket connection failed: {err}"),
+                })?;
+
+        Ok(WsEventStream { inner: ws_stream })
+    }
+
+    async fn request_no_body<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+    ) -> Result<R, DaemonError> {
+        self.send_raw(method, path_and_query, Bytes::new(), false)
+            .await
+    }
+
+    async fn request_json<T: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: &T,
+    ) -> Result<R, DaemonError> {
+        let payload =
+            serde_json::to_vec(body).map_err(|source| DaemonError::MalformedJson { source })?;
+        self.send_raw(method, path_and_query, Bytes::from(payload), true)
+            .await
+    }
+
+    async fn send_raw<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Bytes,
+        has_json_body: bool,
+    ) -> Result<R, DaemonError> {
+        let (stream, host_value) = connect_loopback_stream(self.discovery.port).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("HTTP handshake failed: {err}"),
+                })?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let auth_value = format!("Bearer {}", self.discovery.token);
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header(HOST, host_value)
+            .header(AUTHORIZATION, auth_value);
+        if has_json_body {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+
+        let req = builder
+            .body(Full::new(body))
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("failed to construct HTTP request: {err}"),
+            })?;
+
+        let response = sender
+            .send_request(req)
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("HTTP request failed: {err}"),
+            })?;
+
+        let status = response.status();
+        let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("failed to read HTTP response body: {err}"),
+            })?;
+        let bytes = collected.to_bytes();
+
+        if status != StatusCode::OK {
+            let message = serde_json::from_slice::<ErrorResponse>(&bytes)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_string());
+            return Err(DaemonError::HttpStatus {
+                status: status.as_u16(),
+                message,
+            });
+        }
+
+        validate_json_depth(&bytes, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|source| DaemonError::InvalidUtf8 { source })?;
+        serde_json::from_str(text).map_err(|source| DaemonError::MalformedJson { source })
+    }
+}
+
+async fn connect_loopback_stream(port: u16) -> Result<(TcpStream, String), DaemonError> {
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(stream) => Ok((stream, format!("127.0.0.1:{port}"))),
+        Err(v4_err) => match TcpStream::connect(("::1", port)).await {
+            Ok(stream) => Ok((stream, format!("[::1]:{port}"))),
+            Err(_) => Err(DaemonError::Transport {
+                reason: format!("failed to connect to loopback zondad: {v4_err}"),
+            }),
+        },
+    }
+}
+
+async fn try_connect_healthy(runtime_dir: &Path) -> Option<DaemonClient> {
+    let info = DiscoveryInfo::read_from_dir(runtime_dir).ok()?;
+    let client = DaemonClient::from_discovery(info);
+    let health = client.health().await.ok()?;
+    if health.status == "ok" && health.protocol_version == DAEMON_PROTOCOL_VERSION {
+        Some(client)
+    } else {
+        None
+    }
+}
+
+fn spawn_detached_daemon(
+    runtime_dir: &Path,
+    config_dir: Option<&Path>,
+    projects_dir: Option<&Path>,
+) -> Result<(), DaemonError> {
+    let bin = find_zondad_binary()?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--runtime-dir").arg(runtime_dir);
+    if let Some(cfg) = config_dir {
+        cmd.arg("--config-dir").arg(cfg);
+    }
+    if let Some(proj) = projects_dir {
+        cmd.arg("--projects-dir").arg(proj);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let _child = cmd.spawn().map_err(|source| DaemonError::Io {
+        path: bin,
+        source,
+    })?;
+    Ok(())
+}
+
+/// Locates the `zondad` executable via `ZONDA_DAEMON_BIN`, sibling to current exe, or `PATH`.
+pub fn find_zondad_binary() -> Result<PathBuf, DaemonError> {
+    let exe_name = if cfg!(windows) {
+        "zondad.exe"
+    } else {
+        "zondad"
+    };
+
+    if let Some(explicit) = env::var_os("ZONDA_DAEMON_BIN")
+        && !explicit.is_empty()
+    {
+        let path = PathBuf::from(explicit);
+        validate_no_traversal(&path)?;
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    if let Ok(current) = env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        let sibling = parent.join(exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        // Integration test binaries live in `target/<profile>/deps/`; check parent `target/<profile>/`.
+        if parent.file_name().and_then(|n| n.to_str()) == Some("deps")
+            && let Some(profile_dir) = parent.parent()
+        {
+            let target_sibling = profile_dir.join(exe_name);
+            if target_sibling.is_file() {
+                return Ok(target_sibling);
+            }
+        }
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(DaemonError::DaemonBinaryNotFound)
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            let hi = usize::from(b >> 4);
+            let lo = usize::from(b & 0x0f);
+            if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+                out.push(char::from(c1));
+                out.push(char::from(c2));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encodes_spaces_and_special_query_chars() {
+        assert_eq!(
+            percent_encode_query_value("/tmp/Launch Campaign/a+b&c=1%"),
+            "%2Ftmp%2FLaunch%20Campaign%2Fa%2Bb%26c%3D1%25"
+        );
+    }
+}

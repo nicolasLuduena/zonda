@@ -6,6 +6,10 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "zonda", version, about = "Zonda local creative studio CLI")]
 pub struct Cli {
+    /// Override runtime discovery directory (defaults to $XDG_RUNTIME_DIR/zonda or ~/.config/zonda).
+    #[arg(long, global = true, env = "ZONDA_RUNTIME_DIR")]
+    pub runtime_dir: Option<PathBuf>,
+
     /// Override config directory (defaults to $XDG_CONFIG_HOME/zonda or ~/.config/zonda).
     #[arg(long, global = true, env = "ZONDA_CONFIG_DIR")]
     pub config_dir: Option<PathBuf>,
@@ -40,6 +44,24 @@ pub enum TopCommand {
 
     /// Deterministically redo the most recently undone Transaction.
     Redo(HistoryArgs),
+
+    /// Inspect or stop the local loopback `zondad` daemon.
+    Daemon(DaemonArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: DaemonCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Probe the local `zondad` instance and print its PID, port, and protocol version.
+    Status,
+
+    /// Request a graceful shutdown of the running local `zondad` instance.
+    Stop,
 }
 
 #[derive(Debug, Args)]

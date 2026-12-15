@@ -1,0 +1,82 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use zonda_doc::DocError;
+use zonda_engine::EngineError;
+use zonda_proto::ProtoError;
+
+/// Structured errors for `zondad` lifecycle, transport, security, registry, and client operations.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error(transparent)]
+    Doc(#[from] DocError),
+
+    #[error(transparent)]
+    Proto(#[from] ProtoError),
+
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+
+    #[error("non-loopback bind address rejected: {addr} (zondad binds strictly to 127.0.0.1 or [::1])")]
+    NonLoopbackBind { addr: SocketAddr },
+
+    #[error("unable to determine default home directory; pass --runtime-dir / --config-dir / --projects-dir")]
+    MissingHomeDir,
+
+    #[error("another zondad instance already holds the lock at {}", lock_path.display())]
+    AlreadyRunning { lock_path: PathBuf },
+
+    #[error("failed to acquire zondad instance lock or converge on healthy daemon in {}", runtime_dir.display())]
+    StartupTimeout { runtime_dir: PathBuf },
+
+    #[error("could not locate zondad binary (set ZONDA_DAEMON_BIN or install zondad alongside zonda)")]
+    DaemonBinaryNotFound,
+
+    #[error("unsupported daemon discovery protocol_version {found} (expected {expected})")]
+    UnsupportedProtocolVersion { found: u32, expected: u32 },
+
+    #[error("invalid daemon discovery field `{field}`: {reason}")]
+    InvalidDiscovery {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("unsupported projects.json schema_version {found} (expected {expected})")]
+    UnsupportedRegistryVersion { found: u32, expected: u32 },
+
+    #[error("invalid registry entry field `{field}`: {reason}")]
+    InvalidRegistryEntry {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("invalid UTF-8 in JSON payload: {source}")]
+    InvalidUtf8 { source: std::str::Utf8Error },
+
+    #[error("malformed JSON payload: {source}")]
+    MalformedJson { source: serde_json::Error },
+
+    #[error("expected a regular file at {}", path.display())]
+    NotAFile { path: PathBuf },
+
+    #[error("request payload exceeds maximum allowed size ({actual} bytes > {max} bytes)")]
+    PayloadTooLarge { actual: usize, max: usize },
+
+    #[error("cryptographic random generator failed: {reason}")]
+    RandomFailure { reason: String },
+
+    #[error("HTTP request failed (status {status}): {message}")]
+    HttpStatus { status: u16, message: String },
+
+    #[error("transport error: {reason}")]
+    Transport { reason: String },
+
+    #[error("mirror diff application error: {reason}")]
+    MirrorApply { reason: String },
+
+    #[error("I/O error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}

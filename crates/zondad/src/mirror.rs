@@ -1,0 +1,335 @@
+use std::path::{Path, PathBuf};
+
+use zonda_doc::{CompositionKind, Page, Project};
+use zonda_proto::{DiffOp, DocumentDiff};
+
+use crate::client::DaemonClient;
+use crate::error::DaemonError;
+use crate::protocol::WsServerMessage;
+
+/// Result of reconciling an incoming WebSocket diff against a local [`DocumentMirror`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorSyncOutcome {
+    /// `base_revision == local_revision`: diff applied incrementally without an HTTP snapshot fetch.
+    Applied { revision: u64 },
+    /// Revision gap detected (`base_revision != local_revision`): re-baselined via HTTP snapshot fetch.
+    Resynced {
+        expected_base_revision: u64,
+        observed_base_revision: u64,
+        revision: u64,
+    },
+}
+
+/// Client-side read-only `zonda-doc` mirror synchronized from `zondad` WebSocket diffs with
+/// automatic HTTP full-state snapshot resync on any revision gap (ADR-0002).
+#[derive(Debug, Clone)]
+pub struct DocumentMirror {
+    project_dir: PathBuf,
+    revision: u64,
+    project: Project,
+}
+
+impl DocumentMirror {
+    /// Initializes a mirror by fetching an authenticated full-state snapshot over HTTP.
+    pub async fn baseline(client: &DaemonClient, project_dir: &Path) -> Result<Self, DaemonError> {
+        let snapshot = client.snapshot(project_dir).await?;
+        Ok(Self {
+            project_dir: PathBuf::from(snapshot.project_dir),
+            revision: snapshot.revision,
+            project: snapshot.project,
+        })
+    }
+
+    /// Constructs a mirror from explicit state (for restoring cached snapshots or testing gaps).
+    pub fn from_parts(project_dir: PathBuf, revision: u64, project: Project) -> Self {
+        Self {
+            project_dir,
+            revision,
+            project,
+        }
+    }
+
+    pub fn project_dir(&self) -> &Path {
+        &self.project_dir
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// Reconciles an incoming `(base_revision, revision, diff)` event.
+    ///
+    /// If `base_revision != self.revision` (or incremental application fails), immediately re-baselines
+    /// via an authenticated HTTP snapshot fetch from `client`.
+    pub async fn apply_ws_diff(
+        &mut self,
+        client: &DaemonClient,
+        base_revision: u64,
+        revision: u64,
+        diff: &DocumentDiff,
+    ) -> Result<MirrorSyncOutcome, DaemonError> {
+        let local_revision = self.revision;
+        let contiguous = base_revision == local_revision
+            && diff.base_revision == base_revision
+            && diff.revision == revision
+            && revision == base_revision.saturating_add(1)
+            && diff.validate().is_ok();
+
+        if contiguous {
+            let mut staged = self.project.clone();
+            if apply_diff_ops(&mut staged, &diff.ops).is_ok() {
+                self.project = staged;
+                self.revision = revision;
+                return Ok(MirrorSyncOutcome::Applied { revision });
+            }
+        }
+
+        let snapshot = client.snapshot(&self.project_dir).await?;
+        self.project = snapshot.project;
+        self.revision = snapshot.revision;
+        Ok(MirrorSyncOutcome::Resynced {
+            expected_base_revision: local_revision,
+            observed_base_revision: base_revision,
+            revision: self.revision,
+        })
+    }
+
+    /// Reconciles any incoming [`WsServerMessage`] (`Diff`, `ResyncRequired`, or `Hello`).
+    ///
+    /// Returns `Ok(None)` for `Hello` or messages targeting a different project than `self.project_dir`.
+    /// A `ResyncRequired` with an empty `project_dir` (emitted on an unfiltered lagged WebSocket)
+    /// always triggers a full-state snapshot resync.
+    pub async fn apply_ws_message(
+        &mut self,
+        client: &DaemonClient,
+        message: &WsServerMessage,
+    ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
+        match message {
+            WsServerMessage::Hello { .. } => Ok(None),
+            WsServerMessage::Diff {
+                project_dir,
+                base_revision,
+                revision,
+                diff,
+            } => {
+                if Path::new(project_dir) != self.project_dir.as_path() {
+                    return Ok(None);
+                }
+                let outcome = self
+                    .apply_ws_diff(client, *base_revision, *revision, diff)
+                    .await?;
+                Ok(Some(outcome))
+            }
+            WsServerMessage::ResyncRequired {
+                project_dir,
+                latest_revision,
+            } => {
+                if !project_dir.is_empty() && Path::new(project_dir) != self.project_dir.as_path() {
+                    return Ok(None);
+                }
+                let local_revision = self.revision;
+                let snapshot = client.snapshot(&self.project_dir).await?;
+                self.project = snapshot.project;
+                self.revision = snapshot.revision;
+                Ok(Some(MirrorSyncOutcome::Resynced {
+                    expected_base_revision: local_revision,
+                    observed_base_revision: *latest_revision,
+                    revision: self.revision,
+                }))
+            }
+        }
+    }
+}
+
+/// Applies validated `DocumentDiff` operations directly onto a local `Project` mirror.
+pub fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
+    for op in ops {
+        apply_single_op(project, op)?;
+    }
+    Ok(())
+}
+
+fn find_page_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a mut Page, DaemonError> {
+    let comp =
+        project
+            .compositions
+            .get_mut(composition_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("composition `{composition_id}` not found"),
+            })?;
+    match &mut comp.body {
+        CompositionKind::Static { pages } => pages
+            .iter_mut()
+            .find(|p| p.id == page_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("page `{page_id}` not found in composition `{composition_id}`"),
+            }),
+        CompositionKind::Timed { timeline: _ } => Err(DaemonError::MirrorApply {
+            reason: format!(
+                "composition `{composition_id}` is timed; page operations require a static composition"
+            ),
+        }),
+    }
+}
+
+fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError> {
+    match op {
+        DiffOp::DeliverableCreated { deliverable } => {
+            project
+                .deliverables
+                .insert(deliverable.id.clone(), deliverable.clone());
+            Ok(())
+        }
+        DiffOp::DeliverableRemoved { deliverable_id } => {
+            let _ = project.deliverables.remove(deliverable_id);
+            Ok(())
+        }
+        DiffOp::DeliverableRenamed {
+            deliverable_id,
+            old_name: _,
+            new_name,
+        } => {
+            let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!("deliverable `{deliverable_id}` not found"),
+                }
+            })?;
+            deliv.name = new_name.clone();
+            Ok(())
+        }
+        DiffOp::PageRenamed {
+            composition_id,
+            page_id,
+            old_name: _,
+            new_name,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            page.name = new_name.clone();
+            Ok(())
+        }
+        DiffOp::LayerAdded {
+            composition_id,
+            page_id,
+            index,
+            layer,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            if *index > page.layers.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer insert index {index} out of bounds"),
+                });
+            }
+            page.layers.insert(*index, layer.clone());
+            Ok(())
+        }
+        DiffOp::LayerRemoved {
+            composition_id,
+            page_id,
+            index,
+            layer_id,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            let Some(existing) = page.layers.get(*index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer remove index {index} out of bounds"),
+                });
+            };
+            if existing.id != *layer_id {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer id mismatch at index {index}"),
+                });
+            }
+            let _ = page.layers.remove(*index);
+            Ok(())
+        }
+        DiffOp::LayerTransformed {
+            composition_id,
+            page_id,
+            layer_id,
+            old_transform: _,
+            new_transform,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            let layer = page
+                .layers
+                .iter_mut()
+                .find(|l| l.id == *layer_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("layer `{layer_id}` not found"),
+                })?;
+            layer.transform = *new_transform;
+            Ok(())
+        }
+        DiffOp::LayerReordered {
+            composition_id,
+            page_id,
+            layer_id,
+            from_index,
+            to_index,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            if *from_index >= page.layers.len() || *to_index >= page.layers.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer reorder indices {from_index} -> {to_index} out of bounds"),
+                });
+            }
+            let Some(existing) = page.layers.get(*from_index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer reorder source index {from_index} out of bounds"),
+                });
+            };
+            if existing.id != *layer_id {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer id mismatch at reorder index {from_index}"),
+                });
+            }
+            let layer = page.layers.remove(*from_index);
+            page.layers.insert(*to_index, layer);
+            Ok(())
+        }
+        DiffOp::LayerVisibilityChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_visible: _,
+            new_visible,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            let layer = page
+                .layers
+                .iter_mut()
+                .find(|l| l.id == *layer_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("layer `{layer_id}` not found"),
+                })?;
+            layer.visible = *new_visible;
+            Ok(())
+        }
+        DiffOp::LayerLockChanged {
+            composition_id,
+            page_id,
+            layer_id,
+            old_locked: _,
+            new_locked,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id)?;
+            let layer = page
+                .layers
+                .iter_mut()
+                .find(|l| l.id == *layer_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("layer `{layer_id}` not found"),
+                })?;
+            layer.locked = *new_locked;
+            Ok(())
+        }
+    }
+}
