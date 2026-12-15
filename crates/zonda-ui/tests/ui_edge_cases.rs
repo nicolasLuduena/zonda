@@ -386,3 +386,236 @@ async fn daemon_bridge_detects_daemon_shutdown_emits_disconnected_and_recovers()
         let _ = respawned.shutdown().await;
     }
 }
+
+async fn post_external_tx(
+    conn: &DaemonConnection,
+    project_dir: &std::path::Path,
+    tx: &zonda_proto::Transaction,
+) {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let disc = conn.discovery();
+    let stream = TcpStream::connect(("127.0.0.1", disc.port))
+        .await
+        .expect("connect to zondad");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn_driver) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn_driver.await;
+    });
+
+    let payload = serde_json::json!({
+        "project_dir": project_dir.to_string_lossy(),
+        "transaction": tx,
+    });
+    let body = serde_json::to_vec(&payload).expect("serialize tx request");
+    let req = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri("/v1/projects/tx")
+        .header("host", format!("127.0.0.1:{}", disc.port))
+        .header("authorization", format!("Bearer {}", disc.token))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("build tx request");
+
+    let resp = sender.send_request(req).await.expect("send tx request");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read tx response body")
+        .to_bytes();
+    assert!(
+        status.is_success(),
+        "external /v1/projects/tx failed ({status}): {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[tokio::test]
+async fn daemon_bridge_ws_mirror_sync_refreshes_command_registry_undo_redo_flags() {
+    let Some(real_zondad) = locate_zondad_binary() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("rt");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+
+    let paths = DaemonPaths {
+        runtime_dir: runtime_dir.clone(),
+        config_dir: config_dir.clone(),
+        projects_dir: projects_dir.clone(),
+        daemon_bin_override: Some(real_zondad),
+    };
+    let (bridge, initial) = DaemonBridge::start(paths, None, Duration::from_secs(5));
+    assert!(
+        matches!(initial, Some(BridgeEvent::Connected { ws_live: true, .. })),
+        "expected initial Connected with ws_live=true, got {initial:?}"
+    );
+
+    // Create a fresh project with empty undo/redo history.
+    let created = bridge
+        .send_blocking(
+            BridgeCommand::NewDefaultProject {
+                name: "WS History Demo".to_string(),
+            },
+            Duration::from_secs(5),
+        )
+        .expect("ProjectsUpdated reply");
+    let (project_dir, initial_doc) = match created {
+        BridgeEvent::ProjectsUpdated {
+            active_mirror: Some(mirror),
+            ws_live: true,
+            command_registry: Some(reg),
+            ..
+        } => {
+            assert!(
+                reg.commands
+                    .iter()
+                    .any(|c| c.id == "edit.undo" && !c.enabled),
+                "fresh project must start with edit.undo disabled"
+            );
+            assert!(
+                reg.commands
+                    .iter()
+                    .any(|c| c.id == "edit.redo" && !c.enabled),
+                "fresh project must start with edit.redo disabled"
+            );
+            (mirror.project_dir().to_path_buf(), mirror.project().clone())
+        }
+        other => panic!("expected ProjectsUpdated with active mirror and registry, got {other:?}"),
+    };
+
+    // Commit a transaction externally (simulating an agent or CLI edit).
+    let ext_conn = DaemonConnection::connect_existing(&runtime_dir)
+        .await
+        .expect("connect existing zondad");
+    let mut edited_v1 = initial_doc;
+    edited_v1.title = "Edited By Agent".to_string();
+    let tx1 = zonda_proto::Transaction::new(
+        "agent-rename-1",
+        vec![zonda_proto::Command::RestoreDocument {
+            document: Box::new(edited_v1.clone()),
+            copy_docs: std::collections::BTreeMap::new(),
+        }],
+    )
+    .expect("build tx1");
+    post_external_tx(&ext_conn, &project_dir, &tx1).await;
+
+    // Wait for WS MirrorSynced carrying fresh registry with edit.undo enabled.
+    let mut synced_after_tx1 = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in bridge.drain_events() {
+            if let BridgeEvent::MirrorSynced {
+                mirror,
+                ws_live: true,
+                command_registry,
+            } = ev
+                && mirror.revision() == 1
+            {
+                synced_after_tx1 = Some((mirror, command_registry));
+                break;
+            }
+        }
+        if synced_after_tx1.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (mirror1, reg1) = synced_after_tx1.expect("expected MirrorSynced for rev 1");
+    assert_eq!(mirror1.project().title, "Edited By Agent");
+    let reg1 = reg1.expect("MirrorSynced must carry refreshed command_registry");
+    assert!(
+        reg1.commands.iter().any(|c| c.id == "edit.undo" && c.enabled),
+        "edit.undo must become enabled after external WS transaction"
+    );
+    assert!(
+        reg1.commands.iter().any(|c| c.id == "edit.redo" && !c.enabled),
+        "edit.redo must remain disabled after external WS transaction"
+    );
+
+    // Externally undo via daemon: redo must become enabled over WS MirrorSynced.
+    ext_conn.undo(&project_dir).await.expect("external undo");
+    let mut synced_after_undo = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in bridge.drain_events() {
+            if let BridgeEvent::MirrorSynced {
+                mirror,
+                ws_live: true,
+                command_registry,
+            } = ev
+                && mirror.revision() == 2
+            {
+                synced_after_undo = Some(command_registry);
+                break;
+            }
+        }
+        if synced_after_undo.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reg2 = synced_after_undo
+        .expect("expected MirrorSynced for rev 2")
+        .expect("MirrorSynced after undo must carry refreshed command_registry");
+    assert!(
+        reg2.commands.iter().any(|c| c.id == "edit.redo" && c.enabled),
+        "edit.redo must become enabled after external undo"
+    );
+
+    // Commit another external transaction, clearing the redo stack: redo must flip back to disabled.
+    let mut edited_v2 = edited_v1;
+    edited_v2.title = "Diverged By Agent".to_string();
+    let tx2 = zonda_proto::Transaction::new(
+        "agent-rename-2",
+        vec![zonda_proto::Command::RestoreDocument {
+            document: Box::new(edited_v2),
+            copy_docs: std::collections::BTreeMap::new(),
+        }],
+    )
+    .expect("build tx2");
+    post_external_tx(&ext_conn, &project_dir, &tx2).await;
+
+    let mut synced_after_tx2 = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in bridge.drain_events() {
+            if let BridgeEvent::MirrorSynced {
+                mirror,
+                ws_live: true,
+                command_registry,
+            } = ev
+                && mirror.revision() == 3
+            {
+                synced_after_tx2 = Some(command_registry);
+                break;
+            }
+        }
+        if synced_after_tx2.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reg3 = synced_after_tx2
+        .expect("expected MirrorSynced for rev 3")
+        .expect("MirrorSynced after tx2 must carry refreshed command_registry");
+    assert!(
+        reg3.commands.iter().any(|c| c.id == "edit.undo" && c.enabled),
+        "edit.undo must remain enabled after rev 3"
+    );
+    assert!(
+        reg3.commands.iter().any(|c| c.id == "edit.redo" && !c.enabled),
+        "edit.redo must flip back to disabled when external edit clears redo stack"
+    );
+
+    ext_conn.shutdown().await.expect("shutdown test daemon");
+}

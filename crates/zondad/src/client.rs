@@ -20,6 +20,7 @@ use zonda_doc::{validate_bcp47_language_tag, validate_json_depth, validate_no_tr
 use zonda_plugin::{SkillStateScope, validate_skill_id};
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 
+use crate::commands::CommandRegistryResponse;
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
@@ -174,6 +175,34 @@ impl DaemonClient {
 
     pub async fn health(&self) -> Result<HealthResponse, DaemonError> {
         self.request_no_body(Method::GET, "/v1/health").await
+    }
+
+    pub async fn list_commands(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<CommandRegistryResponse, DaemonError> {
+        let mut params = Vec::new();
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        let path_and_query = if params.is_empty() {
+            "/v1/commands".to_string()
+        } else {
+            format!("/v1/commands?{}", params.join("&"))
+        };
+        self.request_no_body(Method::GET, &path_and_query).await
     }
 
     pub async fn list_projects(

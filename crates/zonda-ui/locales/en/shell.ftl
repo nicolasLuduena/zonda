@@ -94,3 +94,35 @@ chat-tab-copy = Copy Doc
 chat-tab-inspector = Inspector
 chat-slot-ready-hint = Select a project or send an ACP prompt to drive non-destructive transactions.
 chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…
+
+# Locale metadata
+locale-display-name = English
+
+# Command Palette (U2b)
+palette-dialog-label = Command Palette
+palette-search-placeholder = Type a command or search projects…
+palette-no-results = No matching commands
+palette-footer-hints = ↑↓ Navigate · ↵ Run · Esc Close
+palette-hint-esc = ESC
+palette-disabled-badge = Unavailable
+palette-active-project-badge = Active
+palette-results-count = { $count ->
+    [one] 1 command
+   *[other] { $count } commands
+}
+
+# Registered commands (first-use scope)
+cmd-category-project = Project
+cmd-category-edit = Edit
+cmd-category-locale = Locale
+cmd-project-create-title = New Project
+cmd-project-switch-title = Switch Project
+cmd-project-switch-item = Switch Project: { $title }
+cmd-edit-undo-title = Undo
+cmd-edit-redo-title = Redo
+cmd-locale-switch-title = Switch Locale: { $name } ({ $tag })
+cmd-arg-project-name = Project name
+cmd-arg-project-path = Project path
+palette-undo-failed = Could not undo: { $reason }
+palette-redo-failed = Could not redo: { $reason }
+palette-commands-failed = Could not load commands: { $reason }

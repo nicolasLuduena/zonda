@@ -311,6 +311,51 @@ impl I18nCatalog {
         }
     }
 
+    /// Looks up a message strictly within `locale_tag`'s own BCP-47 language chain without falling
+    /// back to `DEFAULT_LOCALE` (`en`). Returns `None` if no matching bundle defines `key`.
+    pub fn lookup_exact_locale(&self, locale_tag: &str, key: &str) -> Option<String> {
+        let langid = parse_bcp47(locale_tag).ok()?;
+        let chain = self.locale_only_chain(&langid);
+        for candidate in &chain {
+            if let Some(entry) = self.bundles.get(candidate)
+                && let Some(msg) = entry.bundle.get_message(key)
+                && let Some(pattern) = msg.value()
+            {
+                let mut errors = Vec::new();
+                let formatted = entry.bundle.format_pattern(pattern, None, &mut errors);
+                return Some(formatted.into_owned());
+            }
+        }
+        None
+    }
+
+    fn locale_only_chain(&self, langid: &LanguageIdentifier) -> Vec<String> {
+        let mut chain = Vec::with_capacity(4);
+        let push_unique = |list: &mut Vec<String>, candidate: String| {
+            if !list.iter().any(|existing| existing == &candidate) {
+                list.push(candidate);
+            }
+        };
+
+        push_unique(&mut chain, langid.to_string());
+
+        if let Some(script) = langid.script {
+            let lang_script =
+                LanguageIdentifier::from_parts(langid.language, Some(script), None, &[]);
+            push_unique(&mut chain, lang_script.to_string());
+        }
+
+        if let Some(region) = langid.region {
+            let lang_region =
+                LanguageIdentifier::from_parts(langid.language, None, Some(region), &[]);
+            push_unique(&mut chain, lang_region.to_string());
+        }
+
+        let primary = LanguageIdentifier::from_parts(langid.language, None, None, &[]);
+        push_unique(&mut chain, primary.to_string());
+        chain
+    }
+
     fn resolve_best_tag(&self, langid: &LanguageIdentifier) -> String {
         for candidate in self.fallback_chain(langid) {
             if self.bundles.contains_key(&candidate) {

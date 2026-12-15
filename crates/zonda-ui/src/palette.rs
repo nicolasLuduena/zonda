@@ -1,0 +1,633 @@
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+use crate::daemon::{CommandRegistryResponse, RegistryEntry, SearchableProject};
+use crate::i18n::{FluentArgs, I18nCatalog};
+
+/// Executable action represented by a Command Palette item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    CreateProject { suggested_name: Option<String> },
+    SwitchProject { path: PathBuf, title: String },
+    Undo,
+    Redo,
+    SwitchLocale { tag: String },
+    /// Extensible hook for daemon commands registered by later slices (`U2a`, `U3d`, `U3e`, `U4e`, `U5d`).
+    DaemonCommand { id: String },
+}
+
+/// One searchable, localized Command Palette entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub subtitle: Option<String>,
+    pub shortcut: Option<String>,
+    pub keywords: Vec<String>,
+    pub enabled: bool,
+    pub action: PaletteAction,
+}
+
+/// A fuzzy-matched [`PaletteItem`] paired with its deterministic ranking score.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteMatch {
+    pub item: PaletteItem,
+    pub score: i64,
+}
+
+/// Merges `zondad`'s advertised command registry and searchable Projects with local UI actions
+/// (such as dynamic BCP-47 locale switching), routing all user-facing strings through Fluent.
+pub fn build_palette_items(
+    catalog: &I18nCatalog,
+    registry: Option<&CommandRegistryResponse>,
+    recent_projects: &[RegistryEntry],
+    active_project_dir: Option<&Path>,
+) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    let active_dir_str = active_project_dir.map(|p| p.to_string_lossy().into_owned());
+
+    // 1. Daemon-advertised commands (falling back cleanly to offline-disabled defaults if zondad
+    // has not yet responded so the palette remains usable for local actions like locale switch).
+    if let Some(reg) = registry {
+        for desc in &reg.commands {
+            if desc.id == "project.switch" {
+                // Expanded below into concrete searchable project rows.
+                continue;
+            }
+            let action = match desc.id.as_str() {
+                "project.create" => PaletteAction::CreateProject {
+                    suggested_name: None,
+                },
+                "edit.undo" => PaletteAction::Undo,
+                "edit.redo" => PaletteAction::Redo,
+                other => PaletteAction::DaemonCommand {
+                    id: other.to_string(),
+                },
+            };
+
+            let title = catalog.lookup(&desc.title_key);
+            let category = catalog.lookup(&desc.category_key);
+            let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
+
+            items.push(PaletteItem {
+                id: desc.id.clone(),
+                title,
+                category,
+                subtitle: None,
+                shortcut,
+                keywords: desc.keywords.clone(),
+                enabled: desc.enabled,
+                action,
+            });
+        }
+    } else {
+        items.push(PaletteItem {
+            id: "project.create".to_string(),
+            title: catalog.lookup("cmd-project-create-title"),
+            category: catalog.lookup("cmd-category-project"),
+            subtitle: None,
+            shortcut: None,
+            keywords: vec!["new".to_string(), "create".to_string(), "project".to_string()],
+            enabled: false,
+            action: PaletteAction::CreateProject {
+                suggested_name: None,
+            },
+        });
+        items.push(PaletteItem {
+            id: "edit.undo".to_string(),
+            title: catalog.lookup("cmd-edit-undo-title"),
+            category: catalog.lookup("cmd-category-edit"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Z")),
+            keywords: vec!["undo".to_string()],
+            enabled: false,
+            action: PaletteAction::Undo,
+        });
+        items.push(PaletteItem {
+            id: "edit.redo".to_string(),
+            title: catalog.lookup("cmd-edit-redo-title"),
+            category: catalog.lookup("cmd-category-edit"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Shift+Z")),
+            keywords: vec!["redo".to_string()],
+            enabled: false,
+            action: PaletteAction::Redo,
+        });
+    }
+
+    // 2. Searchable Projects advertised by `zondad` (or recent_projects fallback).
+    let searchable_projects: Vec<SearchableProject> = if let Some(reg) = registry {
+        reg.projects.clone()
+    } else {
+        recent_projects
+            .iter()
+            .map(|entry| SearchableProject {
+                is_active: active_dir_str.as_deref() == Some(entry.path.as_str()),
+                path: entry.path.clone(),
+                title: entry.title.clone(),
+                last_opened: entry.last_opened.clone(),
+            })
+            .collect()
+    };
+
+    let project_category = catalog.lookup("cmd-category-project");
+    let switch_keywords = registry
+        .and_then(|r| r.commands.iter().find(|c| c.id == "project.switch"))
+        .map(|c| c.keywords.clone())
+        .unwrap_or_else(|| {
+            vec![
+                "switch".to_string(),
+                "open".to_string(),
+                "project".to_string(),
+            ]
+        });
+
+    for proj in searchable_projects {
+        let mut args = FluentArgs::new();
+        args.set("title", proj.title.clone());
+        let title = catalog.lookup_args("cmd-project-switch-item", &args);
+        let mut keywords = switch_keywords.clone();
+        keywords.push(proj.title.clone());
+        if proj.is_active {
+            keywords.push(catalog.lookup("palette-active-project-badge"));
+        }
+
+        items.push(PaletteItem {
+            id: format!("project.switch:{}", proj.path),
+            title,
+            category: project_category.clone(),
+            subtitle: Some(proj.path.clone()),
+            shortcut: None,
+            keywords,
+            enabled: true,
+            action: PaletteAction::SwitchProject {
+                path: PathBuf::from(proj.path),
+                title: proj.title,
+            },
+        });
+    }
+
+    // 3. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
+    let locale_category = catalog.lookup("cmd-category-locale");
+    for tag in catalog.available_locales() {
+        let display_name = catalog
+            .lookup_exact_locale(&tag, "locale-display-name")
+            .unwrap_or_else(|| tag.to_uppercase());
+
+        let mut args = FluentArgs::new();
+        args.set("name", display_name.clone());
+        args.set("tag", tag.clone());
+        let title = catalog.lookup_args("cmd-locale-switch-title", &args);
+
+        let keywords = vec![
+            tag.clone(),
+            display_name,
+            "locale".to_string(),
+            "language".to_string(),
+            "idioma".to_string(),
+        ];
+
+        items.push(PaletteItem {
+            id: format!("locale.switch:{tag}"),
+            title,
+            category: locale_category.clone(),
+            subtitle: Some(tag.clone()),
+            shortcut: None,
+            keywords,
+            enabled: true,
+            action: PaletteAction::SwitchLocale { tag },
+        });
+    }
+
+    items
+}
+
+/// Formats a platform-agnostic shortcut string (e.g. `"Mod+Z"`) for display.
+pub fn format_shortcut_display(raw: &str) -> String {
+    if cfg!(target_os = "macos") {
+        raw.replace("Mod+", "⌘").replace("Shift+", "⇧")
+    } else {
+        raw.replace("Mod+", "Ctrl+")
+    }
+}
+
+/// Deterministic Unicode-safe fuzzy subsequence scorer.
+///
+/// Returns `Some(score)` when every character of `query` appears in order inside `candidate`
+/// (case-insensitive), with higher scores rewarding exact matches, prefixes, contiguous runs,
+/// and word-boundary hits. Returns `None` when `query` is not a subsequence of `candidate`.
+pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i64> {
+    let q_lower = query.trim().to_lowercase();
+    if q_lower.is_empty() {
+        return Some(0);
+    }
+    let c_lower = candidate.to_lowercase();
+
+    let q_chars: Vec<char> = q_lower.chars().collect();
+    let c_chars: Vec<char> = c_lower.chars().collect();
+    if q_chars.len() > c_chars.len() {
+        return None;
+    }
+
+    // Reverse subsequence pass: compute the latest feasible position in `c_chars` for each
+    // query char so forward boundary selection can never strand remaining query characters.
+    let mut latest_pos = vec![0usize; q_chars.len()];
+    let mut rev_cursor = c_chars.len();
+    for qi in (0..q_chars.len()).rev() {
+        let qc = *q_chars.get(qi)?;
+        let mut found = None;
+        for idx in (0..rev_cursor).rev() {
+            if c_chars.get(idx).copied() == Some(qc) {
+                found = Some(idx);
+                break;
+            }
+        }
+        let pos = found?;
+        if let Some(slot) = latest_pos.get_mut(qi) {
+            *slot = pos;
+        }
+        rev_cursor = pos;
+    }
+
+    // Greedy left-to-right subsequence match bounded by `latest_pos[qi]` so every chosen
+    // boundary or consecutive position guarantees the remaining query still matches.
+    let mut score: i64 = 0;
+    let mut prev_match_idx: Option<usize> = None;
+    let mut search_from: usize = 0;
+
+    for (qi, &qc) in q_chars.iter().enumerate() {
+        let max_idx = *latest_pos.get(qi)?;
+        let mut best_pos: Option<(usize, i64)> = None;
+
+        for (idx, &cc) in c_chars
+            .iter()
+            .enumerate()
+            .skip(search_from)
+            .take(max_idx.saturating_sub(search_from) + 1)
+        {
+            if cc == qc {
+                let is_consecutive = prev_match_idx.is_some_and(|p| p + 1 == idx);
+                let is_boundary = idx == 0
+                    || c_chars
+                        .get(idx.saturating_sub(1))
+                        .is_some_and(|prev| !prev.is_alphanumeric());
+
+                let mut char_bonus: i64 = 10;
+                if is_consecutive {
+                    char_bonus += 120;
+                }
+                if is_boundary {
+                    char_bonus += 150;
+                }
+                if let Some(p) = prev_match_idx {
+                    let gap = idx.saturating_sub(p + 1) as i64;
+                    char_bonus -= gap.min(20) * 4;
+                } else {
+                    char_bonus -= (idx as i64).min(30) * 2;
+                }
+
+                if best_pos.is_none_or(|(_, best_bonus)| char_bonus > best_bonus) {
+                    best_pos = Some((idx, char_bonus));
+                }
+                // Stop scanning once we hit a consecutive match — optimal local choice.
+                if is_consecutive {
+                    break;
+                }
+            }
+        }
+
+        let (final_idx, final_bonus) = best_pos?;
+        score += final_bonus;
+        prev_match_idx = Some(final_idx);
+        search_from = final_idx + 1;
+    }
+
+    if c_lower == q_lower {
+        score += 10_000;
+    } else if c_lower.starts_with(&q_lower) {
+        score += 5_000;
+    } else if c_lower.contains(&q_lower) {
+        score += 2_500;
+    }
+
+    // Prefer shorter candidates on equal match quality so exact commands outrank long paths.
+    score -= (c_chars.len().saturating_sub(q_chars.len()) as i64).min(200);
+    Some(score)
+}
+
+fn score_token_against_item(token: &str, item: &PaletteItem) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let mut consider = |candidate: Option<i64>, field_bonus: i64| {
+        if let Some(s) = candidate {
+            let total = s + field_bonus;
+            if best.is_none_or(|cur| total > cur) {
+                best = Some(total);
+            }
+        }
+    };
+
+    consider(fuzzy_match_score(token, &item.title), 600);
+    for kw in &item.keywords {
+        consider(fuzzy_match_score(token, kw), 250);
+    }
+    if let Some(sub) = &item.subtitle {
+        consider(fuzzy_match_score(token, sub), 120);
+    }
+    consider(fuzzy_match_score(token, &item.category), 100);
+    consider(fuzzy_match_score(token, &item.id), 80);
+
+    best
+}
+
+/// Filters and deterministically ranks `items` against `query`.
+///
+/// Empty/whitespace queries return all items with enabled actions first, preserving deterministic
+/// ordering. Non-empty queries require every whitespace-separated token to fuzzy-match at least
+/// one searchable field, breaking ties deterministically by `(score DESC, enabled DESC, title ASC, id ASC)`.
+pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteMatch> {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        let mut results: Vec<PaletteMatch> = items
+            .iter()
+            .cloned()
+            .map(|item| {
+                let score = if item.enabled { 100 } else { 0 };
+                PaletteMatch { item, score }
+            })
+            .collect();
+        results.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.item.enabled.cmp(&a.item.enabled))
+                .then_with(|| a.item.title.cmp(&b.item.title))
+                .then_with(|| a.item.id.cmp(&b.item.id))
+        });
+        return results;
+    }
+
+    let mut matches = Vec::new();
+    for item in items {
+        let mut total_score: i64 = 0;
+        let mut all_matched = true;
+        for token in &tokens {
+            if let Some(token_score) = score_token_against_item(token, item) {
+                total_score += token_score;
+            } else {
+                all_matched = false;
+                break;
+            }
+        }
+
+        // Also reward whole-query matches (e.g. multi-word title substring).
+        if all_matched {
+            if let Some(full_title) = fuzzy_match_score(query, &item.title) {
+                total_score += full_title / 2;
+            }
+            if item.enabled {
+                total_score += 40;
+            }
+            matches.push(PaletteMatch {
+                item: item.clone(),
+                score: total_score,
+            });
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        match b.score.cmp(&a.score) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+        b.item
+            .enabled
+            .cmp(&a.item.enabled)
+            .then_with(|| a.item.title.cmp(&b.item.title))
+            .then_with(|| a.item.id.cmp(&b.item.id))
+    });
+
+    matches
+}
+
+/// Interactive keyboard state machine for the Command Palette overlay.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    open: bool,
+    items: Vec<PaletteItem>,
+    query: String,
+    filtered: Vec<PaletteMatch>,
+    selected_index: usize,
+}
+
+impl PaletteState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn open(&mut self, items: Vec<PaletteItem>) {
+        self.open = true;
+        self.query.clear();
+        self.items = items;
+        self.filtered = filter_palette_items(&self.items, "");
+        self.selected_index = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.filtered.clear();
+        self.selected_index = 0;
+    }
+
+    pub fn set_items(&mut self, items: Vec<PaletteItem>) {
+        let prev_selected_id = self.selected_item().map(|item| item.id.clone());
+        self.items = items;
+        if self.open {
+            self.filtered = filter_palette_items(&self.items, &self.query);
+            self.selected_index = prev_selected_id
+                .and_then(|id| self.filtered.iter().position(|m| m.item.id == id))
+                .unwrap_or(0);
+        }
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.query == query && !self.filtered.is_empty() {
+            return;
+        }
+        self.query = query.to_string();
+        if self.open {
+            self.filtered = filter_palette_items(&self.items, &self.query);
+            self.selected_index = 0;
+        }
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn filtered(&self) -> &[PaletteMatch] {
+        &self.filtered
+    }
+
+    pub fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    pub fn selected_item(&self) -> Option<&PaletteItem> {
+        self.filtered.get(self.selected_index).map(|m| &m.item)
+    }
+
+    pub fn move_down(&mut self) {
+        let len = self.filtered.len();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        self.selected_index = (self.selected_index + 1) % len;
+    }
+
+    pub fn move_up(&mut self) {
+        let len = self.filtered.len();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        self.selected_index = if self.selected_index == 0 {
+            len - 1
+        } else {
+            self.selected_index - 1
+        };
+    }
+
+    /// Confirms the currently selected item if it exists and is enabled.
+    ///
+    /// Returns `Some(action)` and closes the palette on success; returns `None` and leaves the
+    /// palette open when the selection is empty or disabled.
+    pub fn confirm_selected(&mut self) -> Option<PaletteAction> {
+        let action = self
+            .filtered
+            .get(self.selected_index)
+            .filter(|m| m.item.enabled)
+            .map(|m| m.item.action.clone())?;
+        self.close();
+        Some(action)
+    }
+
+    /// Selects and confirms a specific visible row index (used on pointer click).
+    pub fn confirm_index(&mut self, index: usize) -> Option<PaletteAction> {
+        if index >= self.filtered.len() {
+            return None;
+        }
+        self.selected_index = index;
+        self.confirm_selected()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_scorer_handles_unicode_prefixes_and_subsequences() {
+        let exact = fuzzy_match_score("deshacer", "Deshacer").expect("exact");
+        let prefix = fuzzy_match_score("desh", "Deshacer").expect("prefix");
+        let subseq = fuzzy_match_score("dhcr", "Deshacer").expect("subseq");
+        assert!(exact > prefix);
+        assert!(prefix > subseq);
+        assert!(fuzzy_match_score("espa", "Cambiar idioma: Español (es)").is_some());
+        assert!(fuzzy_match_score("xyz", "Deshacer").is_none());
+        // Boundary character after feasible match must not strand remaining query chars.
+        assert!(
+            fuzzy_match_score("zb", "Xzb Zx").is_some(),
+            "query `zb` must match `Xzb Zx` without getting stranded at the second `Z`"
+        );
+    }
+
+    #[test]
+    fn locale_without_display_name_uses_tag_instead_of_english_fallback() {
+        let catalog = I18nCatalog::from_sources([
+            ("en", include_str!("../locales/en/shell.ftl")),
+            ("es", include_str!("../locales/es/shell.ftl")),
+            ("fr", "app-brand-name = Zonda\n"),
+        ])
+        .expect("build 3-locale catalog");
+        let items = build_palette_items(&catalog, None, &[], None);
+        let fr_item = items
+            .iter()
+            .find(|i| i.id == "locale.switch:fr")
+            .expect("fr locale item");
+        assert!(
+            !fr_item.title.contains("English"),
+            "French locale without locale-display-name must not fall back to English, got: {}",
+            fr_item.title
+        );
+        assert!(
+            fr_item.title.contains("FR"),
+            "French locale without locale-display-name should use tag fallback, got: {}",
+            fr_item.title
+        );
+    }
+
+    #[test]
+    fn set_items_preserves_selected_item_by_id_across_refresh() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let initial_items = build_palette_items(&catalog, None, &[], None);
+        let mut state = PaletteState::new();
+        state.open(initial_items);
+
+        // Initially `project.create` is disabled (offline), so `locale.switch:en` sorts at index 0.
+        assert_eq!(
+            state.selected_item().map(|i| i.id.as_str()),
+            Some("locale.switch:en")
+        );
+
+        // When daemon commands arrive enabling `project.create`, it sorts ahead of `locale.switch:en`,
+        // but selection must follow `locale.switch:en` by ID rather than silently switching to create.
+        let mut refreshed = build_palette_items(&catalog, None, &[], None);
+        if let Some(create) = refreshed.iter_mut().find(|i| i.id == "project.create") {
+            create.enabled = true;
+        }
+        state.set_items(refreshed);
+        assert_eq!(
+            state.selected_item().map(|i| i.id.as_str()),
+            Some("locale.switch:en")
+        );
+
+        // If the selected item disappears, selection resets explicitly to index 0.
+        let without_en: Vec<PaletteItem> = build_palette_items(&catalog, None, &[], None)
+            .into_iter()
+            .filter(|i| i.id != "locale.switch:en")
+            .collect();
+        state.set_items(without_en);
+        assert_eq!(state.selected_index(), 0);
+    }
+
+    #[test]
+    fn multi_token_query_matches_across_title_and_keywords() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let items = build_palette_items(&catalog, None, &[], None);
+        let results = filter_palette_items(&items, "locale es");
+        assert!(
+            results
+                .first()
+                .is_some_and(|m| m.item.action == PaletteAction::SwitchLocale {
+                    tag: "es".to_string()
+                }),
+            "expected Spanish locale switch first, got {results:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_index_ignores_out_of_bounds_and_disabled() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let items = build_palette_items(&catalog, None, &[], None);
+        let mut state = PaletteState::new();
+        state.open(items);
+        assert!(state.confirm_index(999).is_none());
+        assert!(state.is_open());
+    }
+}

@@ -94,6 +94,12 @@ pub enum DaemonError {
         reason: &'static str,
     },
 
+    #[error("invalid command descriptor field `{field}`: {reason}")]
+    InvalidCommandDescriptor {
+        field: &'static str,
+        reason: &'static str,
+    },
+
     #[error("invalid UTF-8 in JSON payload: {source}")]
     InvalidUtf8 { source: std::str::Utf8Error },
 

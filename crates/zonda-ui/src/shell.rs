@@ -4,19 +4,20 @@ use std::time::Duration;
 
 use rune::tok::motion;
 use rune::{
-    App, AppSpec, Cursor, Cx, Drag, El, Key, KeyEvent, LiveText, Phase, ScrollSpec, TextEdit, Tx,
-    Waker, col, el, row, text, text_input,
+    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, LiveText, Phase, ScrollSpec, Spring,
+    TextEdit, Tx, Waker, col, el, row, text, text_input,
 };
 
 use crate::daemon::{
-    BridgeActionErrorKind, BridgeCommand, BridgeEvent, DaemonBridge, DaemonPaths, ReadOnlyMirror,
-    RegistryEntry,
+    BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
+    DaemonPaths, ReadOnlyMirror, RegistryEntry,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
+use crate::palette::{PaletteAction, PaletteState, build_palette_items};
 use crate::theme::DirectionCTheme;
 
 const WINDOW_W: f32 = DEFAULT_WINDOW_WIDTH;
@@ -27,6 +28,9 @@ const TOP_BAR_H: f32 = 52.0;
 const COMPACT_TIMELINE_H: f32 = 132.0;
 const MULTITRACK_TIMELINE_H: f32 = 200.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
+const PALETTE_INPUT_KEY: &str = "command-palette-input";
+const PALETTE_DIALOG_W: f32 = 580.0;
+const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -133,9 +137,12 @@ struct ShellState {
     ws_live: bool,
     recent_projects: Vec<RegistryEntry>,
     active_mirror: Option<ReadOnlyMirror>,
+    command_registry: Option<CommandRegistryResponse>,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
+    palette: PaletteState,
+    palette_input: TextEdit,
     next_untitled_index: u32,
     error_banner: Option<String>,
     headless: bool,
@@ -206,9 +213,12 @@ impl ShellState {
             ws_live: false,
             recent_projects: Vec::new(),
             active_mirror: None,
+            command_registry: None,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
+            palette: PaletteState::new(),
+            palette_input: TextEdit::default(),
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -232,30 +242,43 @@ impl ShellState {
                 recent_projects,
                 active_mirror,
                 ws_live,
+                command_registry,
             } => {
                 self.status = DaemonStatus::Connected { pid, port };
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
+                self.command_registry = command_registry;
                 self.error_banner = None;
             }
             BridgeEvent::Disconnected { reason } => {
                 self.status = DaemonStatus::Disconnected(reason);
                 self.ws_live = false;
+                self.command_registry = None;
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
                 active_mirror,
                 ws_live,
+                command_registry,
             } => {
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
+                self.command_registry = command_registry;
                 self.error_banner = None;
             }
-            BridgeEvent::MirrorSynced { mirror, ws_live } => {
+            BridgeEvent::CommandsLoaded { registry } => {
+                self.command_registry = Some(registry);
+            }
+            BridgeEvent::MirrorSynced {
+                mirror,
+                ws_live,
+                command_registry,
+            } => {
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
+                self.command_registry = command_registry;
             }
             BridgeEvent::ActionError { kind, reason } => {
                 let mut args = FluentArgs::new();
@@ -263,9 +286,15 @@ impl ShellState {
                 let key = match kind {
                     BridgeActionErrorKind::CreateProject => "switcher-create-failed",
                     BridgeActionErrorKind::OpenProject => "switcher-open-failed",
+                    BridgeActionErrorKind::Undo => "palette-undo-failed",
+                    BridgeActionErrorKind::Redo => "palette-redo-failed",
+                    BridgeActionErrorKind::FetchCommands => "palette-commands-failed",
                 };
                 self.error_banner = Some(self.catalog.lookup_args(key, &args));
             }
+        }
+        if self.palette.is_open() {
+            self.refresh_palette_items();
         }
         self.refresh_live_metrics();
     }
@@ -349,12 +378,102 @@ impl ShellState {
 
     fn set_locale(&mut self, tag: &str) {
         if self.catalog.set_locale(tag).is_ok() {
+            if self.palette.is_open() {
+                self.refresh_palette_items();
+            }
             self.refresh_live_metrics();
         }
     }
 
     fn set_workspace_mode(&mut self, mode: WorkspaceMode) {
         self.layout.set_mode(mode);
+    }
+
+    fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
+        let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
+        build_palette_items(
+            &self.catalog,
+            self.command_registry.as_ref(),
+            &self.recent_projects,
+            active_dir,
+        )
+    }
+
+    fn refresh_palette_items(&mut self) {
+        let items = self.build_current_palette_items();
+        self.palette.set_items(items);
+    }
+
+    fn sync_palette_query(&mut self) -> bool {
+        if self.palette.is_open() && self.palette_input.text != self.palette.query() {
+            self.palette.set_query(&self.palette_input.text);
+            return true;
+        }
+        false
+    }
+
+    fn open_palette(&mut self, tx: &mut Tx) {
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.dispatch_bridge_command(BridgeCommand::FetchCommands);
+        }
+        self.palette_input = TextEdit::default();
+        let items = self.build_current_palette_items();
+        self.palette.open(items);
+        tx.focus(PALETTE_INPUT_KEY, false);
+    }
+
+    fn close_palette(&mut self) {
+        self.palette.close();
+        self.palette_input = TextEdit::default();
+    }
+
+    fn confirm_palette_selection(&mut self) {
+        self.sync_palette_query();
+        if let Some(action) = self.palette.confirm_selected() {
+            self.palette_input = TextEdit::default();
+            self.execute_palette_action(action);
+        }
+    }
+
+    fn confirm_palette_action(&mut self, action: PaletteAction) {
+        self.close_palette();
+        self.execute_palette_action(action);
+    }
+
+    fn is_daemon_command_enabled(&self, command_id: &str) -> bool {
+        self.command_registry
+            .as_ref()
+            .and_then(|reg| reg.commands.iter().find(|c| c.id == command_id))
+            .is_some_and(|desc| desc.enabled)
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::CreateProject { suggested_name } => {
+                if let Some(name) = suggested_name
+                    && !name.trim().is_empty()
+                {
+                    self.dispatch_bridge_command(BridgeCommand::NewDefaultProject { name });
+                } else {
+                    self.trigger_new_default_project();
+                }
+            }
+            PaletteAction::SwitchProject { path, title: _ } => {
+                self.trigger_switch_project(path);
+            }
+            PaletteAction::Undo => {
+                self.dispatch_bridge_command(BridgeCommand::Undo);
+            }
+            PaletteAction::Redo => {
+                self.dispatch_bridge_command(BridgeCommand::Redo);
+            }
+            PaletteAction::SwitchLocale { tag } => {
+                self.set_locale(&tag);
+            }
+            PaletteAction::DaemonCommand { id: _ } => {
+                // Extensibility hook for commands registered by later slices.
+            }
+        }
     }
 }
 
@@ -378,17 +497,114 @@ fn display_recent_path(raw: &str, headless: bool) -> String {
     raw.to_string()
 }
 
+fn is_command_palette_shortcut(ev: &KeyEvent) -> bool {
+    if !ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    if ev.is_command('p') {
+        return true;
+    }
+    (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+        && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("p"))
+}
+
+fn handle_palette_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_command_palette_shortcut(ev) {
+        tx.instant();
+        if s.palette.is_open() {
+            s.close_palette();
+        } else {
+            s.open_palette(tx);
+        }
+        return true;
+    }
+
+    if !s.palette.is_open() {
+        return false;
+    }
+
+    s.sync_palette_query();
+    match &ev.key {
+        Key::Escape => {
+            tx.instant();
+            s.close_palette();
+            true
+        }
+        Key::Down => {
+            tx.instant();
+            s.palette.move_down();
+            true
+        }
+        Key::Up => {
+            tx.instant();
+            s.palette.move_up();
+            true
+        }
+        Key::Enter => {
+            tx.instant();
+            s.confirm_palette_selection();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_undo_or_redo_shortcut(ev: &KeyEvent) -> Option<BridgeCommand> {
+    if ev.mods.alt {
+        return None;
+    }
+    let is_z = ev.is_command('z')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("z")));
+    if !is_z {
+        return None;
+    }
+    if ev.mods.shift {
+        Some(BridgeCommand::Redo)
+    } else {
+        Some(BridgeCommand::Undo)
+    }
+}
+
+fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if handle_palette_key(s, ev, tx) {
+        return true;
+    }
+    // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
+    // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
+    // Undo/Redo through `zondad` when enabled in the command registry.
+    if !s.palette.is_open()
+        && let Some(cmd) = is_undo_or_redo_shortcut(ev)
+    {
+        let command_id = match cmd {
+            BridgeCommand::Undo => "edit.undo",
+            BridgeCommand::Redo => "edit.redo",
+            _ => return false,
+        };
+        if s.is_daemon_command_enabled(command_id) {
+            tx.instant();
+            s.dispatch_bridge_command(cmd);
+            return true;
+        }
+    }
+    false
+}
+
 fn setup(s: &mut ShellState, waker: Waker) {
     // Wrap `rune::Waker` (`Arc<dyn Fn() + Send + Sync>`) into an opaque closure; invoke as `waker()`.
     s.bridge.set_waker(Arc::new(move || waker()));
 }
 
 fn poll(s: &mut ShellState, _t: f64, tx: &mut Tx) -> bool {
+    let mut changed = s.sync_palette_query();
     let events = s.bridge.drain_events();
     if !events.is_empty() {
         for ev in events {
             s.apply_bridge_event(ev);
         }
+        changed = true;
+    }
+    if changed {
         return true;
     }
     // Zero-rebuild 120Hz steady state: no structural state changed, skip view() and layout.
@@ -1975,6 +2191,310 @@ fn view_slot_pane(s: &ShellState, slot: PaneSlot, fixed_width: Option<f32>) -> E
     }
 }
 
+fn view_command_palette_overlay(s: &ShellState) -> El {
+    let t = s.theme;
+    let dialog_label = s.catalog.lookup("palette-dialog-label");
+    let placeholder = s.catalog.lookup("palette-search-placeholder");
+    let no_results = s.catalog.lookup("palette-no-results");
+    let footer_hints = s.catalog.lookup("palette-footer-hints");
+    let esc_hint = s.catalog.lookup("palette-hint-esc");
+    let disabled_badge = s.catalog.lookup("palette-disabled-badge");
+
+    let matches = s.palette.filtered();
+    let selected = s.palette.selected_index();
+
+    let mut count_args = FluentArgs::new();
+    count_args.set("count", matches.len() as i64);
+    let results_count = s.catalog.lookup_args("palette-results-count", &count_args);
+
+    let search_row = row()
+        .key("command-palette-search-row")
+        .w_full()
+        .h(50.0)
+        .px(16.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .items_center()
+        .gap(10.0)
+        .child(
+            text(">")
+                .key("command-palette-prompt")
+                .w(12.0)
+                .font(DirectionCTheme::mono_tabular(15.0, 700.0))
+                .color(t.accent_amber)
+                .a11y_hidden(),
+        )
+        .child(
+            text_input(&s.palette_input, DirectionCTheme::sans(14.0, 500.0))
+                .key(PALETTE_INPUT_KEY)
+                .label(placeholder.clone())
+                .single_line()
+                .grow(1.0)
+                .color(t.text_primary)
+                .placeholder(placeholder, t.text_muted)
+                .on_edit(|s: &mut ShellState| &mut s.palette_input)
+                .chain_on_input_key(handle_palette_key),
+        )
+        .child(
+            el().key("command-palette-esc-chip")
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(t.bg_canvas)
+                .border(1.0, t.border_subtle)
+                .child(
+                    text(esc_hint)
+                        .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                        .color(t.text_muted),
+                ),
+        );
+
+    let mut results_col = col()
+        .key("command-palette-results")
+        .w_full()
+        .px(8.0)
+        .py(8.0)
+        .gap(4.0);
+
+    if matches.is_empty() {
+        results_col = results_col.child(
+            el().key("command-palette-empty")
+                .w_full()
+                .h(52.0)
+                .center()
+                .child(
+                    text(no_results)
+                        .font(DirectionCTheme::sans(13.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        );
+    } else {
+        let total = matches.len();
+        let window_start = if total <= MAX_VISIBLE_PALETTE_ITEMS || selected < MAX_VISIBLE_PALETTE_ITEMS {
+            0
+        } else {
+            selected + 1 - MAX_VISIBLE_PALETTE_ITEMS
+        };
+        let window_end = (window_start + MAX_VISIBLE_PALETTE_ITEMS).min(total);
+
+        for (slot_idx, item_idx) in (window_start..window_end).enumerate() {
+            let Some(entry) = matches.get(item_idx) else {
+                continue;
+            };
+            let item = &entry.item;
+            let is_selected = item_idx == selected;
+
+            let title_color = if !item.enabled {
+                t.text_muted
+            } else if is_selected {
+                t.text_primary
+            } else {
+                t.text_secondary
+            };
+
+            let mut label_col = col()
+                .key(format!("palette-item-labels-{slot_idx}"))
+                .w(312.0)
+                .gap(2.0)
+                .child(
+                    text(item.title.clone())
+                        .w(312.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(
+                            13.0,
+                            if is_selected { 600.0 } else { 500.0 },
+                        ))
+                        .color(title_color),
+                );
+
+            if let Some(sub) = &item.subtitle {
+                label_col = label_col.child(
+                    text(sub.clone())
+                        .w(312.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.0, 400.0))
+                        .color(t.text_muted),
+                );
+            }
+
+            let right_slot = if !item.enabled {
+                el().key(format!("palette-item-disabled-{slot_idx}"))
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(t.bg_canvas)
+                    .border(1.0, t.border_subtle)
+                    .child(
+                        text(disabled_badge.clone())
+                            .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                            .color(t.text_muted),
+                    )
+            } else if let Some(sc) = &item.shortcut {
+                el().key(format!("palette-item-shortcut-{slot_idx}"))
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(t.bg_canvas)
+                    .border(
+                        1.0,
+                        if is_selected {
+                            t.accent_amber.alpha(0.45)
+                        } else {
+                            t.border_subtle
+                        },
+                    )
+                    .child(
+                        text(sc.clone())
+                            .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                            .color(if is_selected {
+                                t.accent_amber
+                            } else {
+                                t.text_secondary
+                            }),
+                    )
+            } else {
+                el().key(format!("palette-item-spacer-{slot_idx}"))
+                    .size(1.0, 1.0)
+                    .a11y_hidden()
+            };
+
+            let row_action = item.action.clone();
+            let row_enabled = item.enabled;
+
+            let row_el = row()
+                .key(format!("palette-item-{slot_idx}"))
+                .role("option")
+                .label(item.title.clone())
+                .w_full()
+                .h(44.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(if is_selected {
+                    t.bg_surface_raised
+                } else {
+                    t.bg_surface
+                })
+                .hover_fill(t.bg_surface_hover)
+                .border(
+                    1.0,
+                    if is_selected {
+                        t.accent_amber.alpha(0.55)
+                    } else {
+                        t.bg_surface
+                    },
+                )
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .motion(Spring::NONE)
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    if row_enabled {
+                        tx.instant();
+                        s.confirm_palette_action(row_action.clone());
+                    }
+                })
+                .child(
+                    row()
+                        .key(format!("palette-item-left-{slot_idx}"))
+                        .items_center()
+                        .gap(9.0)
+                        .child(
+                            el().key(format!("palette-item-bar-{slot_idx}"))
+                                .size(3.0, 22.0)
+                                .radius(2.0)
+                                .fill(if is_selected {
+                                    t.accent_amber
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            el().key(format!("palette-item-cat-{slot_idx}"))
+                                .w(72.0)
+                                .h(22.0)
+                                .px(6.0)
+                                .radius(5.0)
+                                .fill(t.bg_canvas)
+                                .border(1.0, t.border_subtle)
+                                .center()
+                                .child(
+                                    text(item.category.clone())
+                                        .w(60.0)
+                                        .truncate()
+                                        .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                                        .color(if is_selected && item.enabled {
+                                            t.accent_amber
+                                        } else {
+                                            t.text_muted
+                                        }),
+                                ),
+                        )
+                        .child(label_col),
+                )
+                .child(right_slot);
+
+            results_col = results_col.child(row_el);
+        }
+    }
+
+    let footer = row()
+        .key("command-palette-footer")
+        .w_full()
+        .h(34.0)
+        .px(16.0)
+        .fill(t.bg_surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .items_center()
+        .justify_between()
+        .child(
+            text(footer_hints)
+                .w(360.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                .color(t.text_muted),
+        )
+        .child(
+            text(results_count)
+                .font(DirectionCTheme::mono_tabular(10.5, 600.0))
+                .color(t.text_secondary),
+        );
+
+    let dialog = col()
+        .key("command-palette-dialog")
+        .role("dialog")
+        .label(dialog_label)
+        .w(PALETTE_DIALOG_W)
+        .radius(12.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_strong)
+        .motion(Spring::NONE)
+        .instant_changes()
+        .instant_entrances()
+        .on_press(|_: &mut ShellState| {})
+        .child(search_row)
+        .child(results_col)
+        .child(footer);
+
+    col()
+        .key("command-palette-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(72.0)
+        .items_center()
+        .fill(Color::srgb(0x09090B).alpha(0.68))
+        .raise()
+        .modal_trap()
+        .motion(Spring::NONE)
+        .instant_changes()
+        .instant_entrances()
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.close_palette();
+        })
+        .child(dialog)
+}
+
 fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
     let t = s.theme;
     let widths = s.layout.resolved_widths();
@@ -2003,13 +2523,19 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         ))
         .child(view_slot_pane(s, right_slot, Some(widths.right)));
 
-    col()
+    let mut root = col()
         .key("zonda-shell-root")
         .w_full()
         .h_full()
         .fill(t.bg_canvas)
         .child(view_top_bar(s))
-        .child(body)
+        .child(body);
+
+    if s.palette.is_open() {
+        root = root.child(view_command_palette_overlay(s));
+    }
+
+    root
 }
 
 /// Launches the native 120Hz `anomalyco/rune` Zonda desktop shell (or headless tooling run).
@@ -2030,6 +2556,7 @@ pub fn run_shell() {
         families,
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::without_init("Zonda", (WINDOW_W, WINDOW_H), view)
     };
 
