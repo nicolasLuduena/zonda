@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
 use zonda_doc::Project;
 use zonda_plugin::{LoadedPlugin, PluginRegistry, PluginWarning, ResolvedPlatformPreset};
 use zonda_proto::{DocumentDiff, Transaction};
@@ -152,4 +153,94 @@ pub enum WsServerMessage {
         project_dir: String,
         latest_revision: u64,
     },
+    AgentEvent {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        sequence: u64,
+        event: AgentEvent,
+    },
+}
+
+/// Request payload for `POST /v1/chats/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatStartRequest {
+    pub project_dir: String,
+    pub profile: AgentProfileKind,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+}
+
+/// Request payload identifying a chat thread within a Project (`get`, `cancel`, `close`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThreadRefRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+}
+
+/// Request payload for `POST /v1/chats/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPromptRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub profile: Option<AgentProfileKind>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+}
+
+/// Response returned by `POST /v1/chats/start` and `POST /v1/chats/get`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThreadResponse {
+    pub project_dir: String,
+    pub thread: ChatThread,
+}
+
+/// Response returned by `POST /v1/chats/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThreadListResponse {
+    pub project_dir: String,
+    pub threads: Vec<ChatThreadSummary>,
+}
+
+/// Response returned by `POST /v1/chats/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPromptResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub turn_index: u64,
+}
+
+/// Response returned by `POST /v1/chats/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatCancelResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub cancelled: bool,
+}
+
+/// Response returned by `POST /v1/chats/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatCloseResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub closed: bool,
 }

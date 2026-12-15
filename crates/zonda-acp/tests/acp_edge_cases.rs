@@ -1,0 +1,202 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tempfile::TempDir;
+use zonda_acp::{
+    AcpError, AcpSession, AgentProfile, AgentProfileKind, ChatParseLimits, ChatStore, ChatThread,
+    ChatTurn, McpServerConfig, McpTransport, StopReason, TurnStatus,
+};
+
+fn mock_acp_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_zonda-mock-acp"))
+}
+
+#[tokio::test]
+async fn mcp_server_configs_serialize_cleanly_and_pass_through_session_new() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_string(), "Bearer test-token".to_string());
+    let mcp_servers = vec![
+        McpServerConfig {
+            name: "zonda".to_string(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:4321/mcp".to_string(),
+                headers,
+            },
+        },
+        McpServerConfig {
+            name: "helper".to_string(),
+            transport: McpTransport::Stdio {
+                command: "zonda-helper".to_string(),
+                args: vec!["--stdio".to_string()],
+                env: BTreeMap::new(),
+            },
+        },
+    ];
+
+    let profile = AgentProfile::custom(AgentProfileKind::Mock, mock_acp_bin(), Vec::new());
+    let session = AcpSession::spawn(&profile, tmp.path(), mcp_servers)
+        .await
+        .expect("spawn session with mcpServers");
+
+    let turn = session
+        .start_prompt("Ping with MCP")
+        .await
+        .expect("start prompt");
+    let (_, stop) = turn.collect_events().await.expect("collect events");
+    assert_eq!(stop, StopReason::EndTurn);
+    session.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn concurrent_start_prompt_returns_turn_in_progress_without_corrupting_active_turn() {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = AgentProfile::custom(AgentProfileKind::Mock, mock_acp_bin(), Vec::new());
+    let session = AcpSession::spawn(&profile, tmp.path(), Vec::new())
+        .await
+        .expect("spawn session");
+
+    let mut slow = session
+        .start_prompt("[slow] busy work")
+        .await
+        .expect("start slow turn");
+
+    // Confirm first event arrived so turn is actively running.
+    let _ = tokio::time::timeout(Duration::from_secs(3), slow.next_event())
+        .await
+        .expect("first event timeout")
+        .expect("event present")
+        .expect("event ok");
+
+    // Second concurrent prompt must be rejected with TurnInProgress.
+    let err = session
+        .start_prompt("overlapping prompt")
+        .await
+        .expect_err("overlapping prompt must fail");
+    assert!(matches!(err, AcpError::TurnInProgress));
+
+    session.cancel().await.expect("cancel slow turn");
+    let (_, stop) = slow.collect_events().await.expect("drain cancelled turn");
+    assert_eq!(stop, StopReason::Cancelled);
+    session.close().await.expect("close session");
+}
+
+#[test]
+fn chat_store_enforces_schema_version_id_match_turn_cap_delete_and_dir_symlinks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("proj");
+    fs::create_dir_all(&project_dir).expect("create proj");
+
+    let store = ChatStore::new(&project_dir).expect("store");
+    let t1 = ChatThread::new(
+        "t1".to_string(),
+        project_dir.to_string_lossy().into_owned(),
+        AgentProfileKind::Mock,
+        None,
+        "2026-12-15T10:00:00Z".to_string(),
+    )
+    .expect("t1");
+    let t2 = ChatThread::new(
+        "t2".to_string(),
+        project_dir.to_string_lossy().into_owned(),
+        AgentProfileKind::ClaudeCode,
+        Some("Second".to_string()),
+        "2026-12-15T11:00:00Z".to_string(),
+    )
+    .expect("t2");
+    store.save_thread(&t1).expect("save t1");
+    store.save_thread(&t2).expect("save t2");
+
+    // Stray hidden temp file inside .zonda/chats/ must be ignored by list_threads.
+    fs::write(store.chats_dir().join(".t1.deadbeef.tmp"), b"{broken").expect("write stray tmp");
+    let listed = store.list_threads().expect("list threads");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, "t2", "newest updated_at must sort first");
+    assert_eq!(listed[1].id, "t1");
+
+    // Wrong schema_version rejected.
+    let mut bad_ver = t1.clone();
+    bad_ver.schema_version = 99;
+    let bad_ver_json = serde_json::to_string_pretty(&bad_ver).expect("ser");
+    fs::write(store.chats_dir().join("badver.json"), bad_ver_json).expect("write badver");
+    assert!(matches!(
+        store.load_thread("badver"),
+        Err(AcpError::UnsupportedSchemaVersion { found: 99, .. })
+    ));
+
+    // Thread ID mismatch between filename and body rejected.
+    let mismatch_json = serde_json::to_string_pretty(&t1).expect("ser");
+    fs::write(store.chats_dir().join("othername.json"), mismatch_json).expect("write mismatch");
+    assert!(matches!(
+        store.load_thread("othername"),
+        Err(AcpError::ThreadIdMismatch { .. })
+    ));
+
+    // TooManyTurns enforced on load and save.
+    let capped_store = ChatStore::with_limits(
+        &project_dir,
+        ChatParseLimits {
+            max_bytes: 1024 * 1024,
+            max_depth: 64,
+            max_turns: 1,
+        },
+    )
+    .expect("capped store");
+    let mut two_turns = t1.clone();
+    two_turns.id = "two-turns".to_string();
+    for idx in 1..=2u64 {
+        two_turns.turns.push(ChatTurn {
+            turn_id: format!("turn-{idx}"),
+            turn_index: idx,
+            prompt: "hi".to_string(),
+            assistant_text: "ok".to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            status: TurnStatus::Completed,
+            stop_reason: Some(StopReason::EndTurn),
+            error: None,
+            started_at: "2026-12-15T10:00:00Z".to_string(),
+            completed_at: Some("2026-12-15T10:00:01Z".to_string()),
+        });
+    }
+    assert!(matches!(
+        capped_store.save_thread(&two_turns),
+        Err(AcpError::TooManyTurns { actual: 2, max: 1 })
+    ));
+    store.save_thread(&two_turns).expect("save under default limits");
+    assert!(matches!(
+        capped_store.load_thread("two-turns"),
+        Err(AcpError::TooManyTurns { actual: 2, max: 1 })
+    ));
+
+    // Delete works and is idempotent; traversal ID rejected.
+    assert!(store.delete_thread("t1").expect("delete t1"));
+    assert!(!store.delete_thread("t1").expect("delete t1 again"));
+    assert!(matches!(
+        store.delete_thread("../escape"),
+        Err(AcpError::InvalidThreadId { .. })
+    ));
+
+    // Symlinked .zonda/chats directory escaping project root is rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let proj_sym = tmp.path().join("proj-symlink-chats");
+        let outside_dir = tmp.path().join("outside-chats");
+        fs::create_dir_all(proj_sym.join(".zonda")).expect("create .zonda");
+        fs::create_dir_all(&outside_dir).expect("create outside");
+        symlink(&outside_dir, proj_sym.join(".zonda").join("chats")).expect("symlink chats");
+
+        let sym_store = ChatStore::new(&proj_sym).expect("sym store");
+        assert!(matches!(
+            sym_store.list_threads(),
+            Err(AcpError::PathTraversal { .. })
+        ));
+        assert!(matches!(
+            sym_store.save_thread(&t1),
+            Err(AcpError::PathTraversal { .. })
+        ));
+    }
+}
