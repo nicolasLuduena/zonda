@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    DocError, ParseLimits, read_bounded_file, validate_json_depth, validate_no_traversal,
+    DocError, ParseLimits, Project, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_proto::{Command, Transaction};
 
+use crate::brand_kit::{
+    BRAND_KIT_MANIFEST_FILE_NAME, BrandKitManifest, check_optional_logo_within_root,
+};
 use crate::builtin::{
-    BUILTIN_WHISPER_PLUGIN_ID, builtin_platform_presets_manifest,
-    builtin_whisper_media_tool_manifest,
+    BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
+    builtin_platform_presets_manifest, builtin_whisper_media_tool_manifest,
 };
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
@@ -84,11 +87,23 @@ pub struct ResolvedMediaTool {
     pub source: PluginSource,
 }
 
+/// Resolved declarative Brand Kit pack entry paired with its owning plugin ID and winning tier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedBrandKit {
+    pub brand_kit: BrandKitManifest,
+    pub plugin_id: String,
+    pub source: PluginSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+}
+
 /// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs and warnings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginRegistry {
     plugins: BTreeMap<String, LoadedPlugin>,
     platform_presets: BTreeMap<String, ResolvedPlatformPreset>,
+    brand_kits: BTreeMap<String, ResolvedBrandKit>,
     media_tools: BTreeMap<String, ResolvedMediaTool>,
     warnings: Vec<PluginWarning>,
 }
@@ -127,6 +142,7 @@ impl PluginRegistry {
         let mut registry = Self {
             plugins: BTreeMap::new(),
             platform_presets: BTreeMap::new(),
+            brand_kits: BTreeMap::new(),
             media_tools: BTreeMap::new(),
             warnings: Vec::new(),
         };
@@ -135,6 +151,16 @@ impl PluginRegistry {
         let builtin_manifest = builtin_platform_presets_manifest();
         builtin_manifest.validate()?;
         registry.register_manifest(builtin_manifest, PluginSource::BuiltIn, None);
+
+        for kit in builtin_brand_kit_manifests() {
+            kit.validate()?;
+            registry.register_brand_kit(
+                kit,
+                BUILTIN_BRAND_KITS_PLUGIN_ID.to_string(),
+                PluginSource::BuiltIn,
+                None,
+            );
+        }
 
         let builtin_whisper = builtin_whisper_media_tool_manifest();
         builtin_whisper.validate()?;
@@ -179,6 +205,16 @@ impl PluginRegistry {
     /// Looks up an active Platform Preset by ID.
     pub fn platform_preset(&self, id: &str) -> Option<&ResolvedPlatformPreset> {
         self.platform_presets.get(id)
+    }
+
+    /// Returns all active Brand Kits sorted deterministically by Brand Kit ID.
+    pub fn brand_kits(&self) -> Vec<&ResolvedBrandKit> {
+        self.brand_kits.values().collect()
+    }
+
+    /// Looks up an active Brand Kit by ID.
+    pub fn brand_kit(&self, id: &str) -> Option<&ResolvedBrandKit> {
+        self.brand_kits.get(id)
     }
 
     /// Returns all active external-process Media Tools sorted deterministically by tool ID.
@@ -234,6 +270,41 @@ impl PluginRegistry {
         Ok(tx)
     }
 
+    /// Emits typed `zonda-proto` Commands applying `brand_kit_id` onto `project`'s generic
+    /// Core `Variable`s and namespaced `ext` metadata without mutating `project` directly (ADR-0001).
+    pub fn apply_brand_kit_commands(
+        &self,
+        brand_kit_id: &str,
+        project: &Project,
+    ) -> Result<Vec<Command>, PluginError> {
+        let resolved =
+            self.brand_kits
+                .get(brand_kit_id)
+                .ok_or_else(|| PluginError::BrandKitNotFound {
+                    brand_kit_id: brand_kit_id.to_string(),
+                })?;
+        resolved
+            .brand_kit
+            .apply_commands(&resolved.plugin_id, project)
+    }
+
+    /// Builds a validated atomic `zonda-proto` [`Transaction`] applying `brand_kit_id` onto `project`.
+    pub fn build_apply_brand_kit_transaction(
+        &self,
+        brand_kit_id: &str,
+        project: &Project,
+    ) -> Result<Transaction, PluginError> {
+        let resolved =
+            self.brand_kits
+                .get(brand_kit_id)
+                .ok_or_else(|| PluginError::BrandKitNotFound {
+                    brand_kit_id: brand_kit_id.to_string(),
+                })?;
+        resolved
+            .brand_kit
+            .build_apply_transaction(&resolved.plugin_id, project)
+    }
+
     fn register_manifest(
         &mut self,
         manifest: PluginManifest,
@@ -267,6 +338,30 @@ impl PluginRegistry {
                     tool,
                     plugin_id,
                     source,
+                },
+            );
+        }
+    }
+
+    fn register_brand_kit(
+        &mut self,
+        brand_kit: BrandKitManifest,
+        plugin_id: String,
+        source: PluginSource,
+        manifest_path: Option<String>,
+    ) {
+        let should_insert = match self.brand_kits.get(&brand_kit.id) {
+            Some(existing) => source >= existing.source,
+            None => true,
+        };
+        if should_insert {
+            self.brand_kits.insert(
+                brand_kit.id.clone(),
+                ResolvedBrandKit {
+                    brand_kit,
+                    plugin_id,
+                    source,
+                    manifest_path,
                 },
             );
         }
@@ -450,16 +545,25 @@ impl PluginRegistry {
                 continue;
             }
 
+            let project_root = match source {
+                PluginSource::ProjectLocal => Some(canonical_parent.as_path()),
+                PluginSource::BuiltIn | PluginSource::Global => None,
+            };
+
             if canonical_entry.is_file() {
                 let is_json = canonical_entry
                     .extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
                 if is_json {
-                    self.load_manifest_file(&canonical_entry, source, limits);
+                    self.load_manifest_file(&canonical_entry, project_root, source, limits);
                 }
             } else if canonical_entry.is_dir() {
-                for manifest_file_name in [PLUGIN_MANIFEST_FILE_NAME, MEDIA_TOOL_MANIFEST_FILE_NAME] {
+                for manifest_file_name in [
+                    PLUGIN_MANIFEST_FILE_NAME,
+                    MEDIA_TOOL_MANIFEST_FILE_NAME,
+                    BRAND_KIT_MANIFEST_FILE_NAME,
+                ] {
                     match verify_existing_child_within_root(&canonical_entry, manifest_file_name) {
                         Ok(Some(manifest_path)) => {
                             if !manifest_path.starts_with(&plugins_root) {
@@ -479,8 +583,20 @@ impl PluginRegistry {
                             if manifest_path.is_file() {
                                 if manifest_file_name == MEDIA_TOOL_MANIFEST_FILE_NAME {
                                     self.load_media_tool_file(&manifest_path, source, limits);
+                                } else if manifest_file_name == BRAND_KIT_MANIFEST_FILE_NAME {
+                                    self.load_brand_kit_file(
+                                        &manifest_path,
+                                        project_root,
+                                        source,
+                                        limits,
+                                    );
                                 } else {
-                                    self.load_manifest_file(&manifest_path, source, limits);
+                                    self.load_manifest_file(
+                                        &manifest_path,
+                                        project_root,
+                                        source,
+                                        limits,
+                                    );
                                 }
                             } else {
                                 self.warnings.push(PluginWarning {
@@ -534,6 +650,7 @@ impl PluginRegistry {
     fn load_manifest_file(
         &mut self,
         manifest_path: &Path,
+        project_root: Option<&Path>,
         source: PluginSource,
         limits: PluginParseLimits,
     ) {
@@ -578,6 +695,11 @@ impl PluginRegistry {
             return;
         }
 
+        if looks_like_brand_kit_manifest(&bytes, limits) {
+            self.parse_and_register_brand_kit(manifest_path, &bytes, project_root, source, limits);
+            return;
+        }
+
         match PluginManifest::from_json_bytes_with_limits(&bytes, limits) {
             Ok(manifest) => {
                 self.register_manifest(
@@ -590,6 +712,84 @@ impl PluginRegistry {
                 self.push_manifest_warning(manifest_path, source, err);
             }
         }
+    }
+
+    fn load_brand_kit_file(
+        &mut self,
+        manifest_path: &Path,
+        project_root: Option<&Path>,
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        let doc_limits = ParseLimits {
+            max_bytes: limits.max_bytes,
+            max_depth: limits.max_depth,
+        };
+        let bytes = match read_bounded_file(manifest_path, doc_limits) {
+            Ok(bytes) => bytes,
+            Err(DocError::FileTooLarge { actual, max }) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::ManifestTooLarge,
+                    message: format!(
+                        "brand kit manifest exceeds size limit ({actual} bytes > {max} bytes)"
+                    ),
+                });
+                return;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        self.parse_and_register_brand_kit(manifest_path, &bytes, project_root, source, limits);
+    }
+
+    fn parse_and_register_brand_kit(
+        &mut self,
+        manifest_path: &Path,
+        bytes: &[u8],
+        project_root: Option<&Path>,
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        let kit = match BrandKitManifest::from_json_bytes_with_limits(bytes, limits) {
+            Ok(kit) => kit,
+            Err(err) => {
+                self.push_manifest_warning(manifest_path, source, err);
+                return;
+            }
+        };
+
+        if let Some(ref logo_path) = kit.logo_path {
+            if let Some(manifest_dir) = manifest_path.parent()
+                && let Err(err) = check_optional_logo_within_root(manifest_dir, logo_path)
+            {
+                self.push_manifest_warning(manifest_path, source, err);
+                return;
+            }
+            if let Some(proj_root) = project_root
+                && let Err(err) = check_optional_logo_within_root(proj_root, logo_path)
+            {
+                self.push_manifest_warning(manifest_path, source, err);
+                return;
+            }
+        }
+
+        let plugin_id = kit.id.clone();
+        self.register_brand_kit(
+            kit,
+            plugin_id,
+            source,
+            Some(manifest_path.to_string_lossy().into_owned()),
+        );
     }
 
     fn load_media_tool_file(
@@ -654,6 +854,8 @@ impl PluginRegistry {
             PluginError::UnsupportedSchemaVersion { .. }
             | PluginError::InvalidField { .. }
             | PluginError::PresetNotFound { .. }
+            | PluginError::BrandKitNotFound { .. }
+            | PluginError::VariableTypeMismatch { .. }
             | PluginError::ToolNotFound { .. }
             | PluginError::MockBinaryNotFound
             | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
@@ -682,6 +884,20 @@ struct TopLevelMediaToolProbe {
     binary: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+struct TopLevelBrandKitProbe {
+    #[serde(default)]
+    palette: Option<serde_json::Value>,
+    #[serde(default)]
+    typography: Option<serde_json::Value>,
+    #[serde(default)]
+    font_sizes: Option<serde_json::Value>,
+    #[serde(default)]
+    logo_path: Option<serde_json::Value>,
+    #[serde(default)]
+    voice_notes: Option<serde_json::Value>,
+}
+
 fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
     if bytes.len() > limits.max_bytes {
         return false;
@@ -694,5 +910,26 @@ fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bo
     };
     serde_json::from_str::<TopLevelMediaToolProbe>(text)
         .map(|probe| probe.binary.is_some())
+        .unwrap_or(false)
+}
+
+fn looks_like_brand_kit_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
+    if bytes.len() > limits.max_bytes {
+        return false;
+    }
+    if validate_json_depth(bytes, limits.max_depth).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    serde_json::from_str::<TopLevelBrandKitProbe>(text)
+        .map(|probe| {
+            probe.palette.is_some()
+                || probe.typography.is_some()
+                || probe.font_sizes.is_some()
+                || probe.logo_path.is_some()
+                || probe.voice_notes.is_some()
+        })
         .unwrap_or(false)
 }

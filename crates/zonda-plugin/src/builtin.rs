@@ -1,6 +1,9 @@
-use zonda_doc::ExportFormat;
+use std::collections::BTreeMap;
+
+use zonda_doc::{ColorRgba, ExportFormat};
 use zonda_time::FrameRate;
 
+use crate::brand_kit::BrandKitManifest;
 use crate::manifest::{
     ExportDefaults, PLUGIN_MANIFEST_SCHEMA_VERSION, PlatformPreset, PluginManifest, SafeZoneGuides,
 };
@@ -11,6 +14,15 @@ use crate::media_tool::{
 
 /// Canonical plugin ID for Zonda's built-in Platform Presets pack.
 pub const BUILTIN_PLATFORM_PRESETS_PLUGIN_ID: &str = "zonda.builtin.platform-presets";
+
+/// Canonical plugin ID for Zonda's built-in Brand Kits starter pack.
+pub const BUILTIN_BRAND_KITS_PLUGIN_ID: &str = "zonda.builtin.brand-kits";
+
+/// Canonical built-in starter Brand Kit ID ("Zonda Studio Ember" — warm crimson/amber palette).
+pub const BUILTIN_BRAND_KIT_STUDIO_ID: &str = "zonda.brand.studio-ember";
+
+/// Canonical built-in starter Brand Kit ID ("Cobalt Signal" — crisp cobalt/emerald palette).
+pub const BUILTIN_BRAND_KIT_COBALT_ID: &str = "zonda.brand.cobalt-signal";
 
 /// Canonical plugin ID for Zonda's built-in Whisper Media Tool pack.
 pub const BUILTIN_WHISPER_PLUGIN_ID: &str = "zonda.builtin.whisper";
@@ -132,4 +144,68 @@ pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
     }
+}
+
+/// Constructs the built-in starter Brand Kit manifests (`zonda.brand.studio-ember` and
+/// `zonda.brand.cobalt-signal`), kept strictly inside `zonda-plugin` (ADR-0001).
+pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> {
+    let studio_ember = BrandKitManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_BRAND_KIT_STUDIO_ID.to_string(),
+        name: "Zonda Studio Ember".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Warm crimson and amber creative studio starter Brand Kit.".to_string(),
+        ),
+        palette: BTreeMap::from([
+            ("accent".to_string(), ColorRgba::from_u8(244, 162, 97, 255)),
+            ("background".to_string(), ColorRgba::from_u8(15, 20, 25, 255)),
+            ("primary".to_string(), ColorRgba::from_u8(230, 45, 58, 255)),
+            ("secondary".to_string(), ColorRgba::from_u8(29, 53, 87, 255)),
+            ("surface".to_string(), ColorRgba::from_u8(26, 34, 44, 255)),
+            ("text".to_string(), ColorRgba::from_u8(248, 250, 252, 255)),
+        ]),
+        typography: BTreeMap::from([
+            ("body".to_string(), "Source Sans 3".to_string()),
+            ("heading".to_string(), "Inter".to_string()),
+            ("mono".to_string(), "JetBrains Mono".to_string()),
+        ]),
+        font_sizes: BTreeMap::from([("body".to_string(), 24.0), ("heading".to_string(), 56.0)]),
+        logo_path: Some("assets/brand-ember-logo.png".to_string()),
+        voice_notes: Some(
+            "Bold, tactile, and direct. Lead with the creative outcome, keep sentences crisp, and avoid filler."
+                .to_string(),
+        ),
+    };
+
+    let cobalt_signal = BrandKitManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_BRAND_KIT_COBALT_ID.to_string(),
+        name: "Cobalt Signal".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "High-contrast cobalt and emerald starter Brand Kit.".to_string(),
+        ),
+        palette: BTreeMap::from([
+            ("accent".to_string(), ColorRgba::from_u8(56, 189, 248, 255)),
+            ("background".to_string(), ColorRgba::from_u8(11, 17, 32, 255)),
+            ("primary".to_string(), ColorRgba::from_u8(30, 88, 245, 255)),
+            ("secondary".to_string(), ColorRgba::from_u8(16, 185, 129, 255)),
+            ("surface".to_string(), ColorRgba::from_u8(22, 32, 51, 255)),
+            ("text".to_string(), ColorRgba::from_u8(241, 245, 249, 255)),
+        ]),
+        typography: BTreeMap::from([
+            ("body".to_string(), "IBM Plex Sans".to_string()),
+            ("heading".to_string(), "Space Grotesk".to_string()),
+            ("mono".to_string(), "IBM Plex Mono".to_string()),
+        ]),
+        font_sizes: BTreeMap::from([("body".to_string(), 22.0), ("heading".to_string(), 52.0)]),
+        logo_path: Some("assets/brand-cobalt-logo.png".to_string()),
+        voice_notes: Some(
+            "Clear, analytical, and forward-looking. Emphasize precision, measurable proof, and calm authority."
+                .to_string(),
+        ),
+    };
+
+    vec![studio_ember, cobalt_signal]
 }

@@ -21,6 +21,16 @@ pub enum PluginError {
     #[error("platform preset `{preset_id}` not found")]
     PresetNotFound { preset_id: String },
 
+    #[error("brand kit `{brand_kit_id}` not found")]
+    BrandKitNotFound { brand_kit_id: String },
+
+    #[error("variable `{variable_id}` has type `{actual}` but brand kit requires `{expected}`")]
+    VariableTypeMismatch {
+        variable_id: String,
+        expected: zonda_doc::VariableType,
+        actual: zonda_doc::VariableType,
+    },
+
     #[error("media tool `{tool_id}` not found")]
     ToolNotFound { tool_id: String },
 

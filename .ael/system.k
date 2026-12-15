@@ -431,8 +431,8 @@ ael.Component("zonda_proto") {
 ael.Component("zonda_plugin") {
     parent = ref.component("zonda_non_ui")
     runtime = "in_process_rust_crate"
-    title = "zonda-plugin (L4 declarative Plugin registry and Platform Presets)"
-    statement = "Discovers built-in, global, and project-local declarative plugin manifests with strict pre-decode bounds and canonical path-traversal guards, ships starter Platform Presets (9:16, 4:5, 1:1, 16:9), and returns typed proto::Commands without mutating zonda-doc."
+    title = "zonda-plugin (L4 declarative Plugin registry, Platform Presets, and Brand Kits)"
+    statement = "Discovers built-in, global, and project-local declarative plugin manifests with strict pre-decode bounds and canonical path-traversal guards, ships starter Platform Presets (9:16, 4:5, 1:1, 16:9) and Brand Kits, and returns typed proto::Commands without mutating zonda-doc."
     uses = [
         ael.Use(ref.component("zonda_time")) {
             purpose = "Represent Platform Preset export default frame rates with exact FrameRate values."
@@ -949,9 +949,13 @@ impl.Bind(ref.component("zonda_plugin")) {
         impl.symbol("manifest::PluginManifest")
         impl.symbol("manifest::PlatformPreset")
         impl.symbol("manifest::read_applied_platform_preset")
+        impl.symbol("brand_kit::BrandKitManifest")
+        impl.symbol("brand_kit::AppliedBrandKitMetadata")
+        impl.symbol("brand_kit::read_applied_brand_kit")
         impl.symbol("media_tool::MediaToolManifest")
         impl.symbol("media_tool::parse_whisper_output_bytes")
         impl.symbol("media_tool::build_transcript_caption_transaction")
+        impl.symbol("builtin::builtin_brand_kit_manifests")
         impl.symbol("builtin::builtin_platform_presets_manifest")
         impl.symbol("builtin::builtin_whisper_media_tool_manifest")
     ]
@@ -1065,6 +1069,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
         impl.file("crates/zonda-proto/tests/acceptance_proto_and_bounds.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_brand_kit.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
@@ -1074,6 +1079,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
+        impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
@@ -1090,6 +1096,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-doc/tests/acceptance_copy_docs.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_brand_kit.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
@@ -1098,6 +1105,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
+        impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
@@ -1152,6 +1160,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_variables_mirror_sync.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
@@ -1165,6 +1174,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
 
 impl.Bind(ref.invariant("localhost_daemon_security")) {
     verified_by = [
+        impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
@@ -1187,6 +1197,7 @@ impl.Bind(ref.invariant("sqlite_time_travel_snapshots")) {
     verified_by = [
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-engine/tests/acceptance_copy_docs_and_snapshots.rs")
+        impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
     ]

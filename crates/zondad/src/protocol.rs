@@ -5,7 +5,8 @@ use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
 use zonda_doc::{Project, TranscriptAsset};
 use zonda_engine::SnapshotMetadata;
 use zonda_plugin::{
-    LoadedPlugin, PluginRegistry, PluginWarning, ResolvedMediaTool, ResolvedPlatformPreset,
+    LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit, ResolvedMediaTool,
+    ResolvedPlatformPreset,
 };
 use zonda_proto::{DocumentDiff, Transaction};
 
@@ -123,12 +124,24 @@ pub struct ApplyPlatformPresetRequest {
     pub config_dir: Option<String>,
 }
 
+/// Request payload for `POST /v1/plugins/brand-kits/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyBrandKitRequest {
+    pub project_dir: String,
+    pub brand_kit_id: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
 /// Response returned by `GET /v1/plugins` and `POST /v1/plugins/reload`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginsResponse {
     pub plugins: Vec<LoadedPlugin>,
     pub platform_presets: Vec<ResolvedPlatformPreset>,
+    #[serde(default)]
+    pub brand_kits: Vec<ResolvedBrandKit>,
     #[serde(default)]
     pub media_tools: Vec<ResolvedMediaTool>,
     pub warnings: Vec<PluginWarning>,
@@ -139,6 +152,7 @@ impl From<&PluginRegistry> for PluginsResponse {
         Self {
             plugins: registry.plugins().into_iter().cloned().collect(),
             platform_presets: registry.platform_presets().into_iter().cloned().collect(),
+            brand_kits: registry.brand_kits().into_iter().cloned().collect(),
             media_tools: registry.media_tools().into_iter().cloned().collect(),
             warnings: registry.warnings().to_vec(),
         }

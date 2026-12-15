@@ -33,10 +33,10 @@ pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
 pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
-    ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
-    ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
-    ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
+    ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
+    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TxDispatchRequest, TxResponse, WsServerMessage,
