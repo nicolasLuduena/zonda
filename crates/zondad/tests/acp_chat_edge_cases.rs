@@ -246,6 +246,65 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
     assert_eq!(persisted.thread.turns[1].status, TurnStatus::Completed);
     assert!(persisted.thread.turns[1].assistant_text.contains("Recovered turn"));
 
+    // Overlapping prompt on an in-flight slow turn returns 409 Conflict without disturbing the
+    // running turn or its cancellation.
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj_a.project_dir.clone(),
+            thread_id: "dup-thread".to_string(),
+            prompt: "[slow] Active turn".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("start slow turn");
+
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws_a.next_message())
+        .await
+        .expect("slow turn started event");
+
+    let conflict_err = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj_a.project_dir.clone(),
+            thread_id: "dup-thread".to_string(),
+            prompt: "Overlapping prompt".to_string(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect_err("overlapping prompt must return 409 Conflict");
+    assert!(matches!(
+        conflict_err,
+        DaemonError::HttpStatus { status: 409, .. }
+    ));
+
+    let cancel = client
+        .cancel_chat_turn(Path::new(&proj_a.project_dir), "dup-thread")
+        .await
+        .expect("cancel active slow turn");
+    assert!(cancel.cancelled);
+
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_a.next_message())
+            .await
+            .expect("cancel finish timeout")
+            .expect("ws_a open")
+            .expect("ws_a decode");
+        if matches!(
+            msg,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted {
+                    stop_reason: StopReason::Cancelled
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
     ws_a.close().await.expect("close ws_a");
     ws_b.close().await.expect("close ws_b");
     daemon.shutdown().await.expect("shutdown daemon");

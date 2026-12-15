@@ -7,8 +7,8 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use zonda_acp::{
     AcpError, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, ChatStore, ChatThread,
-    ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, StopReason, ToolCallRecord, ToolCallStatus,
-    TurnStatus, generate_thread_id, validate_thread_id,
+    ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES, StopReason,
+    ToolCallRecord, ToolCallStatus, TurnStatus, generate_thread_id, validate_thread_id,
 };
 
 use crate::error::DaemonError;
@@ -19,13 +19,17 @@ use crate::protocol::{
 use crate::time::now_rfc3339;
 
 const CLOSE_TASK_GRACE: Duration = Duration::from_secs(2);
+const MAX_TURN_TEXT_BYTES: usize = DEFAULT_MAX_CHAT_FILE_BYTES;
+const MAX_STEPS_PER_TURN: usize = 512;
 
 struct InFlightTurn {
+    turn_id: String,
     session: Arc<AcpSession>,
     task: JoinHandle<()>,
 }
 
 struct ActiveThreadRuntime {
+    turn_start_lock: Mutex<()>,
     profile: Mutex<Option<AgentProfile>>,
     acp: Mutex<Option<Arc<AcpSession>>>,
     in_flight: Mutex<Option<InFlightTurn>>,
@@ -35,6 +39,7 @@ struct ActiveThreadRuntime {
 impl ActiveThreadRuntime {
     fn new(profile: Option<AgentProfile>) -> Self {
         Self {
+            turn_start_lock: Mutex::new(()),
             profile: Mutex::new(profile),
             acp: Mutex::new(None),
             in_flight: Mutex::new(None),
@@ -171,6 +176,9 @@ impl ChatManager {
             .get_or_insert_runtime(canonical_project, &req.thread_id, None)
             .await;
 
+        // Serialize concurrent send_prompt setup on the same thread without blocking cancel_turn.
+        let _start_guard = runtime.turn_start_lock.lock().await;
+
         // Check in-flight status before doing anything else.
         {
             let mut in_flight = runtime.in_flight.lock().await;
@@ -263,24 +271,29 @@ impl ChatManager {
         let thread_id_bg = req.thread_id.clone();
         let turn_id_bg = turn_id.clone();
 
-        let task = tokio::spawn(async move {
-            drive_turn_stream(
-                runtime_bg,
-                session_bg,
-                store,
-                project_dir_bg,
-                thread_id_bg,
-                turn_id_bg,
-                initial_turn,
-                turn_handle,
-                ws_tx,
-            )
-            .await;
-        });
-
+        // Hold `in_flight` across `tokio::spawn` (non-blocking) so a fast-completing turn task
+        // cannot clear `in_flight` before this slot is populated.
         {
             let mut in_flight = runtime.in_flight.lock().await;
-            *in_flight = Some(InFlightTurn { session, task });
+            let task = tokio::spawn(async move {
+                drive_turn_stream(
+                    runtime_bg,
+                    session_bg,
+                    store,
+                    project_dir_bg,
+                    thread_id_bg,
+                    turn_id_bg,
+                    initial_turn,
+                    turn_handle,
+                    ws_tx,
+                )
+                .await;
+            });
+            *in_flight = Some(InFlightTurn {
+                turn_id: turn_id.clone(),
+                session,
+                task,
+            });
         }
 
         Ok(ChatPromptResponse {
@@ -467,6 +480,24 @@ async fn drive_turn_stream(
         match item {
             Ok(event) => match &event {
                 AgentEvent::MessageChunk { text } => {
+                    let thought_len = turn.thought_text.as_ref().map_or(0, String::len);
+                    let next_total = turn
+                        .assistant_text
+                        .len()
+                        .saturating_add(thought_len)
+                        .saturating_add(text.len());
+                    if next_total > MAX_TURN_TEXT_BYTES {
+                        let err_msg = format!(
+                            "ACP turn output exceeded maximum allowed size ({MAX_TURN_TEXT_BYTES} bytes)"
+                        );
+                        turn.status = TurnStatus::Failed;
+                        turn.stop_reason = Some(StopReason::Error);
+                        turn.error = Some(err_msg.clone());
+                        turn.completed_at = Some(now_rfc3339());
+                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                        drop_session = true;
+                        break;
+                    }
                     turn.assistant_text.push_str(text);
                     sequence = sequence.saturating_add(1);
                     let _ = ws_tx.send(WsServerMessage::AgentEvent {
@@ -478,6 +509,24 @@ async fn drive_turn_stream(
                     });
                 }
                 AgentEvent::ThoughtChunk { text } => {
+                    let thought_len = turn.thought_text.as_ref().map_or(0, String::len);
+                    let next_total = turn
+                        .assistant_text
+                        .len()
+                        .saturating_add(thought_len)
+                        .saturating_add(text.len());
+                    if next_total > MAX_TURN_TEXT_BYTES {
+                        let err_msg = format!(
+                            "ACP turn output exceeded maximum allowed size ({MAX_TURN_TEXT_BYTES} bytes)"
+                        );
+                        turn.status = TurnStatus::Failed;
+                        turn.stop_reason = Some(StopReason::Error);
+                        turn.error = Some(err_msg.clone());
+                        turn.completed_at = Some(now_rfc3339());
+                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                        drop_session = true;
+                        break;
+                    }
                     turn.thought_text
                         .get_or_insert_with(String::new)
                         .push_str(text);
@@ -491,6 +540,18 @@ async fn drive_turn_stream(
                     });
                 }
                 AgentEvent::ToolCall(step) => {
+                    if turn.steps.len() >= MAX_STEPS_PER_TURN {
+                        let err_msg = format!(
+                            "ACP turn exceeded maximum allowed tool-call steps ({MAX_STEPS_PER_TURN})"
+                        );
+                        turn.status = TurnStatus::Failed;
+                        turn.stop_reason = Some(StopReason::Error);
+                        turn.error = Some(err_msg.clone());
+                        turn.completed_at = Some(now_rfc3339());
+                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                        drop_session = true;
+                        break;
+                    }
                     turn.steps.push(ToolCallRecord {
                         tool_call_id: step.tool_call_id.clone(),
                         title: step.title.clone(),
@@ -524,6 +585,18 @@ async fn drive_turn_stream(
                             existing.raw_output = Some(raw_output.clone());
                         }
                     } else {
+                        if turn.steps.len() >= MAX_STEPS_PER_TURN {
+                            let err_msg = format!(
+                                "ACP turn exceeded maximum allowed tool-call steps ({MAX_STEPS_PER_TURN})"
+                            );
+                            turn.status = TurnStatus::Failed;
+                            turn.stop_reason = Some(StopReason::Error);
+                            turn.error = Some(err_msg.clone());
+                            turn.completed_at = Some(now_rfc3339());
+                            terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
+                            drop_session = true;
+                            break;
+                        }
                         turn.steps.push(ToolCallRecord {
                             tool_call_id: upd.tool_call_id.clone(),
                             title: upd
@@ -630,7 +703,9 @@ async fn drive_turn_stream(
     // Clear in-flight state BEFORE sending terminal WS frame so immediate follow-up turns succeed.
     {
         let mut guard = runtime.in_flight.lock().await;
-        *guard = None;
+        if guard.as_ref().is_some_and(|t| t.turn_id == turn_id) {
+            *guard = None;
+        }
     }
 
     if let Some(final_ev) = terminal_event {

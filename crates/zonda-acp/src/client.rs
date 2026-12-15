@@ -103,6 +103,16 @@ impl std::fmt::Debug for AcpSession {
     }
 }
 
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.reader_task.try_lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+    }
+}
+
 impl AcpSession {
     /// Spawns the configured ACP agent directly via OS argv (no shell interpolation), performs the
     /// ACP `initialize` and `session/new` handshake, and returns a live [`AcpSession`].
@@ -218,8 +228,13 @@ impl AcpSession {
         };
 
         // 2. ACP `session/new` handshake (passing standard `mcpServers` list).
-        let mcp_servers_val = serde_json::to_value(&mcp_servers)
-            .map_err(|source| AcpError::MalformedJson { source })?;
+        let mcp_servers_val = match serde_json::to_value(&mcp_servers) {
+            Ok(val) => val,
+            Err(source) => {
+                let _ = session.close().await;
+                return Err(AcpError::MalformedJson { source });
+            }
+        };
         let new_params = json!({
             "cwd": canonical_cwd.to_string_lossy(),
             "mcpServers": mcp_servers_val,

@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -245,7 +245,10 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AcpError> {
     let tmp_path = parent.join(format!(".{file_name}.{suffix}.tmp"));
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = File::create(&tmp_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
