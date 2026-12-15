@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind, Page,
-    Transform2D, load_project_dir, save_project_dir,
+    ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind,
+    MediaKind, MediaStorage, Page, SmartMedia, Transform2D, load_project_dir, save_project_dir,
 };
 use zonda_proto::{Command as ProtoCommand, DiffKind, Transaction};
 use zondad::{
@@ -35,6 +35,19 @@ fn wait_for_discovery(runtime_dir: &Path, timeout: Duration) -> DiscoveryInfo {
 
 fn seed_static_project(project_dir: &Path) {
     let (canonical_dir, mut project) = load_project_dir(project_dir).expect("load project");
+    project.media.insert(
+        "media-quad".to_string(),
+        SmartMedia {
+            id: "media-quad".to_string(),
+            kind: MediaKind::Image,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: "assets/quad.png".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 128,
+            width: 32,
+            height: 32,
+        },
+    );
     project.compositions.insert(
         "comp-main".to_string(),
         Composition {
@@ -311,11 +324,15 @@ async fn authenticated_http_and_ws_stream_monotonic_diffs_undo_redo_and_gap_resy
                     visible: true,
                     locked: false,
                     opacity: 1.0,
-                    transform: Transform2D::default(),
-                    content: LayerKind::SolidRect {
-                        width: 40,
-                        height: 20,
-                        color: ColorRgba::from_u8(255, 100, 50, 255),
+                    transform: Transform2D {
+                        x: 64.0,
+                        y: 48.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    content: LayerKind::Image {
+                        media_id: "media-quad".to_string(),
                     },
                 },
                 index: None,
