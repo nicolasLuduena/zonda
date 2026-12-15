@@ -16,6 +16,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-doc/tests/acceptance_multipage_composition.rs`
 - `crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs`
 - `crates/zonda-doc/tests/acceptance_overlay_and_mp4_model.rs`
+- `crates/zonda-doc/tests/acceptance_audio_tracks_and_eval.rs`
 - `crates/zonda-doc/tests/acceptance_text_layer.rs`
 - `crates/zonda-doc/tests/acceptance_variables_and_bindings.rs`
 - `crates/zonda-proto/tests/acceptance_proto_and_bounds.rs`
@@ -24,6 +25,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-engine/tests/acceptance_variables_transactions_and_undo.rs`
 - `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
 - `crates/zonda-media/tests/acceptance_h264_mp4_encode.rs`
+- `crates/zonda-media/tests/acceptance_audio_mix_and_aac_mp4.rs`
 - `crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs`
 - `crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs`
 - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
@@ -35,6 +37,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_import_and_export_cli.rs`
 - `crates/zonda/tests/acceptance_multipage_export_cli.rs`
 - `crates/zonda/tests/acceptance_mp4_export_cli.rs`
+- `crates/zonda/tests/acceptance_mp4_audio_export_cli.rs`
 - `crates/zonda/tests/acceptance_render_frame_cli.rs`
 - `crates/zonda/tests/acceptance_snapshot_cli.rs`
 - `crates/zonda/tests/acceptance_tx_and_undo_redo_cli.rs`

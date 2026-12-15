@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ffmpeg_next as ffmpeg;
+use ffmpeg_next::ChannelLayout;
 use ffmpeg_next::format::Pixel;
+use ffmpeg_next::format::sample::{Sample, Type as SampleType};
 use ffmpeg_next::util::color::{Range as FfRange, Space as FfSpace};
+use ffmpeg_next::util::frame::audio::Audio as FfAudioFrame;
 use ffmpeg_next::util::frame::video::Video as FfVideoFrame;
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
@@ -14,6 +17,7 @@ use zonda_doc::{
 };
 use zonda_time::FrameRate;
 
+use crate::audio::{TARGET_AUDIO_CHANNELS, TARGET_AUDIO_SAMPLE_RATE, soft_clip_sample};
 use crate::decode::ensure_ffmpeg_initialized;
 use crate::error::MediaError;
 
@@ -102,7 +106,58 @@ impl ExportJobProgress {
 /// Optional progress listener notified on every frame and terminal `Export Job` state transition.
 pub type ProgressCallback = Box<dyn FnMut(&ExportJobProgress) + Send>;
 
-/// Video-only H.264 MP4 encoding configuration.
+/// Optional AAC audio stream encoding configuration muxed alongside H.264 video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioEncodeConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_rate: u32,
+}
+
+impl AudioEncodeConfig {
+    pub const DEFAULT_SAMPLE_RATE: u32 = TARGET_AUDIO_SAMPLE_RATE;
+    pub const DEFAULT_CHANNELS: u16 = TARGET_AUDIO_CHANNELS;
+    pub const DEFAULT_BIT_RATE: u32 = 192_000;
+
+    /// Canonical 48 kHz stereo AAC configuration (192 kbps).
+    pub fn stereo_48khz() -> Self {
+        Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            channels: Self::DEFAULT_CHANNELS,
+            bit_rate: Self::DEFAULT_BIT_RATE,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), MediaError> {
+        let Self {
+            sample_rate,
+            channels,
+            bit_rate,
+        } = *self;
+        if sample_rate != TARGET_AUDIO_SAMPLE_RATE {
+            return Err(MediaError::EncodeFailed {
+                message: format!(
+                    "AAC audio sample_rate {sample_rate} must be {TARGET_AUDIO_SAMPLE_RATE} Hz"
+                ),
+            });
+        }
+        if channels != TARGET_AUDIO_CHANNELS {
+            return Err(MediaError::EncodeFailed {
+                message: format!(
+                    "AAC audio channels {channels} must be {TARGET_AUDIO_CHANNELS} (stereo)"
+                ),
+            });
+        }
+        if !(32_000..=512_000).contains(&bit_rate) {
+            return Err(MediaError::EncodeFailed {
+                message: format!("AAC bit_rate {bit_rate} must be within 32_000..=512_000 bps"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// H.264 MP4 encoding configuration with optional AAC audio stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mp4EncodeConfig {
     pub width: u32,
@@ -111,6 +166,8 @@ pub struct Mp4EncodeConfig {
     pub total_frames: u64,
     /// Quality CRF value (`0..=51`; lower = higher quality; default `18`).
     pub crf: u8,
+    /// Optional AAC stereo audio track configuration (`None` = video-only MP4).
+    pub audio: Option<AudioEncodeConfig>,
 }
 
 impl Mp4EncodeConfig {
@@ -124,7 +181,14 @@ impl Mp4EncodeConfig {
             frame_rate,
             total_frames,
             crf: Self::DEFAULT_CRF,
+            audio: None,
         }
+    }
+
+    /// Enables an interleaved AAC audio stream alongside H.264 video.
+    pub fn with_audio(mut self, audio: AudioEncodeConfig) -> Self {
+        self.audio = Some(audio);
+        self
     }
 
     pub fn validate(&self) -> Result<(), MediaError> {
@@ -134,6 +198,7 @@ impl Mp4EncodeConfig {
             frame_rate,
             total_frames,
             crf,
+            audio,
         } = *self;
 
         if width < 2
@@ -175,11 +240,16 @@ impl Mp4EncodeConfig {
             });
         }
 
+        if let Some(audio_cfg) = audio {
+            audio_cfg.validate()?;
+        }
+
         Ok(())
     }
 }
 
-/// Summary returned after an H.264 MP4 stream is flushed, muxed, and atomically committed to disk.
+/// Summary returned after an H.264 (+ optional AAC) MP4 stream is flushed, muxed, and atomically
+/// committed to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mp4EncodeReport {
     pub output_path: PathBuf,
@@ -188,6 +258,8 @@ pub struct Mp4EncodeReport {
     pub frame_rate: FrameRate,
     pub frames_encoded: u64,
     pub encoder_name: String,
+    pub audio_encoder_name: Option<String>,
+    pub audio_samples_encoded: u64,
     pub progress: ExportJobProgress,
 }
 
@@ -196,6 +268,10 @@ pub struct Mp4EncodeReport {
 pub trait VideoFrameEncoder {
     /// Encodes one straight RGBA8 frame (`width * height * 4` bytes) at sequential `frame_index`.
     fn encode_rgba_frame(&mut self, rgba8: &[u8], frame_index: u64) -> Result<(), MediaError>;
+
+    /// Encodes interleaved stereo `f32` PCM samples (`[L0, R0, L1, R1, ...]`, finite in `[-1.0, 1.0]`)
+    /// into the muxed AAC audio stream when `Mp4EncodeConfig::audio` is enabled.
+    fn encode_audio_pcm_f32(&mut self, interleaved_stereo: &[f32]) -> Result<(), MediaError>;
 
     /// Returns the latest structured [`ExportJobProgress`] snapshot.
     fn progress(&self) -> ExportJobProgress;
@@ -280,6 +356,19 @@ enum ExportRootCheck {
     ExplicitDir(PathBuf),
 }
 
+struct ActiveAudioMux {
+    encoder: ffmpeg::encoder::audio::Encoder,
+    stream_index: usize,
+    encoder_time_base: ffmpeg::Rational,
+    stream_time_base: ffmpeg::Rational,
+    frame_size: usize,
+    sample_rate: u32,
+    supports_small_last_frame: bool,
+    pending_interleaved: Vec<f32>,
+    next_pts: i64,
+    samples_encoded: u64,
+}
+
 struct ActiveFfmpegMux {
     octx: ffmpeg::format::context::Output,
     encoder: ffmpeg::encoder::video::Encoder,
@@ -289,6 +378,7 @@ struct ActiveFfmpegMux {
     yuv_frame: FfVideoFrame,
     u_scratch: Vec<u8>,
     v_scratch: Vec<u8>,
+    audio: Option<ActiveAudioMux>,
 }
 
 struct FfmpegH264Mp4Encoder {
@@ -298,6 +388,7 @@ struct FfmpegH264Mp4Encoder {
     parent_dir: PathBuf,
     root_check: ExportRootCheck,
     encoder_name: String,
+    audio_encoder_name: Option<String>,
     mux: Option<ActiveFfmpegMux>,
     frames_encoded: u64,
     progress: ExportJobProgress,
@@ -317,10 +408,16 @@ impl FfmpegH264Mp4Encoder {
 
         let codec = select_h264_encoder()?;
         let encoder_name = codec.name().to_string();
+        let audio_codec = if config.audio.is_some() {
+            Some(select_aac_encoder()?)
+        } else {
+            None
+        };
+        let audio_encoder_name = audio_codec.map(|c| c.name().to_string());
 
         let temp_path = reserve_staged_temp_mp4(&parent_dir)?;
 
-        let result = Self::init_ffmpeg_mux(&temp_path, codec, &encoder_name, config);
+        let result = Self::init_ffmpeg_mux(&temp_path, codec, &encoder_name, audio_codec, config);
         let mux = match result {
             Ok(mux) => mux,
             Err(err) => {
@@ -336,6 +433,7 @@ impl FfmpegH264Mp4Encoder {
             parent_dir,
             root_check,
             encoder_name,
+            audio_encoder_name,
             mux: Some(mux),
             frames_encoded: 0,
             progress: ExportJobProgress::queued(config.total_frames),
@@ -348,6 +446,7 @@ impl FfmpegH264Mp4Encoder {
         temp_path: &Path,
         codec: ffmpeg::Codec,
         encoder_name: &str,
+        audio_codec: Option<ffmpeg::Codec>,
         config: Mp4EncodeConfig,
     ) -> Result<ActiveFfmpegMux, MediaError> {
         let mut octx =
@@ -433,6 +532,73 @@ impl FfmpegH264Mp4Encoder {
         ost.set_time_base(encoder_time_base);
         ost.set_avg_frame_rate(fps_rational);
 
+        // Optional AAC audio stream added before `write_header_with`.
+        let pending_audio = match (config.audio, audio_codec) {
+            (Some(audio_cfg), Some(a_codec)) => {
+                let sample_rate_i32 =
+                    i32::try_from(audio_cfg.sample_rate).map_err(|_| MediaError::EncodeFailed {
+                        message: "audio sample_rate overflows i32".to_string(),
+                    })?;
+                let audio_enc_tb = ffmpeg::Rational(1, sample_rate_i32);
+
+                let mut audio_ost =
+                    octx.add_stream(a_codec)
+                        .map_err(|err| MediaError::EncodeFailed {
+                            message: format!("failed to add AAC audio stream: {err}"),
+                        })?;
+                let audio_stream_index = audio_ost.index();
+
+                let audio_ctx = ffmpeg::codec::context::Context::new_with_codec(a_codec);
+                let mut audio_enc =
+                    audio_ctx
+                        .encoder()
+                        .audio()
+                        .map_err(|err| MediaError::EncodeFailed {
+                            message: format!("failed to create AAC encoder context: {err}"),
+                        })?;
+
+                audio_enc.set_rate(sample_rate_i32);
+                audio_enc.set_channel_layout(ChannelLayout::STEREO);
+                audio_enc.set_format(Sample::F32(SampleType::Planar));
+                audio_enc.set_time_base(audio_enc_tb);
+                audio_enc.set_bit_rate(audio_cfg.bit_rate as usize);
+                if needs_global_header {
+                    audio_enc.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+                }
+
+                let opened_audio =
+                    audio_enc
+                        .open_with(ffmpeg::Dictionary::new())
+                        .map_err(|err| MediaError::EncodeFailed {
+                            message: format!(
+                                "failed to open AAC encoder `{}`: {err}",
+                                a_codec.name()
+                            ),
+                        })?;
+
+                let frame_size = match opened_audio.frame_size() {
+                    0 => 1024usize,
+                    n => n as usize,
+                };
+                let caps = a_codec.capabilities();
+                let supports_small_last_frame = caps.contains(ffmpeg::codec::Capabilities::SMALL_LAST_FRAME)
+                    || caps.contains(ffmpeg::codec::Capabilities::VARIABLE_FRAME_SIZE);
+
+                audio_ost.set_parameters(&opened_audio);
+                audio_ost.set_time_base(audio_enc_tb);
+
+                Some((
+                    opened_audio,
+                    audio_stream_index,
+                    audio_enc_tb,
+                    frame_size,
+                    audio_cfg.sample_rate,
+                    supports_small_last_frame,
+                ))
+            }
+            _ => None,
+        };
+
         let mut mux_opts = ffmpeg::Dictionary::new();
         mux_opts.set("movflags", "faststart");
         octx.write_header_with(mux_opts)
@@ -446,6 +612,37 @@ impl FfmpegH264Mp4Encoder {
                 message: "MP4 output stream vanished after write_header".to_string(),
             })?
             .time_base();
+
+        let audio = match pending_audio {
+            Some((
+                opened_audio,
+                audio_stream_index,
+                audio_enc_tb,
+                frame_size,
+                sample_rate,
+                supports_small_last_frame,
+            )) => {
+                let audio_stream_time_base = octx
+                    .stream(audio_stream_index)
+                    .ok_or_else(|| MediaError::EncodeFailed {
+                        message: "MP4 audio stream vanished after write_header".to_string(),
+                    })?
+                    .time_base();
+                Some(ActiveAudioMux {
+                    encoder: opened_audio,
+                    stream_index: audio_stream_index,
+                    encoder_time_base: audio_enc_tb,
+                    stream_time_base: audio_stream_time_base,
+                    frame_size,
+                    sample_rate,
+                    supports_small_last_frame,
+                    pending_interleaved: Vec::with_capacity(frame_size.saturating_mul(2)),
+                    next_pts: 0,
+                    samples_encoded: 0,
+                })
+            }
+            None => None,
+        };
 
         let mut yuv_frame = FfVideoFrame::new(Pixel::YUV420P, config.width, config.height);
         yuv_frame.set_color_space(FfSpace::BT709);
@@ -461,6 +658,7 @@ impl FfmpegH264Mp4Encoder {
             yuv_frame,
             u_scratch: vec![128u8; uv_len],
             v_scratch: vec![128u8; uv_len],
+            audio,
         })
     }
 
@@ -509,6 +707,120 @@ impl FfmpegH264Mp4Encoder {
                 }
             }
         }
+    }
+
+    fn drain_audio_packets(
+        octx: &mut ffmpeg::format::context::Output,
+        encoder: &mut ffmpeg::encoder::audio::Encoder,
+        stream_index: usize,
+        encoder_time_base: ffmpeg::Rational,
+        stream_time_base: ffmpeg::Rational,
+    ) -> Result<(), MediaError> {
+        let mut packet = ffmpeg::Packet::empty();
+        loop {
+            match encoder.receive_packet(&mut packet) {
+                Ok(()) => {
+                    packet.set_stream(stream_index);
+                    packet.rescale_ts(encoder_time_base, stream_time_base);
+                    packet
+                        .write_interleaved(octx)
+                        .map_err(|err| MediaError::EncodeFailed {
+                            message: format!("failed to mux AAC audio packet: {err}"),
+                        })?;
+                }
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {
+                    return Ok(());
+                }
+                Err(ffmpeg::Error::Eof) => {
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(MediaError::EncodeFailed {
+                        message: format!("AAC encoder receive_packet failed: {err}"),
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_audio_frame_chunk(
+        octx: &mut ffmpeg::format::context::Output,
+        encoder: &mut ffmpeg::encoder::audio::Encoder,
+        stream_index: usize,
+        encoder_time_base: ffmpeg::Rational,
+        stream_time_base: ffmpeg::Rational,
+        sample_rate: u32,
+        next_pts: &mut i64,
+        samples_encoded: &mut u64,
+        interleaved: &[f32],
+        padded_samples: usize,
+    ) -> Result<(), MediaError> {
+        let mut frame = FfAudioFrame::new(
+            Sample::F32(SampleType::Planar),
+            padded_samples,
+            ChannelLayout::STEREO,
+        );
+        if frame.planes() < 2 || frame.format() != Sample::F32(SampleType::Planar) {
+            return Err(MediaError::EncodeFailed {
+                message: "failed to allocate planar stereo audio frame for AAC encoding"
+                    .to_string(),
+            });
+        }
+        frame.set_rate(sample_rate);
+        frame.set_pts(Some(*next_pts));
+
+        let input_frames = interleaved.len() / 2;
+        {
+            let left = frame.plane_mut::<f32>(0);
+            for (i, dst) in left.iter_mut().take(padded_samples).enumerate() {
+                *dst = if i < input_frames {
+                    let s = interleaved.get(i.saturating_mul(2)).copied().unwrap_or(0.0);
+                    soft_clip_sample(f64::from(s))
+                } else {
+                    0.0
+                };
+            }
+        }
+        {
+            let right = frame.plane_mut::<f32>(1);
+            for (i, dst) in right.iter_mut().take(padded_samples).enumerate() {
+                *dst = if i < input_frames {
+                    let s = interleaved
+                        .get(i.saturating_mul(2).saturating_add(1))
+                        .copied()
+                        .unwrap_or(0.0);
+                    soft_clip_sample(f64::from(s))
+                } else {
+                    0.0
+                };
+            }
+        }
+
+        encoder
+            .send_frame(&frame)
+            .map_err(|err| MediaError::EncodeFailed {
+                message: format!("AAC encoder send_frame failed: {err}"),
+            })?;
+
+        let sent_i64 = i64::try_from(padded_samples).map_err(|_| MediaError::EncodeFailed {
+            message: "audio frame sample count overflowed i64 PTS".to_string(),
+        })?;
+        *next_pts = next_pts
+            .checked_add(sent_i64)
+            .ok_or_else(|| MediaError::EncodeFailed {
+                message: "audio PTS overflowed i64".to_string(),
+            })?;
+        *samples_encoded = samples_encoded
+            .saturating_add(u64::try_from(input_frames).unwrap_or(0));
+
+        Self::drain_audio_packets(
+            octx,
+            encoder,
+            stream_index,
+            encoder_time_base,
+            stream_time_base,
+        )
     }
 }
 
@@ -596,6 +908,68 @@ impl VideoFrameEncoder for FfmpegH264Mp4Encoder {
         Ok(())
     }
 
+    fn encode_audio_pcm_f32(&mut self, interleaved_stereo: &[f32]) -> Result<(), MediaError> {
+        if !interleaved_stereo
+            .len()
+            .is_multiple_of(usize::from(TARGET_AUDIO_CHANNELS))
+        {
+            return Err(self.fail_with(MediaError::EncodeFailed {
+                message: format!(
+                    "interleaved stereo PCM length {} must be even",
+                    interleaved_stereo.len()
+                ),
+            }));
+        }
+        if interleaved_stereo.iter().any(|s| !s.is_finite()) {
+            return Err(self.fail_with(MediaError::EncodeFailed {
+                message: "audio PCM buffer contains non-finite (NaN/Inf) samples".to_string(),
+            }));
+        }
+        if interleaved_stereo.is_empty() {
+            return Ok(());
+        }
+
+        let Some(mux) = self.mux.as_mut() else {
+            return Err(self.fail_with(MediaError::EncodeFailed {
+                message: "encoder is no longer active".to_string(),
+            }));
+        };
+        let Some(audio) = mux.audio.as_mut() else {
+            return Err(self.fail_with(MediaError::EncodeFailed {
+                message: "audio stream is not enabled in Mp4EncodeConfig".to_string(),
+            }));
+        };
+
+        audio.pending_interleaved.extend_from_slice(interleaved_stereo);
+        let chunk_floats = audio.frame_size.saturating_mul(2);
+        let mut consumed = 0usize;
+        while audio.pending_interleaved.len().saturating_sub(consumed) >= chunk_floats {
+            let chunk_end = consumed.saturating_add(chunk_floats);
+            let Some(chunk_slice) = audio.pending_interleaved.get(consumed..chunk_end) else {
+                break;
+            };
+            if let Err(err) = Self::send_audio_frame_chunk(
+                &mut mux.octx,
+                &mut audio.encoder,
+                audio.stream_index,
+                audio.encoder_time_base,
+                audio.stream_time_base,
+                audio.sample_rate,
+                &mut audio.next_pts,
+                &mut audio.samples_encoded,
+                chunk_slice,
+                audio.frame_size,
+            ) {
+                return Err(self.fail_with(err));
+            }
+            consumed = chunk_end;
+        }
+        if consumed > 0 {
+            audio.pending_interleaved.drain(..consumed);
+        }
+        Ok(())
+    }
+
     fn progress(&self) -> ExportJobProgress {
         self.progress.clone()
     }
@@ -623,6 +997,62 @@ impl VideoFrameEncoder for FfmpegH264Mp4Encoder {
         if let Err(err) = Self::drain_packets(&mut mux) {
             drop(mux);
             return Err(self.fail_with(err));
+        }
+
+        let mut audio_samples_encoded = 0u64;
+        if let Some(mut audio) = mux.audio.take() {
+            if audio.samples_encoded == 0 && audio.pending_interleaved.is_empty() {
+                drop(audio);
+                drop(mux);
+                return Err(self.fail_with(MediaError::EncodeFailed {
+                    message: "cannot finish audio-enabled MP4 export with 0 encoded audio samples"
+                        .to_string(),
+                }));
+            }
+            if !audio.pending_interleaved.is_empty() {
+                let remaining_frames = audio.pending_interleaved.len() / 2;
+                let frame_samples = if audio.supports_small_last_frame {
+                    remaining_frames
+                } else {
+                    audio.frame_size
+                };
+                if let Err(err) = Self::send_audio_frame_chunk(
+                    &mut mux.octx,
+                    &mut audio.encoder,
+                    audio.stream_index,
+                    audio.encoder_time_base,
+                    audio.stream_time_base,
+                    audio.sample_rate,
+                    &mut audio.next_pts,
+                    &mut audio.samples_encoded,
+                    &audio.pending_interleaved,
+                    frame_samples,
+                ) {
+                    drop(audio);
+                    drop(mux);
+                    return Err(self.fail_with(err));
+                }
+                audio.pending_interleaved.clear();
+            }
+            if let Err(err) = audio.encoder.send_eof() {
+                drop(audio);
+                drop(mux);
+                return Err(self.fail_with(MediaError::EncodeFailed {
+                    message: format!("AAC encoder send_eof failed: {err}"),
+                }));
+            }
+            if let Err(err) = Self::drain_audio_packets(
+                &mut mux.octx,
+                &mut audio.encoder,
+                audio.stream_index,
+                audio.encoder_time_base,
+                audio.stream_time_base,
+            ) {
+                drop(audio);
+                drop(mux);
+                return Err(self.fail_with(err));
+            }
+            audio_samples_encoded = audio.samples_encoded;
         }
 
         if let Err(err) = mux.octx.write_trailer() {
@@ -661,6 +1091,8 @@ impl VideoFrameEncoder for FfmpegH264Mp4Encoder {
             frame_rate: self.config.frame_rate,
             frames_encoded: self.frames_encoded,
             encoder_name: self.encoder_name.clone(),
+            audio_encoder_name: self.audio_encoder_name.clone(),
+            audio_samples_encoded,
             progress: self.progress.clone(),
         })
     }
@@ -746,6 +1178,17 @@ fn select_h264_encoder() -> Result<ffmpeg::Codec, MediaError> {
     ffmpeg::encoder::find(ffmpeg::codec::Id::H264).ok_or_else(|| MediaError::EncodeFailed {
         message: "no H.264 encoder (libx264 / libopenh264 / h264) available in FFmpeg runtime"
             .to_string(),
+    })
+}
+
+fn select_aac_encoder() -> Result<ffmpeg::Codec, MediaError> {
+    for name in ["aac", "libfdk_aac"] {
+        if let Some(codec) = ffmpeg::encoder::find_by_name(name) {
+            return Ok(codec);
+        }
+    }
+    ffmpeg::encoder::find(ffmpeg::codec::Id::AAC).ok_or_else(|| MediaError::EncodeFailed {
+        message: "no AAC encoder available in FFmpeg runtime".to_string(),
     })
 }
 

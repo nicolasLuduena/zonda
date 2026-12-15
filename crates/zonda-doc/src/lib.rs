@@ -8,6 +8,7 @@
     )
 )]
 
+mod audio;
 mod bounds;
 mod copy_doc;
 mod document;
@@ -19,6 +20,9 @@ mod project;
 mod transcript;
 mod variables;
 
+pub use audio::{
+    AudioClip, AudioTrack, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS,
+};
 pub use bounds::{
     DEFAULT_MAX_JSON_BYTES, DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file,
     validate_json_depth, validate_json_value_depth,
@@ -37,8 +41,9 @@ pub use document::{
 };
 pub use error::DocError;
 pub use eval::{
-    EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer,
-    EvaluatedVideoLayer, eval, eval_deliverable, eval_deliverable_at, eval_deliverable_pages,
+    EvaluatedAudioLayer, EvaluatedAudioPlan, EvaluatedAudioSpan, EvaluatedFrame,
+    EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer, EvaluatedVideoLayer,
+    eval, eval_audio_plan, eval_deliverable, eval_deliverable_at, eval_deliverable_pages,
     eval_static_composition, eval_static_composition_pages,
 };
 pub use media::{

@@ -9,6 +9,7 @@ use zonda_doc::{
     validate_no_traversal, verify_existing_child_within_root,
 };
 
+use crate::audio::probe_audio;
 use crate::decode::probe_video;
 use crate::error::MediaError;
 
@@ -115,8 +116,15 @@ pub fn smart_media_import(
         }
     };
 
-    // Probe video container & codec before touching `<project>/assets/`.
-    let probe = probe_video(source_path)?;
+    // Probe video or audio container & codec before touching `<project>/assets/`.
+    let (media_kind, width, height) = match probe_video(source_path) {
+        Ok(probe) => (MediaKind::Video, probe.width, probe.height),
+        Err(MediaError::NoVideoStream { .. }) => {
+            let _audio_probe = probe_audio(source_path)?;
+            (MediaKind::Audio, 0, 0)
+        }
+        Err(err) => return Err(err),
+    };
     let sha256 = sha256_file(source_path)?;
 
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated;
@@ -169,13 +177,13 @@ pub fn smart_media_import(
 
     let media = SmartMedia {
         id: media_id.to_string(),
-        kind: MediaKind::Video,
+        kind: media_kind,
         storage,
         asset_path,
         sha256,
         size_bytes,
-        width: probe.width,
-        height: probe.height,
+        width,
+        height,
     };
     media.validate()?;
     Ok(media)

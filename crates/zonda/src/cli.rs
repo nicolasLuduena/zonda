@@ -27,7 +27,7 @@ pub enum TopCommand {
     /// Create, open, and list local Zonda Projects.
     Project(ProjectArgs),
 
-    /// Import an image or video asset non-destructively via Smart Media Import.
+    /// Import an image, video, or audio asset non-destructively via Smart Media Import.
     Import(ImportArgs),
 
     /// Render and export a Deliverable into `<project>/exports/`.
@@ -130,7 +130,7 @@ pub struct ExportArgs {
     #[arg(long)]
     pub pdf: bool,
 
-    /// Export the evaluated timed Composition as a playable video-only H.264 MP4 file.
+    /// Export the evaluated timed Composition as a playable H.264 (+ AAC audio) MP4 file.
     #[arg(long)]
     pub mp4: bool,
 
