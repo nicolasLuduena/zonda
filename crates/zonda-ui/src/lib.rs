@@ -15,4 +15,6 @@ pub mod palette;
 pub mod playback;
 pub mod shell;
 pub mod theme;
+pub mod timeline;
+pub mod timeline_cache;
 pub mod viewport;

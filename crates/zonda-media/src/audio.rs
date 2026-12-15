@@ -316,6 +316,30 @@ pub fn decode_audio_pcm_48k_stereo(path: &Path) -> Result<StereoPcmBuffer, Media
     decode_audio_window_48k_stereo(path, 0, None)
 }
 
+/// Decodes and resamples only the half-open `[source_in, source_in + source_duration)` range of
+/// an audio or A/V file's best audio stream into a 48 kHz interleaved stereo `f32`
+/// [`StereoPcmBuffer`], seeking near `source_in` so multi-minute files do not decode from `t = 0`.
+pub fn decode_audio_pcm_range_48k_stereo(
+    path: &Path,
+    source_in: Ticks,
+    source_duration: Ticks,
+) -> Result<StereoPcmBuffer, MediaError> {
+    if source_in < Ticks::ZERO {
+        return Err(MediaError::Time(TimeError::NegativeDuration {
+            duration: source_in,
+        }));
+    }
+    if source_duration <= Ticks::ZERO {
+        return Err(MediaError::Time(TimeError::NegativeDuration {
+            duration: source_duration,
+        }));
+    }
+    let window_start = ticks_to_sample_floor(source_in, TARGET_AUDIO_SAMPLE_RATE)?;
+    let end_ticks = source_in.checked_add(source_duration)?;
+    let window_end = ticks_to_sample_ceil(end_ticks, TARGET_AUDIO_SAMPLE_RATE)?;
+    decode_audio_window_48k_stereo(path, window_start, Some(window_end))
+}
+
 /// Decodes and resamples only the `[window_start, window_end)` 48 kHz stereo sample frame window
 /// of `path`'s best audio stream (or until EOF when `window_end` is `None`), seeking near
 /// `window_start` with a short pre-roll when `window_start > 0` and enforcing
