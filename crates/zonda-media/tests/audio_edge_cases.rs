@@ -531,6 +531,7 @@ fn mix_audio_plan_falls_back_to_video_only_when_optional_video_audio_fails_or_ex
             size_bytes: 23,
             width: 128,
             height: 96,
+            duration: None,
         },
     );
 

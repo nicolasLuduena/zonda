@@ -16,6 +16,7 @@ fn make_audio_media(id: &str) -> SmartMedia {
         size_bytes: 4_096,
         width: 0,
         height: 0,
+        duration: None,
     }
 }
 
@@ -29,6 +30,7 @@ fn make_video_media(id: &str) -> SmartMedia {
         size_bytes: 8_192,
         width: 128,
         height: 96,
+        duration: None,
     }
 }
 

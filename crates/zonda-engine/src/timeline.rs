@@ -56,17 +56,30 @@ fn find_clip_index(track: &Track, clip_id: &str) -> Result<usize, EngineError> {
         })
 }
 
-fn validate_clip_source_bounds(
-    clip_id: &str,
+struct SourceBoundsCheck<'a> {
+    clip_id: &'a str,
     track_kind: TrackKind,
-    media: &BTreeMap<String, SmartMedia>,
-    transcripts: &BTreeMap<String, TranscriptAsset>,
-    media_id: &str,
+    media: &'a BTreeMap<String, SmartMedia>,
+    transcripts: &'a BTreeMap<String, TranscriptAsset>,
+    media_id: &'a str,
     duration: Ticks,
     source_in: Ticks,
     playback_rate: Rational,
     require_video_duration: bool,
-) -> Result<(), EngineError> {
+}
+
+fn validate_clip_source_bounds(check: &SourceBoundsCheck<'_>) -> Result<(), EngineError> {
+    let SourceBoundsCheck {
+        clip_id,
+        track_kind,
+        media,
+        transcripts,
+        media_id,
+        duration,
+        source_in,
+        playback_rate,
+        require_video_duration,
+    } = *check;
     if source_in < Ticks::ZERO {
         return Err(EngineError::SourceBoundsOutOfRange {
             clip_id: clip_id.to_string(),
@@ -263,17 +276,17 @@ pub(crate) fn apply_trim_clip(
         )
     };
 
-    validate_clip_source_bounds(
-        &clip_id,
+    validate_clip_source_bounds(&SourceBoundsCheck {
+        clip_id: &clip_id,
         track_kind,
-        &media_snapshot,
-        &transcripts_snapshot,
-        &media_id,
+        media: &media_snapshot,
+        transcripts: &transcripts_snapshot,
+        media_id: &media_id,
         duration,
         source_in,
         playback_rate,
-        true,
-    )?;
+        require_video_duration: true,
+    })?;
     check_track_overlap(track, &clip_id, new_range)?;
 
     let clip = track
@@ -324,6 +337,15 @@ pub(crate) fn apply_split_clip(
 ) -> Result<(DiffOp, DiffOp), EngineError> {
     let media_snapshot = project.media.clone();
     let transcripts_snapshot = project.transcripts.clone();
+    // Clip IDs must be unique across all video/overlay/caption tracks AND audio tracks.
+    for audio_track in project.audio_tracks(&composition_id) {
+        if audio_track.clips.iter().any(|c| c.id == new_clip_id) {
+            return Err(EngineError::DuplicateId {
+                kind: "clip",
+                id: new_clip_id,
+            });
+        }
+    }
     let timeline = find_timeline_mut(project, &composition_id)?;
 
     // Clip IDs must be unique across all tracks in the timeline.
@@ -382,28 +404,28 @@ pub(crate) fn apply_split_clip(
         .checked_add(source_advance)
         .map_err(DocError::Time)?;
 
-    validate_clip_source_bounds(
-        &clip_id,
+    validate_clip_source_bounds(&SourceBoundsCheck {
+        clip_id: &clip_id,
         track_kind,
-        &media_snapshot,
-        &transcripts_snapshot,
-        &original.media_id,
-        left_duration,
-        original.source_in,
-        original.playback_rate,
-        false,
-    )?;
-    validate_clip_source_bounds(
-        &new_clip_id,
+        media: &media_snapshot,
+        transcripts: &transcripts_snapshot,
+        media_id: &original.media_id,
+        duration: left_duration,
+        source_in: original.source_in,
+        playback_rate: original.playback_rate,
+        require_video_duration: false,
+    })?;
+    validate_clip_source_bounds(&SourceBoundsCheck {
+        clip_id: &new_clip_id,
         track_kind,
-        &media_snapshot,
-        &transcripts_snapshot,
-        &original.media_id,
-        right_duration,
-        right_source_in,
-        original.playback_rate,
-        false,
-    )?;
+        media: &media_snapshot,
+        transcripts: &transcripts_snapshot,
+        media_id: &original.media_id,
+        duration: right_duration,
+        source_in: right_source_in,
+        playback_rate: original.playback_rate,
+        require_video_duration: false,
+    })?;
 
     let right_clip = Clip {
         id: new_clip_id.clone(),
@@ -673,17 +695,17 @@ fn compute_ripple_deleted_clips_for_range(
                 .start
                 .checked_sub(clip_range.start)
                 .map_err(DocError::Time)?;
-            validate_clip_source_bounds(
-                &clip.id,
+            validate_clip_source_bounds(&SourceBoundsCheck {
+                clip_id: &clip.id,
                 track_kind,
                 media,
                 transcripts,
-                &clip.media_id,
-                new_dur,
-                clip.source_in,
-                clip.playback_rate,
-                false,
-            )?;
+                media_id: &clip.media_id,
+                duration: new_dur,
+                source_in: clip.source_in,
+                playback_rate: clip.playback_rate,
+                require_video_duration: false,
+            })?;
             let mut trimmed = clip.clone();
             trimmed.duration = new_dur;
             out.push(trimmed);
@@ -705,17 +727,17 @@ fn compute_ripple_deleted_clips_for_range(
                 .source_in
                 .checked_add(source_advance)
                 .map_err(DocError::Time)?;
-            validate_clip_source_bounds(
-                &clip.id,
+            validate_clip_source_bounds(&SourceBoundsCheck {
+                clip_id: &clip.id,
                 track_kind,
                 media,
                 transcripts,
-                &clip.media_id,
-                remaining_dur,
-                new_source_in,
-                clip.playback_rate,
-                false,
-            )?;
+                media_id: &clip.media_id,
+                duration: remaining_dur,
+                source_in: new_source_in,
+                playback_rate: clip.playback_rate,
+                require_video_duration: false,
+            })?;
             let mut trimmed = clip.clone();
             trimmed.timeline_in = range.start;
             trimmed.duration = remaining_dur;
@@ -743,29 +765,29 @@ fn compute_ripple_deleted_clips_for_range(
             .checked_add(source_advance)
             .map_err(DocError::Time)?;
 
-        validate_clip_source_bounds(
-            &clip.id,
+        validate_clip_source_bounds(&SourceBoundsCheck {
+            clip_id: &clip.id,
             track_kind,
             media,
             transcripts,
-            &clip.media_id,
-            left_dur,
-            clip.source_in,
-            clip.playback_rate,
-            false,
-        )?;
+            media_id: &clip.media_id,
+            duration: left_dur,
+            source_in: clip.source_in,
+            playback_rate: clip.playback_rate,
+            require_video_duration: false,
+        })?;
         let right_id = generate_unique_ripple_clip_id(&clip.id, used_ids);
-        validate_clip_source_bounds(
-            &right_id,
+        validate_clip_source_bounds(&SourceBoundsCheck {
+            clip_id: &right_id,
             track_kind,
             media,
             transcripts,
-            &clip.media_id,
-            right_dur,
-            right_source_in,
-            clip.playback_rate,
-            false,
-        )?;
+            media_id: &clip.media_id,
+            duration: right_dur,
+            source_in: right_source_in,
+            playback_rate: clip.playback_rate,
+            require_video_duration: false,
+        })?;
 
         let mut left_piece = clip.clone();
         left_piece.duration = left_dur;
@@ -790,6 +812,11 @@ pub(crate) fn apply_ripple_delete(
 ) -> Result<(DiffOp, DiffOp), EngineError> {
     let media_snapshot = project.media.clone();
     let transcripts_snapshot = project.transcripts.clone();
+    let audio_clip_ids: Vec<String> = project
+        .audio_tracks(&composition_id)
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect();
     let timeline = find_timeline_mut(project, &composition_id)?;
 
     let (removed_range, track_transitions) = match target {
@@ -865,6 +892,7 @@ pub(crate) fn apply_ripple_delete(
                 .tracks
                 .iter()
                 .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+                .chain(audio_clip_ids)
                 .collect();
 
             let mut transitions = Vec::with_capacity(target_indices.len());
@@ -922,18 +950,33 @@ pub(crate) fn apply_ripple_delete(
     ))
 }
 
+pub(crate) struct ClipTrimmedReplay<'a> {
+    pub composition_id: &'a str,
+    pub track_id: &'a str,
+    pub clip_id: &'a str,
+    pub old_timeline_in: Ticks,
+    pub old_duration: Ticks,
+    pub old_source_in: Ticks,
+    pub new_timeline_in: Ticks,
+    pub new_duration: Ticks,
+    pub new_source_in: Ticks,
+}
+
 pub(crate) fn replay_clip_trimmed(
     project: &mut Project,
-    composition_id: &str,
-    track_id: &str,
-    clip_id: &str,
-    old_timeline_in: Ticks,
-    old_duration: Ticks,
-    old_source_in: Ticks,
-    new_timeline_in: Ticks,
-    new_duration: Ticks,
-    new_source_in: Ticks,
+    params: &ClipTrimmedReplay<'_>,
 ) -> Result<(), EngineError> {
+    let ClipTrimmedReplay {
+        composition_id,
+        track_id,
+        clip_id,
+        old_timeline_in,
+        old_duration,
+        old_source_in,
+        new_timeline_in,
+        new_duration,
+        new_source_in,
+    } = *params;
     let timeline =
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipTrimmed: timed composition not found",
@@ -970,16 +1013,29 @@ pub(crate) fn replay_clip_trimmed(
     Ok(())
 }
 
+pub(crate) struct ClipSplitReplay<'a> {
+    pub composition_id: &'a str,
+    pub track_id: &'a str,
+    pub clip_id: &'a str,
+    pub clip_index: usize,
+    pub old_duration: Ticks,
+    pub left_duration: Ticks,
+    pub right_clip: &'a Clip,
+}
+
 pub(crate) fn replay_clip_split(
     project: &mut Project,
-    composition_id: &str,
-    track_id: &str,
-    clip_id: &str,
-    clip_index: usize,
-    old_duration: Ticks,
-    left_duration: Ticks,
-    right_clip: &Clip,
+    params: &ClipSplitReplay<'_>,
 ) -> Result<(), EngineError> {
+    let ClipSplitReplay {
+        composition_id,
+        track_id,
+        clip_id,
+        clip_index,
+        old_duration,
+        left_duration,
+        right_clip,
+    } = *params;
     let timeline =
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipSplit: timed composition not found",
@@ -1011,16 +1067,29 @@ pub(crate) fn replay_clip_split(
     Ok(())
 }
 
+pub(crate) struct ClipSplitRevertedReplay<'a> {
+    pub composition_id: &'a str,
+    pub track_id: &'a str,
+    pub clip_id: &'a str,
+    pub clip_index: usize,
+    pub left_duration: Ticks,
+    pub restored_duration: Ticks,
+    pub right_clip_id: &'a str,
+}
+
 pub(crate) fn replay_clip_split_reverted(
     project: &mut Project,
-    composition_id: &str,
-    track_id: &str,
-    clip_id: &str,
-    clip_index: usize,
-    left_duration: Ticks,
-    restored_duration: Ticks,
-    right_clip_id: &str,
+    params: &ClipSplitRevertedReplay<'_>,
 ) -> Result<(), EngineError> {
+    let ClipSplitRevertedReplay {
+        composition_id,
+        track_id,
+        clip_id,
+        clip_index,
+        left_duration,
+        restored_duration,
+        right_clip_id,
+    } = *params;
     let timeline =
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipSplitReverted: timed composition not found",
@@ -1055,17 +1124,31 @@ pub(crate) fn replay_clip_split_reverted(
     Ok(())
 }
 
+pub(crate) struct ClipMovedReplay<'a> {
+    pub composition_id: &'a str,
+    pub from_track_id: &'a str,
+    pub from_index: usize,
+    pub to_track_id: &'a str,
+    pub to_index: usize,
+    pub clip_id: &'a str,
+    pub old_timeline_in: Ticks,
+    pub new_timeline_in: Ticks,
+}
+
 pub(crate) fn replay_clip_moved(
     project: &mut Project,
-    composition_id: &str,
-    from_track_id: &str,
-    from_index: usize,
-    to_track_id: &str,
-    to_index: usize,
-    clip_id: &str,
-    old_timeline_in: Ticks,
-    new_timeline_in: Ticks,
+    params: &ClipMovedReplay<'_>,
 ) -> Result<(), EngineError> {
+    let ClipMovedReplay {
+        composition_id,
+        from_track_id,
+        from_index,
+        to_track_id,
+        to_index,
+        clip_id,
+        old_timeline_in,
+        new_timeline_in,
+    } = *params;
     let timeline =
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipMoved: timed composition not found",
