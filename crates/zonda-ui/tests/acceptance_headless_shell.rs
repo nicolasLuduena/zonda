@@ -411,11 +411,11 @@ fn headless_rune_shell_en_es_goldens_auto_spawn_and_switcher_e2e() {
     let en_golden_path = root
         .join("tests")
         .join("snapshots")
-        .join("u1_shell_en_golden.png");
+        .join("u2a_chat_first_en_golden.png");
     let es_golden_path = root
         .join("tests")
         .join("snapshots")
-        .join("u1_shell_es_golden.png");
+        .join("u2a_chat_first_es_golden.png");
     assert!(
         en_golden_path.is_file(),
         "missing English snapshot golden at {}",
