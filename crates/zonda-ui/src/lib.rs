@@ -12,6 +12,7 @@ pub mod daemon;
 pub mod i18n;
 pub mod layout;
 pub mod palette;
+pub mod playback;
 pub mod shell;
 pub mod theme;
 pub mod viewport;

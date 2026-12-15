@@ -150,3 +150,21 @@ slide-strip-card-tooltip = Seleccionar página { $index }: { $name } ({ $width }
 slide-strip-tx-add-page = Añadir página
 slide-strip-tx-reorder-page = Reordenar página
 tx-dispatch-failed = No se pudo aplicar la edición: { $reason }
+
+# Reproducción de vídeo a 120Hz, transporte y telemetría HUD (U4c)
+pane-canvas-video-title = Visor de vídeo y transporte
+pane-canvas-video-subtitle = Reproducción YUV420P a 120Hz y telemetría sin reconstrucción
+viewport-video-aria-label = Visor en vivo de reproducción de vídeo YUV420P a 120Hz
+viewport-video-fps-badge = { $fps } cps · YUV420P
+transport-play = Reproducir
+transport-pause = Pausar
+transport-play-tooltip = Iniciar reproducción de vídeo a 120Hz (Espacio)
+transport-pause-tooltip = Pausar reproducción de vídeo (Espacio)
+transport-reset = Inicio
+transport-reset-tooltip = Mover el cabezal al inicio 00:00:00.000
+transport-status-playing = REPRODUCIENDO
+transport-status-paused = PAUSADO
+video-hud-frame-badge = YUV420P · Fotograma { $frame }
+video-hud-telemetry-badge = 120Hz · { $fps } cps
+video-transport-heading = TRANSPORTE Y CABEZAL
+video-playhead-track-label = Progreso del cabezal en la línea de tiempo

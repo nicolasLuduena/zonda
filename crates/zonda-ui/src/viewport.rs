@@ -3,13 +3,17 @@ use std::path::{Path, PathBuf};
 use rune::compose::{Compositor, Frame};
 use rune::wgpu;
 use zonda_doc::{
-    ColorRgba, CompositionKind, EvaluatedScene, MAX_STATIC_PAGES, Page, Project,
-    eval_static_composition_pages,
+    ColorRgba, CompositionKind, EvaluatedFrame, EvaluatedLayer, EvaluatedScene, MAX_STATIC_PAGES,
+    Page, Project, eval_static_composition_pages,
 };
+use zonda_media::{ColorRange, ColorSpace, VideoFrame};
 use zonda_proto::{Command, Transaction};
 use zonda_render::{
-    DeviceKey as RenderDeviceKey, SceneRenderer, ViewportDrawParams, clamp_scissor,
+    DeviceKey as RenderDeviceKey, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData,
+    YuvColorRange, YuvColorSpace, clamp_scissor,
 };
+
+use crate::playback::{ActiveVideoViewportSnapshot, VideoStreamSource};
 
 /// Stable `El::effect` slot mark reserving the main static GPU canvas viewport inside `zonda-ui`.
 pub const CANVAS_VIEWPORT_SLOT: u32 = 1;
@@ -31,9 +35,14 @@ pub struct ActiveStaticCanvas {
     pub scene: EvaluatedScene,
 }
 
-/// Host state contract exposing the evaluated active static canvas to [`ViewportCompositor`].
+/// Host state contract exposing the evaluated active static canvas or timed video viewport
+/// to [`ViewportCompositor`].
 pub trait ViewportHost: 'static {
     fn active_static_canvas(&self) -> Option<&ActiveStaticCanvas>;
+
+    fn active_video_viewport(&self) -> Option<ActiveVideoViewportSnapshot> {
+        None
+    }
 }
 
 /// Resolves the active static [`zonda_doc::Composition`] from `project` if one is active.
@@ -265,11 +274,58 @@ struct PreparedSceneKey {
     revision: u64,
 }
 
+fn yuv_frame_to_plane_data(frame: &VideoFrame) -> Yuv420pPlaneData<'_> {
+    let color_space = match frame.color_space {
+        ColorSpace::Bt709 => YuvColorSpace::Bt709,
+        ColorSpace::Bt601 => YuvColorSpace::Bt601,
+    };
+    let color_range = match frame.color_range {
+        ColorRange::Limited => YuvColorRange::Limited,
+        ColorRange::Full => YuvColorRange::Full,
+    };
+    Yuv420pPlaneData {
+        width: frame.width,
+        height: frame.height,
+        y_plane: &frame.y_plane,
+        u_plane: &frame.u_plane,
+        v_plane: &frame.v_plane,
+        y_stride: frame.y_stride,
+        uv_stride: frame.uv_stride,
+        color_space,
+        color_range,
+    }
+}
+
+fn frame_has_non_video_visual_layers(frame: &EvaluatedFrame) -> bool {
+    frame.layers.iter().any(|layer| {
+        matches!(
+            layer,
+            EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Text(_)
+                | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Filtered(_)
+                | EvaluatedLayer::Transition(_)
+        )
+    })
+}
+
+fn frame_without_video_layers(frame: &EvaluatedFrame) -> EvaluatedFrame {
+    let mut copy = frame.clone();
+    copy.layers
+        .retain(|layer| !matches!(layer, EvaluatedLayer::Video(_)));
+    copy
+}
+
 /// Rune [`Compositor`] bridging `El::effect(CANVAS_VIEWPORT_SLOT)` into `zonda-render`'s
-/// Rune-free [`SceneRenderer`] (ADR-0001, P0-1).
+/// Rune-free [`SceneRenderer`] for both static canvases and 120Hz planar `YUV420P` video
+/// playback (ADR-0001, P0-1).
 pub struct ViewportCompositor {
     renderer: SceneRenderer,
     prepared: Option<PreparedSceneKey>,
+    uploaded_video_stream: Option<u64>,
+    uploaded_video_seq: u64,
+    has_uploaded_video_frame: bool,
+    is_playing: bool,
     last_drew_own: bool,
 }
 
@@ -280,11 +336,15 @@ impl Default for ViewportCompositor {
 }
 
 impl ViewportCompositor {
-    /// Creates an idle compositor with zero GPU resources allocated until the first static canvas frame.
+    /// Creates an idle compositor with zero GPU resources allocated until the first viewport frame.
     pub fn new() -> Self {
         Self {
             renderer: SceneRenderer::new(),
             prepared: None,
+            uploaded_video_stream: None,
+            uploaded_video_seq: 0,
+            has_uploaded_video_frame: false,
+            is_playing: false,
             last_drew_own: false,
         }
     }
@@ -309,26 +369,134 @@ impl ViewportCompositor {
         self.renderer.pipeline_cached_for(format)
     }
 
+    /// Returns `true` if a planar `YUV420P` `wgpu::RenderPipeline` is cached for `format`.
+    pub fn yuv_pipeline_cached_for(&self, format: wgpu::TextureFormat) -> bool {
+        self.renderer.yuv_pipeline_cached_for(format)
+    }
+
+    /// Returns the monotonic video frame sequence last uploaded to GPU `R8Unorm` Y/U/V textures.
+    pub fn uploaded_video_seq(&self) -> u64 {
+        self.uploaded_video_seq
+    }
+
     /// Ensures the internal [`SceneRenderer`] is bound to `device_key`, rebuilding GPU resources
-    /// and invalidating the prepared scene signature when `device_key` changes.
+    /// and invalidating cached scene/video upload state when `device_key` changes.
     pub fn ensure_device(&mut self, device_key: RenderDeviceKey, device: &wgpu::Device) -> bool {
         let rebuilt = self.renderer.ensure_device(device_key, device);
         if rebuilt {
             self.prepared = None;
+            self.uploaded_video_stream = None;
+            self.uploaded_video_seq = 0;
+            self.has_uploaded_video_frame = false;
         }
         rebuilt
     }
 
-    /// Drops every `zonda-render` GPU handle and clears cached device/scene state (`Compositor::release_gpu`).
+    /// Drops every `zonda-render` GPU handle and clears cached device/scene/video state (`Compositor::release_gpu`).
     pub fn release_gpu_resources(&mut self) {
         self.renderer.release_gpu();
         self.prepared = None;
+        self.uploaded_video_stream = None;
+        self.uploaded_video_seq = 0;
+        self.has_uploaded_video_frame = false;
+        self.is_playing = false;
         self.last_drew_own = false;
     }
 
-    /// Returns `false` when rendering static Compositions at rest so Rune engages idle/trim tiers.
+    /// Returns `true` only while timed video playback is actively running; returns `false` when
+    /// paused and settled or on static canvases so Rune engages idle/trim tiers.
     pub const fn is_animating(&self) -> bool {
-        false
+        self.is_playing
+    }
+
+    /// Polls `source.handoff.try_take_newer(uploaded_seq)` non-blockingly and uploads planar
+    /// `R8Unorm` Y/U/V textures **only** when a newer video frame sequence arrives, immediately
+    /// recycling the consumed `VideoFrame` back into the 3-buffer pool.
+    ///
+    /// Returns `Ok(true)` if a new GPU texture upload occurred, or `Ok(false)` on skipped ticks
+    /// between identical video frames (zero redundant GPU uploads).
+    pub fn upload_video_if_newer(
+        &mut self,
+        device_key: RenderDeviceKey,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &VideoStreamSource,
+    ) -> Result<bool, zonda_render::RenderError> {
+        self.ensure_device(device_key, device);
+        if self.uploaded_video_stream != Some(source.stream_generation) {
+            self.uploaded_video_stream = Some(source.stream_generation);
+            self.uploaded_video_seq = 0;
+            self.has_uploaded_video_frame = false;
+        }
+
+        let Some(yuv_frame) = source.handoff.try_take_newer(self.uploaded_video_seq) else {
+            source.telemetry.record_skipped_tick();
+            return Ok(false);
+        };
+
+        let seq = yuv_frame.seq;
+        let pts = yuv_frame.pts;
+        let width = yuv_frame.width;
+        let height = yuv_frame.height;
+        let upload_res = self.renderer.upload_yuv420p(
+            device,
+            queue,
+            &source.cache_key,
+            yuv_frame_to_plane_data(&yuv_frame),
+        );
+        // Always return the consumed VideoFrame to the recycled 3-buffer pool immediately.
+        source.handoff.recycle(yuv_frame);
+
+        upload_res?;
+        self.uploaded_video_seq = seq;
+        self.has_uploaded_video_frame = true;
+        source.telemetry.record_upload(seq, pts, width, height);
+        Ok(true)
+    }
+
+    /// Renders an active timed video viewport snapshot into an open `wgpu::RenderPass`
+    /// (also directly callable by GPU parity and zero-redundant-upload tests).
+    ///
+    /// Returns `Ok(true)` if a new YUV420P frame was uploaded on this tick, `Ok(false)` otherwise.
+    pub fn render_video_into_pass(
+        &mut self,
+        device_key: RenderDeviceKey,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        video: &ActiveVideoViewportSnapshot,
+        params: &ViewportDrawParams,
+    ) -> Result<bool, zonda_render::RenderError> {
+        self.is_playing = video.is_playing;
+        self.ensure_device(device_key, device);
+        self.renderer.begin_frame();
+
+        let uploaded_now = if let Some(source) = &video.video_source {
+            self.upload_video_if_newer(device_key, device, queue, source)?
+        } else {
+            false
+        };
+
+        if frame_has_non_video_visual_layers(&video.frame) {
+            self.renderer.prepare_frame_images_from_project(
+                device,
+                queue,
+                &video.project_dir,
+                &video.frame,
+            )?;
+        }
+
+        let draw_frame_owned;
+        let draw_frame = if video.video_source.is_some() && !self.has_uploaded_video_frame {
+            draw_frame_owned = frame_without_video_layers(&video.frame);
+            &draw_frame_owned
+        } else {
+            &video.frame
+        };
+
+        self.renderer
+            .render_frame_into_pass(device, queue, pass, draw_frame, params)?;
+        Ok(uploaded_now)
     }
 
     /// Renders a prepared static scene into an open `wgpu::RenderPass` (also usable by parity tests).
@@ -341,6 +509,7 @@ impl ViewportCompositor {
         active: &ActiveStaticCanvas,
         params: &ViewportDrawParams,
     ) -> Result<(), zonda_render::RenderError> {
+        self.is_playing = false;
         self.ensure_device(device_key, device);
         self.renderer.begin_frame();
         self.prepare_if_changed(device, queue, active)?;
@@ -376,6 +545,71 @@ impl ViewportCompositor {
 impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
     fn render(&mut self, f: &mut Frame<'_, S>) {
         let has_slot = f.effect_slot(CANVAS_VIEWPORT_SLOT).is_some();
+
+        if has_slot && let Some(video) = f.rt.state.active_video_viewport() {
+            self.is_playing = video.is_playing;
+            self.last_drew_own = true;
+            let render_key = RenderDeviceKey(f.device_key().as_u64());
+            self.ensure_device(render_key, f.device);
+            self.renderer.begin_frame();
+
+            if let Some(source) = &video.video_source {
+                let _ = self.upload_video_if_newer(render_key, f.device, f.queue, source);
+            }
+
+            let non_video_ok = if frame_has_non_video_visual_layers(&video.frame) {
+                self.renderer
+                    .prepare_frame_images_from_project(
+                        f.device,
+                        f.queue,
+                        &video.project_dir,
+                        &video.frame,
+                    )
+                    .is_ok()
+            } else {
+                true
+            };
+
+            let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
+            f.prepare_ui();
+
+            if !non_video_ok {
+                f.ui.draw_with(f.encoder, f.target, clear, &mut |_pass, _site| {});
+                return;
+            }
+
+            let draw_frame_owned;
+            let draw_frame = if video.video_source.is_some() && !self.has_uploaded_video_frame {
+                draw_frame_owned = frame_without_video_layers(&video.frame);
+                &draw_frame_owned
+            } else {
+                &video.frame
+            };
+
+            let renderer = &mut self.renderer;
+            f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
+                if site.mark != CANVAS_VIEWPORT_SLOT {
+                    return;
+                }
+                let Some(params) = build_viewport_draw_params(
+                    site.instance.rect,
+                    site.origin,
+                    site.size,
+                    site.scissor,
+                    site.format,
+                    site.srgb_blend,
+                    site.opacity,
+                    draw_frame.canvas_width,
+                    draw_frame.canvas_height,
+                ) else {
+                    return;
+                };
+                let _ = renderer.render_frame_into_pass(device, queue, pass, draw_frame, &params);
+            });
+            return;
+        }
+
+        self.is_playing = false;
         let active_canvas = if has_slot {
             f.rt.state.active_static_canvas().cloned()
         } else {

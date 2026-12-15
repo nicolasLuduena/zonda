@@ -150,3 +150,21 @@ slide-strip-card-tooltip = Select page { $index }: { $name } ({ $width } × { $h
 slide-strip-tx-add-page = Add page
 slide-strip-tx-reorder-page = Reorder page
 tx-dispatch-failed = Could not apply edit: { $reason }
+
+# 120Hz In-Process Video Playback, Transport & HUD Telemetry (U4c)
+pane-canvas-video-title = Video Viewport & Transport
+pane-canvas-video-subtitle = 120Hz in-process YUV420P playback and zero-rebuild telemetry
+viewport-video-aria-label = Live 120Hz YUV420P video playback viewport
+viewport-video-fps-badge = { $fps } fps · YUV420P
+transport-play = Play
+transport-pause = Pause
+transport-play-tooltip = Start 120Hz video playback (Space)
+transport-pause-tooltip = Pause video playback (Space)
+transport-reset = Start
+transport-reset-tooltip = Seek playhead back to 00:00:00.000
+transport-status-playing = PLAYING
+transport-status-paused = PAUSED
+video-hud-frame-badge = YUV420P · Frame { $frame }
+video-hud-telemetry-badge = 120Hz · { $fps } fps
+video-transport-heading = TRANSPORT & PLAYHEAD
+video-playhead-track-label = Timeline playhead progress
