@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use rune::tok::motion;
 use rune::{
-    App, AppSpec, Cursor, Cx, Drag, El, LiveText, Phase, ScrollSpec, TextEdit, Tx, Waker, col, el,
-    row, text, text_input,
+    App, AppSpec, Cursor, Cx, Drag, El, Key, KeyEvent, LiveText, Phase, ScrollSpec, TextEdit, Tx,
+    Waker, col, el, row, text, text_input,
 };
 
 use crate::daemon::{
@@ -26,6 +26,7 @@ const MIN_WINDOW_H: f32 = 560.0;
 const TOP_BAR_H: f32 = 52.0;
 const COMPACT_TIMELINE_H: f32 = 132.0;
 const MULTITRACK_TIMELINE_H: f32 = 200.0;
+const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -518,8 +519,9 @@ fn view_top_bar(s: &ShellState) -> El {
         .items_center()
         .gap(7.0)
         .motion(motion::SNAPPY)
-        .on_press(|s: &mut ShellState| {
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
             s.switcher_expanded = !s.switcher_expanded;
+            tx.instant();
         })
         .child(
             el().key("switcher-trigger-dot")
@@ -1934,6 +1936,21 @@ fn view_splitter(s: &ShellState, handle: SplitterHandle, width: f32) -> El {
             s.layout.reset_widths();
             tx.instant();
         })
+        .on_key(move |s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx| {
+            let delta = match ev.key {
+                Key::Left => -KEYBOARD_SPLITTER_STEP,
+                Key::Right => KEYBOARD_SPLITTER_STEP,
+                _ => return false,
+            };
+            let widths = s.layout.resolved_widths();
+            let current = match handle {
+                SplitterHandle::LeftCenter => widths.left,
+                SplitterHandle::CenterRight => widths.right,
+            };
+            s.layout.resize_splitter_from_start(handle, current, delta);
+            tx.instant();
+            true
+        })
         .child(
             el().key(format!("{}-rail", handle.element_key()))
                 .w(if is_dragging { 2.0 } else { 1.0 })
@@ -1971,6 +1988,7 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
             if (rect[2] - s.layout.viewport_width()).abs() > 0.5 {
                 s.layout.set_viewport_width(rect[2]);
+                tx.instant();
             } else {
                 tx.live_only();
             }
