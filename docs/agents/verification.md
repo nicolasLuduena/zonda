@@ -20,8 +20,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs`
 - `crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs`
 - `crates/zonda-media/tests/acceptance_smart_media_and_decode.rs`
+- `crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs`
 - `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
 - `crates/zonda-render/tests/acceptance_multipage_export_and_parity.rs`
+- `crates/zonda-render/tests/acceptance_safe_zone_guides.rs`
 - `crates/zonda-render/tests/acceptance_yuv420p_bt709.rs`
 - `crates/zonda-render/tests/acceptance_text_rendering_and_parity.rs`
 - `crates/zonda/tests/acceptance_cli_and_registry.rs`
@@ -36,6 +38,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_ci_workflow.rs`
 - `crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs`
 - `crates/zondad/tests/acceptance_daemon_security.rs`
+- `crates/zondad/tests/acceptance_plugin_reload_and_presets.rs`
 
 ## Threat model and adversarial checks
 

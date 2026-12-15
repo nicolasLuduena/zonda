@@ -150,6 +150,16 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
         | DiffOp::DocumentReplaced {
             previous: _,
             next: _,
+        }
+        | DiffOp::CompositionResized {
+            composition_id: _,
+            old_dimensions: _,
+            new_dimensions: _,
+        }
+        | DiffOp::ProjectExtUpdated {
+            namespace: _,
+            old_value: _,
+            new_value: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::LayerRemoved {
@@ -259,6 +269,24 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
         DiffOp::DocumentReplaced { previous, next } => Some(DiffOp::DocumentReplaced {
             previous: next.clone(),
             next: previous.clone(),
+        }),
+        DiffOp::CompositionResized {
+            composition_id,
+            old_dimensions,
+            new_dimensions,
+        } => Some(DiffOp::CompositionResized {
+            composition_id: composition_id.clone(),
+            old_dimensions: new_dimensions.clone(),
+            new_dimensions: old_dimensions.clone(),
+        }),
+        DiffOp::ProjectExtUpdated {
+            namespace,
+            old_value,
+            new_value,
+        } => Some(DiffOp::ProjectExtUpdated {
+            namespace: namespace.clone(),
+            old_value: new_value.clone(),
+            new_value: old_value.clone(),
         }),
     }
 }

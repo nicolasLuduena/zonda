@@ -1,5 +1,7 @@
 use zonda_doc::{Composition, CompositionKind, Layer, Page, Project, validate_label};
-use zonda_proto::{Command, DiffKind, DiffOp, DocumentDiff, Transaction};
+use zonda_proto::{
+    Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
+};
 
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
@@ -566,6 +568,93 @@ fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp)
                 },
             ))
         }
+        Command::ResizeComposition {
+            composition_id,
+            width,
+            height,
+        } => {
+            let composition =
+                project
+                    .compositions
+                    .get_mut(&composition_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "composition",
+                        id: composition_id.clone(),
+                    })?;
+            let (old_dimensions, new_dimensions) = match &mut composition.body {
+                CompositionKind::Static { pages } => {
+                    let old_pages: Vec<PageDimensions> = pages
+                        .iter()
+                        .map(|p| PageDimensions {
+                            page_id: p.id.clone(),
+                            width: p.width,
+                            height: p.height,
+                        })
+                        .collect();
+                    let new_pages: Vec<PageDimensions> = pages
+                        .iter()
+                        .map(|p| PageDimensions {
+                            page_id: p.id.clone(),
+                            width,
+                            height,
+                        })
+                        .collect();
+                    for page in pages.iter_mut() {
+                        page.width = width;
+                        page.height = height;
+                    }
+                    (
+                        CompositionDimensions::Static { pages: old_pages },
+                        CompositionDimensions::Static { pages: new_pages },
+                    )
+                }
+                CompositionKind::Timed { timeline } => {
+                    let old_dims = CompositionDimensions::Timed {
+                        width: timeline.width,
+                        height: timeline.height,
+                    };
+                    timeline.width = width;
+                    timeline.height = height;
+                    let new_dims = CompositionDimensions::Timed { width, height };
+                    (old_dims, new_dims)
+                }
+            };
+            Ok((
+                DiffOp::CompositionResized {
+                    composition_id: composition_id.clone(),
+                    old_dimensions: old_dimensions.clone(),
+                    new_dimensions: new_dimensions.clone(),
+                },
+                DiffOp::CompositionResized {
+                    composition_id,
+                    old_dimensions: new_dimensions,
+                    new_dimensions: old_dimensions,
+                },
+            ))
+        }
+        Command::SetProjectExt { namespace, value } => {
+            let old_value = project.ext.get(&namespace).cloned();
+            match &value {
+                Some(new_val) => {
+                    project.ext.insert(namespace.clone(), new_val.clone());
+                }
+                None => {
+                    let _ = project.ext.remove(&namespace);
+                }
+            }
+            Ok((
+                DiffOp::ProjectExtUpdated {
+                    namespace: namespace.clone(),
+                    old_value: old_value.clone(),
+                    new_value: value.clone(),
+                },
+                DiffOp::ProjectExtUpdated {
+                    namespace,
+                    old_value: value,
+                    new_value: old_value,
+                },
+            ))
+        }
     }
 }
 
@@ -797,6 +886,96 @@ fn apply_diff_op(project: &mut Project, op: &DiffOp) -> Result<(), EngineError> 
                 });
             }
             *project = (**next).clone();
+            Ok(())
+        }
+        DiffOp::CompositionResized {
+            composition_id,
+            old_dimensions,
+            new_dimensions,
+        } => {
+            let composition = project
+                .compositions
+                .get_mut(composition_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay CompositionResized: composition not found",
+                })?;
+            match (&mut composition.body, old_dimensions, new_dimensions) {
+                (
+                    CompositionKind::Static { pages },
+                    CompositionDimensions::Static { pages: old_pages },
+                    CompositionDimensions::Static { pages: new_pages },
+                ) => {
+                    if pages.len() != old_pages.len() || pages.len() != new_pages.len() {
+                        return Err(EngineError::CorruptHistory {
+                            reason: "composition page count diverged from undo history",
+                        });
+                    }
+                    for ((page, old_p), new_p) in
+                        pages.iter().zip(old_pages.iter()).zip(new_pages.iter())
+                    {
+                        if page.id != old_p.page_id
+                            || page.id != new_p.page_id
+                            || page.width != old_p.width
+                            || page.height != old_p.height
+                        {
+                            return Err(EngineError::CorruptHistory {
+                                reason: "composition page dimensions diverged from undo history",
+                            });
+                        }
+                    }
+                    for (page, new_p) in pages.iter_mut().zip(new_pages.iter()) {
+                        page.width = new_p.width;
+                        page.height = new_p.height;
+                    }
+                    Ok(())
+                }
+                (
+                    CompositionKind::Timed { timeline },
+                    CompositionDimensions::Timed {
+                        width: old_w,
+                        height: old_h,
+                    },
+                    CompositionDimensions::Timed {
+                        width: new_w,
+                        height: new_h,
+                    },
+                ) => {
+                    if timeline.width != *old_w || timeline.height != *old_h {
+                        return Err(EngineError::CorruptHistory {
+                            reason: "timeline dimensions diverged from undo history",
+                        });
+                    }
+                    timeline.width = *new_w;
+                    timeline.height = *new_h;
+                    Ok(())
+                }
+                (
+                    CompositionKind::Static { .. } | CompositionKind::Timed { .. },
+                    CompositionDimensions::Static { .. } | CompositionDimensions::Timed { .. },
+                    CompositionDimensions::Static { .. } | CompositionDimensions::Timed { .. },
+                ) => Err(EngineError::CorruptHistory {
+                    reason: "composition kind diverged from undo history",
+                }),
+            }
+        }
+        DiffOp::ProjectExtUpdated {
+            namespace,
+            old_value,
+            new_value,
+        } => {
+            if project.ext.get(namespace) != old_value.as_ref() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "project ext entry diverged from undo history",
+                });
+            }
+            match new_value {
+                Some(val) => {
+                    project.ext.insert(namespace.clone(), val.clone());
+                }
+                None => {
+                    let _ = project.ext.remove(namespace);
+                }
+            }
             Ok(())
         }
     }

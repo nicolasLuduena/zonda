@@ -514,3 +514,132 @@ fn multi_track_yuv_uses_composite_track_clip_key_and_rejects_missing_upload() {
         .expect_err("multi-clip frame missing composite uploads must fail instead of aliasing");
     assert!(matches!(err, RenderError::MissingUploadedTexture { .. }));
 }
+
+#[test]
+fn guide_overlay_validation_and_isolated_rgba16float_subrect_rendering() {
+    use zonda_doc::EvaluatedScene;
+    use zonda_render::{GuideOverlayConfig, GuideRect};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, _) =
+        init_project_in_dir(&tmp.path().join("guide-edge"), "Guide Edge", "2026-12-15T10:00:00Z")
+            .expect("init");
+    let gpu = OffscreenGpu::new().expect("gpu");
+    let mut renderer = SceneRenderer::new();
+
+    let scene = EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "c1".to_string(),
+        page_id: "p1".to_string(),
+        canvas_width: 100,
+        canvas_height: 100,
+        output_width: 100,
+        output_height: 100,
+        background: ColorRgba::from_u8(20, 20, 20, 255),
+        layers: Vec::new(),
+    };
+    let full = ViewportDrawParams::full_target(100, 100, wgpu::TextureFormat::Bgra8Unorm, true);
+
+    // Invalid GuideRect variants fail cleanly with structured errors without panicking.
+    for bad_rect in [
+        GuideRect {
+            x: f32::NAN,
+            y: 0.1,
+            width: 0.5,
+            height: 0.5,
+            color: ColorRgba::from_u8(255, 255, 255, 255),
+            stroke_px: 2.0,
+        },
+        GuideRect {
+            x: 0.5,
+            y: 0.1,
+            width: 0.6,
+            height: 0.5,
+            color: ColorRgba::from_u8(255, 255, 255, 255),
+            stroke_px: 2.0,
+        },
+        GuideRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.8,
+            color: ColorRgba::from_u8(255, 255, 255, 255),
+            stroke_px: 0.0,
+        },
+    ] {
+        let cfg = GuideOverlayConfig {
+            enabled: true,
+            rects: vec![bad_rect],
+        };
+        assert!(
+            gpu.render_scene_offscreen_with_guides(
+                &mut renderer,
+                &project_dir,
+                &scene,
+                &full,
+                Some(&cfg),
+            )
+            .is_err()
+        );
+    }
+
+    // More than 64 guide rects rejected.
+    let too_many = GuideOverlayConfig {
+        enabled: true,
+        rects: vec![
+            GuideRect {
+                x: 0.1,
+                y: 0.1,
+                width: 0.8,
+                height: 0.8,
+                color: ColorRgba::from_u8(0, 255, 255, 255),
+                stroke_px: 1.0,
+            };
+            65
+        ],
+    };
+    assert!(
+        gpu.render_scene_offscreen_with_guides(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &full,
+            Some(&too_many),
+        )
+        .is_err()
+    );
+
+    // Isolated Rgba16Float linear render with non-zero origin & sub-rect scissor draws guides inside slot only.
+    let iso_params = ViewportDrawParams {
+        rect: [30.0, 40.0, 100.0, 100.0],
+        origin: [10.0, 20.0],
+        size: [140, 140],
+        scissor: [20, 20, 100, 100],
+        format: wgpu::TextureFormat::Rgba16Float,
+        srgb_blend: false,
+        opacity: 1.0,
+    };
+    let guides = GuideOverlayConfig::safe_zones([0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80]);
+    let clean_iso = gpu
+        .render_scene_offscreen(&mut renderer, &project_dir, &scene, &iso_params)
+        .expect("clean iso");
+    let guided_iso = gpu
+        .render_scene_offscreen_with_guides(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &iso_params,
+            Some(&guides),
+        )
+        .expect("guided iso");
+
+    // Outside scissor (5, 5) must stay transparent (0, 0, 0, 0).
+    let outside = (5 * 140 + 5) * 4;
+    assert_eq!(&guided_iso.pixels[outside..outside + 4], &[0, 0, 0, 0]);
+    // Action-safe left edge at local x = 20 + 5 = 25, y = 20 + 50 = 70 differs from clean_iso.
+    let action_off = (70 * 140 + 25) * 4;
+    assert_ne!(
+        &guided_iso.pixels[action_off..action_off + 4],
+        &clean_iso.pixels[action_off..action_off + 4]
+    );
+}

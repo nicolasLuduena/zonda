@@ -771,3 +771,183 @@ async fn unfiltered_ws_stream_ignores_other_project_events_and_handles_lagged_em
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn timed_composition_preset_apply_empty_body_reload_and_global_cache_invalidation() {
+    use http::header::{AUTHORIZATION, HOST};
+    use http::{Method, Request, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+    use zonda_doc::init_project_in_dir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let runtime_dir = tmp.path().join("rt");
+    let config_dir = tmp.path().join("cfg");
+    let projects_dir = tmp.path().join("projects");
+    fs::create_dir_all(&config_dir).expect("cfg");
+    fs::create_dir_all(&projects_dir).expect("projects");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir,
+        config_dir: Some(config_dir.clone()),
+        projects_dir: Some(projects_dir.clone()),
+    })
+    .await
+    .expect("start daemon");
+
+    let info = daemon.discovery().clone();
+    let client = DaemonClient::from_discovery(info.clone());
+
+    // Seed a project with a TIMED composition.
+    let (proj_dir, mut project) = init_project_in_dir(
+        &projects_dir.join("timed-reel"),
+        "Timed Reel",
+        "2026-12-15T00:00:00Z",
+    )
+    .expect("init");
+    project.compositions.insert(
+        "timed_1".to_string(),
+        zonda_doc::Composition {
+            id: "timed_1".to_string(),
+            name: "Main Timeline".to_string(),
+            body: zonda_doc::CompositionKind::Timed {
+                timeline: zonda_doc::Timeline {
+                    width: 640,
+                    height: 360,
+                    background: zonda_doc::ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: zonda_time::FrameRate::FPS_30,
+                    duration: zonda_time::Ticks::from_seconds(3).expect("3s"),
+                    tracks: Vec::new(),
+                },
+            },
+        },
+    );
+    let _ = zonda_doc::save_project_dir(&proj_dir, &project).expect("save timed project");
+
+    // 1. Prime project-scoped plugin cache, then add a global plugin and trigger global empty-body reload.
+    let before = client
+        .list_plugins(Some(&proj_dir), None)
+        .await
+        .expect("list plugins");
+    assert!(
+        !before
+            .platform_presets
+            .iter()
+            .any(|p| p.preset.id == "global-cinema")
+    );
+
+    let global_plugins = config_dir.join("plugins");
+    fs::create_dir_all(&global_plugins).expect("create global plugins");
+    fs::write(
+        global_plugins.join("cinema.json"),
+        r#"{
+            "schema_version": 1,
+            "id": "global.cinema",
+            "name": "Global Cinema",
+            "version": "1.0.0",
+            "platform_presets": [{
+                "id": "global-cinema",
+                "name": "Cinema 2.39:1",
+                "aspect_ratio": "2.39:1",
+                "width": 2048,
+                "height": 858,
+                "platforms": ["YouTube"],
+                "export_defaults": { "format": "png", "frame_rate": { "num": 24, "den": 1 } },
+                "safe_zones": {
+                    "action_safe": { "x": 0.05, "y": 0.05, "width": 0.9, "height": 0.9 },
+                    "title_safe": { "x": 0.1, "y": 0.1, "width": 0.8, "height": 0.8 }
+                }
+            }]
+        }"#,
+    )
+    .expect("write global cinema plugin");
+
+    // Raw POST /v1/plugins/reload with empty body uses default config_dir and invalidates project caches.
+    let stream = TcpStream::connect(("127.0.0.1", info.port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/plugins/reload")
+        .header(HOST, format!("127.0.0.1:{}", info.port))
+        .header(AUTHORIZATION, format!("Bearer {}", info.token))
+        .body(Full::new(Bytes::new()))
+        .expect("build empty reload");
+    let resp = sender.send_request(req).await.expect("send reload");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Project-scoped query now picks up the reloaded global plugin!
+    let after = client
+        .list_plugins(Some(&proj_dir), None)
+        .await
+        .expect("list after global reload");
+    assert!(
+        after
+            .platform_presets
+            .iter()
+            .any(|p| p.preset.id == "global-cinema")
+    );
+
+    // 2. Apply preset to timed composition and verify mirror sync + undo/redo + 404 on unknown preset.
+    let mut mirror = DocumentMirror::baseline(&client, &proj_dir)
+        .await
+        .expect("mirror");
+    let mut ws = client.connect_ws(Some(&proj_dir)).await.expect("ws");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next_message())
+        .await
+        .expect("hello");
+
+    let tx_resp = client
+        .apply_platform_preset(&proj_dir, "timed_1", "9:16", None)
+        .await
+        .expect("apply 9:16 to timed comp");
+    assert_eq!(tx_resp.revision, 1);
+
+    let ws_msg = tokio::time::timeout(Duration::from_secs(2), ws.next_message())
+        .await
+        .expect("ws diff")
+        .expect("open")
+        .expect("valid");
+    let outcome = mirror
+        .apply_ws_message(&client, &ws_msg)
+        .await
+        .expect("apply mirror")
+        .expect("some");
+    assert_eq!(outcome, MirrorSyncOutcome::Applied { revision: 1 });
+    match &mirror.project().compositions["timed_1"].body {
+        zonda_doc::CompositionKind::Timed { timeline } => {
+            assert_eq!((timeline.width, timeline.height), (1080, 1920));
+        }
+        zonda_doc::CompositionKind::Static { .. } => panic!("expected timed"),
+    }
+
+    let missing_err = client
+        .apply_platform_preset(&proj_dir, "timed_1", "does-not-exist", None)
+        .await
+        .expect_err("unknown preset must return 404");
+    assert!(matches!(
+        missing_err,
+        zondad::DaemonError::HttpStatus { status: 404, .. }
+    ));
+
+    let _ = client.undo(&proj_dir).await.expect("undo timed preset");
+    let snap = client.snapshot(&proj_dir).await.expect("snapshot");
+    match &snap.project.compositions["timed_1"].body {
+        zonda_doc::CompositionKind::Timed { timeline } => {
+            assert_eq!((timeline.width, timeline.height), (640, 360));
+        }
+        zonda_doc::CompositionKind::Static { .. } => panic!("expected timed"),
+    }
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown");
+}

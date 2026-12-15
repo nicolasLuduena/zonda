@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use zonda_doc::DocError;
 use zonda_engine::EngineError;
+use zonda_plugin::PluginError;
 use zonda_proto::ProtoError;
 
 /// Structured errors for `zondad` lifecycle, transport, security, registry, and client operations.
@@ -16,6 +17,9 @@ pub enum DaemonError {
 
     #[error(transparent)]
     Engine(#[from] EngineError),
+
+    #[error(transparent)]
+    Plugin(#[from] PluginError),
 
     #[error("non-loopback bind address rejected: {addr} (zondad binds strictly to 127.0.0.1 or [::1])")]
     NonLoopbackBind { addr: SocketAddr },

@@ -23,7 +23,7 @@ pub use image_io::{
 pub use offscreen::{ExportReport, OffscreenGpu};
 pub use pdf::{PdfInspection, PdfPageInfo, encode_pdf_bytes, inspect_pdf_bytes};
 pub use renderer::{
-    DeviceKey, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
-    clamp_scissor, yuv_layer_cache_key,
+    DeviceKey, GuideOverlayConfig, GuideRect, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData,
+    YuvColorRange, YuvColorSpace, clamp_scissor, yuv_layer_cache_key,
 };
 pub use text::{MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics};

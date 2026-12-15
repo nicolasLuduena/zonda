@@ -5,8 +5,10 @@ use zonda_doc::{
     validate_label,
 };
 
-use crate::bounds::{ProtoParseLimits, decode_bounded_json};
+use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::error::ProtoError;
+
+const MAX_EXT_NAMESPACE_BYTES: usize = 256;
 
 /// A single typed, validated intent describing one atomic edit operation against a Zonda document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +73,21 @@ pub enum Command {
 
     /// Atomically replaces the full [`Project`] document state (used by Time Travel Snapshot restore).
     RestoreDocument { document: Box<Project> },
+
+    /// Resizes all pages of a static [`zonda_doc::Composition`] or the timeline canvas of a timed
+    /// [`zonda_doc::Composition`] to `(width, height)`.
+    ResizeComposition {
+        composition_id: String,
+        width: u32,
+        height: u32,
+    },
+
+    /// Sets or removes a namespaced extension payload under `Project.ext[namespace]`.
+    SetProjectExt {
+        namespace: String,
+        #[serde(default)]
+        value: Option<serde_json::Value>,
+    },
 }
 
 impl Command {
@@ -158,6 +175,22 @@ impl Command {
             }
             Self::RestoreDocument { document } => {
                 document.validate()?;
+                Ok(())
+            }
+            Self::ResizeComposition {
+                composition_id,
+                width,
+                height,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_canvas_dimensions(*width, *height, "command.dimensions")?;
+                Ok(())
+            }
+            Self::SetProjectExt { namespace, value } => {
+                validate_ext_namespace(namespace, "command.namespace")?;
+                if let Some(val) = value {
+                    validate_json_value_depth(val, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+                }
                 Ok(())
             }
         }
@@ -275,6 +308,87 @@ impl Transaction {
     pub fn from_json_str(input: &str) -> Result<Self, ProtoError> {
         Self::from_json_bytes(input.as_bytes())
     }
+}
+
+pub(crate) fn validate_canvas_dimensions(
+    width: u32,
+    height: u32,
+    field: &'static str,
+) -> Result<(), ProtoError> {
+    if width == 0 || height == 0 {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "width and height must be greater than zero",
+        });
+    }
+    if width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "dimensions exceed maximum supported canvas size",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ext_namespace(
+    namespace: &str,
+    field: &'static str,
+) -> Result<(), ProtoError> {
+    validate_identifier(namespace, field)?;
+    if namespace.len() > MAX_EXT_NAMESPACE_BYTES {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "extension namespace exceeds maximum length",
+        });
+    }
+    if namespace.chars().any(char::is_whitespace) {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "extension namespace cannot contain whitespace",
+        });
+    }
+    let segments: Vec<&str> = namespace.split('.').collect();
+    if segments.len() < 2 || segments.iter().any(|seg| seg.is_empty()) {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "extension namespace must contain at least two non-empty dot-separated segments",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_json_value_depth(
+    value: &serde_json::Value,
+    max_depth: usize,
+) -> Result<(), ProtoError> {
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
+    while let Some((current, depth)) = stack.pop() {
+        match current {
+            serde_json::Value::Array(items) => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > max_depth {
+                    return Err(ProtoError::NestingTooDeep { max_depth });
+                }
+                for item in items {
+                    stack.push((item, next_depth));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > max_depth {
+                    return Err(ProtoError::NestingTooDeep { max_depth });
+                }
+                for item in map.values() {
+                    stack.push((item, next_depth));
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(), ProtoError> {

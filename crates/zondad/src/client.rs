@@ -22,9 +22,9 @@ use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
-    ErrorResponse, HealthResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest,
-    ProjectOpenRequest, ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse,
-    WsServerMessage,
+    ApplyPlatformPresetRequest, ErrorResponse, HealthResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -250,6 +250,74 @@ impl DaemonClient {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/redo", &req)
+            .await
+    }
+
+    pub async fn list_plugins(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<PluginsResponse, DaemonError> {
+        let mut params = Vec::new();
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        let path_and_query = if params.is_empty() {
+            "/v1/plugins".to_string()
+        } else {
+            format!("/v1/plugins?{}", params.join("&"))
+        };
+        self.request_no_body(Method::GET, &path_and_query).await
+    }
+
+    pub async fn reload_plugins(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<PluginsResponse, DaemonError> {
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = PluginReloadRequest {
+            project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/plugins/reload", &req)
+            .await
+    }
+
+    pub async fn apply_platform_preset(
+        &self,
+        project_dir: &Path,
+        composition_id: &str,
+        preset_id: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = ApplyPlatformPresetRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            composition_id: composition_id.to_string(),
+            preset_id: preset_id.to_string(),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/plugins/presets/apply", &req)
             .await
     }
 

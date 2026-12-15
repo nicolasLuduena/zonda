@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use zonda_doc::Project;
+use zonda_plugin::{LoadedPlugin, PluginRegistry, PluginWarning, ResolvedPlatformPreset};
 use zonda_proto::{DocumentDiff, Transaction};
 
 /// Health probe response returned by `GET /v1/health`.
@@ -91,6 +92,46 @@ pub struct TxResponse {
     pub base_revision: u64,
     pub revision: u64,
     pub diff: DocumentDiff,
+}
+
+/// Request payload for `POST /v1/plugins/reload`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginReloadRequest {
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/plugins/presets/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPlatformPresetRequest {
+    pub project_dir: String,
+    pub composition_id: String,
+    pub preset_id: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `GET /v1/plugins` and `POST /v1/plugins/reload`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginsResponse {
+    pub plugins: Vec<LoadedPlugin>,
+    pub platform_presets: Vec<ResolvedPlatformPreset>,
+    pub warnings: Vec<PluginWarning>,
+}
+
+impl From<&PluginRegistry> for PluginsResponse {
+    fn from(registry: &PluginRegistry) -> Self {
+        Self {
+            plugins: registry.plugins().into_iter().cloned().collect(),
+            platform_presets: registry.platform_presets().into_iter().cloned().collect(),
+            warnings: registry.warnings().to_vec(),
+        }
+    }
 }
 
 /// WebSocket message streamed from `zondad` to authenticated subscribers (ADR-0002).
