@@ -88,6 +88,36 @@ fn discovery_record_rejects_short_token_zero_pid_and_oversized_file() {
     let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(32 * 1024));
     fs::write(tmp.path().join("daemon.json"), oversized).expect("write oversized discovery");
     assert!(DiscoveryRecord::read_from_dir(tmp.path()).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Group/world readable daemon.json (0644) must be rejected
+        let valid_json = serde_json::to_string(&DiscoveryRecord {
+            pid: 42,
+            port: 9001,
+            token: "a".repeat(64),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+        })
+        .expect("serialize discovery");
+        let insecure_dir = tmp.path().join("insecure");
+        fs::create_dir_all(&insecure_dir).expect("mkdir insecure");
+        let disc_path = insecure_dir.join("daemon.json");
+        fs::write(&disc_path, &valid_json).expect("write discovery");
+        fs::set_permissions(&disc_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        assert!(
+            DiscoveryRecord::read_from_dir(&insecure_dir).is_err(),
+            "world/group-readable daemon.json must be rejected"
+        );
+
+        // Symlinked runtime_dir must be rejected
+        let symlink_rt = tmp.path().join("rt_link");
+        std::os::unix::fs::symlink(&insecure_dir, &symlink_rt).expect("symlink runtime_dir");
+        assert!(
+            DiscoveryRecord::read_from_dir(&symlink_rt).is_err(),
+            "symlinked runtime_dir must be rejected"
+        );
+    }
 }
 
 #[tokio::test]

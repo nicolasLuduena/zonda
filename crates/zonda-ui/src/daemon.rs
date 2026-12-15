@@ -63,6 +63,9 @@ pub enum DaemonError {
     #[error("expected regular file at `{path}`")]
     NotAFile { path: PathBuf },
 
+    #[error("discovery file `{path}` has insecure permissions {mode:04o} (must be owner-only 0600)")]
+    InsecureDiscoveryPermissions { path: PathBuf, mode: u32 },
+
     #[error("invalid discovery metadata field `{field}`: {reason}")]
     InvalidDiscovery {
         field: &'static str,
@@ -174,9 +177,16 @@ impl DiscoveryRecord {
         Ok(())
     }
 
-    /// Reads and validates `<runtime_dir>/daemon.json` with traversal, symlink, and size bounds.
+    /// Reads and validates `<runtime_dir>/daemon.json` with traversal, symlink, permission, and size bounds.
     pub fn read_from_dir(runtime_dir: &Path) -> Result<Self, DaemonError> {
         validate_no_traversal(runtime_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(runtime_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DaemonError::Doc(DocError::PathTraversal {
+                path: runtime_dir.to_path_buf(),
+            }));
+        }
         let canonical_rt = fs::canonicalize(runtime_dir).map_err(|source| DaemonError::Io {
             path: runtime_dir.to_path_buf(),
             source,
@@ -201,6 +211,25 @@ impl DiscoveryRecord {
             return Err(DaemonError::NotAFile {
                 path: discovery_path,
             });
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&discovery_path)
+                .map_err(|source| DaemonError::Io {
+                    path: discovery_path.clone(),
+                    source,
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(DaemonError::InsecureDiscoveryPermissions {
+                    path: discovery_path,
+                    mode,
+                });
+            }
         }
 
         let limits = ParseLimits {
@@ -973,10 +1002,21 @@ pub struct DaemonBridge {
 }
 
 impl DaemonBridge {
+    /// Creates an inert disconnected bridge without spawning any background thread or daemon.
+    pub fn disconnected() -> Self {
+        let (tx, _rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        Self {
+            tx,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            waker: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// Starts the background `zondad` bridge thread.
     ///
-    /// Performs an initial bounded bootstrap wait (`bootstrap_timeout`) so both headless snapshots
-    /// and immediate first-paint desktop launches display the connected emerald status chip cleanly.
+    /// Performs an initial bounded bootstrap wait (`bootstrap_timeout`) when non-zero so headless
+    /// snapshots display the connected emerald status chip deterministically without duplicating
+    /// events into the live inbox.
     pub fn start(
         paths: DaemonPaths,
         initial_project: Option<PathBuf>,
@@ -985,7 +1025,12 @@ impl DaemonBridge {
         let (tx, mut rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
         let inbox: Arc<Mutex<Vec<BridgeEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let waker: SharedWaker = Arc::new(Mutex::new(None));
-        let (boot_tx, boot_rx) = mpsc::sync_channel::<BridgeEvent>(1);
+        let (mut boot_tx, boot_rx) = if bootstrap_timeout.is_zero() {
+            (None, None)
+        } else {
+            let (btx, brx) = mpsc::sync_channel::<BridgeEvent>(1);
+            (Some(btx), Some(brx))
+        };
 
         let inbox_bg = Arc::clone(&inbox);
         let waker_bg = Arc::clone(&waker);
@@ -997,11 +1042,14 @@ impl DaemonBridge {
                     .enable_all()
                     .build()
                 else {
-                    let ev = BridgeEvent::Disconnected {
-                        reason: "failed to start tokio runtime".to_string(),
-                    };
-                    let _ = boot_tx.try_send(ev.clone());
-                    push_event(&inbox_bg, &waker_bg, ev);
+                    deliver_boot_event(
+                        &mut boot_tx,
+                        &inbox_bg,
+                        &waker_bg,
+                        BridgeEvent::Disconnected {
+                            reason: "failed to start tokio runtime".to_string(),
+                        },
+                    );
                     return;
                 };
 
@@ -1009,11 +1057,14 @@ impl DaemonBridge {
                     let mut conn = match DaemonConnection::connect_or_spawn(&paths).await {
                         Ok(c) => Some(c),
                         Err(err) => {
-                            let ev = BridgeEvent::Disconnected {
-                                reason: err.to_string(),
-                            };
-                            let _ = boot_tx.try_send(ev.clone());
-                            push_event(&inbox_bg, &waker_bg, ev);
+                            deliver_boot_event(
+                                &mut boot_tx,
+                                &inbox_bg,
+                                &waker_bg,
+                                BridgeEvent::Disconnected {
+                                    reason: err.to_string(),
+                                },
+                            );
                             None
                         }
                     };
@@ -1058,8 +1109,7 @@ impl DaemonBridge {
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
                         };
-                        let _ = boot_tx.try_send(boot_ev.clone());
-                        push_event(&inbox_bg, &waker_bg, boot_ev);
+                        deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
 
                     loop {
@@ -1080,9 +1130,16 @@ impl DaemonBridge {
                                 )
                                 .await;
                                 if let Some(reply_tx) = req.reply {
-                                    let _ = reply_tx.try_send(response_ev.clone());
+                                    match reply_tx.try_send(response_ev) {
+                                        Ok(()) => {}
+                                        Err(mpsc::TrySendError::Full(unsent))
+                                        | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                                            push_event(&inbox_bg, &waker_bg, unsent);
+                                        }
+                                    }
+                                } else {
+                                    push_event(&inbox_bg, &waker_bg, response_ev);
                                 }
-                                push_event(&inbox_bg, &waker_bg, response_ev);
                             }
                             maybe_ws = next_ws_event(&mut ws_stream) => {
                                 match maybe_ws {
@@ -1110,15 +1167,7 @@ impl DaemonBridge {
                 });
             });
 
-        let initial_event = boot_rx.recv_timeout(bootstrap_timeout).ok();
-        // Avoid duplicating the bootstrap event in the inbox if we already returned it.
-        if initial_event.is_some()
-            && let Ok(mut guard) = inbox.lock()
-            && !guard.is_empty()
-        {
-            let _ = guard.remove(0);
-        }
-
+        let initial_event = boot_rx.and_then(|brx| brx.recv_timeout(bootstrap_timeout).ok());
         (Self { tx, inbox, waker }, initial_event)
     }
 
@@ -1144,10 +1193,7 @@ impl DaemonBridge {
                 reply: Some(reply_tx),
             })
             .ok()?;
-        let ev = reply_rx.recv_timeout(timeout).ok()?;
-        // Drain matching queued copy so `poll()` does not apply it twice.
-        let _ = self.drain_events();
-        Some(ev)
+        reply_rx.recv_timeout(timeout).ok()
     }
 
     /// Drains all pending [`BridgeEvent`] updates from the background thread.
@@ -1250,6 +1296,25 @@ async fn handle_bridge_command(
             },
         },
     }
+}
+
+fn deliver_boot_event(
+    slot: &mut Option<mpsc::SyncSender<BridgeEvent>>,
+    inbox: &Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: &SharedWaker,
+    ev: BridgeEvent,
+) {
+    if let Some(btx) = slot.take() {
+        match btx.try_send(ev) {
+            Ok(()) => return,
+            Err(mpsc::TrySendError::Full(unsent))
+            | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                push_event(inbox, waker, unsent);
+                return;
+            }
+        }
+    }
+    push_event(inbox, waker, ev);
 }
 
 fn push_event(inbox: &Arc<Mutex<Vec<BridgeEvent>>>, waker: &SharedWaker, ev: BridgeEvent) {

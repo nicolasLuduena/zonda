@@ -111,6 +111,7 @@ struct ShellState {
     catalog: I18nCatalog,
     theme: DirectionCTheme,
     bridge: DaemonBridge,
+    projects_dir: Option<PathBuf>,
     status: DaemonStatus,
     ws_live: bool,
     recent_projects: Vec<RegistryEntry>,
@@ -138,25 +139,30 @@ impl ShellState {
             let _ = catalog.set_locale(tag);
         }
 
-        let paths = DaemonPaths::resolve(
-            config.runtime_dir.clone(),
-            config.config_dir.clone(),
-            config.projects_dir.clone(),
-        )
-        .unwrap_or_else(|_| DaemonPaths {
-            runtime_dir: PathBuf::from("/tmp/zonda-runtime"),
-            config_dir: PathBuf::from("/tmp/zonda-config"),
-            projects_dir: PathBuf::from("/tmp/ZondaProjects"),
-            daemon_bin_override: None,
-        });
-
         let bootstrap_timeout = if headless {
             BOOTSTRAP_TIMEOUT
         } else {
             Duration::ZERO
         };
-        let (bridge, initial_event) =
-            DaemonBridge::start(paths, config.project.clone(), bootstrap_timeout);
+
+        let (bridge, projects_dir, initial_event) = match DaemonPaths::resolve(
+            config.runtime_dir.clone(),
+            config.config_dir.clone(),
+            config.projects_dir.clone(),
+        ) {
+            Ok(paths) => {
+                let pdir = paths.projects_dir.clone();
+                let (b, ev) = DaemonBridge::start(paths, config.project.clone(), bootstrap_timeout);
+                (b, Some(pdir), ev)
+            }
+            Err(err) => (
+                DaemonBridge::disconnected(),
+                None,
+                Some(BridgeEvent::Disconnected {
+                    reason: err.to_string(),
+                }),
+            ),
+        };
 
         let mut new_project_input = TextEdit::default();
         if let Some(name) = config.new_project_name {
@@ -171,6 +177,7 @@ impl ShellState {
             catalog,
             theme: DirectionCTheme::default(),
             bridge,
+            projects_dir,
             status: DaemonStatus::Connecting,
             ws_live: false,
             recent_projects: Vec::new(),
@@ -273,13 +280,29 @@ impl ShellState {
         let trimmed = self.new_project_input.text.trim().to_string();
         let project_name = if trimmed.is_empty() {
             let base = self.catalog.lookup("switcher-default-project-name");
-            let candidate = if self.next_untitled_index == 1 {
-                base
-            } else {
-                format!("{base} {}", self.next_untitled_index)
-            };
-            self.next_untitled_index = self.next_untitled_index.saturating_add(1);
-            candidate
+            loop {
+                let candidate = if self.next_untitled_index == 1 {
+                    base.clone()
+                } else {
+                    format!("{base} {}", self.next_untitled_index)
+                };
+                self.next_untitled_index = self.next_untitled_index.saturating_add(1);
+
+                let collides_recent = self
+                    .recent_projects
+                    .iter()
+                    .any(|entry| entry.title == candidate);
+                let collides_disk = self
+                    .projects_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.join(&candidate).exists());
+                if !collides_recent && !collides_disk {
+                    break candidate;
+                }
+                if self.next_untitled_index > 10_000 {
+                    break candidate;
+                }
+            }
         } else {
             self.new_project_input.text.clear();
             trimmed
@@ -340,6 +363,7 @@ fn view_top_bar(s: &ShellState) -> El {
         .radius(6.0)
         .fill(t.accent_amber)
         .center()
+        .a11y_hidden()
         .child(
             text("Z")
                 .font(DirectionCTheme::sans(14.0, 700.0))
