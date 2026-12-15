@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zonda_doc::{
     ASSETS_DIR_NAME, ColorRgba, Composition, CompositionKind, Deliverable, DocError,
-    EXPORTS_DIR_NAME, ExportFormat, Layer, LayerKind, MAX_COPY_IMPORT_BYTES, Page, Project,
-    SmartMedia, Transform2D, eval_deliverable, eval_static_composition, import_image_copy,
+    EXPORTS_DIR_NAME, EvaluatedLayer, ExportFormat, Layer, LayerKind, MAX_COPY_IMPORT_BYTES, Page,
+    Project, SmartMedia, Transform2D, eval_deliverable, eval_static_composition, import_image_copy,
     init_project_in_dir, load_project_dir, resolve_project_asset_path, resolve_project_export_path,
     save_project_dir, sha256_file,
 };
@@ -128,12 +128,17 @@ fn static_composition_deliverable_layer_smart_media_roundtrip_and_pure_eval_at_z
     assert_eq!(scene_a.output_width, 128);
     assert_eq!(scene_a.output_height, 96);
     assert_eq!(scene_a.layers.len(), 1);
-    assert_eq!(scene_a.layers[0].layer_id, "layer-visible");
-    assert_eq!(scene_a.layers[0].media_id, "media-quad");
-    assert_eq!(scene_a.layers[0].asset_path, media.asset_path);
-    assert_eq!(scene_a.layers[0].source_width, 32);
-    assert_eq!(scene_a.layers[0].source_height, 32);
-    assert_eq!(scene_a.layers[0].opacity, 0.8);
+    match &scene_a.layers[0] {
+        EvaluatedLayer::Image(img) => {
+            assert_eq!(img.layer_id, "layer-visible");
+            assert_eq!(img.media_id, "media-quad");
+            assert_eq!(img.asset_path, media.asset_path);
+            assert_eq!(img.source_width, 32);
+            assert_eq!(img.source_height, 32);
+            assert_eq!(img.opacity, 0.8);
+        }
+        other => panic!("expected EvaluatedLayer::Image, got {other:?}"),
+    }
 
     // Direct composition evaluation matches deliverable evaluation when dimensions match.
     let comp_scene = eval_static_composition(&reloaded, "comp-main").expect("eval composition");
