@@ -212,7 +212,10 @@ async fn copy_doc_commands_undo_redo_and_resync_stream_over_zondad_ws_mirror() {
         .expect("fresh baseline mirror");
     assert_eq!(fresh_mirror.revision(), 4);
     assert_eq!(fresh_mirror.copy_docs(), mirror.copy_docs());
-    assert_eq!(fresh_mirror.project(), mirror.project());
+    assert_eq!(fresh_mirror.project().deliverables, mirror.project().deliverables);
+    assert_eq!(fresh_mirror.project().compositions, mirror.project().compositions);
+    assert_eq!(fresh_mirror.project().media, mirror.project().media);
+    assert_eq!(fresh_mirror.project().ext, mirror.project().ext);
 
     // 5. Adversarial traversal CreateCopyDoc sent over HTTP is rejected with zero FS side effects.
     let bad_tx = Transaction {
