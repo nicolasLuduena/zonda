@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Clip, DocError, MAX_CANVAS_DIMENSION, MAX_TRANSCRIPT_WORDS, TRANSCRIPT_SCHEMA_VERSION, Track,
-    TrackKind, TranscriptAsset, TranscriptDocument, TranscriptWord, Transform2D,
-    validate_bcp47_language_tag, validate_identifier, validate_json_depth, validate_label,
-    validate_no_traversal,
+    Clip, DocError, MAX_CANVAS_DIMENSION, MAX_TRANSCRIPT_WORD_BYTES, MAX_TRANSCRIPT_WORDS,
+    TRANSCRIPT_SCHEMA_VERSION, Track, TrackKind, TranscriptAsset, TranscriptDocument,
+    TranscriptWord, Transform2D, validate_bcp47_language_tag, validate_identifier,
+    validate_json_depth, validate_label, validate_no_traversal,
 };
 use zonda_proto::{Command, Transaction};
 use zonda_time::{Rational, Ticks};
@@ -89,8 +89,8 @@ pub struct MediaToolManifest {
     /// and shell interpreters).
     pub binary: String,
     /// Explicit OS argv template entries passed directly to `Command::new(binary).args(...)`.
-    /// Supported placeholders: `{audio_path}`, `{language}`, `{model_path}`, `{output_prefix}`,
-    /// `{output_path}`.
+    /// Supported placeholders: `{audio_path}`, `{language}`, `{language_primary}`, `{model_path}`,
+    /// `{output_prefix}`, `{output_path}`.
     pub args_template: Vec<String>,
     /// Bounded subprocess execution timeout in milliseconds (`1..=MAX_MEDIA_TOOL_TIMEOUT_MS`).
     pub timeout_ms: u64,
@@ -240,6 +240,7 @@ impl MediaToolManifest {
             path: audio_path.to_path_buf(),
         })?;
         validate_bcp47_language_tag(language)?;
+        let language_primary = primary_language_subtag(language);
 
         let effective_model: Option<PathBuf> = match model_path {
             Some(path) => {
@@ -274,6 +275,10 @@ impl MediaToolManifest {
             }
             if template == "{language}" {
                 rendered.push(OsString::from(language));
+                continue;
+            }
+            if template == "{language_primary}" {
+                rendered.push(OsString::from(&language_primary));
                 continue;
             }
             if template == "{model_path}" {
@@ -318,6 +323,7 @@ impl MediaToolManifest {
                 match token {
                     "{audio_path}" => arg.push(audio_path.as_os_str()),
                     "{language}" => arg.push(language),
+                    "{language_primary}" => arg.push(&language_primary),
                     "{model_path}" => {
                         let model = effective_model.as_ref().ok_or(PluginError::InvalidField {
                             field: "model_path",
@@ -518,13 +524,7 @@ pub fn parse_whisper_output_bytes(
 
     let (language, words) = match payload {
         RawWhisperPayload::Canonical(raw) => {
-            let lang = raw
-                .language
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_language)
-                .to_string();
+            let lang = resolve_transcript_language(raw.language.as_deref(), fallback_language);
             validate_bcp47_language_tag(&lang)?;
             if raw.words.len() > MAX_TRANSCRIPT_WORDS {
                 return Err(PluginError::InvalidField {
@@ -580,94 +580,13 @@ pub fn parse_whisper_output_bytes(
             (lang, out)
         }
         RawWhisperPayload::WhisperCpp(raw) => {
-            let lang = raw
-                .result
-                .as_ref()
-                .and_then(|r| r.language.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_language)
-                .to_string();
+            let lang = resolve_transcript_language(
+                raw.result.as_ref().and_then(|r| r.language.as_deref()),
+                fallback_language,
+            );
             validate_bcp47_language_tag(&lang)?;
 
-            let mut out = Vec::new();
-            for segment in raw.transcription {
-                if !segment.tokens.is_empty() {
-                    for token in segment.tokens {
-                        let trimmed = token.text.trim();
-                        if trimmed.is_empty()
-                            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-                        {
-                            continue;
-                        }
-                        if out.len() >= MAX_TRANSCRIPT_WORDS {
-                            return Err(PluginError::InvalidField {
-                                field: "whisper.transcription",
-                                reason: "token count exceeds MAX_TRANSCRIPT_WORDS",
-                            });
-                        }
-                        let start = Ticks::from_millis(token.offsets.from).map_err(|_| {
-                            PluginError::InvalidField {
-                                field: "whisper.tokens.offsets.from",
-                                reason: "token offset overflowed zonda-time Ticks",
-                            }
-                        })?;
-                        let end = Ticks::from_millis(token.offsets.to).map_err(|_| {
-                            PluginError::InvalidField {
-                                field: "whisper.tokens.offsets.to",
-                                reason: "token offset overflowed zonda-time Ticks",
-                            }
-                        })?;
-                        let confidence_bps = token.p.and_then(prob_to_bps);
-                        let index =
-                            u32::try_from(out.len()).map_err(|_| PluginError::InvalidField {
-                                field: "whisper.transcription",
-                                reason: "word index overflow",
-                            })?;
-                        out.push(TranscriptWord {
-                            index,
-                            text: trimmed.to_string(),
-                            start,
-                            end,
-                            confidence_bps,
-                        });
-                    }
-                } else if let (Some(seg_text), Some(offsets)) = (segment.text, segment.offsets) {
-                    let trimmed = seg_text.trim();
-                    if trimmed.is_empty() || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
-                        continue;
-                    }
-                    if out.len() >= MAX_TRANSCRIPT_WORDS {
-                        return Err(PluginError::InvalidField {
-                            field: "whisper.transcription",
-                            reason: "segment count exceeds MAX_TRANSCRIPT_WORDS",
-                        });
-                    }
-                    let start = Ticks::from_millis(offsets.from).map_err(|_| {
-                        PluginError::InvalidField {
-                            field: "whisper.transcription.offsets.from",
-                            reason: "segment offset overflowed zonda-time Ticks",
-                        }
-                    })?;
-                    let end = Ticks::from_millis(offsets.to).map_err(|_| {
-                        PluginError::InvalidField {
-                            field: "whisper.transcription.offsets.to",
-                            reason: "segment offset overflowed zonda-time Ticks",
-                        }
-                    })?;
-                    let index = u32::try_from(out.len()).map_err(|_| PluginError::InvalidField {
-                        field: "whisper.transcription",
-                        reason: "word index overflow",
-                    })?;
-                    out.push(TranscriptWord {
-                        index,
-                        text: trimmed.to_string(),
-                        start,
-                        end,
-                        confidence_bps: None,
-                    });
-                }
-            }
+            let out = assemble_whisper_cpp_words(raw.transcription)?;
             (lang, out)
         }
     };
@@ -842,6 +761,291 @@ fn prob_to_bps(p: f64) -> Option<u16> {
     Some(scaled as u16)
 }
 
+struct PendingWhisperWord {
+    text: String,
+    start: Ticks,
+    end: Ticks,
+    confidence_bps: Option<u16>,
+}
+
+fn primary_language_subtag(tag: &str) -> String {
+    tag.split('-').next().unwrap_or(tag).to_ascii_lowercase()
+}
+
+fn resolve_transcript_language(reported: Option<&str>, requested: &str) -> String {
+    let Some(reported_trimmed) = reported.map(str::trim).filter(|s| !s.is_empty()) else {
+        return requested.to_string();
+    };
+    // When a tool (e.g., `whisper-cli -l es`) echoes only the primary subtag for a more specific
+    // requested BCP-47 tag (`es-419`, `fr-CA`, `zh-Hant-TW`), preserve the full requested tag.
+    if !reported_trimmed.contains('-')
+        && requested.contains('-')
+        && reported_trimmed.eq_ignore_ascii_case(&primary_language_subtag(requested))
+    {
+        return requested.to_string();
+    }
+    reported_trimmed.to_string()
+}
+
+fn merge_confidence(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn is_whisper_control_token(trimmed: &str) -> bool {
+    trimmed.is_empty() || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+fn is_punctuation_only(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| !c.is_alphanumeric())
+}
+
+fn fold_zero_duration_into_prev(prev: &mut PendingWhisperWord, zero: PendingWhisperWord) {
+    let punct_only = is_punctuation_only(&zero.text);
+    let sep_len = usize::from(!punct_only);
+    if prev
+        .text
+        .len()
+        .saturating_add(sep_len)
+        .saturating_add(zero.text.len())
+        <= MAX_TRANSCRIPT_WORD_BYTES
+    {
+        if !punct_only {
+            prev.text.push(' ');
+        }
+        prev.text.push_str(&zero.text);
+        prev.confidence_bps = merge_confidence(prev.confidence_bps, zero.confidence_bps);
+    }
+}
+
+fn prepend_leading_zero_durations(
+    leading: &mut Vec<PendingWhisperWord>,
+    target: &mut PendingWhisperWord,
+) {
+    if leading.is_empty() {
+        return;
+    }
+    let mut combined = String::new();
+    let mut conf = target.confidence_bps;
+    for item in leading.drain(..) {
+        if !combined.is_empty() {
+            combined.push(' ');
+        }
+        combined.push_str(&item.text);
+        conf = merge_confidence(conf, item.confidence_bps);
+    }
+    if !combined.is_empty() {
+        combined.push(' ');
+    }
+    combined.push_str(&target.text);
+    if combined.len() <= MAX_TRANSCRIPT_WORD_BYTES {
+        target.text = combined;
+        target.confidence_bps = conf;
+    }
+}
+
+fn assemble_whisper_cpp_words(
+    segments: Vec<RawWhisperCppSegment>,
+) -> Result<Vec<TranscriptWord>, PluginError> {
+    let mut assembled: Vec<PendingWhisperWord> = Vec::new();
+
+    for segment in segments {
+        if !segment.tokens.is_empty() {
+            // Phase 1: merge BPE subword continuation tokens (no leading whitespace) into whole words.
+            let mut seg_words: Vec<PendingWhisperWord> = Vec::new();
+            let mut force_new_word = true;
+
+            for token in segment.tokens {
+                if !token.text.is_empty() && token.text.trim().is_empty() {
+                    force_new_word = true;
+                    continue;
+                }
+                let trimmed = token.text.trim();
+                if is_whisper_control_token(trimmed) {
+                    continue;
+                }
+
+                let start = Ticks::from_millis(token.offsets.from).map_err(|_| {
+                    PluginError::InvalidField {
+                        field: "whisper.tokens.offsets.from",
+                        reason: "token offset overflowed zonda-time Ticks",
+                    }
+                })?;
+                let raw_end = Ticks::from_millis(token.offsets.to).map_err(|_| {
+                    PluginError::InvalidField {
+                        field: "whisper.tokens.offsets.to",
+                        reason: "token offset overflowed zonda-time Ticks",
+                    }
+                })?;
+                if start < Ticks::ZERO || raw_end < Ticks::ZERO {
+                    return Err(PluginError::InvalidField {
+                        field: "whisper.tokens.offsets",
+                        reason: "token offsets cannot be negative",
+                    });
+                }
+                let end = raw_end.max(start);
+                let token_bps = token.p.and_then(prob_to_bps);
+
+                let starts_with_ws = token.text.starts_with(char::is_whitespace);
+                let ends_with_ws = token.text.ends_with(char::is_whitespace);
+                let starts_new_word = force_new_word || starts_with_ws || seg_words.is_empty();
+
+                if !starts_new_word
+                    && let Some(prev) = seg_words.last_mut()
+                    && prev.text.len().saturating_add(trimmed.len()) <= MAX_TRANSCRIPT_WORD_BYTES
+                {
+                    prev.text.push_str(trimmed);
+                    prev.end = prev.end.max(end);
+                    prev.confidence_bps = merge_confidence(prev.confidence_bps, token_bps);
+                } else {
+                    if assembled.len().saturating_add(seg_words.len()) >= MAX_TRANSCRIPT_WORDS {
+                        return Err(PluginError::InvalidField {
+                            field: "whisper.transcription",
+                            reason: "word count exceeds MAX_TRANSCRIPT_WORDS",
+                        });
+                    }
+                    seg_words.push(PendingWhisperWord {
+                        text: trimmed.to_string(),
+                        start,
+                        end,
+                        confidence_bps: token_bps,
+                    });
+                }
+                force_new_word = ends_with_ws;
+            }
+
+            // Phase 2: fold or drop zero-duration words (`end <= start`) and maintain monotonicity.
+            let mut seg_emitted: Vec<PendingWhisperWord> = Vec::new();
+            let mut pending_leading: Vec<PendingWhisperWord> = Vec::new();
+
+            for mut word in seg_words {
+                let min_start = seg_emitted
+                    .last()
+                    .or_else(|| assembled.last())
+                    .map_or(Ticks::ZERO, |w| w.end);
+                let clamped_start = word.start.max(min_start);
+                if word.end > clamped_start {
+                    word.start = clamped_start;
+                    prepend_leading_zero_durations(&mut pending_leading, &mut word);
+                    seg_emitted.push(word);
+                } else if let Some(prev) = seg_emitted.last_mut() {
+                    fold_zero_duration_into_prev(prev, word);
+                } else {
+                    pending_leading.push(word);
+                }
+            }
+
+            if seg_emitted.is_empty() && !pending_leading.is_empty() {
+                let mut recovered = false;
+                if let Some(offsets) = segment.offsets {
+                    let seg_start = Ticks::from_millis(offsets.from).map_err(|_| {
+                        PluginError::InvalidField {
+                            field: "whisper.transcription.offsets.from",
+                            reason: "segment offset overflowed zonda-time Ticks",
+                        }
+                    })?;
+                    let seg_end = Ticks::from_millis(offsets.to).map_err(|_| {
+                        PluginError::InvalidField {
+                            field: "whisper.transcription.offsets.to",
+                            reason: "segment offset overflowed zonda-time Ticks",
+                        }
+                    })?;
+                    let min_start = assembled.last().map_or(Ticks::ZERO, |w| w.end);
+                    let clamped_start = seg_start.max(min_start);
+                    if seg_start >= Ticks::ZERO && seg_end > clamped_start {
+                        let mut joined = String::new();
+                        let mut conf = None;
+                        for item in &pending_leading {
+                            if !joined.is_empty() {
+                                joined.push(' ');
+                            }
+                            joined.push_str(&item.text);
+                            conf = merge_confidence(conf, item.confidence_bps);
+                        }
+                        if !joined.is_empty() && joined.len() <= MAX_TRANSCRIPT_WORD_BYTES {
+                            seg_emitted.push(PendingWhisperWord {
+                                text: joined,
+                                start: clamped_start,
+                                end: seg_end,
+                                confidence_bps: conf,
+                            });
+                            recovered = true;
+                        }
+                    }
+                }
+                if !recovered && let Some(prev) = assembled.last_mut() {
+                    for item in pending_leading {
+                        fold_zero_duration_into_prev(prev, item);
+                    }
+                }
+            }
+
+            if assembled.len().saturating_add(seg_emitted.len()) > MAX_TRANSCRIPT_WORDS {
+                return Err(PluginError::InvalidField {
+                    field: "whisper.transcription",
+                    reason: "word count exceeds MAX_TRANSCRIPT_WORDS",
+                });
+            }
+            assembled.extend(seg_emitted);
+        } else if let (Some(seg_text), Some(offsets)) = (segment.text, segment.offsets) {
+            let trimmed = seg_text.trim();
+            if is_whisper_control_token(trimmed) {
+                continue;
+            }
+            let start = Ticks::from_millis(offsets.from).map_err(|_| PluginError::InvalidField {
+                field: "whisper.transcription.offsets.from",
+                reason: "segment offset overflowed zonda-time Ticks",
+            })?;
+            let end = Ticks::from_millis(offsets.to).map_err(|_| PluginError::InvalidField {
+                field: "whisper.transcription.offsets.to",
+                reason: "segment offset overflowed zonda-time Ticks",
+            })?;
+            if start < Ticks::ZERO || end < Ticks::ZERO {
+                return Err(PluginError::InvalidField {
+                    field: "whisper.transcription.offsets",
+                    reason: "segment offsets cannot be negative",
+                });
+            }
+            let min_start = assembled.last().map_or(Ticks::ZERO, |w| w.end);
+            let clamped_start = start.max(min_start);
+            if end <= clamped_start {
+                continue;
+            }
+            if assembled.len() >= MAX_TRANSCRIPT_WORDS {
+                return Err(PluginError::InvalidField {
+                    field: "whisper.transcription",
+                    reason: "segment count exceeds MAX_TRANSCRIPT_WORDS",
+                });
+            }
+            assembled.push(PendingWhisperWord {
+                text: trimmed.to_string(),
+                start: clamped_start,
+                end,
+                confidence_bps: None,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(assembled.len());
+    for (idx, word) in assembled.into_iter().enumerate() {
+        let index = u32::try_from(idx).map_err(|_| PluginError::InvalidField {
+            field: "whisper.transcription",
+            reason: "word index overflow",
+        })?;
+        out.push(TranscriptWord {
+            index,
+            text: word.text,
+            start: word.start,
+            end: word.end,
+            confidence_bps: word.confidence_bps,
+        });
+    }
+    Ok(out)
+}
+
 fn validate_tool_binary(binary: &str) -> Result<(), PluginError> {
     if binary.trim().is_empty() {
         return Err(PluginError::InvalidField {
@@ -951,11 +1155,11 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
                 "{audio_path}" => references_audio = true,
                 "{output_prefix}" => references_output_prefix = true,
                 "{output_path}" => references_output_path = true,
-                "{language}" | "{model_path}" => {}
+                "{language}" | "{language_primary}" | "{model_path}" => {}
                 _ => {
                     return Err(PluginError::InvalidField {
                         field: "media_tool.args_template",
-                        reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {model_path}, {output_prefix}, {output_path})",
+                        reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {language_primary}, {model_path}, {output_prefix}, {output_path})",
                     });
                 }
             }

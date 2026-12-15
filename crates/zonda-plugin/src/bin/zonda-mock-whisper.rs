@@ -169,6 +169,15 @@ fn run() -> Result<(), (u8, String)> {
         ));
     }
 
+    if output_json_full && language.contains('-') {
+        return Err((
+            2,
+            format!(
+                "whisper-cli only accepts primary language subtags for -l (got `{language}`)"
+            ),
+        ));
+    }
+
     let primary = language
         .split('-')
         .next()
@@ -176,17 +185,23 @@ fn run() -> Result<(), (u8, String)> {
         .to_ascii_lowercase();
 
     let payload = if effective_mode == "whisper-cpp-json" {
+        // Mirrors real `whisper-cli -ojf` output: BPE subword splits (`" Z"` + `"onda"`),
+        // zero-duration punctuation tokens (`","`, `"!"`), and special control tokens.
         serde_json::json!({
             "result": { "language": language },
             "transcription": [
                 {
                     "offsets": { "from": 0, "to": 900 },
-                    "text": " Hello Zonda captions",
+                    "text": " Hello, Zonda captions!",
                     "tokens": [
                         { "text": "[_BEG_]", "offsets": { "from": 0, "to": 0 }, "p": 1.0 },
                         { "text": " Hello", "offsets": { "from": 0, "to": 300 }, "p": 0.99 },
-                        { "text": " Zonda", "offsets": { "from": 300, "to": 600 }, "p": 0.98 },
-                        { "text": " captions", "offsets": { "from": 600, "to": 900 }, "p": 0.97 }
+                        { "text": ",", "offsets": { "from": 300, "to": 300 }, "p": 0.95 },
+                        { "text": " Z", "offsets": { "from": 300, "to": 450 }, "p": 0.98 },
+                        { "text": "onda", "offsets": { "from": 450, "to": 600 }, "p": 0.99 },
+                        { "text": " captions", "offsets": { "from": 600, "to": 900 }, "p": 0.97 },
+                        { "text": "!", "offsets": { "from": 900, "to": 900 }, "p": 0.96 },
+                        { "text": "[_TT_45]", "offsets": { "from": 900, "to": 900 }, "p": 1.0 }
                     ]
                 }
             ]

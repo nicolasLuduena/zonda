@@ -119,7 +119,7 @@ pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
             "-m".to_string(),
             "{model_path}".to_string(),
             "-l".to_string(),
-            "{language}".to_string(),
+            "{language_primary}".to_string(),
             "-f".to_string(),
             "{audio_path}".to_string(),
             "-of".to_string(),

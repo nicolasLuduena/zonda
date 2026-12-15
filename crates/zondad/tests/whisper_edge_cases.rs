@@ -485,14 +485,16 @@ async fn whisper_output_file_modes_builtin_template_bounds_and_cleanup() {
         );
     };
 
-    // 1. Exact built-in `whisper-cli` args_template writes `<output_prefix>.json` while printing console lines to stdout.
+    // 1. Exact built-in `whisper-cli` args_template (`-l {language_primary} -of {output_prefix} --output-json-full --split-on-word`)
+    //    with a regional BCP-47 tag (`es-419`): verifies `-l es` is passed to `whisper-cli` (mock rejects `-l` with `-` under `-ojf`),
+    //    BPE subword tokens + zero-duration punctuation are merged from `<output_prefix>.json`, and full `"es-419"` is preserved on the transcript.
     let builtin_resp = client
         .transcribe_media(&TranscribeMediaRequest {
             project_dir: project_dir.to_string_lossy().into_owned(),
             composition_id: "comp-timed".to_string(),
             media_id: Some("media-av".to_string()),
             source_path: None,
-            language: "es".to_string(),
+            language: "es-419".to_string(),
             tool_id: Some("mock.builtin-whisper-cli".to_string()),
             model_path: Some("/models/ggml-base.bin".to_string()),
             transcript_id: Some("tr-builtin".to_string()),
@@ -501,10 +503,16 @@ async fn whisper_output_file_modes_builtin_template_bounds_and_cleanup() {
             config_dir: Some(config_dir.to_string_lossy().into_owned()),
         })
         .await
-        .expect("built-in whisper-cli args_template must succeed with -of {output_prefix}");
+        .expect("built-in whisper-cli args_template must succeed for es-419 with -l {language_primary} and -of {output_prefix}");
     assert_eq!(builtin_resp.clip_count, 3);
-    assert_eq!(builtin_resp.transcript.language, "es");
-    assert_cache_clean("after built-in -of {output_prefix}");
+    assert_eq!(builtin_resp.transcript.language, "es-419");
+    let persisted_doc =
+        zonda_doc::load_transcript_asset(&project_dir, &builtin_resp.transcript.asset_path)
+            .expect("load persisted es-419 transcript asset");
+    assert_eq!(persisted_doc.language, "es-419");
+    let word_texts: Vec<&str> = persisted_doc.words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(word_texts, vec!["Hello,", "Zonda", "captions!"]);
+    assert_cache_clean("after built-in -l {language_primary} -of {output_prefix}");
 
     // 2. Direct `{output_path}` placeholder mode.
     let out_path_resp = client

@@ -183,6 +183,13 @@ fn builtin_whisper_manifest_uses_output_prefix_and_renders_output_placeholders()
     );
     assert!(builtin.args_template.iter().any(|a| a == "-of"));
     assert!(builtin.args_template.iter().any(|a| a == "{output_prefix}"));
+    assert!(
+        builtin
+            .args_template
+            .iter()
+            .any(|a| a == "{language_primary}"),
+        "built-in whisper-cli manifest must pass primary subtag via {{language_primary}}"
+    );
 
     assert!(
         matches!(
@@ -202,11 +209,11 @@ fn builtin_whisper_manifest_uses_output_prefix_and_renders_output_placeholders()
     let argv = builtin
         .render_argv_with_output(
             Path::new("/tmp/a.wav"),
-            "es",
+            "es-419",
             Some(Path::new("/models/ggml-base.bin")),
             Some(Path::new("/tmp/cache/out-123")),
         )
-        .expect("render builtin whisper argv with output_prefix");
+        .expect("render builtin whisper argv with output_prefix and region BCP-47 tag");
     assert_eq!(
         argv,
         vec![
@@ -222,6 +229,35 @@ fn builtin_whisper_manifest_uses_output_prefix_and_renders_output_placeholders()
             OsString::from("--split-on-word"),
         ]
     );
+
+    // Inline `{language_primary}` vs `{language}` across multi-subtag BCP-47 codes.
+    let lang_tool = manifest_with_args(
+        vec![
+            "-f",
+            "{audio_path}",
+            "--primary={language_primary}",
+            "--full={language}",
+        ],
+        None,
+    );
+    for (full, primary) in [
+        ("es-419", "es"),
+        ("fr-CA", "fr"),
+        ("en-US", "en"),
+        ("zh-Hant-TW", "zh"),
+    ] {
+        assert_eq!(
+            lang_tool
+                .render_argv(Path::new("/tmp/a.wav"), full, None)
+                .expect("render primary and full language"),
+            vec![
+                OsString::from("-f"),
+                OsString::from("/tmp/a.wav"),
+                OsString::from(format!("--primary={primary}")),
+                OsString::from(format!("--full={full}")),
+            ]
+        );
+    }
 
     // Direct `{output_path}` and inline placeholders.
     let out_path_tool = manifest_with_args(
@@ -291,4 +327,106 @@ fn builtin_whisper_manifest_uses_output_prefix_and_renders_output_placeholders()
         None,
     );
     assert!(both.validate().is_err());
+}
+
+#[test]
+fn merges_whisper_cpp_bpe_subwords_folds_zero_duration_tokens_and_preserves_bcp47_tag() {
+    // Realistic whisper.cpp `-ojf` output with:
+    // - Primary-only echoed `"es"` when caller requested `"es-419"`
+    // - BPE subword splits (`" Z"` + `"onda"`, `" acc"` + `"ión"`)
+    // - Zero-duration punctuation tokens (`","` at 300..300, `"!"` at 650..650, `" ?"` at 900..900)
+    // - Leading and mid-segment zero-duration standalone tokens (`" Oh"` 0..0, `" y"` 300..300)
+    // - Special control tokens (`[_BEG_]`, `[_TT_45]`)
+    let ojf_json = r#"{
+        "result": { "language": "es" },
+        "transcription": [
+            {
+                "offsets": { "from": 0, "to": 900 },
+                "text": " Oh Zonda, y acción!",
+                "tokens": [
+                    { "text": "[_BEG_]", "offsets": { "from": 0, "to": 0 }, "p": 1.0 },
+                    { "text": " Oh", "offsets": { "from": 0, "to": 0 }, "p": 0.90 },
+                    { "text": " Z", "offsets": { "from": 0, "to": 120 }, "p": 0.98 },
+                    { "text": "onda", "offsets": { "from": 120, "to": 300 }, "p": 0.97 },
+                    { "text": ",", "offsets": { "from": 300, "to": 300 }, "p": 0.95 },
+                    { "text": " y", "offsets": { "from": 300, "to": 300 }, "p": 0.88 },
+                    { "text": " acc", "offsets": { "from": 300, "to": 500 }, "p": 0.96 },
+                    { "text": "ión", "offsets": { "from": 500, "to": 650 }, "p": 0.99 },
+                    { "text": "!", "offsets": { "from": 650, "to": 650 }, "p": 0.94 },
+                    { "text": " ?", "offsets": { "from": 900, "to": 900 }, "p": 0.91 },
+                    { "text": "[_TT_45]", "offsets": { "from": 900, "to": 900 }, "p": 1.0 }
+                ]
+            },
+            {
+                "offsets": { "from": 900, "to": 1200 },
+                "text": " fin",
+                "tokens": [
+                    { "text": " fin", "offsets": { "from": 900, "to": 900 }, "p": 0.92 }
+                ]
+            }
+        ]
+    }"#;
+
+    let doc = parse_whisper_output_bytes(
+        ojf_json.as_bytes(),
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "es-419",
+        "tr-es-419",
+        Some("media-1"),
+    )
+    .expect("parse whisper.cpp BPE + zero-duration JSON");
+
+    // Preserves full requested BCP-47 tag when tool echoes only primary subtag.
+    assert_eq!(doc.language, "es-419");
+    assert_eq!(doc.words.len(), 3);
+
+    assert_eq!(doc.words[0].text, "Oh Zonda, y");
+    assert_eq!(doc.words[0].start, Ticks::ZERO);
+    assert_eq!(doc.words[0].end, Ticks::from_millis(300).expect("300ms"));
+
+    assert_eq!(doc.words[1].text, "acción!?");
+    assert_eq!(doc.words[1].start, Ticks::from_millis(300).expect("300ms"));
+    assert_eq!(doc.words[1].end, Ticks::from_millis(650).expect("650ms"));
+
+    // All-zero-duration second segment recovers span from valid segment offsets (900..1200ms).
+    assert_eq!(doc.words[2].text, "fin");
+    assert_eq!(doc.words[2].start, Ticks::from_millis(900).expect("900ms"));
+    assert_eq!(doc.words[2].end, Ticks::from_millis(1200).expect("1200ms"));
+    doc.validate().expect("assembled document must validate");
+
+    // Different detected primary language overrides fallback as expected.
+    let auto_detected = r#"{
+        "result": { "language": "fr" },
+        "transcription": [
+            {
+                "offsets": { "from": 0, "to": 500 },
+                "text": " Bonjour",
+                "tokens": [
+                    { "text": " Bon", "offsets": { "from": 0, "to": 250 }, "p": 0.99 },
+                    { "text": "jour", "offsets": { "from": 250, "to": 500 }, "p": 0.98 }
+                ]
+            }
+        ]
+    }"#;
+    let fr_ca = parse_whisper_output_bytes(
+        auto_detected.as_bytes(),
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "fr-CA",
+        "tr-fr-ca",
+        None,
+    )
+    .expect("fr-CA preserved");
+    assert_eq!(fr_ca.language, "fr-CA");
+    assert_eq!(fr_ca.words.len(), 1);
+    assert_eq!(fr_ca.words[0].text, "Bonjour");
+
+    let diff_lang = parse_whisper_output_bytes(
+        auto_detected.as_bytes(),
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en-US",
+        "tr-auto-fr",
+        None,
+    )
+    .expect("detected fr overrides en-US");
+    assert_eq!(diff_lang.language, "fr");
 }
