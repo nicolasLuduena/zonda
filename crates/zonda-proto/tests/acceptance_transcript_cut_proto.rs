@@ -3,7 +3,7 @@ use zonda_doc::{
 };
 use zonda_proto::{
     Command, DiffKind, DiffOp, DocumentDiff, MAX_TRANSCRIPT_CUT_SPANS, ProtoError, Transaction,
-    TranscriptCutMode, TranscriptCutSpan,
+    TranscriptCutMode, TranscriptCutSpan, apply_transcript_words_delta,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -263,6 +263,27 @@ fn transcript_cut_applied_diff_roundtrips_and_validates_invariants() {
         ],
     );
 
+    let removed_word = old_doc.words[1].clone();
+    let tr_removed = vec![TimeRange::new(t200, t450).expect("range")];
+
+    let forward_doc = apply_transcript_words_delta(
+        &old_doc,
+        &tr_removed,
+        std::slice::from_ref(&removed_word),
+        false,
+    )
+    .expect("apply forward transcript delta");
+    assert_eq!(forward_doc, new_doc);
+
+    let restored_doc = apply_transcript_words_delta(
+        &forward_doc,
+        &tr_removed,
+        std::slice::from_ref(&removed_word),
+        true,
+    )
+    .expect("apply inverse transcript delta");
+    assert_eq!(restored_doc, old_doc);
+
     let diff = DocumentDiff {
         base_revision: 0,
         revision: 1,
@@ -271,36 +292,55 @@ fn transcript_cut_applied_diff_roundtrips_and_validates_invariants() {
         ops: vec![DiffOp::TranscriptCutApplied {
             composition_id: "comp-1".to_string(),
             transcript_id: "tr-1".to_string(),
-            removed_ranges: vec![TimeRange::new(t200, t450).expect("range")],
+            removed_ranges: tr_removed.clone(),
+            transcript_removed_ranges: tr_removed.clone(),
             old_timeline_duration: t1000,
             new_timeline_duration: t750,
-            track_transitions: Vec::new(),
-            audio_track_transitions: Vec::new(),
-            old_transcript_asset: old_asset.clone(),
-            new_transcript_asset: new_asset.clone(),
-            old_transcript_doc: Box::new(old_doc.clone()),
-            new_transcript_doc: Box::new(new_doc.clone()),
+            track_deltas: Vec::new(),
+            audio_track_deltas: Vec::new(),
+            old_transcript_asset: Box::new(old_asset.clone()),
+            new_transcript_asset: Box::new(new_asset.clone()),
+            removed_words: vec![removed_word.clone()],
+            reverted: false,
         }],
     };
     let json = diff.to_json_pretty().expect("serialize diff");
     let parsed = DocumentDiff::from_json_str(&json).expect("parse diff");
     assert_eq!(parsed, diff);
 
-    // Mismatched word count between new_transcript_asset and new_transcript_doc must fail validation.
-    let mut bad_asset = new_asset;
+    // Mismatched word count between asset delta and removed_words must fail validation.
+    let mut bad_asset = new_asset.clone();
     bad_asset.word_count = 99;
     let bad_op = DiffOp::TranscriptCutApplied {
         composition_id: "comp-1".to_string(),
         transcript_id: "tr-1".to_string(),
-        removed_ranges: vec![TimeRange::new(t200, t450).expect("range")],
+        removed_ranges: tr_removed.clone(),
+        transcript_removed_ranges: tr_removed,
         old_timeline_duration: t1000,
         new_timeline_duration: t750,
-        track_transitions: Vec::new(),
-        audio_track_transitions: Vec::new(),
-        old_transcript_asset: old_asset,
-        new_transcript_asset: bad_asset,
-        old_transcript_doc: Box::new(old_doc),
-        new_transcript_doc: Box::new(new_doc),
+        track_deltas: Vec::new(),
+        audio_track_deltas: Vec::new(),
+        old_transcript_asset: Box::new(old_asset.clone()),
+        new_transcript_asset: Box::new(bad_asset),
+        removed_words: vec![removed_word.clone()],
+        reverted: false,
     };
     assert!(bad_op.validate().is_err());
+
+    // Non-empty removed_words with empty transcript_removed_ranges must fail validation.
+    let empty_tr_bad_op = DiffOp::TranscriptCutApplied {
+        composition_id: "comp-1".to_string(),
+        transcript_id: "tr-1".to_string(),
+        removed_ranges: vec![TimeRange::new(t200, t450).expect("range")],
+        transcript_removed_ranges: Vec::new(),
+        old_timeline_duration: t1000,
+        new_timeline_duration: t750,
+        track_deltas: Vec::new(),
+        audio_track_deltas: Vec::new(),
+        old_transcript_asset: Box::new(old_asset),
+        new_transcript_asset: Box::new(new_asset),
+        removed_words: vec![removed_word],
+        reverted: false,
+    };
+    assert!(empty_tr_bad_op.validate().is_err());
 }

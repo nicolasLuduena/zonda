@@ -253,14 +253,15 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             composition_id: _,
             transcript_id: _,
             removed_ranges: _,
+            transcript_removed_ranges: _,
             old_timeline_duration: _,
             new_timeline_duration: _,
-            track_transitions: _,
-            audio_track_transitions: _,
+            track_deltas: _,
+            audio_track_deltas: _,
             old_transcript_asset: _,
             new_transcript_asset: _,
-            old_transcript_doc: _,
-            new_transcript_doc: _,
+            removed_words: _,
+            reverted: _,
         }
         | DiffOp::SmartMediaUpdated {
             old_media: _,
@@ -628,40 +629,28 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             composition_id,
             transcript_id,
             removed_ranges,
+            transcript_removed_ranges,
             old_timeline_duration,
             new_timeline_duration,
-            track_transitions,
-            audio_track_transitions,
+            track_deltas,
+            audio_track_deltas,
             old_transcript_asset,
             new_transcript_asset,
-            old_transcript_doc,
-            new_transcript_doc,
+            removed_words,
+            reverted,
         } => Some(DiffOp::TranscriptCutApplied {
             composition_id: composition_id.clone(),
             transcript_id: transcript_id.clone(),
             removed_ranges: removed_ranges.clone(),
+            transcript_removed_ranges: transcript_removed_ranges.clone(),
             old_timeline_duration: *new_timeline_duration,
             new_timeline_duration: *old_timeline_duration,
-            track_transitions: track_transitions
-                .iter()
-                .map(|t| TrackClipsTransition {
-                    track_id: t.track_id.clone(),
-                    old_clips: t.new_clips.clone(),
-                    new_clips: t.old_clips.clone(),
-                })
-                .collect(),
-            audio_track_transitions: audio_track_transitions
-                .iter()
-                .map(|t| AudioTrackClipsTransition {
-                    track_id: t.track_id.clone(),
-                    old_clips: t.new_clips.clone(),
-                    new_clips: t.old_clips.clone(),
-                })
-                .collect(),
+            track_deltas: track_deltas.clone(),
+            audio_track_deltas: audio_track_deltas.clone(),
             old_transcript_asset: new_transcript_asset.clone(),
             new_transcript_asset: old_transcript_asset.clone(),
-            old_transcript_doc: new_transcript_doc.clone(),
-            new_transcript_doc: old_transcript_doc.clone(),
+            removed_words: removed_words.clone(),
+            reverted: !*reverted,
         }),
         DiffOp::SmartMediaUpdated {
             old_media,

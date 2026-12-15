@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
-    DocError, MAX_TRANSCRIPT_BYTES, Project, TrackKind, TranscriptAsset, TranscriptDocument,
-    TranscriptWord, sha256_bytes,
+    AudioClip, Clip, DocError, MAX_TRANSCRIPT_BYTES, Project, TrackKind, TranscriptAsset,
+    TranscriptDocument, TranscriptWord, sha256_bytes,
 };
 use zonda_proto::{
-    AudioTrackClipsTransition, DiffOp, MAX_TRANSCRIPT_CUT_SPANS, TrackClipsTransition,
-    TranscriptCutMode, TranscriptCutSpan,
+    AudioTrackClipsDelta, DiffOp, IndexedAudioClip, IndexedClip, MAX_TRANSCRIPT_CUT_SPANS,
+    TrackClipsDelta, TranscriptCutMode, TranscriptCutSpan, apply_audio_track_clips_delta,
+    apply_track_clips_delta, apply_transcript_words_delta, collapse_tick_across_removed_ranges,
+    expand_tick_across_removed_ranges,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -362,31 +364,12 @@ fn complement_ranges(
     Ok(removed)
 }
 
-fn collapse_tick_across_removed_ranges(
-    tick: Ticks,
-    removed_ranges: &[TimeRange],
-) -> Result<Ticks, EngineError> {
-    let mut removed_before = Ticks::ZERO;
-    for range in removed_ranges {
-        if tick <= range.start {
-            break;
-        }
-        let overlap_end = tick.min(range.end);
-        let delta = overlap_end
-            .checked_sub(range.start)
-            .map_err(DocError::Time)?;
-        removed_before = removed_before
-            .checked_add(delta)
-            .map_err(DocError::Time)?;
-    }
-    Ok(tick.checked_sub(removed_before).map_err(DocError::Time)?)
-}
-
 fn build_updated_transcript_document(
     old_doc: &TranscriptDocument,
     transcript_removed_ranges: &[TimeRange],
-) -> Result<TranscriptDocument, EngineError> {
+) -> Result<(TranscriptDocument, Vec<TranscriptWord>), EngineError> {
     let mut new_words: Vec<TranscriptWord> = Vec::with_capacity(old_doc.words.len());
+    let mut removed_words: Vec<TranscriptWord> = Vec::new();
 
     for word in &old_doc.words {
         let word_range = TimeRange::new(word.start, word.end).map_err(DocError::Time)?;
@@ -403,12 +386,20 @@ fn build_updated_transcript_document(
             }
         }
         if covered {
+            removed_words.push(word.clone());
             continue;
         }
 
         let new_start =
-            collapse_tick_across_removed_ranges(word.start, transcript_removed_ranges)?;
-        let new_end = collapse_tick_across_removed_ranges(word.end, transcript_removed_ranges)?;
+            collapse_tick_across_removed_ranges(word.start, transcript_removed_ranges).map_err(
+                |_| EngineError::InvalidTranscriptCut {
+                    reason: "failed to remap transcript word start across removed ranges",
+                },
+            )?;
+        let new_end = collapse_tick_across_removed_ranges(word.end, transcript_removed_ranges)
+            .map_err(|_| EngineError::InvalidTranscriptCut {
+                reason: "failed to remap transcript word end across removed ranges",
+            })?;
         let next_idx = u32::try_from(new_words.len()).map_err(|_| {
             EngineError::InvalidTranscriptCut {
                 reason: "updated transcript word index overflow",
@@ -437,7 +428,163 @@ fn build_updated_transcript_document(
         words: new_words,
     };
     updated.validate()?;
-    Ok(updated)
+    Ok((updated, removed_words))
+}
+
+fn build_track_clips_delta(
+    track_id: &str,
+    track_kind: TrackKind,
+    transcript_id: &str,
+    old_clips: &[Clip],
+    new_clips: &[Clip],
+    removed_ranges: &[TimeRange],
+    transcript_removed_ranges: &[TimeRange],
+) -> Result<TrackClipsDelta, EngineError> {
+    let mut removed_clips = Vec::new();
+    let mut inserted_clips = Vec::new();
+    let mut new_cursor: usize = 0;
+
+    for (old_idx, old_clip) in old_clips.iter().enumerate() {
+        let mut shifted = old_clip.clone();
+        shifted.timeline_in =
+            collapse_tick_across_removed_ranges(old_clip.timeline_in, removed_ranges).map_err(
+                |_| EngineError::InvalidTranscriptCut {
+                    reason: "failed to collapse clip timeline_in across removed ranges",
+                },
+            )?;
+        let timeline_invertible =
+            expand_tick_across_removed_ranges(shifted.timeline_in, removed_ranges)
+                .is_ok_and(|expanded| expanded == old_clip.timeline_in);
+
+        let source_invertible =
+            if track_kind == TrackKind::Caption && old_clip.media_id == transcript_id {
+                shifted.source_in = collapse_tick_across_removed_ranges(
+                    old_clip.source_in,
+                    transcript_removed_ranges,
+                )
+                .map_err(|_| EngineError::InvalidTranscriptCut {
+                    reason: "failed to collapse caption source_in across transcript_removed_ranges",
+                })?;
+                expand_tick_across_removed_ranges(shifted.source_in, transcript_removed_ranges)
+                    .is_ok_and(|expanded| expanded == old_clip.source_in)
+            } else {
+                true
+            };
+
+        let matched_new_idx = if timeline_invertible && source_invertible {
+            new_clips
+                .get(new_cursor..)
+                .and_then(|tail| tail.iter().position(|candidate| candidate == &shifted))
+                .map(|rel| new_cursor.saturating_add(rel))
+        } else {
+            None
+        };
+
+        if let Some(target_new_idx) = matched_new_idx {
+            for idx in new_cursor..target_new_idx {
+                if let Some(clip) = new_clips.get(idx) {
+                    inserted_clips.push(IndexedClip {
+                        index: idx,
+                        clip: clip.clone(),
+                    });
+                }
+            }
+            new_cursor = target_new_idx.saturating_add(1);
+        } else {
+            removed_clips.push(IndexedClip {
+                index: old_idx,
+                clip: old_clip.clone(),
+            });
+        }
+    }
+
+    for (idx, clip) in new_clips.iter().enumerate().skip(new_cursor) {
+        inserted_clips.push(IndexedClip {
+            index: idx,
+            clip: clip.clone(),
+        });
+    }
+
+    let delta = TrackClipsDelta {
+        track_id: track_id.to_string(),
+        removed_clips,
+        inserted_clips,
+    };
+    delta
+        .validate()
+        .map_err(|_| EngineError::InvalidTranscriptCut {
+            reason: "compiled track clips delta failed validation",
+        })?;
+    Ok(delta)
+}
+
+fn build_audio_track_clips_delta(
+    track_id: &str,
+    old_clips: &[AudioClip],
+    new_clips: &[AudioClip],
+    removed_ranges: &[TimeRange],
+) -> Result<AudioTrackClipsDelta, EngineError> {
+    let mut removed_clips = Vec::new();
+    let mut inserted_clips = Vec::new();
+    let mut new_cursor: usize = 0;
+
+    for (old_idx, old_clip) in old_clips.iter().enumerate() {
+        let mut shifted = old_clip.clone();
+        shifted.timeline_in =
+            collapse_tick_across_removed_ranges(old_clip.timeline_in, removed_ranges).map_err(
+                |_| EngineError::InvalidTranscriptCut {
+                    reason: "failed to collapse audio clip timeline_in across removed ranges",
+                },
+            )?;
+        let timeline_invertible =
+            expand_tick_across_removed_ranges(shifted.timeline_in, removed_ranges)
+                .is_ok_and(|expanded| expanded == old_clip.timeline_in);
+
+        let matched_new_idx = if timeline_invertible {
+            new_clips
+                .get(new_cursor..)
+                .and_then(|tail| tail.iter().position(|candidate| candidate == &shifted))
+                .map(|rel| new_cursor.saturating_add(rel))
+        } else {
+            None
+        };
+
+        if let Some(target_new_idx) = matched_new_idx {
+            for idx in new_cursor..target_new_idx {
+                if let Some(clip) = new_clips.get(idx) {
+                    inserted_clips.push(IndexedAudioClip {
+                        index: idx,
+                        clip: clip.clone(),
+                    });
+                }
+            }
+            new_cursor = target_new_idx.saturating_add(1);
+        } else {
+            removed_clips.push(IndexedAudioClip {
+                index: old_idx,
+                clip: old_clip.clone(),
+            });
+        }
+    }
+
+    for (idx, clip) in new_clips.iter().enumerate().skip(new_cursor) {
+        inserted_clips.push(IndexedAudioClip {
+            index: idx,
+            clip: clip.clone(),
+        });
+    }
+
+    let delta = AudioTrackClipsDelta {
+        track_id: track_id.to_string(),
+        removed_clips,
+        inserted_clips,
+    };
+    delta
+        .validate()
+        .map_err(|_| EngineError::InvalidTranscriptCut {
+            reason: "compiled audio track clips delta failed validation",
+        })?;
+    Ok(delta)
 }
 
 pub(crate) fn apply_transcript_cut(
@@ -513,7 +660,7 @@ pub(crate) fn apply_transcript_cut(
         });
     }
 
-    let new_transcript_doc =
+    let (new_transcript_doc, removed_words) =
         build_updated_transcript_document(&old_transcript_doc, &plan.transcript_removed_ranges)?;
     let rendered_new_doc = new_transcript_doc.to_json_pretty()?;
     if rendered_new_doc.len() > MAX_TRANSCRIPT_BYTES {
@@ -543,7 +690,7 @@ pub(crate) fn apply_transcript_cut(
     new_transcripts_snapshot.insert(transcript_id.clone(), new_transcript_asset.clone());
 
     // Compile all timeline tracks (Video, Overlay, Caption) right-to-left using V2 ripple-delete primitives.
-    let mut computed_tracks: Vec<(usize, TrackClipsTransition)> =
+    let mut computed_tracks: Vec<(usize, Vec<Clip>, TrackClipsDelta)> =
         Vec::with_capacity(timeline_tracks_snapshot.len());
     for (track_idx, track) in timeline_tracks_snapshot.iter().enumerate() {
         let old_clips = track.clips.clone();
@@ -570,7 +717,10 @@ pub(crate) fn apply_transcript_cut(
                     clip.source_in = collapse_tick_across_removed_ranges(
                         clip.source_in,
                         &plan.transcript_removed_ranges,
-                    )?;
+                    )
+                    .map_err(|_| EngineError::InvalidTranscriptCut {
+                        reason: "failed to remap caption clip source_in across removed ranges",
+                    })?;
                     validate_clip_source_bounds(&SourceBoundsCheck {
                         clip_id: &clip.id,
                         track_kind: track.kind,
@@ -595,18 +745,20 @@ pub(crate) fn apply_transcript_cut(
             }
         }
 
-        computed_tracks.push((
-            track_idx,
-            TrackClipsTransition {
-                track_id: track.id.clone(),
-                old_clips,
-                new_clips: working_clips,
-            },
-        ));
+        let delta = build_track_clips_delta(
+            &track.id,
+            track.kind,
+            &transcript_id,
+            &old_clips,
+            &working_clips,
+            &plan.timeline_removed_ranges,
+            &plan.transcript_removed_ranges,
+        )?;
+        computed_tracks.push((track_idx, working_clips, delta));
     }
 
     // Compile all explicit AudioTracks right-to-left using V2 audio ripple-delete primitives.
-    let mut computed_audio_tracks: Vec<(usize, AudioTrackClipsTransition)> =
+    let mut computed_audio_tracks: Vec<(usize, Vec<AudioClip>, AudioTrackClipsDelta)> =
         Vec::with_capacity(audio_tracks_snapshot.len());
     for (audio_idx, audio_track) in audio_tracks_snapshot.iter().enumerate() {
         let old_clips = audio_track.clips.clone();
@@ -632,34 +784,33 @@ pub(crate) fn apply_transcript_cut(
             }
         }
 
-        computed_audio_tracks.push((
-            audio_idx,
-            AudioTrackClipsTransition {
-                track_id: audio_track.id.clone(),
-                old_clips,
-                new_clips: working_clips,
-            },
-        ));
+        let delta = build_audio_track_clips_delta(
+            &audio_track.id,
+            &old_clips,
+            &working_clips,
+            &plan.timeline_removed_ranges,
+        )?;
+        computed_audio_tracks.push((audio_idx, working_clips, delta));
     }
 
     // All tracks, audio tracks, and transcript remapping validated cleanly; commit staged mutations.
-    let mut track_transitions = Vec::with_capacity(computed_tracks.len());
+    let mut track_deltas = Vec::with_capacity(computed_tracks.len());
     {
         let timeline = find_timeline_mut(project, &composition_id)?;
         timeline.duration = new_timeline_duration;
-        for (track_idx, transition) in computed_tracks {
+        for (track_idx, new_clips, delta) in computed_tracks {
             let track = timeline
                 .tracks
                 .get_mut(track_idx)
                 .ok_or(EngineError::InvalidTranscriptCut {
                     reason: "target track disappeared during transcript cut",
                 })?;
-            track.clips = transition.new_clips.clone();
-            track_transitions.push(transition);
+            track.clips = new_clips;
+            track_deltas.push(delta);
         }
     }
 
-    let mut audio_track_transitions = Vec::with_capacity(computed_audio_tracks.len());
+    let mut audio_track_deltas = Vec::with_capacity(computed_audio_tracks.len());
     if !computed_audio_tracks.is_empty() {
         let audio_tracks = project
             .audio_tracks
@@ -667,66 +818,51 @@ pub(crate) fn apply_transcript_cut(
             .ok_or(EngineError::InvalidTranscriptCut {
                 reason: "composition audio tracks disappeared during transcript cut",
             })?;
-        for (audio_idx, transition) in computed_audio_tracks {
+        for (audio_idx, new_clips, delta) in computed_audio_tracks {
             let audio_track =
                 audio_tracks
                     .get_mut(audio_idx)
                     .ok_or(EngineError::InvalidTranscriptCut {
                         reason: "target audio track disappeared during transcript cut",
                     })?;
-            audio_track.clips = transition.new_clips.clone();
-            audio_track_transitions.push(transition);
+            audio_track.clips = new_clips;
+            audio_track_deltas.push(delta);
         }
     }
 
     project
         .transcripts
         .insert(transcript_id.clone(), new_transcript_asset.clone());
-    transcript_docs.insert(transcript_id.clone(), new_transcript_doc.clone());
-
-    let inverse_track_transitions = track_transitions
-        .iter()
-        .map(|t| TrackClipsTransition {
-            track_id: t.track_id.clone(),
-            old_clips: t.new_clips.clone(),
-            new_clips: t.old_clips.clone(),
-        })
-        .collect();
-    let inverse_audio_transitions = audio_track_transitions
-        .iter()
-        .map(|t| AudioTrackClipsTransition {
-            track_id: t.track_id.clone(),
-            old_clips: t.new_clips.clone(),
-            new_clips: t.old_clips.clone(),
-        })
-        .collect();
+    transcript_docs.insert(transcript_id.clone(), new_transcript_doc);
 
     Ok((
         DiffOp::TranscriptCutApplied {
             composition_id: composition_id.clone(),
             transcript_id: transcript_id.clone(),
             removed_ranges: plan.timeline_removed_ranges.clone(),
+            transcript_removed_ranges: plan.transcript_removed_ranges.clone(),
             old_timeline_duration,
             new_timeline_duration,
-            track_transitions,
-            audio_track_transitions,
-            old_transcript_asset: old_transcript_asset.clone(),
-            new_transcript_asset: new_transcript_asset.clone(),
-            old_transcript_doc: Box::new(old_transcript_doc.clone()),
-            new_transcript_doc: Box::new(new_transcript_doc.clone()),
+            track_deltas: track_deltas.clone(),
+            audio_track_deltas: audio_track_deltas.clone(),
+            old_transcript_asset: Box::new(old_transcript_asset.clone()),
+            new_transcript_asset: Box::new(new_transcript_asset.clone()),
+            removed_words: removed_words.clone(),
+            reverted: false,
         },
         DiffOp::TranscriptCutApplied {
             composition_id,
             transcript_id,
             removed_ranges: plan.timeline_removed_ranges,
+            transcript_removed_ranges: plan.transcript_removed_ranges,
             old_timeline_duration: new_timeline_duration,
             new_timeline_duration: old_timeline_duration,
-            track_transitions: inverse_track_transitions,
-            audio_track_transitions: inverse_audio_transitions,
-            old_transcript_asset: new_transcript_asset,
-            new_transcript_asset: old_transcript_asset,
-            old_transcript_doc: Box::new(new_transcript_doc),
-            new_transcript_doc: Box::new(old_transcript_doc),
+            track_deltas,
+            audio_track_deltas,
+            old_transcript_asset: Box::new(new_transcript_asset),
+            new_transcript_asset: Box::new(old_transcript_asset),
+            removed_words,
+            reverted: true,
         },
     ))
 }
@@ -734,14 +870,16 @@ pub(crate) fn apply_transcript_cut(
 pub(crate) struct TranscriptCutReplay<'a> {
     pub composition_id: &'a str,
     pub transcript_id: &'a str,
+    pub removed_ranges: &'a [TimeRange],
+    pub transcript_removed_ranges: &'a [TimeRange],
     pub old_timeline_duration: Ticks,
     pub new_timeline_duration: Ticks,
-    pub track_transitions: &'a [TrackClipsTransition],
-    pub audio_track_transitions: &'a [AudioTrackClipsTransition],
+    pub track_deltas: &'a [TrackClipsDelta],
+    pub audio_track_deltas: &'a [AudioTrackClipsDelta],
     pub old_transcript_asset: &'a TranscriptAsset,
     pub new_transcript_asset: &'a TranscriptAsset,
-    pub old_transcript_doc: &'a TranscriptDocument,
-    pub new_transcript_doc: &'a TranscriptDocument,
+    pub removed_words: &'a [TranscriptWord],
+    pub reverted: bool,
 }
 
 pub(crate) fn replay_transcript_cut_applied(
@@ -752,17 +890,19 @@ pub(crate) fn replay_transcript_cut_applied(
     let TranscriptCutReplay {
         composition_id,
         transcript_id,
+        removed_ranges,
+        transcript_removed_ranges,
         old_timeline_duration,
         new_timeline_duration,
-        track_transitions,
-        audio_track_transitions,
+        track_deltas,
+        audio_track_deltas,
         old_transcript_asset,
         new_transcript_asset,
-        old_transcript_doc,
-        new_transcript_doc,
+        removed_words,
+        reverted,
     } = *params;
 
-    // Pre-validate transcript asset, transcript doc, timeline duration, and all tracks before mutating.
+    // Pre-validate transcript asset, rebuilt transcript doc, timeline duration, and all tracks before mutating.
     let current_asset =
         project
             .transcripts
@@ -775,15 +915,36 @@ pub(crate) fn replay_transcript_cut_applied(
             reason: "transcript asset diverged from undo history during TranscriptCutApplied replay",
         });
     }
-    if let Some(current_doc) = transcript_docs.get(transcript_id)
-        && current_doc != old_transcript_doc
-    {
-        return Err(EngineError::CorruptHistory {
-            reason: "transcript document diverged from undo history during TranscriptCutApplied replay",
-        });
-    }
 
-    let mut track_indices = Vec::with_capacity(track_transitions.len());
+    let rebuilt_doc = if let Some(current_doc) = transcript_docs.get(transcript_id) {
+        let next_doc = apply_transcript_words_delta(
+            current_doc,
+            transcript_removed_ranges,
+            removed_words,
+            reverted,
+        )
+        .map_err(|_| EngineError::CorruptHistory {
+            reason: "transcript document diverged from undo history during TranscriptCutApplied replay",
+        })?;
+        let rendered = next_doc
+            .to_json_pretty()
+            .map_err(|_| EngineError::CorruptHistory {
+                reason: "rebuilt transcript document failed serialization during replay",
+            })?;
+        if next_doc.words.len() != new_transcript_asset.word_count as usize
+            || next_doc.duration() != new_transcript_asset.duration
+            || sha256_bytes(rendered.as_bytes()) != new_transcript_asset.sha256
+        {
+            return Err(EngineError::CorruptHistory {
+                reason: "rebuilt transcript document checksum diverged from TranscriptAsset during replay",
+            });
+        }
+        Some(next_doc)
+    } else {
+        None
+    };
+
+    let mut staged_tracks: Vec<(usize, Vec<Clip>)> = Vec::with_capacity(track_deltas.len());
     {
         let timeline =
             find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
@@ -794,11 +955,11 @@ pub(crate) fn replay_transcript_cut_applied(
                 reason: "timeline duration diverged from undo history during TranscriptCutApplied replay",
             });
         }
-        for transition in track_transitions {
+        for delta in track_deltas {
             let track_idx = timeline
                 .tracks
                 .iter()
-                .position(|t| t.id == transition.track_id)
+                .position(|t| t.id == delta.track_id)
                 .ok_or(EngineError::CorruptHistory {
                     reason: "cannot replay TranscriptCutApplied: track not found",
                 })?;
@@ -809,17 +970,25 @@ pub(crate) fn replay_transcript_cut_applied(
                     .ok_or(EngineError::CorruptHistory {
                         reason: "cannot replay TranscriptCutApplied: track not found",
                     })?;
-            if track.clips != transition.old_clips {
-                return Err(EngineError::CorruptHistory {
-                    reason: "track clips diverged from undo history during TranscriptCutApplied replay",
-                });
-            }
-            track_indices.push(track_idx);
+            let next_clips = apply_track_clips_delta(
+                &track.clips,
+                track.kind,
+                transcript_id,
+                removed_ranges,
+                transcript_removed_ranges,
+                delta,
+                reverted,
+            )
+            .map_err(|_| EngineError::CorruptHistory {
+                reason: "track clips diverged from undo history during TranscriptCutApplied replay",
+            })?;
+            staged_tracks.push((track_idx, next_clips));
         }
     }
 
-    let mut audio_track_indices = Vec::with_capacity(audio_track_transitions.len());
-    if !audio_track_transitions.is_empty() {
+    let mut staged_audio_tracks: Vec<(usize, Vec<AudioClip>)> =
+        Vec::with_capacity(audio_track_deltas.len());
+    if !audio_track_deltas.is_empty() {
         let audio_tracks =
             project
                 .audio_tracks
@@ -827,10 +996,10 @@ pub(crate) fn replay_transcript_cut_applied(
                 .ok_or(EngineError::CorruptHistory {
                     reason: "cannot replay TranscriptCutApplied: composition audio tracks not found",
                 })?;
-        for transition in audio_track_transitions {
+        for delta in audio_track_deltas {
             let audio_idx = audio_tracks
                 .iter()
-                .position(|t| t.id == transition.track_id)
+                .position(|t| t.id == delta.track_id)
                 .ok_or(EngineError::CorruptHistory {
                     reason: "cannot replay TranscriptCutApplied: audio track not found",
                 })?;
@@ -840,12 +1009,16 @@ pub(crate) fn replay_transcript_cut_applied(
                     .ok_or(EngineError::CorruptHistory {
                         reason: "cannot replay TranscriptCutApplied: audio track not found",
                     })?;
-            if audio_track.clips != transition.old_clips {
-                return Err(EngineError::CorruptHistory {
-                    reason: "audio track clips diverged from undo history during TranscriptCutApplied replay",
-                });
-            }
-            audio_track_indices.push(audio_idx);
+            let next_clips = apply_audio_track_clips_delta(
+                &audio_track.clips,
+                removed_ranges,
+                delta,
+                reverted,
+            )
+            .map_err(|_| EngineError::CorruptHistory {
+                reason: "audio track clips diverged from undo history during TranscriptCutApplied replay",
+            })?;
+            staged_audio_tracks.push((audio_idx, next_clips));
         }
     }
 
@@ -856,7 +1029,7 @@ pub(crate) fn replay_transcript_cut_applied(
                 reason: "cannot replay TranscriptCutApplied: timed composition not found",
             })?;
         timeline.duration = new_timeline_duration;
-        for (track_idx, transition) in track_indices.into_iter().zip(track_transitions.iter()) {
+        for (track_idx, next_clips) in staged_tracks {
             let track =
                 timeline
                     .tracks
@@ -864,34 +1037,33 @@ pub(crate) fn replay_transcript_cut_applied(
                     .ok_or(EngineError::CorruptHistory {
                         reason: "cannot replay TranscriptCutApplied: track not found",
                     })?;
-            track.clips = transition.new_clips.clone();
+            track.clips = next_clips;
         }
     }
 
-    if !audio_track_transitions.is_empty() {
+    if !staged_audio_tracks.is_empty() {
         let audio_tracks = project
             .audio_tracks
             .get_mut(composition_id)
             .ok_or(EngineError::CorruptHistory {
                 reason: "cannot replay TranscriptCutApplied: composition audio tracks not found",
             })?;
-        for (audio_idx, transition) in audio_track_indices
-            .into_iter()
-            .zip(audio_track_transitions.iter())
-        {
+        for (audio_idx, next_clips) in staged_audio_tracks {
             let audio_track =
                 audio_tracks
                     .get_mut(audio_idx)
                     .ok_or(EngineError::CorruptHistory {
                         reason: "cannot replay TranscriptCutApplied: audio track not found",
                     })?;
-            audio_track.clips = transition.new_clips.clone();
+            audio_track.clips = next_clips;
         }
     }
 
     project
         .transcripts
         .insert(transcript_id.to_string(), new_transcript_asset.clone());
-    transcript_docs.insert(transcript_id.to_string(), new_transcript_doc.clone());
+    if let Some(next_doc) = rebuilt_doc {
+        transcript_docs.insert(transcript_id.to_string(), next_doc);
+    }
     Ok(())
 }

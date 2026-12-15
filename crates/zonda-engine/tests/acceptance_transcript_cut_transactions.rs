@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use zonda_doc::{
     AudioClip, AudioTrack, Clip, ColorRgba, Composition, CompositionKind, EvaluatedLayer,
-    MediaKind, MediaStorage, PROJECT_FILE_NAME, Page, Project, SmartMedia,
+    MAX_TRANSCRIPT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME, Page, Project, SmartMedia,
     TRANSCRIPT_SCHEMA_VERSION, Timeline, Track, TrackKind, TranscriptDocument, TranscriptWord,
     Transform2D, eval, eval_audio_plan, init_project_in_dir, load_transcript_asset,
     save_project_dir, save_transcript_asset,
 };
-use zonda_engine::{CommandBus, EngineError, ProjectEngine};
+use zonda_engine::{CommandBus, EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_proto::{
     Command, DiffKind, DiffOp, Transaction, TranscriptCutMode, TranscriptCutSpan,
 };
@@ -1034,5 +1034,385 @@ fn restoring_pre_cut_time_travel_snapshot_restores_timeline_transcript_file_and_
     assert!(
         bus.transcript_doc("tr-snap").is_none(),
         "stale post-cut in-memory transcript doc must be dropped when standalone RestoreDocument reverts TranscriptAsset"
+    );
+}
+
+#[test]
+fn large_near_limit_transcript_cut_commits_undoes_redoes_and_keeps_undo_history_compact() {
+    // Construct a ~3.0 MiB TranscriptDocument (~19,000 words) close to MAX_TRANSCRIPT_BYTES (4 MiB).
+    // Previously, storing full old_transcript_doc + new_transcript_doc (~6 MiB) in undo_history.json
+    // failed every cut with FileTooLarge on transcripts >= ~2 MiB.
+    let word_count: u32 = 19_000;
+    let mut words = Vec::with_capacity(word_count as usize);
+    for idx in 0..word_count {
+        let start_ms = i64::from(idx) * 200;
+        let end_ms = start_ms + 150; // 50ms inter-word silence gap
+        words.push(TranscriptWord {
+            index: idx,
+            text: format!("word_{idx:05}"),
+            start: ms(start_ms),
+            end: ms(end_ms),
+            confidence_bps: Some(9850),
+        });
+    }
+    let total_duration_ms = i64::from(word_count) * 200;
+    let dur = ms(total_duration_ms);
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("large-transcript-project");
+    let (canonical_dir, mut project) =
+        init_project_in_dir(&project_dir, "Large Transcript Project", "2026-12-15T12:00:00Z")
+            .expect("init project");
+
+    project.media.insert(
+        "media-video".to_string(),
+        SmartMedia {
+            id: "media-video".to_string(),
+            kind: MediaKind::Video,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: "assets/interview.mp4".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 16_384,
+            width: 1080,
+            height: 1920,
+            duration: Some(dur),
+        },
+    );
+    project.media.insert(
+        "media-audio".to_string(),
+        SmartMedia {
+            id: "media-audio".to_string(),
+            kind: MediaKind::Audio,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: "assets/mic.wav".to_string(),
+            sha256: "b".repeat(64),
+            size_bytes: 8_192,
+            width: 0,
+            height: 0,
+            duration: Some(dur),
+        },
+    );
+
+    let initial_transcript = TranscriptDocument {
+        schema_version: TRANSCRIPT_SCHEMA_VERSION,
+        id: "tr-large".to_string(),
+        source_media_id: Some("media-video".to_string()),
+        language: "en".to_string(),
+        words,
+    };
+    let transcript_asset = save_transcript_asset(&canonical_dir, &initial_transcript, None)
+        .expect("save large transcript");
+    project
+        .transcripts
+        .insert("tr-large".to_string(), transcript_asset);
+
+    // 200 phrase-level caption clips (95 words each) keep zonda.json well under 4 MiB while
+    // exercising compact TrackClipsDelta on a multi-hundred-clip track.
+    let caption_clips: Vec<Clip> = initial_transcript
+        .words
+        .chunks(95)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let start = chunk.first().expect("chunk first").start;
+            let end = chunk.last().expect("chunk last").end;
+            Clip {
+                id: format!("cap-phrase-{chunk_idx:03}"),
+                name: format!("Phrase {chunk_idx}"),
+                media_id: "tr-large".to_string(),
+                timeline_in: start,
+                duration: end.checked_sub(start).expect("phrase dur"),
+                source_in: start,
+                playback_rate: Rational::ONE,
+                opacity: 1.0,
+                transform: caption_transform(),
+            }
+        })
+        .collect();
+
+    project.compositions.insert(
+        "comp-timed".to_string(),
+        Composition {
+            id: "comp-timed".to_string(),
+            name: "Main Cut".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 1080,
+                    height: 1920,
+                    background: ColorRgba::from_u8(16, 20, 28, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: dur,
+                    tracks: vec![
+                        Track {
+                            id: "track-video".to_string(),
+                            name: "Video".to_string(),
+                            kind: TrackKind::Video,
+                            visible: true,
+                            clips: vec![Clip {
+                                id: "clip-v1".to_string(),
+                                name: "Interview".to_string(),
+                                media_id: "media-video".to_string(),
+                                timeline_in: Ticks::ZERO,
+                                duration: dur,
+                                source_in: Ticks::ZERO,
+                                playback_rate: Rational::ONE,
+                                opacity: 1.0,
+                                transform: default_transform(),
+                            }],
+                        },
+                        Track {
+                            id: "track-captions".to_string(),
+                            name: "Captions (en)".to_string(),
+                            kind: TrackKind::Caption,
+                            visible: true,
+                            clips: caption_clips,
+                        },
+                    ],
+                },
+            },
+        },
+    );
+    project.audio_tracks.insert(
+        "comp-timed".to_string(),
+        vec![AudioTrack {
+            id: "audio-1".to_string(),
+            name: "Dialogue".to_string(),
+            gain: 1.0,
+            muted: false,
+            clips: vec![AudioClip {
+                id: "aclip-1".to_string(),
+                name: "Dialogue Stem".to_string(),
+                media_id: "media-audio".to_string(),
+                timeline_in: Ticks::ZERO,
+                duration: dur,
+                source_in: Ticks::ZERO,
+                playback_rate: Rational::ONE,
+                gain: 1.0,
+                muted: false,
+            }],
+        }],
+    );
+    save_project_dir(&canonical_dir, &project).expect("save large project");
+
+    let json_path = canonical_dir.join(PROJECT_FILE_NAME);
+    let tr_path = canonical_dir
+        .join("assets")
+        .join("transcripts")
+        .join("tr-large.json");
+    let history_path = canonical_dir
+        .join(".zonda")
+        .join(UNDO_HISTORY_FILE_NAME);
+
+    let pre_cut_tr_bytes = fs::read(&tr_path).expect("read large pre-cut transcript");
+    assert!(
+        pre_cut_tr_bytes.len() > 2_500_000 && pre_cut_tr_bytes.len() < MAX_TRANSCRIPT_BYTES,
+        "fixture transcript must be close to MAX_TRANSCRIPT_BYTES (>2.5 MiB and <4 MiB), got {} bytes",
+        pre_cut_tr_bytes.len()
+    );
+
+    let mut engine = ProjectEngine::open(&canonical_dir).expect("open large project");
+
+    // 1. Commit an earlier unrelated transaction to verify a cut on a near-limit transcript does
+    // not evict existing undo history.
+    let prior_tx = Transaction::single(
+        "Update project metadata before cut",
+        Command::SetProjectExt {
+            namespace: "studio.notes".to_string(),
+            value: Some(serde_json::json!({ "marker": "pre-cut" })),
+        },
+    )
+    .expect("prior tx");
+    let _ = engine
+        .commit(prior_tx, "2026-12-15T12:20:00Z")
+        .expect("commit prior tx");
+    let pre_cut_json_bytes = fs::read(&json_path).expect("read pre-cut zonda.json");
+    let pre_cut_project = engine.project().clone();
+
+    // 2. Cut words 100..=104 (5 words + 4 internal 50ms gaps = 950ms) and silence after word 500 (50ms).
+    let cut_tx = Transaction::single(
+        "Delete filler phrase and pause in long transcript",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-large".to_string(),
+            mode: TranscriptCutMode::DeleteSpans,
+            spans: vec![
+                TranscriptCutSpan::Words {
+                    start_index: 100,
+                    end_index: 104,
+                },
+                TranscriptCutSpan::Silence {
+                    after_word_index: Some(500),
+                },
+            ],
+            timeline_offset: None,
+        },
+    )
+    .expect("cut tx");
+
+    let diff = engine
+        .commit(cut_tx, "2026-12-15T12:21:00Z")
+        .expect("cut on near-4 MiB transcript must commit cleanly");
+    assert_eq!(diff.revision, 2);
+    assert_eq!(
+        engine.undo_len(),
+        2,
+        "compact TranscriptCutApplied diff must preserve prior undo entries"
+    );
+
+    let history_bytes = fs::read(&history_path).expect("read undo_history.json");
+    assert!(
+        history_bytes.len() < 32 * 1024,
+        "undo_history.json must stay compact (<32 KiB) for a ~3 MiB transcript cut, got {} bytes",
+        history_bytes.len()
+    );
+
+    let post_cut_doc = engine
+        .transcript_doc("tr-large")
+        .expect("post-cut transcript");
+    assert_eq!(post_cut_doc.words.len(), (word_count - 5) as usize);
+    assert_eq!(post_cut_doc.words[100].text, "word_00105");
+    assert_eq!(post_cut_doc.words[100].start, ms(100 * 200 + 50));
+    let post_cut_json_bytes = fs::read(&json_path).expect("read post-cut zonda.json");
+    let post_cut_tr_bytes = fs::read(&tr_path).expect("read post-cut transcript");
+    let post_cut_project = engine.project().clone();
+
+    // 3. Reopen from disk and verify single Undo restores exact ~3 MiB pre-cut transcript and project.
+    drop(engine);
+    let mut reopened = ProjectEngine::open(&canonical_dir).expect("reopen");
+    let undo_diff = reopened.undo().expect("undo large transcript cut");
+    assert_eq!(undo_diff.kind, DiffKind::Undo);
+    assert_eq!(reopened.project(), &pre_cut_project);
+    assert_eq!(
+        fs::read(&json_path).expect("read undone zonda.json"),
+        pre_cut_json_bytes
+    );
+    assert_eq!(
+        fs::read(&tr_path).expect("read undone large transcript"),
+        pre_cut_tr_bytes
+    );
+    assert_eq!(
+        reopened
+            .transcript_doc("tr-large")
+            .expect("restored large doc"),
+        &initial_transcript
+    );
+
+    // 4. Single Redo restores exact post-cut state.
+    let redo_diff = reopened.redo().expect("redo large transcript cut");
+    assert_eq!(redo_diff.kind, DiffKind::Redo);
+    assert_eq!(reopened.project(), &post_cut_project);
+    assert_eq!(
+        fs::read(&json_path).expect("read redone zonda.json"),
+        post_cut_json_bytes
+    );
+    assert_eq!(
+        fs::read(&tr_path).expect("read redone large transcript"),
+        post_cut_tr_bytes
+    );
+}
+
+#[test]
+fn keep_spans_trimming_only_trailing_timeline_silence_commits_and_undoes_cleanly() {
+    // Transcript spans [0, 900ms] while timeline spans [0, 1000ms]. Keeping all words (0..=3)
+    // leaves transcript_removed_ranges empty and trims only the trailing [900ms, 1000ms) timeline tail.
+    let words = vec![
+        TranscriptWord {
+            index: 0,
+            text: "Hello".to_string(),
+            start: Ticks::ZERO,
+            end: ms(200),
+            confidence_bps: Some(9900),
+        },
+        TranscriptWord {
+            index: 1,
+            text: "clean".to_string(),
+            start: ms(200),
+            end: ms(450),
+            confidence_bps: Some(9800),
+        },
+        TranscriptWord {
+            index: 2,
+            text: "Zonda".to_string(),
+            start: ms(450),
+            end: ms(680),
+            confidence_bps: Some(9900),
+        },
+        TranscriptWord {
+            index: 3,
+            text: "studio".to_string(),
+            start: ms(680),
+            end: ms(900),
+            confidence_bps: Some(9950),
+        },
+    ];
+    let tmp = TempDir::new().expect("tempdir");
+    let seeded = seed_av_caption_project(
+        &tmp,
+        "tail-silence-project",
+        "en",
+        "tr-tail",
+        words,
+        1000,
+        Ticks::ZERO,
+    );
+    let tr_path = seeded
+        .project_dir
+        .join("assets")
+        .join("transcripts")
+        .join("tr-tail.json");
+    let pre_tr_bytes = fs::read(&tr_path).expect("read pre-cut transcript");
+
+    let mut engine = ProjectEngine::open(&seeded.project_dir).expect("open");
+    let tx = Transaction::single(
+        "Keep all words and trim trailing silence",
+        Command::TranscriptCut {
+            composition_id: "comp-timed".to_string(),
+            transcript_id: "tr-tail".to_string(),
+            mode: TranscriptCutMode::KeepSpans,
+            spans: vec![TranscriptCutSpan::Words {
+                start_index: 0,
+                end_index: 3,
+            }],
+            timeline_offset: None,
+        },
+    )
+    .expect("tx");
+
+    let diff = engine
+        .commit(tx, "2026-12-15T12:25:00Z")
+        .expect("commit trailing silence trim");
+    assert!(matches!(
+        diff.ops.first(),
+        Some(DiffOp::TranscriptCutApplied {
+            removed_ranges,
+            transcript_removed_ranges,
+            removed_words,
+            new_timeline_duration,
+            ..
+        }) if removed_ranges == &[TimeRange::new(ms(900), ms(1000)).expect("tail")]
+            && transcript_removed_ranges.is_empty()
+            && removed_words.is_empty()
+            && *new_timeline_duration == ms(900)
+    ));
+    assert_eq!(fs::read(&tr_path).expect("tr unchanged"), pre_tr_bytes);
+    assert_eq!(
+        eval_audio_plan(engine.project(), "comp-timed")
+            .expect("audio")
+            .duration,
+        ms(900)
+    );
+
+    drop(engine);
+    let mut reopened = ProjectEngine::open(&seeded.project_dir).expect("reopen");
+    let _ = reopened.undo().expect("undo trailing trim");
+    assert_eq!(reopened.project(), &seeded.initial_project);
+    assert_eq!(
+        reopened.transcript_doc("tr-tail"),
+        Some(&seeded.initial_transcript)
+    );
+    let _ = reopened.redo().expect("redo trailing trim");
+    assert_eq!(
+        eval_audio_plan(reopened.project(), "comp-timed")
+            .expect("audio")
+            .duration,
+        ms(900)
     );
 }

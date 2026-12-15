@@ -1234,7 +1234,7 @@ async fn handle_transcript_cut(
             new_transcript_asset,
             removed_ranges,
             ..
-        }) => (new_transcript_asset.clone(), removed_ranges.clone()),
+        }) => ((**new_transcript_asset).clone(), removed_ranges.clone()),
         _ => {
             return Err(DaemonError::Transport {
                 reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
