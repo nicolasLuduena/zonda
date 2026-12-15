@@ -115,11 +115,11 @@ fn same_plugin_id_override_replaces_stale_presets_and_rejects_duplicates() {
 fn symlinked_plugins_root_nested_symlink_and_max_files_limit_emit_warnings() {
     let tmp = TempDir::new().expect("tempdir");
 
-    // 1. max_files bound emits TooManyFiles warning without panicking.
+    // 1. max_files bound (including read_dir truncation cap > 4 * max_files) emits TooManyFiles warning without panicking.
     let proj_many = tmp.path().join("proj-many");
     let many_plugins = proj_many.join(PLUGINS_DIR_NAME);
     fs::create_dir_all(&many_plugins).expect("create dir");
-    for i in 0..5 {
+    for i in 0..12 {
         write_manifest(
             &many_plugins.join(format!("{i:02}.json")),
             &PluginManifest {
@@ -141,12 +141,14 @@ fn symlinked_plugins_root_nested_symlink_and_max_files_limit_emit_warnings() {
         },
     )
     .expect("discover with max_files=2");
-    assert!(
+    assert_eq!(
         limited
             .warnings()
             .iter()
-            .any(|w| w.code == PluginWarningCode::TooManyFiles),
-        "expected TooManyFiles warning, got {:?}",
+            .filter(|w| w.code == PluginWarningCode::TooManyFiles)
+            .count(),
+        1,
+        "expected exactly one TooManyFiles warning, got {:?}",
         limited.warnings()
     );
 

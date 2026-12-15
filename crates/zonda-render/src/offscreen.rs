@@ -95,6 +95,9 @@ impl OffscreenGpu {
         params: &ViewportDrawParams,
         guides: Option<&GuideOverlayConfig>,
     ) -> Result<RgbaImageBuffer, RenderError> {
+        if let Some(cfg) = guides {
+            let _ = cfg.active_rects()?;
+        }
         let width = params.size[0];
         let height = params.size[1];
         let max_dim = self
@@ -305,6 +308,9 @@ impl OffscreenGpu {
         params: &ViewportDrawParams,
         guides: Option<&GuideOverlayConfig>,
     ) -> Result<RgbaImageBuffer, RenderError> {
+        if let Some(cfg) = guides {
+            let _ = cfg.active_rects()?;
+        }
         let width = params.size[0];
         let height = params.size[1];
         let max_dim = self

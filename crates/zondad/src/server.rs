@@ -48,6 +48,7 @@ const WS_BROADCAST_CAPACITY: usize = 256;
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONVERGE_POLL: Duration = Duration::from_millis(25);
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_CACHED_PLUGIN_VIEWS: usize = 64;
 
 /// Startup configuration for [`start_daemon`] and [`start_or_converge`].
 #[derive(Debug, Clone)]
@@ -299,6 +300,38 @@ impl AppState {
         fs::canonicalize(cfg_dir).unwrap_or_else(|_| cfg_dir.to_path_buf())
     }
 
+    async fn discover_plugins_blocking(
+        cfg_dir: PathBuf,
+        project_dir: Option<PathBuf>,
+    ) -> Result<PluginRegistry, DaemonError> {
+        tokio::task::spawn_blocking(move || {
+            PluginRegistry::discover(Some(&cfg_dir), project_dir.as_deref())
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("plugin discovery task failed: {err}"),
+        })?
+        .map_err(DaemonError::Plugin)
+    }
+
+    fn insert_bounded_plugin_cache(
+        cache: &mut BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>,
+        key: (PathBuf, Option<PathBuf>),
+        registry: PluginRegistry,
+    ) {
+        if !cache.contains_key(&key)
+            && cache.len() >= MAX_CACHED_PLUGIN_VIEWS
+            && let Some(evict_key) = cache
+                .keys()
+                .find(|(_, proj)| proj.is_some())
+                .or_else(|| cache.keys().next())
+                .cloned()
+        {
+            let _ = cache.remove(&evict_key);
+        }
+        cache.insert(key, registry);
+    }
+
     async fn get_or_load_plugins(
         &self,
         cfg_dir: &Path,
@@ -306,12 +339,20 @@ impl AppState {
     ) -> Result<PluginRegistry, DaemonError> {
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
         let key = (cfg_key, project_dir.map(Path::to_path_buf));
+        {
+            let cache = self.plugins.lock().await;
+            if let Some(existing) = cache.get(&key) {
+                return Ok(existing.clone());
+            }
+        }
+        let discovered =
+            Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
+                .await?;
         let mut cache = self.plugins.lock().await;
         if let Some(existing) = cache.get(&key) {
             return Ok(existing.clone());
         }
-        let discovered = PluginRegistry::discover(Some(cfg_dir), project_dir)?;
-        cache.insert(key, discovered.clone());
+        Self::insert_bounded_plugin_cache(&mut cache, key, discovered.clone());
         Ok(discovered)
     }
 
@@ -321,17 +362,26 @@ impl AppState {
         project_dir: Option<&Path>,
     ) -> Result<PluginRegistry, DaemonError> {
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
-        let discovered = PluginRegistry::discover(Some(cfg_dir), project_dir)?;
+        let discovered =
+            Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
+                .await?;
         let mut cache = self.plugins.lock().await;
         match project_dir {
             Some(proj) => {
-                cache.insert((cfg_key, Some(proj.to_path_buf())), discovered.clone());
+                // Invalidate global-only cached view for this config_dir so any updated global
+                // plugins are also observed on subsequent global-only queries.
+                let _ = cache.remove(&(cfg_key.clone(), None));
+                Self::insert_bounded_plugin_cache(
+                    &mut cache,
+                    (cfg_key, Some(proj.to_path_buf())),
+                    discovered.clone(),
+                );
             }
             None => {
                 // Global reload invalidates cached project-scoped views for this config_dir so
                 // subsequent requests pick up updated global plugins alongside project overrides.
                 cache.retain(|(cached_cfg, _), _| cached_cfg != &cfg_key);
-                cache.insert((cfg_key, None), discovered.clone());
+                Self::insert_bounded_plugin_cache(&mut cache, (cfg_key, None), discovered.clone());
             }
         }
         Ok(discovered)

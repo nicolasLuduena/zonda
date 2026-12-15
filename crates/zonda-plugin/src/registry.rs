@@ -320,8 +320,14 @@ impl PluginRegistry {
             }
         };
 
+        let read_cap = limits.max_files.saturating_mul(4).max(1);
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut dir_truncated = false;
         for item in read_dir {
+            if entries.len() >= read_cap {
+                dir_truncated = true;
+                break;
+            }
             match item {
                 Ok(entry) => {
                     let name = entry.file_name().to_string_lossy().into_owned();
@@ -340,6 +346,7 @@ impl PluginRegistry {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut scanned: usize = 0;
+        let mut emitted_too_many = false;
         for (entry_name, entry_path) in entries {
             if scanned >= limits.max_files {
                 self.warnings.push(PluginWarning {
@@ -351,6 +358,7 @@ impl PluginRegistry {
                         limits.max_files
                     ),
                 });
+                emitted_too_many = true;
                 break;
             }
             scanned = scanned.saturating_add(1);
@@ -445,6 +453,18 @@ impl PluginRegistry {
                     }
                 }
             }
+        }
+
+        if dir_truncated && !emitted_too_many {
+            self.warnings.push(PluginWarning {
+                source,
+                path: plugins_root.to_string_lossy().into_owned(),
+                code: PluginWarningCode::TooManyFiles,
+                message: format!(
+                    "plugins directory exceeded maximum scanned entry limit ({})",
+                    limits.max_files
+                ),
+            });
         }
     }
 
