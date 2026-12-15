@@ -19,6 +19,16 @@ fn repo_root() -> PathBuf {
 }
 
 fn ensure_bin(package: &str, bin_name: &str) -> PathBuf {
+    if bin_name == "zondad"
+        && let Ok(explicit) = std::env::var("ZONDA_DAEMON_BIN")
+        && !explicit.is_empty()
+    {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+
     let exe_name = if cfg!(windows) {
         format!("{bin_name}.exe")
     } else {
@@ -36,7 +46,12 @@ fn ensure_bin(package: &str, bin_name: &str) -> PathBuf {
         })
         .expect("target profile dir");
     let candidate = target_profile.join(&exe_name);
-    if candidate.is_file() {
+
+    let is_ci_prebuilt = std::env::var("ZONDA_UI_HEADLESS_TIER")
+        .map(|v| v.eq_ignore_ascii_case("ci"))
+        .unwrap_or(false)
+        && candidate.is_file();
+    if is_ci_prebuilt {
         return candidate;
     }
 
@@ -52,6 +67,11 @@ fn ensure_bin(package: &str, bin_name: &str) -> PathBuf {
         out.status.success(),
         "building {bin_name} failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        candidate.is_file(),
+        "expected built binary at {}",
+        candidate.display()
     );
     candidate
 }
@@ -444,32 +464,33 @@ fn headless_command_palette_open_filter_undo_locale_escape_and_goldens() {
         &projects_dir,
     );
 
-    let undo_and_esc_script = tmp.path().join("undo_and_escape.json");
+    // Step 3a: Execute Undo via Command Palette, then reopen and filter "redo" BEFORE pressing Escape
+    // so we prove the palette actually reopened before testing Escape dismissal.
+    let undo_and_reopen_script = tmp.path().join("undo_and_reopen.json");
     fs::write(
-        &undo_and_esc_script,
+        &undo_and_reopen_script,
         r#"[
             {"t": 0.05, "type": "key", "name": "p", "cmd": true, "shift": true},
             {"t": 0.12, "type": "type", "text": "undo", "every": 0.015},
             {"t": 0.24, "type": "key", "name": "Enter"},
             {"t": 0.34, "type": "key", "name": "p", "cmd": true, "shift": true},
-            {"t": 0.40, "type": "type", "text": "redo", "every": 0.015},
-            {"t": 0.52, "type": "key", "name": "Escape"}
+            {"t": 0.40, "type": "type", "text": "redo", "every": 0.015}
         ]"#,
     )
-    .expect("write undo_and_escape script");
+    .expect("write undo_and_reopen script");
 
-    let undo_tree_path = tmp.path().join("after_undo_and_escape.json");
-    let undo_out = Command::new(&ui_bin)
+    let reopen_tree_path = tmp.path().join("after_undo_before_escape.json");
+    let reopen_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
         .args([
             "--script",
-            undo_and_esc_script.to_str().expect("script str"),
+            undo_and_reopen_script.to_str().expect("reopen script str"),
             "--tree",
-            undo_tree_path.to_str().expect("tree str"),
+            reopen_tree_path.to_str().expect("reopen tree str"),
             "--fps",
             "120",
             "--at",
-            "0.62",
+            "0.52",
             "--scale",
             "2",
             "--",
@@ -485,7 +506,71 @@ fn headless_command_palette_open_filter_undo_locale_escape_and_goldens() {
             "en",
         ])
         .output()
-        .expect("run zonda-ui undo + escape script");
+        .expect("run zonda-ui undo + reopen script");
+    let reopen_stderr = String::from_utf8_lossy(&reopen_out.stderr);
+    assert!(
+        reopen_out.status.success(),
+        "zonda-ui undo + reopen failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&reopen_out.stdout),
+        reopen_stderr
+    );
+
+    let reopen_tree: Value =
+        serde_json::from_str(&fs::read_to_string(&reopen_tree_path).expect("read reopen tree"))
+            .expect("parse reopen tree");
+    assert_eq!(
+        reopen_tree["warnings"],
+        Value::Array(vec![]),
+        "reopened palette tree before Escape must have zero warnings, got: {}",
+        reopen_tree["warnings"]
+    );
+    let mut reopen_keys = Vec::new();
+    collect_tree_keys(&reopen_tree, &mut reopen_keys);
+    assert!(
+        reopen_keys.iter().any(|k| k == "command-palette-dialog"),
+        "palette must be open after second Ctrl+Shift+P and `redo` query before testing Escape, found keys: {reopen_keys:?}"
+    );
+
+    // Step 3b: On the same Rev 2 project (where Redo is enabled), open palette, type "redo", and press Escape
+    let esc_script = tmp.path().join("redo_then_escape.json");
+    fs::write(
+        &esc_script,
+        r#"[
+            {"t": 0.05, "type": "key", "name": "p", "cmd": true, "shift": true},
+            {"t": 0.12, "type": "type", "text": "redo", "every": 0.015},
+            {"t": 0.24, "type": "key", "name": "Escape"}
+        ]"#,
+    )
+    .expect("write redo_then_escape script");
+
+    let undo_tree_path = tmp.path().join("after_undo_and_escape.json");
+    let undo_out = Command::new(&ui_bin)
+        .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args([
+            "--script",
+            esc_script.to_str().expect("script str"),
+            "--tree",
+            undo_tree_path.to_str().expect("tree str"),
+            "--fps",
+            "120",
+            "--at",
+            "0.36",
+            "--scale",
+            "2",
+            "--",
+            "--runtime-dir",
+            runtime_dir.to_str().expect("rt str"),
+            "--config-dir",
+            config_dir.to_str().expect("cfg str"),
+            "--projects-dir",
+            projects_dir.to_str().expect("proj str"),
+            "--project",
+            project_dir.to_str().expect("project dir str"),
+            "--locale",
+            "en",
+        ])
+        .output()
+        .expect("run zonda-ui escape script");
     let undo_stderr = String::from_utf8_lossy(&undo_out.stderr);
     assert!(
         undo_out.status.success(),

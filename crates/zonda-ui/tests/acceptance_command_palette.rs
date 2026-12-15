@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use tempfile::TempDir;
 use zonda_ui::daemon::{
@@ -19,43 +20,58 @@ fn ensure_zondad_binary() -> PathBuf {
         }
     }
 
-    let current = std::env::current_exe().expect("current_exe");
-    let target_profile = current
-        .parent()
-        .and_then(|p| {
-            if p.file_name().and_then(|n| n.to_str()) == Some("deps") {
-                p.parent()
+    static BUILT_ZONDAD: OnceLock<PathBuf> = OnceLock::new();
+    BUILT_ZONDAD
+        .get_or_init(|| {
+            let current = std::env::current_exe().expect("current_exe");
+            let target_profile = current
+                .parent()
+                .and_then(|p| {
+                    if p.file_name().and_then(|n| n.to_str()) == Some("deps") {
+                        p.parent()
+                    } else {
+                        Some(p)
+                    }
+                })
+                .expect("target profile dir");
+            let candidate = target_profile.join(if cfg!(windows) {
+                "zondad.exe"
             } else {
-                Some(p)
-            }
-        })
-        .expect("target profile dir");
-    let candidate = target_profile.join(if cfg!(windows) {
-        "zondad.exe"
-    } else {
-        "zondad"
-    });
-    if candidate.is_file() {
-        return candidate;
-    }
+                "zondad"
+            });
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root");
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.args(["build", "-p", "zondad", "--bin", "zondad"])
-        .current_dir(root);
-    if target_profile.file_name().and_then(|n| n.to_str()) == Some("release") {
-        cmd.arg("--release");
-    }
-    let out = cmd.output().expect("build zondad binary");
-    assert!(
-        out.status.success(),
-        "building zondad failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    candidate
+            let is_ci_prebuilt = std::env::var("ZONDA_UI_HEADLESS_TIER")
+                .map(|v| v.eq_ignore_ascii_case("ci"))
+                .unwrap_or(false)
+                && candidate.is_file();
+            if is_ci_prebuilt {
+                return candidate;
+            }
+
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("repo root");
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args(["build", "-p", "zondad", "--bin", "zondad"])
+                .current_dir(root);
+            if target_profile.file_name().and_then(|n| n.to_str()) == Some("release") {
+                cmd.arg("--release");
+            }
+            let out = cmd.output().expect("build zondad binary");
+            assert!(
+                out.status.success(),
+                "building zondad failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                candidate.is_file(),
+                "expected built zondad binary at {}",
+                candidate.display()
+            );
+            candidate
+        })
+        .clone()
 }
 
 fn sample_daemon_registry() -> CommandRegistryResponse {
