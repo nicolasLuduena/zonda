@@ -24,6 +24,12 @@ pub enum MediaError {
     #[error("video decode failed: {message}")]
     DecodeFailed { message: String },
 
+    #[error("video encode failed: {message}")]
+    EncodeFailed { message: String },
+
+    #[error("video export was cancelled")]
+    ExportCancelled,
+
     #[error("video seek to {} failed: {message}", target.as_i64())]
     SeekFailed { target: Ticks, message: String },
 

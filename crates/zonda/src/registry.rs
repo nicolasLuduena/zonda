@@ -43,10 +43,15 @@ pub enum CliError {
     #[error("failed to serialize snapshot JSON: {source}")]
     MalformedSnapshotJson { source: serde_json::Error },
 
-    #[error("missing export format flag; pass one of --png, --jpg, --webp, or --pdf")]
+    #[error("failed to serialize export JSON: {source}")]
+    MalformedExportJson { source: serde_json::Error },
+
+    #[error("missing export format flag; pass one of --png, --jpg, --webp, --pdf, or --mp4")]
     MissingExportFormat,
 
-    #[error("multiple export format flags specified; pass exactly one of --png, --jpg, --webp, or --pdf")]
+    #[error(
+        "multiple export format flags specified; pass exactly one of --png, --jpg, --webp, --pdf, or --mp4"
+    )]
     MultipleExportFormats,
 
     #[error("project defines no deliverables to export")]

@@ -29,6 +29,10 @@ pub struct VideoProbe {
     pub is_yuv420p: bool,
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
+    /// Canonical lowercase FFmpeg codec identifier name (for example `"h264"`).
+    pub codec_name: String,
+    /// Total number of video frames in the stream (probed from container index or packet count).
+    pub frame_count: u64,
 }
 
 pub(crate) fn ensure_ffmpeg_initialized() -> Result<(), MediaError> {
@@ -62,46 +66,79 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, MediaError> {
         });
     }
 
-    let ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
+    let mut ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
         path: path.to_path_buf(),
         message: err.to_string(),
     })?;
 
-    let stream = ictx
-        .streams()
-        .best(ffmpeg::media::Type::Video)
-        .ok_or_else(|| MediaError::NoVideoStream {
-            path: path.to_path_buf(),
-        })?;
+    let (
+        stream_index,
+        width,
+        height,
+        frame_rate,
+        duration,
+        is_yuv420p,
+        color_space,
+        color_range,
+        codec_name,
+        stream_frames,
+    ) = {
+        let stream = ictx
+            .streams()
+            .best(ffmpeg::media::Type::Video)
+            .ok_or_else(|| MediaError::NoVideoStream {
+                path: path.to_path_buf(),
+            })?;
+        let stream_index = stream.index();
+        let stream_frames = stream.frames();
 
-    let context =
-        ffmpeg::codec::context::Context::from_parameters(stream.parameters()).map_err(|err| {
-            MediaError::OpenFailed {
+        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|err| MediaError::OpenFailed {
                 path: path.to_path_buf(),
                 message: err.to_string(),
-            }
+            })?;
+        let decoder = context.decoder().video().map_err(|err| MediaError::OpenFailed {
+            path: path.to_path_buf(),
+            message: err.to_string(),
         })?;
-    let decoder = context.decoder().video().map_err(|err| MediaError::OpenFailed {
-        path: path.to_path_buf(),
-        message: err.to_string(),
-    })?;
 
-    let width = decoder.width();
-    let height = decoder.height();
-    if width == 0
-        || height == 0
-        || width > MAX_CANVAS_DIMENSION
-        || height > MAX_CANVAS_DIMENSION
-    {
-        return Err(MediaError::InvalidDimensions { width, height });
-    }
+        let width = decoder.width();
+        let height = decoder.height();
+        if width == 0
+            || height == 0
+            || width > MAX_CANVAS_DIMENSION
+            || height > MAX_CANVAS_DIMENSION
+        {
+            return Err(MediaError::InvalidDimensions { width, height });
+        }
 
-    let frame_rate = extract_frame_rate(&stream);
-    let duration = extract_duration_ticks(&ictx, &stream, frame_rate)?;
-    let pixel_format = decoder.format();
-    let is_yuv420p = pixel_format == Pixel::YUV420P;
-    let color_space = map_color_space(decoder.color_space());
-    let color_range = map_color_range(decoder.color_range(), pixel_format);
+        let frame_rate = extract_frame_rate(&stream);
+        let duration = extract_duration_ticks(&ictx, &stream, frame_rate)?;
+        let pixel_format = decoder.format();
+        let is_yuv420p = pixel_format == Pixel::YUV420P;
+        let color_space = map_color_space(decoder.color_space());
+        let color_range = map_color_range(decoder.color_range(), pixel_format);
+        let codec_name = decoder.id().name().to_string();
+
+        (
+            stream_index,
+            width,
+            height,
+            frame_rate,
+            duration,
+            is_yuv420p,
+            color_space,
+            color_range,
+            codec_name,
+            stream_frames,
+        )
+    };
+
+    let frame_count = if stream_frames > 0 {
+        u64::try_from(stream_frames).unwrap_or(0)
+    } else {
+        count_video_packets(&mut ictx, stream_index, duration, frame_rate)
+    };
 
     Ok(VideoProbe {
         width,
@@ -111,7 +148,133 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, MediaError> {
         is_yuv420p,
         color_space,
         color_range,
+        codec_name,
+        frame_count,
     })
+}
+
+fn count_video_packets(
+    ictx: &mut ffmpeg::format::context::Input,
+    video_stream_idx: usize,
+    duration: Ticks,
+    frame_rate: FrameRate,
+) -> u64 {
+    let mut count: u64 = 0;
+    for (stream, _packet) in ictx.packets() {
+        if stream.index() == video_stream_idx {
+            count = count.saturating_add(1);
+        }
+    }
+    if count > 0 {
+        return count;
+    }
+    if duration > Ticks::ZERO
+        && let Ok(frames) = frame_rate.ticks_to_frame_floor(duration)
+        && frames > 0
+    {
+        return u64::try_from(frames).unwrap_or(0);
+    }
+    0
+}
+
+/// Reusable synchronous FFmpeg video decoder session for deterministic frame-by-frame offline
+/// export without spawning a background thread per frame.
+pub struct VideoDecoderSession {
+    probe: VideoProbe,
+    ictx: ffmpeg::format::context::Input,
+    video_stream_idx: usize,
+    time_base: ffmpeg::Rational,
+    stream_start_ticks: Ticks,
+    decoder: ffmpeg::decoder::Video,
+    scaler: Option<CachedScaler>,
+    cached: Option<VideoFrame>,
+}
+
+impl VideoDecoderSession {
+    /// Opens `path` read-only and prepares the FFmpeg video decoder for repeated timestamp seeks.
+    pub fn open(path: &Path) -> Result<Self, MediaError> {
+        let probe = probe_video(path)?;
+        let ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let (video_stream_idx, time_base, stream_start_ticks, decoder) = {
+            let stream = ictx
+                .streams()
+                .best(ffmpeg::media::Type::Video)
+                .ok_or_else(|| MediaError::NoVideoStream {
+                    path: path.to_path_buf(),
+                })?;
+            let stream_index = stream.index();
+            let tb = stream.time_base();
+            let start_ticks = extract_start_time_ticks(&ictx, &stream)?;
+            let codec_ctx =
+                ffmpeg::codec::context::Context::from_parameters(stream.parameters()).map_err(
+                    |err| MediaError::OpenFailed {
+                        path: path.to_path_buf(),
+                        message: err.to_string(),
+                    },
+                )?;
+            let dec = codec_ctx.decoder().video().map_err(|err| MediaError::OpenFailed {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            })?;
+            (stream_index, tb, start_ticks, dec)
+        };
+        Ok(Self {
+            probe,
+            ictx,
+            video_stream_idx,
+            time_base,
+            stream_start_ticks,
+            decoder,
+            scaler: None,
+            cached: None,
+        })
+    }
+
+    pub fn probe(&self) -> &VideoProbe {
+        &self.probe
+    }
+
+    /// Decodes the exact planar `YUV420P` video frame active at `target` ticks using the identical
+    /// seek/PTS selection logic as [`decode_frame_at`].
+    pub fn decode_at(&mut self, target: Ticks) -> Result<VideoFrame, MediaError> {
+        if target < Ticks::ZERO {
+            return Err(MediaError::SeekFailed {
+                target,
+                message: "seek timestamp cannot be negative".to_string(),
+            });
+        }
+        if let Some(prev) = self.cached.as_ref()
+            && prev.pts == target
+        {
+            return Ok(prev.clone());
+        }
+        let mut frame = self.cached.take().unwrap_or_else(VideoFrame::empty);
+        let outcome = seek_and_decode_target_with_preempt(
+            &mut self.ictx,
+            self.video_stream_idx,
+            &mut self.decoder,
+            self.time_base,
+            self.stream_start_ticks,
+            &self.probe,
+            &mut self.scaler,
+            target,
+            &mut frame,
+            || false,
+        )?;
+        match outcome {
+            SeekOutcome::Decoded => {
+                let result = frame.clone();
+                self.cached = Some(frame);
+                Ok(result)
+            }
+            SeekOutcome::Preempted => Err(MediaError::DecodeFailed {
+                message: "synchronous decode unexpectedly preempted".to_string(),
+            }),
+        }
+    }
 }
 
 struct MailboxState {
@@ -463,6 +626,33 @@ fn seek_and_decode_target(
     dst: &mut VideoFrame,
     mailbox: &SeekMailbox,
 ) -> Result<SeekOutcome, MediaError> {
+    seek_and_decode_target_with_preempt(
+        ictx,
+        video_stream_idx,
+        decoder,
+        time_base,
+        stream_start_ticks,
+        probe,
+        scaler,
+        target,
+        dst,
+        || mailbox.has_pending_seek_or_shutdown(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seek_and_decode_target_with_preempt<F: Fn() -> bool>(
+    ictx: &mut ffmpeg::format::context::Input,
+    video_stream_idx: usize,
+    decoder: &mut ffmpeg::decoder::Video,
+    time_base: ffmpeg::Rational,
+    stream_start_ticks: Ticks,
+    probe: &VideoProbe,
+    scaler: &mut Option<CachedScaler>,
+    target: Ticks,
+    dst: &mut VideoFrame,
+    should_preempt: F,
+) -> Result<SeekOutcome, MediaError> {
     let clamped_target = target.max(Ticks::ZERO);
     let av_tb_den = i64::from(ffmpeg::ffi::AV_TIME_BASE);
     let abs_target = stream_start_ticks.checked_add(clamped_target)?;
@@ -489,7 +679,7 @@ fn seek_and_decode_target(
         .unwrap_or_else(|_| Ticks::from_millis(33).unwrap_or(Ticks::ZERO));
 
     for (stream, packet) in ictx.packets() {
-        if mailbox.has_pending_seek_or_shutdown() {
+        if should_preempt() {
             return Ok(SeekOutcome::Preempted);
         }
         if stream.index() != video_stream_idx {
@@ -534,7 +724,7 @@ fn seek_and_decode_target(
         }
     }
 
-    if !reached_target && !mailbox.has_pending_seek_or_shutdown() {
+    if !reached_target && !should_preempt() {
         let _ = decoder.send_eof();
         while decoder.receive_frame(&mut decoded).is_ok() {
             let pts_ticks = compute_frame_pts_ticks(

@@ -405,7 +405,11 @@ pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(
     validate_label(name, "deliverable.name")?;
     validate_identifier(composition_id, "deliverable.composition_id")?;
     match format {
-        ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => {}
+        ExportFormat::Png
+        | ExportFormat::Jpg
+        | ExportFormat::Webp
+        | ExportFormat::Pdf
+        | ExportFormat::Mp4 => {}
     }
     if *width == 0 || *height == 0 {
         return Err(ProtoError::InvalidField {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
+use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, Ticks, TimeError, TimeRange};
 
 use crate::error::DocError;
 use crate::media::{validate_path_reference, validate_relative_asset_path};
@@ -631,6 +631,7 @@ impl Page {
 #[serde(rename_all = "snake_case")]
 pub enum TrackKind {
     Video,
+    Overlay,
 }
 
 /// Bounded temporal segment placed on a [`Track`] mapping a source media interval onto exact
@@ -734,6 +735,13 @@ impl Clip {
                     reason: "video track clip must reference video SmartMedia",
                 });
             }
+            (TrackKind::Overlay, MediaKind::Image) => {}
+            (TrackKind::Overlay, MediaKind::Video) => {
+                return Err(DocError::InvalidField {
+                    field: "clip.media_id",
+                    reason: "overlay track clip must reference image SmartMedia",
+                });
+            }
         }
 
         // Verify source_out computation cannot overflow i64 ticks.
@@ -812,6 +820,38 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    /// Computes the exact number of frame ticks needed to cover `[0, duration)` at `frame_rate`
+    /// using exact `i128` ceiling division (`ceil(duration * fps.num / (TICKS_PER_SECOND * fps.den))`).
+    pub fn frame_count(&self) -> Result<u64, DocError> {
+        self.frame_rate.validate()?;
+        if self.duration <= Ticks::ZERO {
+            return Err(DocError::InvalidField {
+                field: "timeline.duration",
+                reason: "timeline duration must be strictly positive",
+            });
+        }
+        let numerator = i128::from(self.duration.as_i64())
+            .checked_mul(i128::from(self.frame_rate.num))
+            .ok_or(TimeError::Overflow)?;
+        let denominator = i128::from(TICKS_PER_SECOND)
+            .checked_mul(i128::from(self.frame_rate.den))
+            .ok_or(TimeError::Overflow)?;
+        let denom_minus_one = denominator.checked_sub(1).ok_or(TimeError::Overflow)?;
+        let frames_i128 = numerator
+            .checked_add(denom_minus_one)
+            .ok_or(TimeError::Overflow)?
+            / denominator;
+        let frames_i64 = i64::try_from(frames_i128).map_err(|_| TimeError::Overflow)?;
+        let frames_u64 = u64::try_from(frames_i64).map_err(|_| TimeError::Overflow)?;
+        Ok(frames_u64.max(1))
+    }
+
+    /// Converts a zero-based frame index into its exact `zonda-time` [`Ticks`] timestamp.
+    pub fn frame_tick(&self, frame_index: u64) -> Result<Ticks, DocError> {
+        let index_i64 = i64::try_from(frame_index).map_err(|_| TimeError::Overflow)?;
+        Ok(self.frame_rate.frame_to_ticks(index_i64)?)
+    }
+
     pub fn validate(&self, media: &BTreeMap<String, SmartMedia>) -> Result<(), DocError> {
         let Self {
             width,
@@ -1029,6 +1069,7 @@ pub enum ExportFormat {
     Jpg,
     Webp,
     Pdf,
+    Mp4,
 }
 
 impl ExportFormat {
@@ -1039,6 +1080,7 @@ impl ExportFormat {
             Self::Jpg => "jpg",
             Self::Webp => "webp",
             Self::Pdf => "pdf",
+            Self::Mp4 => "mp4",
         }
     }
 }
@@ -1079,7 +1121,11 @@ impl Deliverable {
             });
         }
         match format {
-            ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => {}
+            ExportFormat::Png
+            | ExportFormat::Jpg
+            | ExportFormat::Webp
+            | ExportFormat::Pdf
+            | ExportFormat::Mp4 => {}
         }
         validate_dimensions(*width, *height, "deliverable.dimensions")?;
         Ok(())

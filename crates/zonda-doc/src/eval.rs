@@ -385,6 +385,17 @@ fn eval_timed_timeline(
                         opacity: *opacity,
                     }));
                 }
+                TrackKind::Overlay => {
+                    evaluated_layers.push(EvaluatedLayer::Image(EvaluatedImageLayer {
+                        layer_id: clip_id.clone(),
+                        media_id: media.id.clone(),
+                        asset_path: media.asset_path.clone(),
+                        source_width: media.width,
+                        source_height: media.height,
+                        transform: *transform,
+                        opacity: *opacity,
+                    }));
+                }
             }
         }
     }

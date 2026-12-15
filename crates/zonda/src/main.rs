@@ -12,20 +12,24 @@ mod cli;
 mod registry;
 mod time;
 
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use serde::Serialize;
 use zonda_doc::{
-    DocError, EvaluatedLayer, ExportFormat, ParseLimits, eval, eval_deliverable_at,
-    eval_deliverable_pages, format_export_page_rel_path, load_project_dir, read_bounded_file,
-    resolve_export_path_in_dir, resolve_project_export_path, resolve_smart_media_path,
-    save_project_dir, validate_no_traversal,
+    CompositionKind, DocError, EvaluatedLayer, ExportFormat, ParseLimits, eval,
+    eval_deliverable_at, eval_deliverable_pages, eval_static_composition_pages,
+    format_export_page_rel_path, load_project_dir, read_bounded_file, resolve_export_path_in_dir,
+    resolve_project_export_path, resolve_smart_media_path, save_project_dir, validate_no_traversal,
 };
 use zonda_engine::{ProjectEngine, SnapshotMetadata};
 use zonda_media::{
-    ColorRange, ColorSpace, ImportOptions, decode_frame_at, smart_media_import,
+    ColorRange, ColorSpace, ExportJobProgress, ImportOptions, Mp4EncodeConfig, VideoDecoderSession,
+    decode_frame_at, open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder,
+    smart_media_import,
 };
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 use zonda_render::{
@@ -191,37 +195,62 @@ fn run(cli: Cli) -> Result<(), CliError> {
             jpg,
             webp,
             pdf,
+            mp4,
             project,
             deliverable,
+            composition,
             out,
             out_dir,
+            json,
         }) => {
-            let format = select_export_format(png, jpg, webp, pdf)?;
+            let format = select_export_format(png, jpg, webp, pdf, mp4)?;
+            if deliverable.is_some() && composition.is_some() {
+                return Err(CliError::ConflictingRenderTarget);
+            }
 
             let (canonical_dir, doc) = load_project_dir(&project)?;
-            let deliverable_id = match deliverable {
-                Some(explicit) => explicit,
-                None => match doc.deliverables.len() {
-                    0 => return Err(CliError::NoDeliverables),
-                    1 => doc
-                        .deliverables
-                        .keys()
-                        .next()
-                        .cloned()
-                        .ok_or(CliError::NoDeliverables)?,
-                    count => return Err(CliError::AmbiguousDeliverable { count }),
-                },
+
+            if format == ExportFormat::Mp4 {
+                return run_mp4_export(
+                    &canonical_dir,
+                    &doc,
+                    deliverable,
+                    composition,
+                    out,
+                    out_dir.as_deref(),
+                    json,
+                );
+            }
+
+            let (target_id, scenes) = if let Some(comp_id) = composition {
+                let scenes = eval_static_composition_pages(&doc, &comp_id)?;
+                (comp_id, scenes)
+            } else {
+                let deliverable_id = match deliverable {
+                    Some(explicit) => explicit,
+                    None => match doc.deliverables.len() {
+                        0 => return Err(CliError::NoDeliverables),
+                        1 => doc
+                            .deliverables
+                            .keys()
+                            .next()
+                            .cloned()
+                            .ok_or(CliError::NoDeliverables)?,
+                        count => return Err(CliError::AmbiguousDeliverable { count }),
+                    },
+                };
+                let scenes = eval_deliverable_pages(&doc, &deliverable_id)?;
+                (deliverable_id, scenes)
             };
 
-            let scenes = eval_deliverable_pages(&doc, &deliverable_id)?;
             let page_count = scenes.len();
             let base_rel_out = match out {
                 Some(explicit) => explicit,
                 None => {
                     if format == ExportFormat::Pdf || page_count == 1 {
-                        format!("{deliverable_id}.{}", format.extension())
+                        format!("{target_id}.{}", format.extension())
                     } else {
-                        deliverable_id.clone()
+                        target_id.clone()
                     }
                 }
             };
@@ -264,20 +293,34 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 )?,
             };
 
-            if report.output_paths.len() == 1
+            if json {
+                let payload = serde_json::json!({
+                    "target_id": target_id,
+                    "format": format,
+                    "output_paths": report
+                        .output_paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>(),
+                    "page_count": report.rendered_pages.len(),
+                });
+                let rendered = serde_json::to_string_pretty(&payload)
+                    .map_err(|source| CliError::MalformedExportJson { source })?;
+                println!("{rendered}");
+            } else if report.output_paths.len() == 1
                 && let Some(only_path) = report.output_paths.first()
                 && let Some(first_img) = report.rendered_pages.first()
             {
                 if report.rendered_pages.len() == 1 {
                     println!(
-                        "Exported deliverable `{deliverable_id}` to {} ({}x{})",
+                        "Exported deliverable `{target_id}` to {} ({}x{})",
                         only_path.display(),
                         first_img.width,
                         first_img.height
                     );
                 } else {
                     println!(
-                        "Exported deliverable `{deliverable_id}` ({} pages) to {}",
+                        "Exported deliverable `{target_id}` ({} pages) to {}",
                         report.rendered_pages.len(),
                         only_path.display()
                     );
@@ -290,7 +333,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     .enumerate()
                 {
                     println!(
-                        "Exported deliverable `{deliverable_id}` page {} to {} ({}x{})",
+                        "Exported deliverable `{target_id}` page {} to {} ({}x{})",
                         idx.saturating_add(1),
                         path.display(),
                         img.width,
@@ -642,11 +685,219 @@ fn absolutize_validated(path: PathBuf) -> Result<PathBuf, CliError> {
     Ok(cwd.join(path))
 }
 
+#[derive(Debug, Serialize)]
+struct Mp4ExportCliOutput {
+    output_path: String,
+    width: u32,
+    height: u32,
+    frames_encoded: u64,
+    encoder_name: String,
+    progress: ExportJobProgress,
+}
+
+fn run_mp4_export(
+    canonical_dir: &Path,
+    doc: &zonda_doc::Project,
+    deliverable: Option<String>,
+    composition: Option<String>,
+    out: Option<String>,
+    out_dir: Option<&Path>,
+    json: bool,
+) -> Result<(), CliError> {
+    doc.validate()?;
+
+    let (target_id, deliv_id_opt, composition_id, output_override) =
+        if let Some(deliv_id) = deliverable {
+            let deliv =
+                doc.deliverables
+                    .get(&deliv_id)
+                    .ok_or_else(|| DocError::MissingReference {
+                        kind: "deliverable",
+                        id: deliv_id.clone(),
+                    })?;
+            (
+                deliv_id.clone(),
+                Some(deliv_id),
+                deliv.composition_id.clone(),
+                Some((deliv.width, deliv.height)),
+            )
+        } else if let Some(comp_id) = composition {
+            if !doc.compositions.contains_key(&comp_id) {
+                return Err(CliError::Doc(DocError::MissingReference {
+                    kind: "composition",
+                    id: comp_id,
+                }));
+            }
+            (comp_id.clone(), None, comp_id, None)
+        } else if doc.deliverables.len() == 1 {
+            let deliv = doc
+                .deliverables
+                .values()
+                .next()
+                .ok_or(CliError::NoDeliverables)?;
+            (
+                deliv.id.clone(),
+                Some(deliv.id.clone()),
+                deliv.composition_id.clone(),
+                Some((deliv.width, deliv.height)),
+            )
+        } else if doc.deliverables.is_empty() && doc.compositions.len() == 1 {
+            let comp = doc
+                .compositions
+                .values()
+                .next()
+                .ok_or(CliError::NoCompositions)?;
+            (comp.id.clone(), None, comp.id.clone(), None)
+        } else if doc.deliverables.len() > 1 {
+            return Err(CliError::AmbiguousDeliverable {
+                count: doc.deliverables.len(),
+            });
+        } else if doc.compositions.len() > 1 {
+            return Err(CliError::AmbiguousComposition {
+                count: doc.compositions.len(),
+            });
+        } else {
+            return Err(CliError::NoDeliverables);
+        };
+
+    let comp = doc
+        .compositions
+        .get(&composition_id)
+        .ok_or_else(|| DocError::MissingReference {
+            kind: "composition",
+            id: composition_id.clone(),
+        })?;
+    let timeline = match &comp.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { pages: _ } => {
+            return Err(CliError::Doc(DocError::InvalidField {
+                field: "composition.body",
+                reason: "MP4 export requires a timed composition",
+            }));
+        }
+    };
+
+    let (output_width, output_height) =
+        output_override.unwrap_or((timeline.width, timeline.height));
+    let total_frames = timeline.frame_count()?;
+    let encode_config =
+        Mp4EncodeConfig::new(output_width, output_height, timeline.frame_rate, total_frames);
+    encode_config.validate()?;
+
+    let base_rel_out = out.unwrap_or_else(|| format!("{target_id}.mp4"));
+    let rel_out = format_export_page_rel_path(&base_rel_out, ExportFormat::Mp4, 0, 1)?;
+
+    // Pre-validate output path strictly before creating directories or initializing GPU/FFmpeg.
+    match out_dir {
+        Some(dir) => {
+            let _ = resolve_export_path_in_dir(dir, &rel_out)?;
+        }
+        None => {
+            let _ = resolve_project_export_path(canonical_dir, &rel_out)?;
+        }
+    }
+
+    let gpu = OffscreenGpu::new()?;
+    let mut renderer = SceneRenderer::new();
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+
+    let mut encoder = match out_dir {
+        Some(dir) => open_h264_mp4_encoder_in_dir(dir, &rel_out, encode_config, None)?,
+        None => open_project_h264_mp4_encoder(canonical_dir, &rel_out, encode_config, None)?,
+    };
+
+    let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
+
+    for frame_idx in 0..total_frames {
+        let ticks = timeline.frame_tick(frame_idx)?;
+        let frame = match deliv_id_opt.as_deref() {
+            Some(deliv_id) => eval_deliverable_at(doc, deliv_id, ticks)?,
+            None => eval(doc, &composition_id, ticks)?,
+        };
+
+        for layer in &frame.layers {
+            if let EvaluatedLayer::Video(vlayer) = layer {
+                let media =
+                    doc.media
+                        .get(&vlayer.media_id)
+                        .ok_or_else(|| DocError::MissingReference {
+                            kind: "smart_media",
+                            id: vlayer.media_id.clone(),
+                        })?;
+                let source_path = resolve_smart_media_path(canonical_dir, media)?;
+                let session = match video_decoders.entry(source_path.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(VideoDecoderSession::open(&source_path)?)
+                    }
+                };
+                let decoded = session.decode_at(vlayer.source_time)?;
+                let color_space = match decoded.color_space {
+                    ColorSpace::Bt709 => YuvColorSpace::Bt709,
+                    ColorSpace::Bt601 => YuvColorSpace::Bt601,
+                };
+                let color_range = match decoded.color_range {
+                    ColorRange::Limited => YuvColorRange::Limited,
+                    ColorRange::Full => YuvColorRange::Full,
+                };
+                let yuv_key = yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
+                renderer.upload_yuv420p(
+                    gpu.device(),
+                    gpu.queue(),
+                    &yuv_key,
+                    Yuv420pPlaneData {
+                        width: decoded.width,
+                        height: decoded.height,
+                        y_plane: &decoded.y_plane,
+                        u_plane: &decoded.u_plane,
+                        v_plane: &decoded.v_plane,
+                        y_stride: decoded.y_stride,
+                        uv_stride: decoded.uv_stride,
+                        color_space,
+                        color_range,
+                    },
+                )?;
+            }
+        }
+
+        let rendered = gpu.render_frame_rgba(&mut renderer, canonical_dir, &frame)?;
+        encoder.encode_rgba_frame(&rendered.pixels, frame_idx)?;
+    }
+
+    let report = encoder.finish()?;
+
+    if json {
+        let payload = Mp4ExportCliOutput {
+            output_path: report.output_path.display().to_string(),
+            width: report.width,
+            height: report.height,
+            frames_encoded: report.frames_encoded,
+            encoder_name: report.encoder_name,
+            progress: report.progress,
+        };
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|source| CliError::MalformedExportJson { source })?;
+        println!("{rendered}");
+    } else {
+        println!(
+            "Exported `{target_id}` ({} frames, {}x{}, {}) to {}",
+            report.frames_encoded,
+            report.width,
+            report.height,
+            report.encoder_name,
+            report.output_path.display()
+        );
+    }
+
+    Ok(())
+}
+
 fn select_export_format(
     png: bool,
     jpg: bool,
     webp: bool,
     pdf: bool,
+    mp4: bool,
 ) -> Result<ExportFormat, CliError> {
     let mut selected: Option<ExportFormat> = None;
     for (enabled, fmt) in [
@@ -654,6 +905,7 @@ fn select_export_format(
         (jpg, ExportFormat::Jpg),
         (webp, ExportFormat::Webp),
         (pdf, ExportFormat::Pdf),
+        (mp4, ExportFormat::Mp4),
     ] {
         if enabled {
             if selected.is_some() {

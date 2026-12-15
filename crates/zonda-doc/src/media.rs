@@ -282,7 +282,12 @@ fn strip_format_extension(file_name: &str, format: ExportFormat) -> &str {
         ExportFormat::Jpg if lower.ends_with(".jpeg") => 5,
         ExportFormat::Webp if lower.ends_with(".webp") => 5,
         ExportFormat::Pdf if lower.ends_with(".pdf") => 4,
-        ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => 0,
+        ExportFormat::Mp4 if lower.ends_with(".mp4") => 4,
+        ExportFormat::Png
+        | ExportFormat::Jpg
+        | ExportFormat::Webp
+        | ExportFormat::Pdf
+        | ExportFormat::Mp4 => 0,
     };
     if suffix_len > 0 {
         file_name
@@ -323,7 +328,7 @@ pub fn format_export_page_rel_path(
         });
     }
 
-    let final_name = if format == ExportFormat::Pdf || page_count == 1 {
+    let final_name = if matches!(format, ExportFormat::Pdf | ExportFormat::Mp4) || page_count == 1 {
         let stem = strip_format_extension(&last_seg, format);
         if stem.trim().is_empty() || stem == "." || stem == ".." {
             return Err(DocError::PathTraversal {

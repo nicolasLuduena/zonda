@@ -130,6 +130,10 @@ pub struct ExportArgs {
     #[arg(long)]
     pub pdf: bool,
 
+    /// Export the evaluated timed Composition as a playable video-only H.264 MP4 file.
+    #[arg(long)]
+    pub mp4: bool,
+
     /// Path to the Zonda Project directory (defaults to current directory).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
@@ -138,6 +142,10 @@ pub struct ExportArgs {
     #[arg(long)]
     pub deliverable: Option<String>,
 
+    /// Composition ID to export directly (optional when --deliverable is not set).
+    #[arg(long)]
+    pub composition: Option<String>,
+
     /// Relative output filename or prefix strictly inside `<project>/exports/` (or `--out-dir`).
     #[arg(long)]
     pub out: Option<String>,
@@ -145,6 +153,10 @@ pub struct ExportArgs {
     /// Optional explicit validated output directory (defaults to `<project>/exports/`).
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
+
+    /// Output structured export summary and final `ExportJobProgress` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
