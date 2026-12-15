@@ -7,8 +7,8 @@ use zonda_engine::SnapshotMetadata;
 use zonda_media::{ConsolidateEntry, RelinkOutcome};
 use zonda_plugin::{
     CopyGuideEvaluation, LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit,
-    ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool, ResolvedPlatformPreset,
-    ResolvedSkill, SkillStateScope,
+    ResolvedCaptionStyle, ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool,
+    ResolvedPlatformPreset, ResolvedSkill, SkillStateScope,
 };
 use zonda_proto::{DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan};
 use zonda_time::{Ticks, TimeRange};
@@ -141,6 +141,20 @@ pub struct ApplyBrandKitRequest {
     pub config_dir: Option<String>,
 }
 
+/// Request payload for `POST /v1/plugins/caption-styles/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyCaptionStyleRequest {
+    pub project_dir: String,
+    pub composition_id: String,
+    pub track_id: String,
+    pub preset_id: String,
+    #[serde(default)]
+    pub clip_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
 fn default_overwrite_existing() -> bool {
     true
 }
@@ -213,6 +227,8 @@ pub struct PluginsResponse {
     pub copy_guides: Vec<ResolvedCopyGuide>,
     #[serde(default)]
     pub copy_templates: Vec<ResolvedCopyTemplate>,
+    #[serde(default)]
+    pub caption_styles: Vec<ResolvedCaptionStyle>,
     pub warnings: Vec<PluginWarning>,
 }
 
@@ -226,6 +242,7 @@ impl From<&PluginRegistry> for PluginsResponse {
             skills: registry.skills().into_iter().cloned().collect(),
             copy_guides: registry.copy_guides().into_iter().cloned().collect(),
             copy_templates: registry.copy_templates().into_iter().cloned().collect(),
+            caption_styles: registry.caption_styles().into_iter().cloned().collect(),
             warnings: registry.warnings().to_vec(),
         }
     }

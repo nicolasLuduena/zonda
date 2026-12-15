@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
 
-use zonda_doc::{ColorRgba, ExportFormat};
+use zonda_doc::{
+    CaptionAnimationMode, CaptionEasing, CaptionOutlineStyle, CaptionPillScope, CaptionPillStyle,
+    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat, TextAlignment,
+};
 use zonda_time::FrameRate;
 
 use crate::brand_kit::BrandKitManifest;
+use crate::caption_style::{CaptionStylePackManifest, CaptionStylePreset};
 use crate::error::PluginError;
 use crate::manifest::{
     ExportDefaults, PLUGIN_MANIFEST_SCHEMA_VERSION, PlatformPreset, PluginManifest, SafeZoneGuides,
@@ -40,6 +44,18 @@ pub const BUILTIN_WHISPER_TOOL_ID: &str = "zonda.tool.whisper";
 
 /// Canonical plugin ID for Zonda's built-in Social Copy Helpers pack.
 pub const BUILTIN_SOCIAL_COPY_PLUGIN_ID: &str = "zonda.builtin.social-copy";
+
+/// Canonical plugin ID for Zonda's built-in Animated Caption Style Pack (`karaoke`, `word-highlight`, `pop`).
+pub const BUILTIN_CAPTION_STYLES_PLUGIN_ID: &str = "zonda.builtin.caption-styles";
+
+/// Canonical preset ID for Zonda's built-in Karaoke progressive-sweep animated caption style.
+pub const CAPTION_STYLE_KARAOKE_ID: &str = "karaoke";
+
+/// Canonical preset ID for Zonda's built-in Word-Highlight animated caption style.
+pub const CAPTION_STYLE_WORD_HIGHLIGHT_ID: &str = "word-highlight";
+
+/// Canonical preset ID for Zonda's built-in Pop emphasis animated caption style.
+pub const CAPTION_STYLE_POP_ID: &str = "pop";
 
 /// Canonical platform copy guide ID for TikTok captions.
 pub const COPY_GUIDE_TIKTOK_ID: &str = "tiktok";
@@ -700,6 +716,161 @@ pub fn builtin_social_copy_manifest() -> SocialCopyManifest {
                     "Starter 5-slide carousel copy outline with cover hook and closing CTA."
                         .to_string(),
                 ),
+            },
+        ],
+    }
+}
+
+/// Constructs the built-in declarative Animated Caption Style Pack (`karaoke`, `word-highlight`,
+/// `pop`) kept strictly inside `zonda-plugin` (ADR-0001).
+pub fn builtin_caption_styles_manifest() -> CaptionStylePackManifest {
+    CaptionStylePackManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_CAPTION_STYLES_PLUGIN_ID.to_string(),
+        name: "Zonda Built-in Animated Caption Styles".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Declarative animated caption style pack (karaoke, word-highlight, pop) with color emphasis, scale pop curves, background pills, outlines, and drop shadows."
+                .to_string(),
+        ),
+        caption_styles: vec![
+            CaptionStylePreset {
+                id: CAPTION_STYLE_KARAOKE_ID.to_string(),
+                name: "Karaoke Sweep".to_string(),
+                description: Some(
+                    "Progressive left-to-right active-word karaoke color sweep over a translucent phrase pill with crisp outline and shadow."
+                        .to_string(),
+                ),
+                style: CaptionStyle {
+                    mode: CaptionAnimationMode::Karaoke,
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: None,
+                    font_weight: 700,
+                    active_font_weight: 700,
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                    max_words_per_line: 4,
+                    max_gap_ticks: None,
+                    base_color: ColorRgba::from_u8(248, 250, 252, 255),
+                    active_color: ColorRgba::from_u8(250, 204, 21, 255),
+                    spoken_color: ColorRgba::from_u8(253, 224, 71, 255),
+                    scale_curve: CaptionScaleCurve {
+                        base_scale: 1.0,
+                        peak_scale: 1.06,
+                        settle_scale: 1.03,
+                        peak_at: 0.30,
+                        easing: CaptionEasing::EaseOutCubic,
+                    },
+                    background_pill: Some(CaptionPillStyle {
+                        scope: CaptionPillScope::Phrase,
+                        color: ColorRgba::from_u8(15, 23, 42, 216),
+                        padding_x: 14.0,
+                        padding_y: 8.0,
+                        corner_radius: 10.0,
+                    }),
+                    outline: Some(CaptionOutlineStyle {
+                        color: ColorRgba::from_u8(11, 16, 32, 255),
+                        width_px: 2.0,
+                    }),
+                    shadow: Some(CaptionShadowStyle {
+                        color: ColorRgba::from_u8(0, 0, 0, 180),
+                        offset_x: 0.0,
+                        offset_y: 2.0,
+                        blur_px: 2.0,
+                    }),
+                },
+            },
+            CaptionStylePreset {
+                id: CAPTION_STYLE_WORD_HIGHLIGHT_ID.to_string(),
+                name: "Word Highlight".to_string(),
+                description: Some(
+                    "High-contrast active-word pill highlight with crisp white typography, dark outline, and drop shadow."
+                        .to_string(),
+                ),
+                style: CaptionStyle {
+                    mode: CaptionAnimationMode::WordHighlight,
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: None,
+                    font_weight: 700,
+                    active_font_weight: 700,
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                    max_words_per_line: 4,
+                    max_gap_ticks: None,
+                    base_color: ColorRgba::from_u8(241, 245, 249, 255),
+                    active_color: ColorRgba::from_u8(255, 255, 255, 255),
+                    spoken_color: ColorRgba::from_u8(241, 245, 249, 255),
+                    scale_curve: CaptionScaleCurve {
+                        base_scale: 1.0,
+                        peak_scale: 1.08,
+                        settle_scale: 1.05,
+                        peak_at: 0.25,
+                        easing: CaptionEasing::EaseOutCubic,
+                    },
+                    background_pill: Some(CaptionPillStyle {
+                        scope: CaptionPillScope::ActiveWord,
+                        color: ColorRgba::from_u8(230, 45, 58, 235),
+                        padding_x: 8.0,
+                        padding_y: 4.0,
+                        corner_radius: 8.0,
+                    }),
+                    outline: Some(CaptionOutlineStyle {
+                        color: ColorRgba::from_u8(11, 16, 32, 255),
+                        width_px: 2.0,
+                    }),
+                    shadow: Some(CaptionShadowStyle {
+                        color: ColorRgba::from_u8(0, 0, 0, 180),
+                        offset_x: 0.0,
+                        offset_y: 2.0,
+                        blur_px: 2.0,
+                    }),
+                },
+            },
+            CaptionStylePreset {
+                id: CAPTION_STYLE_POP_ID.to_string(),
+                name: "Pop Emphasis".to_string(),
+                description: Some(
+                    "Energetic spring-pop active-word scale curve with electric cyan emphasis, active-word pill, heavy outline, and drop shadow."
+                        .to_string(),
+                ),
+                style: CaptionStyle {
+                    mode: CaptionAnimationMode::Pop,
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: None,
+                    font_weight: 700,
+                    active_font_weight: 700,
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                    max_words_per_line: 3,
+                    max_gap_ticks: None,
+                    base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                    active_color: ColorRgba::from_u8(56, 189, 248, 255),
+                    spoken_color: ColorRgba::from_u8(203, 213, 225, 255),
+                    scale_curve: CaptionScaleCurve {
+                        base_scale: 1.0,
+                        peak_scale: 1.32,
+                        settle_scale: 1.14,
+                        peak_at: 0.28,
+                        easing: CaptionEasing::SpringPop,
+                    },
+                    background_pill: Some(CaptionPillStyle {
+                        scope: CaptionPillScope::ActiveWord,
+                        color: ColorRgba::from_u8(30, 27, 75, 224),
+                        padding_x: 10.0,
+                        padding_y: 5.0,
+                        corner_radius: 10.0,
+                    }),
+                    outline: Some(CaptionOutlineStyle {
+                        color: ColorRgba::from_u8(9, 13, 22, 255),
+                        width_px: 3.0,
+                    }),
+                    shadow: Some(CaptionShadowStyle {
+                        color: ColorRgba::from_u8(0, 0, 0, 204),
+                        offset_x: 0.0,
+                        offset_y: 3.0,
+                        blur_px: 3.0,
+                    }),
+                },
             },
         ],
     }

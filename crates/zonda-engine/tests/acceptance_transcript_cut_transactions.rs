@@ -268,7 +268,7 @@ fn eval_triple(project: &Project, t: Ticks) -> (Option<Ticks>, Option<Ticks>, Op
             EvaluatedLayer::Video(v) => video_src = Some(v.source_time),
             EvaluatedLayer::Audio(a) => audio_src = Some(a.source_time),
             EvaluatedLayer::Text(txt) => caption_text = Some(txt.text),
-            EvaluatedLayer::Image(_) => {}
+            EvaluatedLayer::Image(_) | EvaluatedLayer::Caption(_) => {}
         }
     }
     (video_src, audio_src, caption_text)

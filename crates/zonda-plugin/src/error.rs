@@ -40,6 +40,9 @@ pub enum PluginError {
     #[error("social copy template `{template_id}` not found")]
     CopyTemplateNotFound { template_id: String },
 
+    #[error("caption style preset `{preset_id}` not found")]
+    CaptionStyleNotFound { preset_id: String },
+
     #[error("media tool output exceeds maximum size ({actual} bytes > {max} bytes)")]
     OutputTooLarge { actual: u64, max: usize },
 

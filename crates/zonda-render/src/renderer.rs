@@ -3,14 +3,17 @@ use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
-    ColorRgba, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene,
-    EvaluatedTextLayer, EvaluatedVideoLayer, MAX_CANVAS_DIMENSION, Transform2D,
+    ColorRgba, EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer,
+    EvaluatedScene, EvaluatedTextLayer, EvaluatedVideoLayer, MAX_CANVAS_DIMENSION, Transform2D,
     resolve_project_asset_path,
 };
 
 use crate::error::RenderError;
 use crate::image_io::decode_image_file_bounded;
-use crate::text::{RasterizedText, TextCacheKey, TextEngine, TextLayoutMetrics, validate_text_layer};
+use crate::text::{
+    RasterizedText, TextCacheKey, TextEngine, TextLayoutMetrics, validate_caption_layer,
+    validate_text_layer,
+};
 
 const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
@@ -671,6 +674,15 @@ impl SceneRenderer {
                 EvaluatedLayer::Text(text) => {
                     self.prepare_single_text_layer(device, queue, max_dim, text, &frame_text_keys)?;
                 }
+                EvaluatedLayer::Caption(caption) => {
+                    self.prepare_single_caption_layer(
+                        device,
+                        queue,
+                        max_dim,
+                        caption,
+                        &frame_text_keys,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -726,6 +738,15 @@ impl SceneRenderer {
         self.text_engine.shape_text_layer(layer)
     }
 
+    /// Shapes an animated multilingual caption layer via Parley/HarfRust and returns its layout
+    /// metrics (wrapped width/height, line count, glyph count, and canonical BCP-47 language tag).
+    pub fn shape_caption_layer(
+        &mut self,
+        layer: &EvaluatedCaptionLayer,
+    ) -> Result<TextLayoutMetrics, RenderError> {
+        self.text_engine.shape_caption_layer(layer)
+    }
+
     /// Shapes, rasterizes, and uploads GPU textures for every text layer in `scene` without
     /// requiring a project directory on disk (useful before direct `render_into_pass` calls).
     pub fn prepare_text_layers(
@@ -745,8 +766,28 @@ impl SceneRenderer {
 
         let scene_text_keys = collect_text_keys(&scene.layers)?;
         for layer in &scene.layers {
-            if let EvaluatedLayer::Text(text_layer) = layer {
-                self.prepare_single_text_layer(device, queue, max_dim, text_layer, &scene_text_keys)?;
+            match layer {
+                EvaluatedLayer::Text(text_layer) => {
+                    self.prepare_single_text_layer(
+                        device,
+                        queue,
+                        max_dim,
+                        text_layer,
+                        &scene_text_keys,
+                    )?;
+                }
+                EvaluatedLayer::Caption(caption_layer) => {
+                    self.prepare_single_caption_layer(
+                        device,
+                        queue,
+                        max_dim,
+                        caption_layer,
+                        &scene_text_keys,
+                    )?;
+                }
+                EvaluatedLayer::Image(_)
+                | EvaluatedLayer::Video(_)
+                | EvaluatedLayer::Audio(_) => {}
             }
         }
 
@@ -773,6 +814,40 @@ impl SceneRenderer {
         }
 
         let rasterized = self.text_engine.rasterize_text_layer(layer, max_dim)?;
+        self.upload_rasterized_text_entry(device, queue, key, rasterized, protected_keys)
+    }
+
+    fn prepare_single_caption_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        max_dim: u32,
+        layer: &EvaluatedCaptionLayer,
+        protected_keys: &HashSet<TextCacheKey>,
+    ) -> Result<(), RenderError> {
+        let _ = validate_caption_layer(layer)?;
+        let key = TextCacheKey::from_caption_layer(layer);
+
+        let already_prepared = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.text_textures.contains_key(&key));
+        if already_prepared {
+            return Ok(());
+        }
+
+        let rasterized = self.text_engine.rasterize_caption_layer(layer, max_dim)?;
+        self.upload_rasterized_text_entry(device, queue, key, rasterized, protected_keys)
+    }
+
+    fn upload_rasterized_text_entry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: TextCacheKey,
+        rasterized: Option<RasterizedText>,
+        protected_keys: &HashSet<TextCacheKey>,
+    ) -> Result<(), RenderError> {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
 
         match rasterized {
@@ -927,6 +1002,15 @@ impl SceneRenderer {
                 EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
                 EvaluatedLayer::Text(text) => {
                     self.prepare_single_text_layer(device, queue, max_dim, text, &scene_text_keys)?;
+                }
+                EvaluatedLayer::Caption(caption) => {
+                    self.prepare_single_caption_layer(
+                        device,
+                        queue,
+                        max_dim,
+                        caption,
+                        &scene_text_keys,
+                    )?;
                 }
             }
         }
@@ -1252,6 +1336,52 @@ impl SceneRenderer {
                     let Some(CachedTextEntry::Texture(cached)) = gpu.text_textures.get(&key) else {
                         return Err(RenderError::MissingPreparedText {
                             layer_id: text.layer_id.clone(),
+                        });
+                    };
+                    if let Some(rgba_pipeline) = gpu.pipelines.get(&params.format) {
+                        pass.set_pipeline(rgba_pipeline);
+                    }
+                    pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+                    pass.set_bind_group(1, &cached.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+                EvaluatedLayer::Caption(caption) => {
+                    let _ = validate_caption_layer(caption)?;
+                    let key = TextCacheKey::from_caption_layer(caption);
+                    let Some(entry) = gpu.text_textures.get(&key) else {
+                        return Err(RenderError::MissingPreparedText {
+                            layer_id: caption.track_id.clone(),
+                        });
+                    };
+                    let CachedTextEntry::Texture(cached_meta) = entry else {
+                        continue;
+                    };
+                    let corners = compute_text_quad_ndc(
+                        caption.transform,
+                        cached_meta.layout_width,
+                        cached_meta.layout_height,
+                        cached_meta.offset_x,
+                        cached_meta.offset_y,
+                        cached_meta.width,
+                        cached_meta.height,
+                        frame.canvas_width,
+                        frame.canvas_height,
+                        params,
+                    );
+                    let layer_uniform = LayerUniforms {
+                        corners,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        flags: [
+                            (caption.opacity * slot_opacity).clamp(0.0, 1.0),
+                            srgb_flag,
+                            0.0,
+                            0.0,
+                        ],
+                    };
+                    let offset = gpu.write_uniform_slot(queue, &layer_uniform);
+                    let Some(CachedTextEntry::Texture(cached)) = gpu.text_textures.get(&key) else {
+                        return Err(RenderError::MissingPreparedText {
+                            layer_id: caption.track_id.clone(),
                         });
                     };
                     if let Some(rgba_pipeline) = gpu.pipelines.get(&params.format) {
@@ -1636,8 +1766,13 @@ fn evict_unprotected_text_cache(gpu: &mut GpuState, protected_keys: &HashSet<Tex
 fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>, RenderError> {
     let mut keys = HashSet::new();
     for layer in layers {
-        if let EvaluatedLayer::Text(text) = layer {
-            keys.insert(TextCacheKey::from_layer(text));
+        let key = match layer {
+            EvaluatedLayer::Text(text) => Some(TextCacheKey::from_layer(text)),
+            EvaluatedLayer::Caption(caption) => Some(TextCacheKey::from_caption_layer(caption)),
+            EvaluatedLayer::Image(_) | EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => None,
+        };
+        if let Some(k) = key {
+            keys.insert(k);
             if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
                 return Err(RenderError::TextLayoutExceededLimits {
                     reason: format!(

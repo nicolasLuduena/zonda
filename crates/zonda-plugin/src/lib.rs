@@ -10,6 +10,7 @@
 
 mod brand_kit;
 mod builtin;
+mod caption_style;
 mod error;
 mod manifest;
 mod media_tool;
@@ -27,14 +28,21 @@ pub use brand_kit::{
 };
 pub use builtin::{
     BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID, BUILTIN_BRAND_KITS_PLUGIN_ID,
-    BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, BUILTIN_SOCIAL_COPY_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID,
-    BUILTIN_WHISPER_TOOL_ID, COPY_GUIDE_CAROUSEL_ID, COPY_GUIDE_LINKEDIN_ID, COPY_GUIDE_REELS_ID,
-    COPY_GUIDE_SHORTS_ID, COPY_GUIDE_TIKTOK_ID, COPY_GUIDE_X_POST_ID,
-    COPY_TEMPLATE_CAROUSEL_SLIDES_ID, COPY_TEMPLATE_LINKEDIN_POST_ID,
-    COPY_TEMPLATE_REELS_CAPTION_ID, COPY_TEMPLATE_SHORTS_POST_ID, COPY_TEMPLATE_TIKTOK_HOOK_ID,
-    PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16, PRESET_ID_16_9, builtin_brand_kit_manifests,
+    BUILTIN_CAPTION_STYLES_PLUGIN_ID, BUILTIN_PLATFORM_PRESETS_PLUGIN_ID,
+    BUILTIN_SOCIAL_COPY_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, BUILTIN_WHISPER_TOOL_ID,
+    CAPTION_STYLE_KARAOKE_ID, CAPTION_STYLE_POP_ID, CAPTION_STYLE_WORD_HIGHLIGHT_ID,
+    COPY_GUIDE_CAROUSEL_ID, COPY_GUIDE_LINKEDIN_ID, COPY_GUIDE_REELS_ID, COPY_GUIDE_SHORTS_ID,
+    COPY_GUIDE_TIKTOK_ID, COPY_GUIDE_X_POST_ID, COPY_TEMPLATE_CAROUSEL_SLIDES_ID,
+    COPY_TEMPLATE_LINKEDIN_POST_ID, COPY_TEMPLATE_REELS_CAPTION_ID, COPY_TEMPLATE_SHORTS_POST_ID,
+    COPY_TEMPLATE_TIKTOK_HOOK_ID, PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16, PRESET_ID_16_9,
+    builtin_brand_kit_manifests, builtin_caption_styles_manifest,
     builtin_platform_presets_manifest, builtin_social_copy_manifest, builtin_starter_skills,
     builtin_whisper_media_tool_manifest,
+};
+pub use caption_style::{
+    ApplyCaptionStyleOptions, CAPTION_STYLE_MANIFEST_FILE_NAME, CaptionStylePackManifest,
+    CaptionStylePreset, MAX_CAPTION_STYLE_DESCRIPTION_BYTES, MAX_CAPTION_STYLES_PER_MANIFEST,
+    read_applied_caption_styles,
 };
 pub use error::PluginError;
 pub use manifest::{
@@ -52,8 +60,8 @@ pub use media_tool::{
 };
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,
-    PluginWarning, PluginWarningCode, ResolvedBrandKit, ResolvedCopyGuide, ResolvedCopyTemplate,
-    ResolvedMediaTool, ResolvedPlatformPreset,
+    PluginWarning, PluginWarningCode, ResolvedBrandKit, ResolvedCaptionStyle, ResolvedCopyGuide,
+    ResolvedCopyTemplate, ResolvedMediaTool, ResolvedPlatformPreset,
 };
 pub use social_copy::{
     CopyGuideEvaluation, CopyLimitStatus, CopyLintCode, CopyLintDiagnostic, CopyLintSeverity,
