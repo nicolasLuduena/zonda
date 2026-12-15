@@ -1012,6 +1012,67 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                     let _ = project.ext.remove(namespace);
                 }
             },
+            DiffOp::VariableDefined { variable } => {
+                if project.variables.contains_key(&variable.id) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("variable `{}` already exists in mirror", variable.id),
+                    });
+                }
+                project
+                    .variables
+                    .insert(variable.id.clone(), variable.clone());
+            }
+            DiffOp::VariableRemoved { variable_id } => {
+                if project.variables.remove(variable_id).is_none() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` not found"),
+                    });
+                }
+            }
+            DiffOp::VariableUpdated {
+                variable_id,
+                old_value,
+                new_value,
+                old_ext,
+                new_ext,
+            } => {
+                let existing = project.variables.get_mut(variable_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` not found"),
+                    }
+                })?;
+                if existing.value != *old_value || existing.ext != *old_ext {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` state diverged in mirror"),
+                    });
+                }
+                existing.value = new_value.clone();
+                existing.ext = new_ext.clone();
+            }
+            DiffOp::LayerVariableBound {
+                composition_id,
+                page_id,
+                layer_id,
+                property,
+                old_variable_id,
+                new_variable_id,
+            } => {
+                let current = project.layer_binding(composition_id, page_id, layer_id, *property);
+                if current != old_variable_id.as_ref() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "layer variable binding `{composition_id}/{page_id}/{layer_id}:{property}` diverged in mirror"
+                        ),
+                    });
+                }
+                let _ = project.set_layer_binding(
+                    composition_id.clone(),
+                    page_id.clone(),
+                    layer_id.clone(),
+                    *property,
+                    new_variable_id.clone(),
+                );
+            }
         }
     }
     Ok(())
