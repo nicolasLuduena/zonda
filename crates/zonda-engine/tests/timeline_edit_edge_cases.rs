@@ -510,11 +510,13 @@ fn caption_track_supports_trim_split_move_and_ripple_delete_and_rejects_cross_ki
         "tr-1".to_string(),
         TranscriptAsset {
             id: "tr-1".to_string(),
-            source_media_id: "v1".to_string(),
+            source_media_id: Some("v1".to_string()),
             language: "en".to_string(),
             asset_path: "assets/transcripts/tr-1.json".to_string(),
             sha256: "c".repeat(64),
+            size_bytes: 256,
             word_count: 4,
+            duration: two_secs,
         },
     );
 

@@ -175,11 +175,31 @@ fn validate_clip_source_bounds(check: &SourceBoundsCheck<'_>) -> Result<(), Engi
             }
         }
         TrackKind::Caption => {
-            if !transcripts.contains_key(media_id) {
+            let Some(transcript) = transcripts.get(media_id) else {
                 return Err(EngineError::Doc(DocError::MissingReference {
                     kind: "transcript",
                     id: media_id.to_string(),
                 }));
+            };
+            if transcript.duration > Ticks::ZERO {
+                let den = i128::from(playback_rate.den());
+                let lhs = i128::from(source_in.as_i64())
+                    .checked_mul(den)
+                    .and_then(|s| {
+                        i128::from(duration.as_i64())
+                            .checked_mul(i128::from(playback_rate.num()))
+                            .and_then(|d| s.checked_add(d))
+                    })
+                    .ok_or(DocError::Time(TimeError::Overflow))?;
+                let rhs = i128::from(transcript.duration.as_i64())
+                    .checked_mul(den)
+                    .ok_or(DocError::Time(TimeError::Overflow))?;
+                if lhs > rhs {
+                    return Err(EngineError::SourceBoundsOutOfRange {
+                        clip_id: clip_id.to_string(),
+                        reason: "source_out exceeds transcript duration",
+                    });
+                }
             }
         }
     }
