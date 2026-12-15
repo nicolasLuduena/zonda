@@ -222,11 +222,18 @@ fn inspect_missing_media_flags_symlinks_directories_and_missing_copied_assets() 
 }
 
 #[test]
-fn probe_image_file_is_read_only_and_rejects_symlinks_and_corrupt_bytes() {
+fn probe_image_file_is_read_only_and_rejects_symlinks_truncated_and_corrupt_bytes() {
     let tmp = TempDir::new().expect("tempdir");
+    let fixture_png = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .join("tests")
+        .join("fixtures")
+        .join("a2_sample_quad.png");
     let img_path = tmp.path().join("hero.png");
-    let bytes = minimal_png(120, 80);
-    fs::write(&img_path, &bytes).expect("write png");
+    fs::copy(&fixture_png, &img_path).expect("copy real png fixture");
+    let expected_len = fs::metadata(&img_path).expect("fixture meta").len();
 
     let sha_before = sha256_file(&img_path).expect("sha before");
     let mtime_before = fs::metadata(&img_path)
@@ -234,9 +241,9 @@ fn probe_image_file_is_read_only_and_rejects_symlinks_and_corrupt_bytes() {
         .modified()
         .expect("mtime before");
 
-    let (w, h, size, sha) = probe_image_file(&img_path).expect("probe png");
-    assert_eq!((w, h), (120, 80));
-    assert_eq!(size, bytes.len() as u64);
+    let (w, h, size, sha) = probe_image_file(&img_path).expect("probe real png");
+    assert!(w > 0 && h > 0);
+    assert_eq!(size, expected_len);
     assert_eq!(sha, sha_before);
     assert_eq!(sha256_file(&img_path).expect("sha after"), sha_before);
     assert_eq!(
@@ -245,6 +252,14 @@ fn probe_image_file_is_read_only_and_rejects_symlinks_and_corrupt_bytes() {
             .modified()
             .expect("mtime after"),
         mtime_before
+    );
+
+    // Header-only truncated PNG must be rejected by probe_image_file.
+    let truncated_png = tmp.path().join("truncated.png");
+    fs::write(&truncated_png, minimal_png(120, 80)).expect("write header-only png");
+    assert!(
+        probe_image_file(&truncated_png).is_err(),
+        "truncated header-only PNG must be rejected"
     );
 
     let corrupt_path = tmp.path().join("corrupt.png");

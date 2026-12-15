@@ -37,7 +37,8 @@ pub use error::MediaError;
 pub use handoff::{ColorRange, ColorSpace, FrameHandoff, HandoffStats, VideoFrame};
 pub use import::{ImportOptions, smart_media_import};
 pub use relink::{
-    ConsolidateEntry, ConsolidateReport, MAX_RELINK_SEARCH_DEPTH, MAX_RELINK_SEARCH_ENTRIES,
-    RelinkMatchKind, RelinkOptions, RelinkOutcome, consolidate_project_media,
-    find_relink_candidate, relink_missing_media_from_dir, relink_smart_media,
+    ConsolidateEntry, ConsolidateReport, MAX_BULK_MEDIA_BATCH, MAX_RELINK_SEARCH_DEPTH,
+    MAX_RELINK_SEARCH_ENTRIES, RelinkMatchKind, RelinkOptions, RelinkOutcome,
+    consolidate_project_media, find_relink_candidate, relink_missing_media_from_dir,
+    relink_smart_media,
 };

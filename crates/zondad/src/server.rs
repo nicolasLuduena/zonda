@@ -1251,11 +1251,12 @@ async fn handle_media_relink(
         .collect();
     let tx = Transaction::new(label, commands)?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
-
     let base_revision = diff.base_revision;
     let revision = diff.revision;
-    let missing_media = inspect_missing_media(&canonical_dir, session.engine.project())?;
+    // Post-commit bookkeeping must never suppress the committed result or diff broadcast.
+    let _ = session.refresh_hashes();
+    let missing_media =
+        inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
 
     let _ = state.ws_tx.send(WsServerMessage::Diff {
         project_dir: project_dir_str.clone(),
@@ -1326,21 +1327,21 @@ async fn handle_media_consolidate(
     let tx = match Transaction::new("Consolidate media into project", commands) {
         Ok(tx) => tx,
         Err(err) => {
-            report.rollback_created_files();
+            report.rollback_created_files(&canonical_dir);
             return Err(ApiError(DaemonError::Proto(err)));
         }
     };
     let diff = match session.engine.commit(tx, now_rfc3339()) {
         Ok(diff) => diff,
         Err(err) => {
-            report.rollback_created_files();
+            report.rollback_created_files(&canonical_dir);
             return Err(ApiError(DaemonError::Engine(err)));
         }
     };
-    session.refresh_hashes()?;
-
     let base_revision = diff.base_revision;
     let revision = diff.revision;
+    // Post-commit bookkeeping must never suppress the committed result or diff broadcast.
+    let _ = session.refresh_hashes();
     let _ = state.ws_tx.send(WsServerMessage::Diff {
         project_dir: project_dir_str.clone(),
         base_revision,
@@ -2531,7 +2532,8 @@ impl IntoResponse for ApiError {
                 | MediaError::InvalidDimensions { .. }
                 | MediaError::UnsupportedFormat { .. }
                 | MediaError::KindMismatch { .. }
-                | MediaError::ChecksumMismatch { .. },
+                | MediaError::ChecksumMismatch { .. }
+                | MediaError::BatchLimitExceeded { .. },
             )
             | DaemonError::Render(
                 RenderError::Doc(_)

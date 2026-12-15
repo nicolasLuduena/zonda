@@ -83,6 +83,9 @@ pub enum MediaError {
         search_dir: PathBuf,
     },
 
+    #[error("bulk media operation exceeds maximum batch limit ({actual} > {max})")]
+    BatchLimitExceeded { actual: usize, max: usize },
+
     #[error("I/O error at {}: {source}", path.display())]
     Io {
         path: PathBuf,

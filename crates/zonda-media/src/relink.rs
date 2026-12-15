@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -6,8 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, MissingMedia,
-    Project, SmartMedia, inspect_missing_media, probe_image_file, resolve_smart_media_path,
-    sha256_file, validate_asset_file_name, validate_identifier, validate_no_traversal,
+    Project, SmartMedia, inspect_missing_media, load_project_dir, probe_image_file,
+    resolve_smart_media_path, sha256_file, validate_asset_file_name, validate_identifier,
+    validate_no_traversal,
 };
 use zonda_time::Ticks;
 
@@ -24,6 +25,10 @@ pub const MAX_RELINK_SEARCH_DEPTH: usize = 8;
 
 /// Maximum filesystem entries inspected during a single search-directory Relink Missing Media scan.
 pub const MAX_RELINK_SEARCH_ENTRIES: usize = 4_096;
+
+/// Maximum Smart Media assets processed in a single atomic bulk relink or consolidate Transaction
+/// (aligned with `zonda-proto`'s `DEFAULT_MAX_COMMANDS_PER_TX = 256`).
+pub const MAX_BULK_MEDIA_BATCH: usize = 256;
 
 /// Options controlling Relink Missing Media validation and matching.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,7 +78,7 @@ pub struct ConsolidateEntry {
 }
 
 /// Output of [`consolidate_project_media`], including updated [`SmartMedia`] records and any newly
-/// created files in `<project>/assets/` so callers can clean up if a Transaction commit fails.
+/// created files in `<project>/assets/` so callers can clean up safely if a Transaction commit fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsolidateReport {
     pub consolidated: Vec<ConsolidateEntry>,
@@ -82,11 +87,41 @@ pub struct ConsolidateReport {
 }
 
 impl ConsolidateReport {
-    /// Removes files newly created in `<project>/assets/` by this consolidate call (best-effort)
-    /// without touching pre-existing assets or external source files.
-    pub fn rollback_created_files(&self) {
+    /// Removes files newly created in `<project>/assets/` by this consolidate call ONLY when the
+    /// persisted `zonda.json` on disk no longer references them (never breaking a saved project if
+    /// an earlier restore failed, and never touching pre-existing assets or external source files).
+    pub fn rollback_created_files(&self, project_dir: &Path) {
+        if self.created_asset_files.is_empty() {
+            return;
+        }
+        let Ok((canonical_project, persisted)) = load_project_dir(project_dir) else {
+            // If we cannot verify the persisted project document, preserve created files rather
+            // than risking broken references in `zonda.json`.
+            return;
+        };
+
+        let mut referenced_paths = BTreeSet::new();
+        for media in persisted.media.values() {
+            if matches!(
+                media.storage,
+                MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset
+            ) {
+                let candidate = canonical_project.join(&media.asset_path);
+                let _ = referenced_paths.insert(candidate.clone());
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    let _ = referenced_paths.insert(canon);
+                }
+            }
+        }
+
         for path in &self.created_asset_files {
-            let _ = fs::remove_file(path);
+            let is_referenced = referenced_paths.contains(path)
+                || fs::canonicalize(path)
+                    .ok()
+                    .is_some_and(|canon| referenced_paths.contains(&canon));
+            if !is_referenced {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -105,7 +140,7 @@ struct ProbedMedia {
 ///
 /// Enforces:
 /// - No `..` traversal or NUL bytes in `project_dir` or `candidate_path`.
-/// - `candidate_path` is a regular, readable, non-symlink file.
+/// - `candidate_path` is a valid UTF-8, regular, readable, non-symlink file.
 /// - Supported media container/header matching `existing.kind`.
 /// - Optional exact SHA-256 verification when `options.require_checksum_match` is `true`.
 pub fn relink_smart_media(
@@ -223,6 +258,209 @@ pub fn relink_smart_media(
     })
 }
 
+/// Request-local bounded index over a search directory so bulk relink traverses the directory once
+/// and hashes/probes each candidate file at most once.
+struct RelinkSearchIndex {
+    by_size: BTreeMap<u64, Vec<PathBuf>>,
+    by_name: BTreeMap<String, Vec<PathBuf>>,
+    sha256_cache: HashMap<PathBuf, Option<String>>,
+    probe_cache: HashMap<PathBuf, Option<MediaKind>>,
+    first_io_error: Option<(PathBuf, std::io::Error)>,
+}
+
+impl RelinkSearchIndex {
+    fn build(
+        search_dir: &Path,
+        needed_sizes: &BTreeSet<u64>,
+        needed_names: &BTreeSet<String>,
+    ) -> Result<Self, MediaError> {
+        validate_no_traversal(search_dir)?;
+        let root_lstat = fs::symlink_metadata(search_dir).map_err(|source| MediaError::Io {
+            path: search_dir.to_path_buf(),
+            source,
+        })?;
+        if root_lstat.file_type().is_symlink() {
+            return Err(MediaError::Doc(DocError::PathTraversal {
+                path: search_dir.to_path_buf(),
+            }));
+        }
+        if !root_lstat.is_dir() {
+            return Err(MediaError::Doc(DocError::NotADirectory {
+                path: search_dir.to_path_buf(),
+            }));
+        }
+
+        let canonical_root = fs::canonicalize(search_dir).map_err(|source| MediaError::Io {
+            path: search_dir.to_path_buf(),
+            source,
+        })?;
+
+        let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut first_io_error: Option<(PathBuf, std::io::Error)> = None;
+        let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
+        let mut visited: usize = 0;
+
+        while let Some((dir, depth)) = stack.pop() {
+            if visited >= MAX_RELINK_SEARCH_ENTRIES {
+                break;
+            }
+            let read_dir = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(err) => {
+                    if first_io_error.is_none() {
+                        first_io_error = Some((dir, err));
+                    }
+                    continue;
+                }
+            };
+
+            // Consume the shared entry budget BEFORE collecting or sorting directory entries.
+            let remaining = MAX_RELINK_SEARCH_ENTRIES.saturating_sub(visited);
+            let mut children: Vec<PathBuf> = Vec::new();
+            for entry_res in read_dir {
+                if children.len() >= remaining {
+                    break;
+                }
+                visited = visited.saturating_add(1);
+                match entry_res {
+                    Ok(entry) => children.push(entry.path()),
+                    Err(err) => {
+                        if first_io_error.is_none() {
+                            first_io_error = Some((dir.clone(), err));
+                        }
+                    }
+                }
+            }
+            children.sort();
+
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            for child in children {
+                let lstat = match fs::symlink_metadata(&child) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        if first_io_error.is_none() {
+                            first_io_error = Some((child, err));
+                        }
+                        continue;
+                    }
+                };
+                if lstat.file_type().is_symlink() {
+                    continue;
+                }
+                let canonical_child = match fs::canonicalize(&child) {
+                    Ok(canon) => canon,
+                    Err(err) => {
+                        if first_io_error.is_none() {
+                            first_io_error = Some((child, err));
+                        }
+                        continue;
+                    }
+                };
+                if !canonical_child.starts_with(&canonical_root) {
+                    continue;
+                }
+                if lstat.is_dir() {
+                    if depth < MAX_RELINK_SEARCH_DEPTH {
+                        subdirs.push(canonical_child);
+                    }
+                    continue;
+                }
+                if !lstat.is_file() || lstat.len() == 0 {
+                    continue;
+                }
+                // Skip non-UTF-8 paths cleanly before FFmpeg probing (ffmpeg-next requires UTF-8).
+                if canonical_child.to_str().is_none() {
+                    continue;
+                }
+
+                let file_len = lstat.len();
+                if needed_sizes.contains(&file_len) {
+                    by_size
+                        .entry(file_len)
+                        .or_default()
+                        .push(canonical_child.clone());
+                }
+                if let Some(name) = canonical_child.file_name().and_then(|n| n.to_str())
+                    && needed_names.contains(name)
+                {
+                    by_name
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(canonical_child);
+                }
+            }
+
+            // Push subdirectories in reverse sorted order so DFS pops them in sorted order.
+            for subdir in subdirs.into_iter().rev() {
+                stack.push((subdir, depth.saturating_add(1)));
+            }
+        }
+
+        Ok(Self {
+            by_size,
+            by_name,
+            sha256_cache: HashMap::new(),
+            probe_cache: HashMap::new(),
+            first_io_error,
+        })
+    }
+
+    fn cached_sha256(&mut self, path: &Path) -> Option<String> {
+        if let Some(cached) = self.sha256_cache.get(path) {
+            return cached.clone();
+        }
+        let computed = sha256_file(path).ok();
+        self.sha256_cache.insert(path.to_path_buf(), computed.clone());
+        computed
+    }
+
+    fn cached_probe_kind(&mut self, path: &Path) -> Option<MediaKind> {
+        if let Some(cached) = self.probe_cache.get(path) {
+            return *cached;
+        }
+        let probed = probe_media_read_only(path).ok().map(|p| p.kind);
+        self.probe_cache.insert(path.to_path_buf(), probed);
+        probed
+    }
+
+    fn find_for_missing(
+        &mut self,
+        missing: &MissingMedia,
+        options: RelinkOptions,
+    ) -> Option<(PathBuf, RelinkMatchKind)> {
+        // 1. Exact byte-size + SHA-256 checksum match (highest priority, even if renamed).
+        if let Some(same_size) = self.by_size.get(&missing.last_known_size_bytes).cloned() {
+            for candidate in same_size {
+                if self.cached_sha256(&candidate).as_deref() == Some(missing.last_known_sha256.as_str())
+                    && self.cached_probe_kind(&candidate) == Some(missing.kind)
+                {
+                    return Some((candidate, RelinkMatchKind::SearchSha256));
+                }
+            }
+        }
+
+        // 2. Filename match fallback when strict checksum matching is disabled.
+        if !options.require_checksum_match
+            && let Some(expected_name) =
+                extract_expected_file_name(&missing.expected_path, missing.storage)
+            && let Some(same_name) = self.by_name.get(expected_name).cloned()
+        {
+            for candidate in same_name {
+                if self.cached_probe_kind(&candidate) == Some(missing.kind) {
+                    return Some((candidate, RelinkMatchKind::SearchFilename));
+                }
+            }
+        }
+
+        None
+    }
+
+    fn take_first_io_error(&mut self) -> Option<(PathBuf, std::io::Error)> {
+        self.first_io_error.take()
+    }
+}
+
 /// Scans `search_dir` (strictly bounded by [`MAX_RELINK_SEARCH_DEPTH`] and
 /// [`MAX_RELINK_SEARCH_ENTRIES`], never following symlinks) to locate a relocated file for
 /// `missing`.
@@ -231,114 +469,36 @@ pub fn relink_smart_media(
 /// 1. Exact byte-size + SHA-256 checksum match (`RelinkMatchKind::SearchSha256`), even if renamed.
 /// 2. Matching filename + compatible probed [`MediaKind`] (`RelinkMatchKind::SearchFilename`),
 ///    when `options.require_checksum_match` is `false`.
+///
+/// If no match is found and an I/O error prevented reading one or more subdirectories or entries,
+/// returns that [`MediaError::Io`] instead of silently reporting no match.
 pub fn find_relink_candidate(
     search_dir: &Path,
     missing: &MissingMedia,
     options: RelinkOptions,
 ) -> Result<Option<(PathBuf, RelinkMatchKind)>, MediaError> {
-    validate_no_traversal(search_dir)?;
-    let root_lstat = fs::symlink_metadata(search_dir).map_err(|source| MediaError::Io {
-        path: search_dir.to_path_buf(),
-        source,
-    })?;
-    if root_lstat.file_type().is_symlink() {
-        return Err(MediaError::Doc(DocError::PathTraversal {
-            path: search_dir.to_path_buf(),
-        }));
-    }
-    if !root_lstat.is_dir() {
-        return Err(MediaError::Doc(DocError::NotADirectory {
-            path: search_dir.to_path_buf(),
-        }));
+    let mut needed_sizes = BTreeSet::new();
+    let _ = needed_sizes.insert(missing.last_known_size_bytes);
+    let mut needed_names = BTreeSet::new();
+    if !options.require_checksum_match
+        && let Some(name) = extract_expected_file_name(&missing.expected_path, missing.storage)
+    {
+        let _ = needed_names.insert(name.to_string());
     }
 
-    let canonical_root = fs::canonicalize(search_dir).map_err(|source| MediaError::Io {
-        path: search_dir.to_path_buf(),
-        source,
-    })?;
-
-    let expected_name = extract_expected_file_name(&missing.expected_path);
-    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
-    let mut visited: usize = 0;
-    let mut filename_candidates: Vec<PathBuf> = Vec::new();
-
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = read_dir
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
-        children.sort();
-
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        for child in children {
-            if visited >= MAX_RELINK_SEARCH_ENTRIES {
-                break;
-            }
-            visited = visited.saturating_add(1);
-
-            let Ok(lstat) = fs::symlink_metadata(&child) else {
-                continue;
-            };
-            if lstat.file_type().is_symlink() {
-                continue;
-            }
-            let Ok(canonical_child) = fs::canonicalize(&child) else {
-                continue;
-            };
-            if !canonical_child.starts_with(&canonical_root) {
-                continue;
-            }
-
-            if lstat.is_dir() {
-                if depth < MAX_RELINK_SEARCH_DEPTH {
-                    subdirs.push(canonical_child);
-                }
-                continue;
-            }
-            if !lstat.is_file() || lstat.len() == 0 {
-                continue;
-            }
-
-            if lstat.len() == missing.last_known_size_bytes
-                && let Ok(hash) = sha256_file(&canonical_child)
-                && hash == missing.last_known_sha256
-                && let Ok(probed) = probe_media_read_only(&canonical_child)
-                && probed.kind == missing.kind
-            {
-                return Ok(Some((canonical_child, RelinkMatchKind::SearchSha256)));
-            }
-
-            if !options.require_checksum_match
-                && let Some(target_name) = expected_name
-                && canonical_child.file_name().and_then(|n| n.to_str()) == Some(target_name)
-            {
-                filename_candidates.push(canonical_child);
-            }
-        }
-
-        // Push subdirectories in reverse sorted order so DFS pops them in sorted order.
-        for subdir in subdirs.into_iter().rev() {
-            stack.push((subdir, depth.saturating_add(1)));
-        }
+    let mut index = RelinkSearchIndex::build(search_dir, &needed_sizes, &needed_names)?;
+    if let Some(found) = index.find_for_missing(missing, options) {
+        return Ok(Some(found));
     }
-
-    if !options.require_checksum_match {
-        for candidate in filename_candidates {
-            if let Ok(probed) = probe_media_read_only(&candidate)
-                && probed.kind == missing.kind
-            {
-                return Ok(Some((candidate, RelinkMatchKind::SearchFilename)));
-            }
-        }
+    if let Some((path, source)) = index.take_first_io_error() {
+        return Err(MediaError::Io { path, source });
     }
-
     Ok(None)
 }
 
-/// Scans `search_dir` to relink missing [`SmartMedia`] entries in `project` (either a specific
-/// `media_id_filter` or all missing media) without mutating any source files on disk.
+/// Scans `search_dir` once (bounded by [`MAX_RELINK_SEARCH_DEPTH`], [`MAX_RELINK_SEARCH_ENTRIES`],
+/// and [`MAX_BULK_MEDIA_BATCH`]) to relink missing [`SmartMedia`] entries in `project` without
+/// mutating any source files on disk.
 pub fn relink_missing_media_from_dir(
     project_dir: &Path,
     project: &Project,
@@ -366,13 +526,36 @@ pub fn relink_missing_media_from_dir(
         None => missing_list,
     };
 
+    if targets.len() > MAX_BULK_MEDIA_BATCH {
+        return Err(MediaError::BatchLimitExceeded {
+            actual: targets.len(),
+            max: MAX_BULK_MEDIA_BATCH,
+        });
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut needed_sizes = BTreeSet::new();
+    let mut needed_names = BTreeSet::new();
+    for diag in &targets {
+        let _ = needed_sizes.insert(diag.last_known_size_bytes);
+        if !options.require_checksum_match
+            && let Some(name) = extract_expected_file_name(&diag.expected_path, diag.storage)
+        {
+            let _ = needed_names.insert(name.to_string());
+        }
+    }
+
+    let mut index = RelinkSearchIndex::build(search_dir, &needed_sizes, &needed_names)?;
     let mut outcomes = Vec::new();
+    let mut unmatched_count: usize = 0;
+
     for diag in &targets {
         let Some(existing) = project.media.get(&diag.media_id) else {
             continue;
         };
-        let found = find_relink_candidate(search_dir, diag, options)?;
-        match found {
+        match index.find_for_missing(diag, options) {
             Some((candidate_path, match_kind)) => {
                 let mut outcome =
                     relink_smart_media(project_dir, existing, &candidate_path, options)?;
@@ -380,7 +563,11 @@ pub fn relink_missing_media_from_dir(
                 outcomes.push(outcome);
             }
             None => {
+                unmatched_count = unmatched_count.saturating_add(1);
                 if media_id_filter.is_some() {
+                    if let Some((path, source)) = index.take_first_io_error() {
+                        return Err(MediaError::Io { path, source });
+                    }
                     return Err(MediaError::RelinkCandidateNotFound {
                         media_id: diag.media_id.clone(),
                         search_dir: search_dir.to_path_buf(),
@@ -390,18 +577,28 @@ pub fn relink_missing_media_from_dir(
         }
     }
 
+    if unmatched_count > 0
+        && outcomes.is_empty()
+        && let Some((path, source)) = index.take_first_io_error()
+    {
+        return Err(MediaError::Io { path, source });
+    }
+
     Ok(outcomes)
 }
 
 /// Non-destructively materializes external [`MediaStorage::PathReference`] assets into
 /// `<project>/assets/` so the Project becomes self-contained and portable:
 ///
+/// - Enforces [`MAX_BULK_MEDIA_BATCH`] upfront before performing any file I/O.
+/// - Pre-validates every target `PathReference` source (exists, regular non-symlink readable file,
+///   and SHA-256 matches `SmartMedia.sha256`) before writing any files into `assets/`.
 /// - Assets `<= 25 MiB`: atomic stream-copy into `<project>/assets/` (`MediaStorage::CopiedAsset`).
 /// - Assets `> 25 MiB`: attempts zero-byte OS CoW reflink (`FICLONE`/`clonefile`) on the same
 ///   filesystem (`MediaStorage::ReflinkedAsset`), falling back to a full atomic stream-copy
 ///   (`MediaStorage::CopiedAsset`) when reflinks are unsupported or cross-device.
-/// - NEVER creates hardlinks or symlinks and NEVER mutates original source files.
-/// - Pre-validates all target `PathReference` sources before writing any files into `assets/`.
+/// - Verifies staged bytes match the expected SHA-256 before atomic no-replace publication.
+/// - NEVER creates hardlinks to source files, NEVER creates symlinks, and NEVER mutates sources.
 pub fn consolidate_project_media(
     project_dir: &Path,
     project: &Project,
@@ -450,6 +647,13 @@ pub fn consolidate_project_media(
                 targets.push(media);
             }
         }
+    }
+
+    if targets.len() > MAX_BULK_MEDIA_BATCH {
+        return Err(MediaError::BatchLimitExceeded {
+            actual: targets.len(),
+            max: MAX_BULK_MEDIA_BATCH,
+        });
     }
 
     if targets.is_empty() {
@@ -587,8 +791,22 @@ pub fn consolidate_project_media(
                 (MediaStorage::CopiedAsset, name, created)
             };
 
+            let published_path = canonical_assets.join(&final_name);
             if created {
-                created_asset_files.push(canonical_assets.join(&final_name));
+                created_asset_files.push(published_path.clone());
+            }
+
+            let published_meta = fs::metadata(&published_path).map_err(|source| MediaError::Io {
+                path: published_path.clone(),
+                source,
+            })?;
+            let published_size = published_meta.len();
+            if published_size != item.size_bytes {
+                return Err(MediaError::ChecksumMismatch {
+                    media_id: item.media.id.clone(),
+                    expected: item.sha256.clone(),
+                    actual: sha256_file(&published_path).unwrap_or_default(),
+                });
             }
 
             let new_rel_path = format!("{ASSETS_DIR_NAME}/{final_name}");
@@ -598,7 +816,7 @@ pub fn consolidate_project_media(
                 storage,
                 asset_path: new_rel_path.clone(),
                 sha256: item.sha256.clone(),
-                size_bytes: item.size_bytes,
+                size_bytes: published_size,
                 width: item.media.width,
                 height: item.media.height,
                 duration: item.media.duration,
@@ -610,7 +828,7 @@ pub fn consolidate_project_media(
                 previous_path: item.media.asset_path.clone(),
                 new_path: new_rel_path,
                 storage,
-                size_bytes: item.size_bytes,
+                size_bytes: published_size,
                 sha256: item.sha256,
                 media: updated_media,
             });
@@ -633,6 +851,10 @@ pub fn consolidate_project_media(
 }
 
 fn probe_media_read_only(canonical_path: &Path) -> Result<ProbedMedia, MediaError> {
+    // Validate UTF-8 path encoding up front because ffmpeg-next's `format::input` panics on
+    // non-UTF-8 Unix paths via `to_str().unwrap()`.
+    let _ = path_to_utf8_string(canonical_path)?;
+
     let mut header_file = File::open(canonical_path).map_err(|source| MediaError::Io {
         path: canonical_path.to_path_buf(),
         source,
@@ -761,9 +983,15 @@ fn determine_relinked_storage(
     ))
 }
 
-fn extract_expected_file_name(expected_path: &str) -> Option<&str> {
-    expected_path
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+fn extract_expected_file_name(expected_path: &str, storage: MediaStorage) -> Option<&str> {
+    match storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => expected_path
+            .rsplit('/')
+            .next()
+            .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".."),
+        MediaStorage::PathReference => Path::new(expected_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".."),
+    }
 }

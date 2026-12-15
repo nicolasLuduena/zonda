@@ -309,8 +309,123 @@ pub fn probe_image_file(source_path: &Path) -> Result<(u32, u32, u64, String), D
     }
 
     let (width, height) = probe_image_dimensions(&bytes, source_path)?;
+    validate_complete_image_structure(&bytes, source_path)?;
     let sha256 = sha256_bytes(&bytes);
     Ok((width, height, size_bytes, sha256))
+}
+
+fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), DocError> {
+    let invalid = |reason: &'static str| DocError::InvalidImage {
+        path: path.to_path_buf(),
+        reason,
+    };
+
+    if bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice()) {
+        // Walk PNG chunks strictly within bounds: require IHDR first, >=1 non-empty IDAT, and IEND.
+        let mut offset: usize = 8;
+        let mut saw_ihdr = false;
+        let mut saw_idat = false;
+        let mut saw_iend = false;
+        while offset < bytes.len() {
+            let Some(len_bytes) = bytes.get(offset..offset.saturating_add(4)) else {
+                return Err(invalid("truncated PNG chunk length"));
+            };
+            let chunk_len = usize::try_from(u32::from_be_bytes(
+                len_bytes.try_into().map_err(|_| invalid("invalid PNG chunk length"))?,
+            ))
+            .map_err(|_| invalid("PNG chunk length overflow"))?;
+            let Some(chunk_type) = bytes.get(offset.saturating_add(4)..offset.saturating_add(8))
+            else {
+                return Err(invalid("truncated PNG chunk type"));
+            };
+            let data_start = offset
+                .checked_add(8)
+                .ok_or_else(|| invalid("PNG chunk offset overflow"))?;
+            let data_end = data_start
+                .checked_add(chunk_len)
+                .ok_or_else(|| invalid("PNG chunk size overflow"))?;
+            let crc_end = data_end
+                .checked_add(4)
+                .ok_or_else(|| invalid("PNG chunk CRC overflow"))?;
+            if crc_end > bytes.len() {
+                return Err(invalid("truncated PNG chunk payload or CRC"));
+            }
+            if !saw_ihdr {
+                if chunk_type != b"IHDR" || chunk_len != 13 {
+                    return Err(invalid("PNG must begin with valid 13-byte IHDR chunk"));
+                }
+                saw_ihdr = true;
+            } else if chunk_type == b"IDAT" {
+                if chunk_len > 0 {
+                    saw_idat = true;
+                }
+            } else if chunk_type == b"IEND" {
+                if chunk_len != 0 {
+                    return Err(invalid("PNG IEND chunk must be empty"));
+                }
+                saw_iend = true;
+                break;
+            }
+            offset = crc_end;
+        }
+        if !saw_ihdr || !saw_idat || !saw_iend {
+            return Err(invalid("incomplete or truncated PNG image data"));
+        }
+        return Ok(());
+    }
+
+    if bytes.get(..2) == Some([0xFF, 0xD8].as_slice()) {
+        // Require an EOI marker (0xFF 0xD9) terminating the JPEG bitstream.
+        let has_eoi = bytes.windows(2).any(|w| w == [0xFF, 0xD9]);
+        if !has_eoi {
+            return Err(invalid("truncated JPEG missing EOI marker"));
+        }
+        return Ok(());
+    }
+
+    if bytes.get(..4) == Some(b"RIFF".as_slice()) && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        let Some(riff_len_bytes) = bytes.get(4..8) else {
+            return Err(invalid("truncated WebP RIFF header"));
+        };
+        let riff_len = usize::try_from(u32::from_le_bytes(
+            riff_len_bytes
+                .try_into()
+                .map_err(|_| invalid("invalid WebP RIFF size"))?,
+        ))
+        .map_err(|_| invalid("WebP RIFF size overflow"))?;
+        let total_expected = riff_len
+            .checked_add(8)
+            .ok_or_else(|| invalid("WebP total size overflow"))?;
+        if total_expected < 16 || bytes.len() < total_expected {
+            return Err(invalid("truncated WebP payload"));
+        }
+        return Ok(());
+    }
+
+    if bytes.get(..2) == Some(b"BM".as_slice()) {
+        let Some(offset_bytes) = bytes.get(10..14) else {
+            return Err(invalid("truncated BMP header"));
+        };
+        let pixel_offset = usize::try_from(u32::from_le_bytes(
+            offset_bytes
+                .try_into()
+                .map_err(|_| invalid("invalid BMP pixel offset"))?,
+        ))
+        .map_err(|_| invalid("BMP pixel offset overflow"))?;
+        if pixel_offset < 54 || bytes.len() <= pixel_offset {
+            return Err(invalid("truncated BMP pixel payload"));
+        }
+        return Ok(());
+    }
+
+    if matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+        if bytes.len() < 14 || !bytes.get(13..).is_some_and(|tail| tail.contains(&0x3B)) {
+            return Err(invalid("truncated GIF missing trailer byte"));
+        }
+        return Ok(());
+    }
+
+    Err(invalid("unsupported or incomplete image format"))
 }
 
 /// Validates and resolves any [`SmartMedia`] record to an existing regular file path on disk.

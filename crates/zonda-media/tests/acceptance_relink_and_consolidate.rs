@@ -246,11 +246,13 @@ fn relink_rejects_traversal_symlinks_corrupt_media_and_kind_mismatch() {
 
     let valid_video = tmp.path().join("valid.mp4");
     fs::copy(fixture_bt709_mp4(), &valid_video).expect("copy video");
+    let canonical_tmp = fs::canonicalize(tmp.path()).expect("canonicalize tmp");
+    let missing_orig = canonical_tmp.join("nonexistent").join("orig.mp4");
     let existing = SmartMedia {
         id: "media-v".to_string(),
         kind: MediaKind::Video,
         storage: MediaStorage::PathReference,
-        asset_path: "/nonexistent/orig.mp4".to_string(),
+        asset_path: missing_orig.to_string_lossy().into_owned(),
         sha256: sha256_file(&valid_video).expect("sha"),
         size_bytes: fs::metadata(&valid_video).expect("meta").len(),
         width: 128,
@@ -457,24 +459,31 @@ fn consolidate_materializes_external_assets_without_hardlinks_symlinks_or_source
             entry.storage,
             MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset
         ));
-        let dst = resolve_smart_media_path(&project_dir, &entry.media).expect("resolve dst");
+        let stored_on_disk = project_dir.join(&entry.media.asset_path);
         assert!(
-            !fs::symlink_metadata(&dst)
-                .expect("lstat dst")
+            !fs::symlink_metadata(&stored_on_disk)
+                .expect("lstat stored asset path")
                 .file_type()
                 .is_symlink(),
             "Consolidate must NEVER create a symlink"
         );
+        let dst = resolve_smart_media_path(&project_dir, &entry.media).expect("resolve dst");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let src_path = Path::new(&entry.previous_path);
             assert_ne!(
                 fs::metadata(src_path).expect("src meta").ino(),
-                fs::metadata(&dst).expect("dst meta").ino(),
+                fs::metadata(&stored_on_disk).expect("dst meta").ino(),
                 "Consolidated asset must have a distinct inode (never a hardlink)"
             );
+            assert_eq!(
+                fs::metadata(&stored_on_disk).expect("dst nlink").nlink(),
+                1,
+                "Published asset must have link count 1"
+            );
         }
+        let _ = dst;
         project.media.insert(entry.media.id.clone(), entry.media.clone());
     }
 
@@ -532,21 +541,22 @@ fn consolidate_materializes_external_assets_without_hardlinks_symlinks_or_source
         same_fs_report.consolidated[0].storage,
         MediaStorage::ReflinkedAsset | MediaStorage::CopiedAsset
     ));
-    let dst_same_fs =
-        resolve_smart_media_path(&local_proj_dir, &same_fs_report.consolidated[0].media)
-            .expect("resolve same-fs dst");
+    let stored_same_fs = local_proj_dir.join(&same_fs_report.consolidated[0].media.asset_path);
     assert!(
-        !fs::symlink_metadata(&dst_same_fs)
-            .expect("lstat")
+        !fs::symlink_metadata(&stored_same_fs)
+            .expect("lstat stored same-fs")
             .file_type()
             .is_symlink()
     );
+    let dst_same_fs =
+        resolve_smart_media_path(&local_proj_dir, &same_fs_report.consolidated[0].media)
+            .expect("resolve same-fs dst");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         assert_ne!(
             fs::metadata(&same_fs_canon).expect("src").ino(),
-            fs::metadata(&dst_same_fs).expect("dst").ino(),
+            fs::metadata(&stored_same_fs).expect("dst").ino(),
             "same-FS consolidate must never create a hardlink"
         );
     }
@@ -722,5 +732,163 @@ fn consolidate_rejects_modified_path_reference_source_with_checksum_mismatch_bef
     assert!(
         !project_dir.join(ASSETS_DIR_NAME).exists(),
         "pre-validation checksum failure must not write partial files into assets/"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn relink_skips_non_utf8_in_search_dir_and_rejects_non_utf8_explicit_candidate_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, mut project) = init_project_in_dir(
+        &tmp.path().join("proj-utf8"),
+        "Non UTF8 Relink",
+        "2026-12-15T10:00:00Z",
+    )
+    .expect("init");
+
+    let canonical_tmp = fs::canonicalize(tmp.path()).expect("canon tmp");
+    let search_dir = canonical_tmp.join("search");
+    fs::create_dir_all(&search_dir).expect("mkdir search");
+
+    // Write a valid MP4 under a non-UTF-8 filename AND a valid UTF-8 filename with identical bytes.
+    let bad_name = OsStr::from_bytes(b"clip_\xff\xfe.mp4");
+    let bad_path = search_dir.join(bad_name);
+    fs::copy(fixture_bt709_mp4(), &bad_path).expect("copy non-utf8 mp4");
+    let sha = sha256_file(&bad_path).expect("sha");
+    let size = fs::metadata(&bad_path).expect("meta").len();
+
+    let missing_orig = canonical_tmp.join("gone").join("clip.mp4");
+    let media = SmartMedia {
+        id: "media-utf8".to_string(),
+        kind: MediaKind::Video,
+        storage: MediaStorage::PathReference,
+        asset_path: missing_orig.to_string_lossy().into_owned(),
+        sha256: sha,
+        size_bytes: size,
+        width: 128,
+        height: 96,
+        duration: None,
+    };
+    project.media.insert(media.id.clone(), media.clone());
+
+    // 1. Explicit relink to non-UTF-8 path returns structured DocError::InvalidField (no FFmpeg panic!).
+    let err = relink_smart_media(&project_dir, &media, &bad_path, RelinkOptions::default())
+        .expect_err("non-UTF-8 explicit candidate must fail cleanly");
+    assert!(matches!(err, MediaError::Doc(DocError::InvalidField { .. })));
+
+    // 2. Directory scan skips non-UTF-8 candidate and finds the valid UTF-8 sibling cleanly!
+    let good_path = search_dir.join("z_valid_utf8.mp4");
+    fs::copy(fixture_bt709_mp4(), &good_path).expect("copy valid utf8 mp4");
+    let outcomes = relink_missing_media_from_dir(
+        &project_dir,
+        &project,
+        &search_dir,
+        Some("media-utf8"),
+        RelinkOptions {
+            require_checksum_match: true,
+        },
+    )
+    .expect("search must skip non-utf8 and find valid utf8 match");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].new_path, good_path.to_string_lossy());
+}
+
+#[test]
+fn consolidate_and_relink_enforce_batch_limit_before_disk_io_and_rollback_preserves_saved_assets() {
+    use zonda_media::MAX_BULK_MEDIA_BATCH;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, mut project) = init_project_in_dir(
+        &tmp.path().join("proj-batch"),
+        "Batch Limit",
+        "2026-12-15T10:00:00Z",
+    )
+    .expect("init");
+    let canonical_tmp = fs::canonicalize(tmp.path()).expect("canon tmp");
+    let fake_sha = zonda_doc::sha256_bytes(b"placeholder");
+    for idx in 0..=MAX_BULK_MEDIA_BATCH {
+        let id = format!("media-{idx:04}");
+        let path = canonical_tmp.join(format!("missing_{idx:04}.mp4"));
+        project.media.insert(
+            id.clone(),
+            SmartMedia {
+                id,
+                kind: MediaKind::Video,
+                storage: MediaStorage::PathReference,
+                asset_path: path.to_string_lossy().into_owned(),
+                sha256: fake_sha.clone(),
+                size_bytes: 1024,
+                width: 128,
+                height: 96,
+                duration: None,
+            },
+        );
+    }
+
+    let cons_err = consolidate_project_media(&project_dir, &project, &[])
+        .expect_err("exceeding batch limit must fail before disk I/O");
+    assert!(matches!(
+        cons_err,
+        MediaError::BatchLimitExceeded {
+            actual,
+            max
+        } if actual == MAX_BULK_MEDIA_BATCH + 1 && max == MAX_BULK_MEDIA_BATCH
+    ));
+    assert!(!project_dir.join(ASSETS_DIR_NAME).exists());
+
+    let relink_err = relink_missing_media_from_dir(
+        &project_dir,
+        &project,
+        &canonical_tmp,
+        None,
+        RelinkOptions::default(),
+    )
+    .expect_err("relink exceeding batch limit must fail upfront");
+    assert!(matches!(relink_err, MediaError::BatchLimitExceeded { .. }));
+
+    // Verify rollback_created_files preserves files still referenced by persisted zonda.json.
+    let (p2_dir, mut p2) = init_project_in_dir(
+        &tmp.path().join("proj-rollback"),
+        "Rollback Guard",
+        "2026-12-15T10:00:00Z",
+    )
+    .expect("init p2");
+    let src = tmp.path().join("src.mp4");
+    fs::copy(fixture_bt709_mp4(), &src).expect("copy src");
+    let src_canon = fs::canonicalize(&src).expect("canon src");
+    p2.media.insert(
+        "media-keep".to_string(),
+        SmartMedia {
+            id: "media-keep".to_string(),
+            kind: MediaKind::Video,
+            storage: MediaStorage::PathReference,
+            asset_path: src_canon.to_string_lossy().into_owned(),
+            sha256: sha256_file(&src_canon).expect("sha"),
+            size_bytes: fs::metadata(&src_canon).expect("meta").len(),
+            width: 128,
+            height: 96,
+            duration: None,
+        },
+    );
+    save_project_dir(&p2_dir, &p2).expect("save initial p2");
+
+    let report = consolidate_project_media(&p2_dir, &p2, &[]).expect("consolidate p2");
+    assert_eq!(report.created_asset_files.len(), 1);
+    let created_file = report.created_asset_files[0].clone();
+    assert!(created_file.is_file());
+
+    // Simulate zonda.json already saved with the new asset path -> rollback must NOT delete it!
+    p2.media.insert(
+        "media-keep".to_string(),
+        report.consolidated[0].media.clone(),
+    );
+    save_project_dir(&p2_dir, &p2).expect("save updated p2");
+    report.rollback_created_files(&p2_dir);
+    assert!(
+        created_file.is_file(),
+        "rollback must preserve created files still referenced by persisted zonda.json"
     );
 }

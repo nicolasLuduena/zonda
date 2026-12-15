@@ -385,6 +385,27 @@ async fn daemon_relink_and_consolidate_stream_diffs_to_mirror_and_support_undo_r
         zondad::DaemonError::HttpStatus { status: 400, .. }
     ));
 
+    // Public apply_diff_ops rejects invalid SmartMediaUpdated (mismatched id or kind).
+    let mut mirror_proj = mirror.project().clone();
+    let current_media = mirror_proj
+        .media
+        .get("media-cam-a")
+        .expect("current media")
+        .clone();
+    let mut bad_id_media = current_media.clone();
+    bad_id_media.id = "media-other".to_string();
+    assert!(
+        zondad::apply_diff_ops(
+            &mut mirror_proj,
+            &[DiffOp::SmartMediaUpdated {
+                old_media: current_media,
+                new_media: bad_id_media,
+            }],
+        )
+        .is_err(),
+        "apply_diff_ops must reject SmartMediaUpdated with mismatched media IDs"
+    );
+
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown daemon");
 }
