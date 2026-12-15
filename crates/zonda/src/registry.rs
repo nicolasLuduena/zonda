@@ -34,6 +34,9 @@ pub enum CliError {
     #[error("malformed projects.json: {source}")]
     MalformedRegistryJson { source: serde_json::Error },
 
+    #[error("expected a regular file at {}", path.display())]
+    NotAFile { path: PathBuf },
+
     #[error("I/O error at {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -144,6 +147,11 @@ impl ProjectRegistry {
         else {
             return Ok(Self::empty());
         };
+        if !registry_path.is_file() {
+            return Err(CliError::NotAFile {
+                path: registry_path,
+            });
+        }
 
         let bytes = read_bounded_file(&registry_path, limits)?;
         validate_json_depth(&bytes, limits.max_depth)?;
@@ -189,7 +197,12 @@ impl ProjectRegistry {
             }));
         }
 
-        let _ = verify_existing_child_within_root(&canonical_cfg, REGISTRY_FILE_NAME)?;
+        if let Some(existing) =
+            verify_existing_child_within_root(&canonical_cfg, REGISTRY_FILE_NAME)?
+            && !existing.is_file()
+        {
+            return Err(CliError::NotAFile { path: existing });
+        }
 
         let mut rendered = serde_json::to_string_pretty(self)
             .map_err(|source| CliError::MalformedRegistryJson { source })?;

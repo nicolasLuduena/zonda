@@ -78,6 +78,13 @@ impl Project {
             });
         }
 
+        if title.contains('\0') {
+            return Err(DocError::InvalidProjectName {
+                name: title.clone(),
+                reason: "project title cannot contain NUL bytes",
+            });
+        }
+
         if created_at.trim().is_empty() {
             return Err(DocError::InvalidField {
                 field: "created_at",

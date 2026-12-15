@@ -139,11 +139,11 @@ mod tests {
     fn traversal_components_are_rejected() {
         assert!(matches!(
             validate_no_traversal(Path::new("a/../b")),
-            Err(DocError::PathTraversal { .. })
+            Err(DocError::PathTraversal { path: _ })
         ));
         assert!(matches!(
             validate_no_traversal(Path::new("")),
-            Err(DocError::PathTraversal { .. })
+            Err(DocError::PathTraversal { path: _ })
         ));
     }
 }

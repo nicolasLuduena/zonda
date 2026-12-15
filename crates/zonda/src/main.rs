@@ -42,7 +42,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
     } = cli;
 
     let resolved_config_dir = resolve_config_dir(config_dir)?;
-    let resolved_projects_dir = resolve_projects_dir(projects_dir)?;
 
     match command {
         TopCommand::Project(ProjectArgs { command }) => match command {
@@ -50,7 +49,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 let now = now_rfc3339();
                 let (canonical_dir, project) = match dir {
                     Some(target_dir) => init_project_in_dir(&target_dir, &name, &now)?,
-                    None => init_project_in_root(&resolved_projects_dir, &name, &now)?,
+                    None => {
+                        let resolved_projects_dir = resolve_projects_dir(projects_dir)?;
+                        init_project_in_root(&resolved_projects_dir, &name, &now)?
+                    }
                 };
 
                 let mut reg = ProjectRegistry::load(&resolved_config_dir)?;
