@@ -46,6 +46,7 @@ const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
     "csh",
     "tcsh",
     "ash",
+    "env",
     "cmd",
     "cmd.exe",
     "powershell",

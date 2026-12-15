@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    DocError, ParseLimits, read_bounded_file, validate_no_traversal,
+    DocError, ParseLimits, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_proto::{Command, Transaction};
@@ -565,7 +565,7 @@ impl PluginRegistry {
             }
         };
 
-        if looks_like_media_tool_manifest(&bytes) {
+        if looks_like_media_tool_manifest(&bytes, limits) {
             match MediaToolManifest::from_json_bytes_with_limits(&bytes, limits) {
                 Ok(tool) => {
                     let plugin_id = tool.id.clone();
@@ -676,9 +676,23 @@ impl PluginRegistry {
     }
 }
 
-fn looks_like_media_tool_manifest(bytes: &[u8]) -> bool {
+#[derive(Deserialize)]
+struct TopLevelMediaToolProbe {
+    #[serde(default)]
+    binary: Option<serde_json::Value>,
+}
+
+fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bool {
+    if bytes.len() > limits.max_bytes {
+        return false;
+    }
+    if validate_json_depth(bytes, limits.max_depth).is_err() {
+        return false;
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    text.contains("\"binary\"") && text.contains("\"args_template\"")
+    serde_json::from_str::<TopLevelMediaToolProbe>(text)
+        .map(|probe| probe.binary.is_some())
+        .unwrap_or(false)
 }

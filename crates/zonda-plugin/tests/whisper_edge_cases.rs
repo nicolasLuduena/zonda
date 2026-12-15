@@ -144,3 +144,32 @@ fn parses_direct_ticks_and_whisper_cpp_segment_fallback_and_rejects_bad_word_fie
     }"#;
     assert!(parse_whisper_output_bytes(bad_conf.as_bytes(), 4096, "en", "tr-conf", None).is_err());
 }
+
+#[test]
+fn rejects_env_wrapper_binary_and_does_not_misclassify_plugin_manifest_mentioning_binary() {
+    let mut env_tool = manifest_with_args(vec!["sh", "-c", "echo {audio_path}"], None);
+    env_tool.binary = "/usr/bin/env".to_string();
+    assert!(env_tool.validate().is_err());
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let plugins_dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+    let manifest_json = r#"{
+        "schema_version": 1,
+        "id": "user.notes.preset",
+        "name": "Notes Pack",
+        "version": "1.0.0",
+        "description": "Mentions \"binary\" and \"args_template\" only in prose",
+        "platform_presets": []
+    }"#;
+    std::fs::write(plugins_dir.join("notes.json"), manifest_json).expect("write notes.json");
+
+    let registry =
+        zonda_plugin::PluginRegistry::discover(None, Some(tmp.path())).expect("discover");
+    assert!(
+        registry.warnings().is_empty(),
+        "plugin manifest mentioning binary/args_template in prose must not fail: {:?}",
+        registry.warnings()
+    );
+    assert!(registry.plugin("user.notes.preset").is_some());
+}

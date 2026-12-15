@@ -267,5 +267,24 @@ async fn whisper_cpp_json_mode_defaults_temp_cleanup_and_request_validation() {
             .is_err()
     );
 
+    #[cfg(unix)]
+    {
+        let symlink_src = tmp.path().join("symlink_source.mp4");
+        std::os::unix::fs::symlink(fixture_av_mp4(), &symlink_src).expect("create symlink");
+        assert!(
+            client
+                .transcribe_media(&make_req(
+                    "comp-timed",
+                    None,
+                    Some(&symlink_src.to_string_lossy()),
+                    "mock.whisper-cpp",
+                    None
+                ))
+                .await
+                .is_err(),
+            "symlink source_path must be rejected"
+        );
+    }
+
     daemon.shutdown().await.expect("shutdown");
 }

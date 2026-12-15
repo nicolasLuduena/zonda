@@ -1209,11 +1209,14 @@ async fn handle_transcribe_media(
         } else if let Some(raw_source) = &req.source_path {
             let path = PathBuf::from(raw_source);
             validate_no_traversal(&path)?;
-            let meta = fs::metadata(&path).map_err(|source| DaemonError::Io {
+            let sym_meta = fs::symlink_metadata(&path).map_err(|source| DaemonError::Io {
                 path: path.clone(),
                 source,
             })?;
-            if !meta.is_file() {
+            if sym_meta.file_type().is_symlink() {
+                return Err(DaemonError::Doc(DocError::PathTraversal { path }).into());
+            }
+            if !sym_meta.is_file() {
                 return Err(DaemonError::NotAFile { path }.into());
             }
             fs::canonicalize(&path).map_err(|source| DaemonError::Io { path, source })?
