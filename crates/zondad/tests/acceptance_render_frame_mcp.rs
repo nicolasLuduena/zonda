@@ -831,7 +831,7 @@ async fn e2e_mock_acp_agent_calls_render_frame_for_static_page_and_timed_video_t
     // Collect rendered output paths reported by the mock ACP agent's completed tool steps.
     let mut rendered_paths: Vec<PathBuf> = Vec::new();
     for ev in &events {
-        if let AgentEvent::ToolCallUpdate { update } = ev
+        if let AgentEvent::ToolCallUpdate(update) = ev
             && let Some(raw_out) = &update.raw_output
             && let Some(arr) = raw_out.get("renders").and_then(Value::as_array)
         {
