@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline,
     validate_copy_doc_content, validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
@@ -333,6 +333,34 @@ fn find_page<'a>(
             Err(EngineError::Doc(DocError::InvalidField {
                 field: "composition_id",
                 reason: "page commands require a static composition",
+            }))
+        }
+    }
+}
+
+fn find_timeline_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+) -> Result<&'a mut Timeline, EngineError> {
+    let composition =
+        project
+            .compositions
+            .get_mut(composition_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "composition",
+                id: composition_id.to_string(),
+            })?;
+    let Composition {
+        id: _,
+        name: _,
+        body,
+    } = composition;
+    match body {
+        CompositionKind::Timed { timeline } => Ok(timeline),
+        CompositionKind::Static { pages: _ } => {
+            Err(EngineError::Doc(DocError::InvalidField {
+                field: "composition_id",
+                reason: "track commands require a timed composition",
             }))
         }
     }
@@ -929,6 +957,86 @@ fn apply_command(
                 },
             ))
         }
+        Command::RegisterTranscript { transcript } => {
+            if project.transcripts.contains_key(&transcript.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "transcript",
+                    id: transcript.id,
+                });
+            }
+            transcript.validate(&project.media)?;
+            let transcript_id = transcript.id.clone();
+            project
+                .transcripts
+                .insert(transcript_id.clone(), transcript.clone());
+            Ok((
+                DiffOp::TranscriptRegistered { transcript },
+                DiffOp::TranscriptRemoved { transcript_id },
+            ))
+        }
+        Command::AddTrack {
+            composition_id,
+            track,
+            index,
+        } => {
+            let timeline_duration = {
+                let timeline = find_timeline_mut(project, &composition_id)?;
+                timeline.duration
+            };
+            track.validate_with_transcripts(
+                &project.media,
+                &project.transcripts,
+                timeline_duration,
+            )?;
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            if timeline
+                .tracks
+                .iter()
+                .any(|existing| existing.id == track.id)
+            {
+                return Err(EngineError::DuplicateId {
+                    kind: "track",
+                    id: track.id,
+                });
+            }
+            for new_clip in &track.clips {
+                if timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|existing| existing.clips.iter())
+                    .any(|existing_clip| existing_clip.id == new_clip.id)
+                {
+                    return Err(EngineError::DuplicateId {
+                        kind: "clip",
+                        id: new_clip.id.clone(),
+                    });
+                }
+            }
+            let len = timeline.tracks.len();
+            let insert_idx = match index {
+                Some(idx) => {
+                    if idx > len {
+                        return Err(EngineError::IndexOutOfBounds { index: idx, len });
+                    }
+                    idx
+                }
+                None => len,
+            };
+            let track_id = track.id.clone();
+            timeline.tracks.insert(insert_idx, track.clone());
+            Ok((
+                DiffOp::TrackAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    track,
+                },
+                DiffOp::TrackRemoved {
+                    composition_id,
+                    index: insert_idx,
+                    track_id,
+                },
+            ))
+        }
     }
 }
 
@@ -1352,6 +1460,86 @@ fn apply_diff_op(
             }
             Ok(())
         }
+        DiffOp::TranscriptRegistered { transcript } => {
+            if project.transcripts.contains_key(&transcript.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TranscriptRegistered: transcript id already exists",
+                });
+            }
+            transcript.validate(&project.media)?;
+            project
+                .transcripts
+                .insert(transcript.id.clone(), transcript.clone());
+            Ok(())
+        }
+        DiffOp::TranscriptRemoved { transcript_id } => {
+            if project.transcripts.remove(transcript_id).is_none() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TranscriptRemoved: transcript not found",
+                });
+            }
+            Ok(())
+        }
+        DiffOp::TrackAdded {
+            composition_id,
+            index,
+            track,
+        } => {
+            let timeline_duration = find_timeline_mut(project, composition_id)
+                .map_err(|_| EngineError::CorruptHistory {
+                    reason: "cannot replay TrackAdded: timed composition not found",
+                })?
+                .duration;
+            track.validate_with_transcripts(
+                &project.media,
+                &project.transcripts,
+                timeline_duration,
+            )?;
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TrackAdded: timed composition not found",
+                }
+            })?;
+            if *index > timeline.tracks.len() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackAdded: insertion index out of bounds",
+                });
+            }
+            if timeline
+                .tracks
+                .iter()
+                .any(|existing| existing.id == track.id)
+            {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackAdded: track id already exists",
+                });
+            }
+            timeline.tracks.insert(*index, track.clone());
+            Ok(())
+        }
+        DiffOp::TrackRemoved {
+            composition_id,
+            index,
+            track_id,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TrackRemoved: timed composition not found",
+                }
+            })?;
+            let Some(existing) = timeline.tracks.get(*index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackRemoved: index out of bounds",
+                });
+            };
+            if existing.id != *track_id {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackRemoved: track id at index diverged",
+                });
+            }
+            let _ = timeline.tracks.remove(*index);
+            Ok(())
+        }
     }
 }
 
@@ -1362,6 +1550,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         created_at: a_created_at,
         updated_at: _,
         media: a_media,
+        transcripts: a_transcripts,
         variables: a_variables,
         variable_bindings: a_variable_bindings,
         compositions: a_compositions,
@@ -1374,6 +1563,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         created_at: b_created_at,
         updated_at: _,
         media: b_media,
+        transcripts: b_transcripts,
         variables: b_variables,
         variable_bindings: b_variable_bindings,
         compositions: b_compositions,
@@ -1385,6 +1575,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         && a_title == b_title
         && a_created_at == b_created_at
         && a_media == b_media
+        && a_transcripts == b_transcripts
         && a_variables == b_variables
         && a_variable_bindings == b_variable_bindings
         && a_compositions == b_compositions

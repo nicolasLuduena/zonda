@@ -15,6 +15,7 @@ use crate::error::DocError;
 use crate::paths::{
     validate_no_traversal, validate_project_name, verify_existing_child_within_root,
 };
+use crate::transcript::TranscriptAsset;
 use crate::variables::{
     LayerProperty, LayerVariableBinding, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Variable, VariableId,
 };
@@ -45,6 +46,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub media: BTreeMap<String, SmartMedia>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transcripts: BTreeMap<String, TranscriptAsset>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<VariableId, Variable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variable_bindings: Vec<LayerVariableBinding>,
@@ -67,6 +70,7 @@ impl Project {
             created_at: ts.clone(),
             updated_at: ts,
             media: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
             variables: BTreeMap::new(),
             variable_bindings: Vec::new(),
             compositions: BTreeMap::new(),
@@ -160,6 +164,7 @@ impl Project {
             created_at,
             updated_at,
             media,
+            transcripts,
             variables,
             variable_bindings,
             compositions,
@@ -212,6 +217,16 @@ impl Project {
             item.validate()?;
         }
 
+        for (key, item) in transcripts {
+            if key != &item.id {
+                return Err(DocError::InvalidField {
+                    field: "transcripts",
+                    reason: "transcripts map key must match TranscriptAsset.id",
+                });
+            }
+            item.validate(media)?;
+        }
+
         if variables.len() > MAX_VARIABLES {
             return Err(DocError::InvalidField {
                 field: "variables",
@@ -235,7 +250,7 @@ impl Project {
                     reason: "compositions map key must match Composition.id",
                 });
             }
-            comp.validate(media)?;
+            comp.validate_with_transcripts(media, transcripts)?;
         }
 
         if variable_bindings.len() > MAX_VARIABLE_BINDINGS {

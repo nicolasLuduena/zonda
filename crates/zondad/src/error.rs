@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use zonda_acp::AcpError;
 use zonda_doc::DocError;
 use zonda_engine::EngineError;
+use zonda_media::MediaError;
 use zonda_plugin::PluginError;
 use zonda_proto::ProtoError;
 
@@ -23,7 +24,26 @@ pub enum DaemonError {
     Plugin(#[from] PluginError),
 
     #[error(transparent)]
+    Media(#[from] MediaError),
+
+    #[error(transparent)]
     Acp(#[from] AcpError),
+
+    #[error("media tool `{tool_id}` timed out after {timeout_ms} ms")]
+    MediaToolTimeout { tool_id: String, timeout_ms: u64 },
+
+    #[error("media tool `{tool_id}` stdout exceeded maximum limit of {max_bytes} bytes")]
+    MediaToolOutputTooLarge { tool_id: String, max_bytes: usize },
+
+    #[error("media tool `{tool_id}` exited with status {exit_code:?}: {stderr}")]
+    MediaToolFailed {
+        tool_id: String,
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+
+    #[error("invalid media tool request: {reason}")]
+    InvalidMediaToolRequest { reason: &'static str },
 
     #[error("chat thread `{thread_id}` already exists")]
     ChatThreadExists { thread_id: String },

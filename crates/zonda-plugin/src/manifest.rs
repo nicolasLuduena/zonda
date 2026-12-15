@@ -447,7 +447,7 @@ pub fn read_applied_platform_preset(
     Ok(Some(parsed))
 }
 
-fn validate_plugin_identifier(id: &str, field: &'static str) -> Result<(), PluginError> {
+pub(crate) fn validate_plugin_identifier(id: &str, field: &'static str) -> Result<(), PluginError> {
     validate_identifier(id, field)?;
     if id.contains("..") {
         return Err(PluginError::InvalidField {

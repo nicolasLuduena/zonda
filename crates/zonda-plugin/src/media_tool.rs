@@ -1,0 +1,901 @@
+use std::env;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zonda_doc::{
+    Clip, DocError, MAX_CANVAS_DIMENSION, MAX_TRANSCRIPT_WORDS, TRANSCRIPT_SCHEMA_VERSION, Track,
+    TrackKind, TranscriptAsset, TranscriptDocument, TranscriptWord, Transform2D,
+    validate_bcp47_language_tag, validate_identifier, validate_json_depth, validate_label,
+    validate_no_traversal,
+};
+use zonda_proto::{Command, Transaction};
+use zonda_time::{Rational, Ticks};
+
+use crate::error::PluginError;
+use crate::manifest::{
+    DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginParseLimits,
+    validate_plugin_identifier,
+};
+
+/// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
+pub const MEDIA_TOOL_MANIFEST_FILE_NAME: &str = "tool.json";
+
+/// Default bounded execution timeout for an external Media Tool subprocess (5 minutes).
+pub const DEFAULT_MEDIA_TOOL_TIMEOUT_MS: u64 = 300_000;
+
+/// Maximum allowed execution timeout for an external Media Tool subprocess (1 hour).
+pub const MAX_MEDIA_TOOL_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Default maximum stdout/JSON byte limit read from an external Media Tool subprocess (4 MiB).
+pub const DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound on `max_output_bytes` configurable in a Media Tool manifest (16 MiB).
+pub const MAX_MEDIA_TOOL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_MEDIA_TOOL_ARGS: usize = 64;
+const MAX_MEDIA_TOOL_ARG_BYTES: usize = 1024;
+
+const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "ash",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+];
+
+/// Capability classification of an external-process Media Tool plugin (ADR-0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaToolKind {
+    Transcribe,
+}
+
+/// Structured stdout JSON schema expected from an external-process Media Tool plugin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaToolOutputFormat {
+    /// Accepts either Zonda's canonical word-timing JSON or `whisper.cpp` `whisper-cli -ojf` JSON.
+    #[default]
+    WhisperJson,
+}
+
+/// Declarative external-process Media Tool plugin manifest (ADR-0003).
+///
+/// Declares the executable name/path, explicit OS argv template (never invoked via a shell),
+/// bounded execution timeout, and bounded stdout/JSON output byte limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaToolManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub kind: MediaToolKind,
+    /// Executable name (e.g. `"whisper-cli"`) or explicit binary path (validated against traversal
+    /// and shell interpreters).
+    pub binary: String,
+    /// Explicit OS argv template entries passed directly to `Command::new(binary).args(...)`.
+    /// Supported placeholders: `{audio_path}`, `{language}`, `{model_path}`.
+    pub args_template: Vec<String>,
+    /// Bounded subprocess execution timeout in milliseconds (`1..=MAX_MEDIA_TOOL_TIMEOUT_MS`).
+    pub timeout_ms: u64,
+    /// Bounded stdout/JSON output byte limit (`1..=MAX_MEDIA_TOOL_OUTPUT_BYTES`).
+    pub max_output_bytes: usize,
+    #[serde(default)]
+    pub output_format: MediaToolOutputFormat,
+    #[serde(default)]
+    pub default_model_path: Option<String>,
+}
+
+impl MediaToolManifest {
+    /// Validates all manifest fields, bounds, binary safety, and argv template placeholders.
+    pub fn validate(&self) -> Result<(), PluginError> {
+        let Self {
+            schema_version,
+            id,
+            name,
+            version,
+            description,
+            kind,
+            binary,
+            args_template,
+            timeout_ms,
+            max_output_bytes,
+            output_format,
+            default_model_path,
+        } = self;
+
+        if *schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+            return Err(PluginError::UnsupportedSchemaVersion {
+                found: *schema_version,
+                expected: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            });
+        }
+        validate_plugin_identifier(id, "media_tool.id")?;
+        validate_label(name, "media_tool.name")?;
+        validate_label(version, "media_tool.version")?;
+        if let Some(desc) = description
+            && desc.contains('\0')
+        {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.description",
+                reason: "description cannot contain NUL bytes",
+            });
+        }
+        match kind {
+            MediaToolKind::Transcribe => {}
+        }
+        match output_format {
+            MediaToolOutputFormat::WhisperJson => {}
+        }
+
+        validate_tool_binary(binary)?;
+        validate_args_template(args_template)?;
+
+        if *timeout_ms == 0 || *timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.timeout_ms",
+                reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+            });
+        }
+        if *max_output_bytes == 0 || *max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.max_output_bytes",
+                reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+            });
+        }
+        if let Some(model_path) = default_model_path {
+            validate_model_path_str(model_path, "media_tool.default_model_path")?;
+        }
+
+        Ok(())
+    }
+
+    /// Parses and validates an untrusted Media Tool manifest byte slice using [`PluginParseLimits::default`].
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, PluginError> {
+        Self::from_json_bytes_with_limits(bytes, PluginParseLimits::default())
+    }
+
+    /// Parses and validates an untrusted Media Tool manifest byte slice with explicit pre-decode bounds.
+    pub fn from_json_bytes_with_limits(
+        bytes: &[u8],
+        limits: PluginParseLimits,
+    ) -> Result<Self, PluginError> {
+        if bytes.len() > limits.max_bytes {
+            return Err(PluginError::ManifestTooLarge {
+                actual: bytes.len() as u64,
+                max: limits.max_bytes,
+            });
+        }
+        if let Err(err) = validate_json_depth(bytes, limits.max_depth) {
+            return match err {
+                DocError::NestingTooDeep { max_depth } => {
+                    Err(PluginError::NestingTooDeep { max_depth })
+                }
+                other => Err(PluginError::Doc(other)),
+            };
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|source| PluginError::InvalidUtf8 { source })?;
+        let manifest: Self =
+            serde_json::from_str(text).map_err(|source| PluginError::MalformedJson { source })?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Parses and validates an untrusted UTF-8 Media Tool manifest JSON string.
+    pub fn from_json_str(input: &str) -> Result<Self, PluginError> {
+        Self::from_json_bytes(input.as_bytes())
+    }
+
+    /// Renders direct OS argv values from [`Self::args_template`] with zero shell interpolation.
+    ///
+    /// Accepts any valid BCP-47/ISO `language` tag (no hardcoded language allowlist) and rejects
+    /// path traversal in `audio_path` or `model_path`.
+    pub fn render_argv(
+        &self,
+        audio_path: &Path,
+        language: &str,
+        model_path: Option<&Path>,
+    ) -> Result<Vec<OsString>, PluginError> {
+        self.validate()?;
+        validate_no_traversal(audio_path).map_err(|_| PluginError::PathTraversal {
+            path: audio_path.to_path_buf(),
+        })?;
+        validate_bcp47_language_tag(language)?;
+
+        let effective_model: Option<PathBuf> = match model_path {
+            Some(path) => {
+                validate_no_traversal(path).map_err(|_| PluginError::PathTraversal {
+                    path: path.to_path_buf(),
+                })?;
+                Some(path.to_path_buf())
+            }
+            None => self.default_model_path.as_ref().map(PathBuf::from),
+        };
+
+        let mut rendered = Vec::with_capacity(self.args_template.len());
+        for template in &self.args_template {
+            if template == "{audio_path}" {
+                rendered.push(audio_path.as_os_str().to_os_string());
+                continue;
+            }
+            if template == "{language}" {
+                rendered.push(OsString::from(language));
+                continue;
+            }
+            if template == "{model_path}" {
+                let model = effective_model.as_ref().ok_or(PluginError::InvalidField {
+                    field: "model_path",
+                    reason: "media tool args_template requires {model_path} but none was configured",
+                })?;
+                rendered.push(model.as_os_str().to_os_string());
+                continue;
+            }
+
+            let mut arg = OsString::new();
+            let mut rest = template.as_str();
+            while let Some(open_idx) = rest.find('{') {
+                if let Some(prefix) = rest.get(..open_idx) {
+                    arg.push(prefix);
+                }
+                let after_open = rest.get(open_idx..).unwrap_or("");
+                let Some(close_rel) = after_open.find('}') else {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.args_template",
+                        reason: "unclosed placeholder in args_template",
+                    });
+                };
+                let token = after_open.get(..=close_rel).unwrap_or("");
+                match token {
+                    "{audio_path}" => arg.push(audio_path.as_os_str()),
+                    "{language}" => arg.push(language),
+                    "{model_path}" => {
+                        let model = effective_model.as_ref().ok_or(PluginError::InvalidField {
+                            field: "model_path",
+                            reason: "media tool args_template requires {model_path} but none was configured",
+                        })?;
+                        arg.push(model.as_os_str());
+                    }
+                    _ => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.args_template",
+                            reason: "unsupported placeholder in args_template",
+                        });
+                    }
+                }
+                rest = after_open.get(close_rel + 1..).unwrap_or("");
+            }
+            arg.push(rest);
+            rendered.push(arg);
+        }
+
+        Ok(rendered)
+    }
+}
+
+/// Layout parameters used when converting a parsed [`TranscriptDocument`] into caption [`Clip`]s
+/// on a `TrackKind::Caption` [`Track`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionLayoutOptions {
+    pub track_id: String,
+    pub track_name: String,
+    pub clip_id_prefix: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub timeline_offset: Ticks,
+}
+
+impl CaptionLayoutOptions {
+    pub fn validate(&self) -> Result<(), PluginError> {
+        let Self {
+            track_id,
+            track_name,
+            clip_id_prefix,
+            canvas_width,
+            canvas_height,
+            timeline_offset,
+        } = self;
+
+        validate_identifier(track_id, "caption_layout.track_id")?;
+        validate_label(track_name, "caption_layout.track_name")?;
+        validate_identifier(clip_id_prefix, "caption_layout.clip_id_prefix")?;
+        if *canvas_width == 0
+            || *canvas_height == 0
+            || *canvas_width > MAX_CANVAS_DIMENSION
+            || *canvas_height > MAX_CANVAS_DIMENSION
+        {
+            return Err(PluginError::InvalidField {
+                field: "caption_layout.dimensions",
+                reason: "canvas dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+            });
+        }
+        if *timeline_offset < Ticks::ZERO {
+            return Err(PluginError::InvalidField {
+                field: "caption_layout.timeline_offset",
+                reason: "timeline_offset cannot be negative",
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawWhisperPayload {
+    Canonical(RawCanonicalWhisperOutput),
+    WhisperCpp(RawWhisperCppOutput),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCanonicalWhisperOutput {
+    #[serde(default)]
+    language: Option<String>,
+    words: Vec<RawCanonicalWord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCanonicalWord {
+    text: String,
+    #[serde(default)]
+    start_ms: Option<i64>,
+    #[serde(default)]
+    end_ms: Option<i64>,
+    #[serde(default)]
+    start_ticks: Option<i64>,
+    #[serde(default)]
+    end_ticks: Option<i64>,
+    #[serde(default)]
+    confidence_bps: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhisperCppOutput {
+    #[serde(default)]
+    result: Option<RawWhisperCppResult>,
+    transcription: Vec<RawWhisperCppSegment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhisperCppResult {
+    #[serde(default)]
+    language: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhisperCppSegment {
+    #[serde(default)]
+    offsets: Option<RawWhisperCppOffsets>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    tokens: Vec<RawWhisperCppToken>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhisperCppToken {
+    text: String,
+    offsets: RawWhisperCppOffsets,
+    #[serde(default)]
+    p: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhisperCppOffsets {
+    from: i64,
+    to: i64,
+}
+
+/// Parses bounded untrusted Whisper JSON stdout into a validated [`TranscriptDocument`] using
+/// exact `zonda-time` [`Ticks`] (zero raw floating-point timestamp arithmetic).
+///
+/// Supports both Zonda's canonical word-timing JSON and `whisper.cpp` `whisper-cli -ojf` JSON.
+pub fn parse_whisper_output_bytes(
+    bytes: &[u8],
+    max_output_bytes: usize,
+    fallback_language: &str,
+    transcript_id: &str,
+    source_media_id: Option<&str>,
+) -> Result<TranscriptDocument, PluginError> {
+    if max_output_bytes == 0 || max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+        return Err(PluginError::InvalidField {
+            field: "max_output_bytes",
+            reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+        });
+    }
+    if bytes.len() > max_output_bytes {
+        return Err(PluginError::OutputTooLarge {
+            actual: bytes.len() as u64,
+            max: max_output_bytes,
+        });
+    }
+    if let Err(err) = validate_json_depth(bytes, DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH) {
+        return match err {
+            DocError::NestingTooDeep { max_depth } => Err(PluginError::NestingTooDeep { max_depth }),
+            other => Err(PluginError::Doc(other)),
+        };
+    }
+
+    validate_bcp47_language_tag(fallback_language)?;
+    validate_identifier(transcript_id, "transcript.id")?;
+    if let Some(media_id) = source_media_id {
+        validate_identifier(media_id, "transcript.source_media_id")?;
+    }
+
+    let text = std::str::from_utf8(bytes).map_err(|source| PluginError::InvalidUtf8 { source })?;
+    let payload: RawWhisperPayload =
+        serde_json::from_str(text).map_err(|source| PluginError::MalformedJson { source })?;
+
+    let (language, words) = match payload {
+        RawWhisperPayload::Canonical(raw) => {
+            let lang = raw
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_language)
+                .to_string();
+            validate_bcp47_language_tag(&lang)?;
+            if raw.words.len() > MAX_TRANSCRIPT_WORDS {
+                return Err(PluginError::InvalidField {
+                    field: "whisper.words",
+                    reason: "word count exceeds MAX_TRANSCRIPT_WORDS",
+                });
+            }
+            let mut out = Vec::with_capacity(raw.words.len());
+            for (idx, word) in raw.words.into_iter().enumerate() {
+                let start = match (word.start_ticks, word.start_ms) {
+                    (Some(ticks), None) => Ticks::new(ticks),
+                    (None, Some(ms)) => {
+                        Ticks::from_millis(ms).map_err(|_| PluginError::InvalidField {
+                            field: "whisper.words.start_ms",
+                            reason: "word start_ms overflowed zonda-time Ticks",
+                        })?
+                    }
+                    _ => {
+                        return Err(PluginError::InvalidField {
+                            field: "whisper.words.start",
+                            reason: "each word must specify exactly one of start_ms or start_ticks",
+                        });
+                    }
+                };
+                let end = match (word.end_ticks, word.end_ms) {
+                    (Some(ticks), None) => Ticks::new(ticks),
+                    (None, Some(ms)) => {
+                        Ticks::from_millis(ms).map_err(|_| PluginError::InvalidField {
+                            field: "whisper.words.end_ms",
+                            reason: "word end_ms overflowed zonda-time Ticks",
+                        })?
+                    }
+                    _ => {
+                        return Err(PluginError::InvalidField {
+                            field: "whisper.words.end",
+                            reason: "each word must specify exactly one of end_ms or end_ticks",
+                        });
+                    }
+                };
+                let index = u32::try_from(idx).map_err(|_| PluginError::InvalidField {
+                    field: "whisper.words",
+                    reason: "word index overflow",
+                })?;
+                let trimmed = word.text.trim().to_string();
+                out.push(TranscriptWord {
+                    index,
+                    text: trimmed,
+                    start,
+                    end,
+                    confidence_bps: word.confidence_bps,
+                });
+            }
+            (lang, out)
+        }
+        RawWhisperPayload::WhisperCpp(raw) => {
+            let lang = raw
+                .result
+                .as_ref()
+                .and_then(|r| r.language.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_language)
+                .to_string();
+            validate_bcp47_language_tag(&lang)?;
+
+            let mut out = Vec::new();
+            for segment in raw.transcription {
+                if !segment.tokens.is_empty() {
+                    for token in segment.tokens {
+                        let trimmed = token.text.trim();
+                        if trimmed.is_empty()
+                            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                        {
+                            continue;
+                        }
+                        if out.len() >= MAX_TRANSCRIPT_WORDS {
+                            return Err(PluginError::InvalidField {
+                                field: "whisper.transcription",
+                                reason: "token count exceeds MAX_TRANSCRIPT_WORDS",
+                            });
+                        }
+                        let start = Ticks::from_millis(token.offsets.from).map_err(|_| {
+                            PluginError::InvalidField {
+                                field: "whisper.tokens.offsets.from",
+                                reason: "token offset overflowed zonda-time Ticks",
+                            }
+                        })?;
+                        let end = Ticks::from_millis(token.offsets.to).map_err(|_| {
+                            PluginError::InvalidField {
+                                field: "whisper.tokens.offsets.to",
+                                reason: "token offset overflowed zonda-time Ticks",
+                            }
+                        })?;
+                        let confidence_bps = token.p.and_then(prob_to_bps);
+                        let index =
+                            u32::try_from(out.len()).map_err(|_| PluginError::InvalidField {
+                                field: "whisper.transcription",
+                                reason: "word index overflow",
+                            })?;
+                        out.push(TranscriptWord {
+                            index,
+                            text: trimmed.to_string(),
+                            start,
+                            end,
+                            confidence_bps,
+                        });
+                    }
+                } else if let (Some(seg_text), Some(offsets)) = (segment.text, segment.offsets) {
+                    let trimmed = seg_text.trim();
+                    if trimmed.is_empty() || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+                        continue;
+                    }
+                    if out.len() >= MAX_TRANSCRIPT_WORDS {
+                        return Err(PluginError::InvalidField {
+                            field: "whisper.transcription",
+                            reason: "segment count exceeds MAX_TRANSCRIPT_WORDS",
+                        });
+                    }
+                    let start = Ticks::from_millis(offsets.from).map_err(|_| {
+                        PluginError::InvalidField {
+                            field: "whisper.transcription.offsets.from",
+                            reason: "segment offset overflowed zonda-time Ticks",
+                        }
+                    })?;
+                    let end = Ticks::from_millis(offsets.to).map_err(|_| {
+                        PluginError::InvalidField {
+                            field: "whisper.transcription.offsets.to",
+                            reason: "segment offset overflowed zonda-time Ticks",
+                        }
+                    })?;
+                    let index = u32::try_from(out.len()).map_err(|_| PluginError::InvalidField {
+                        field: "whisper.transcription",
+                        reason: "word index overflow",
+                    })?;
+                    out.push(TranscriptWord {
+                        index,
+                        text: trimmed.to_string(),
+                        start,
+                        end,
+                        confidence_bps: None,
+                    });
+                }
+            }
+            (lang, out)
+        }
+    };
+
+    let doc = TranscriptDocument {
+        schema_version: TRANSCRIPT_SCHEMA_VERSION,
+        id: transcript_id.to_string(),
+        source_media_id: source_media_id.map(str::to_string),
+        language,
+        words,
+    };
+    doc.validate()?;
+    Ok(doc)
+}
+
+/// Emits typed `zonda-proto` [`Command`]s registering `transcript_asset` and inserting a caption
+/// [`Track`] with word-timed [`Clip`]s in exact `zonda-time` ticks (never mutating `zonda-doc` directly).
+pub fn build_transcript_caption_commands(
+    composition_id: &str,
+    transcript_asset: &TranscriptAsset,
+    transcript_doc: &TranscriptDocument,
+    options: &CaptionLayoutOptions,
+) -> Result<Vec<Command>, PluginError> {
+    validate_identifier(composition_id, "composition_id")?;
+    transcript_asset.validate_structure()?;
+    transcript_doc.validate()?;
+    options.validate()?;
+
+    if transcript_asset.id != transcript_doc.id {
+        return Err(PluginError::InvalidField {
+            field: "transcript.id",
+            reason: "transcript_asset.id must match transcript_doc.id",
+        });
+    }
+    if transcript_asset.language != transcript_doc.language {
+        return Err(PluginError::InvalidField {
+            field: "transcript.language",
+            reason: "transcript_asset.language must match transcript_doc.language",
+        });
+    }
+
+    let caption_transform = Transform2D {
+        x: (options.canvas_width as f32) * 0.5,
+        y: (options.canvas_height as f32) * 0.85,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+    };
+
+    let mut clips = Vec::with_capacity(transcript_doc.words.len());
+    for word in &transcript_doc.words {
+        let timeline_in = options
+            .timeline_offset
+            .checked_add(word.start)
+            .map_err(|_| PluginError::InvalidField {
+                field: "caption_layout.timeline_offset",
+                reason: "caption clip timeline_in overflowed zonda-time Ticks",
+            })?;
+        let duration = word
+            .end
+            .checked_sub(word.start)
+            .map_err(|_| PluginError::InvalidField {
+                field: "transcript.words",
+                reason: "caption clip duration overflowed zonda-time Ticks",
+            })?;
+        clips.push(Clip {
+            id: format!("{}-{}", options.clip_id_prefix, word.index),
+            name: word.text.clone(),
+            media_id: transcript_asset.id.clone(),
+            timeline_in,
+            duration,
+            source_in: word.start,
+            playback_rate: Rational::ONE,
+            opacity: 1.0,
+            transform: caption_transform,
+        });
+    }
+
+    let track = Track {
+        id: options.track_id.clone(),
+        name: options.track_name.clone(),
+        kind: TrackKind::Caption,
+        visible: true,
+        clips,
+    };
+
+    let register_cmd = Command::RegisterTranscript {
+        transcript: transcript_asset.clone(),
+    };
+    let add_track_cmd = Command::AddTrack {
+        composition_id: composition_id.to_string(),
+        track,
+        index: None,
+    };
+    register_cmd.validate()?;
+    add_track_cmd.validate()?;
+
+    Ok(vec![register_cmd, add_track_cmd])
+}
+
+/// Builds a validated atomic `zonda-proto` [`Transaction`] registering `transcript_asset` and
+/// inserting word-timed caption [`Clip`]s onto a caption [`Track`].
+pub fn build_transcript_caption_transaction(
+    composition_id: &str,
+    transcript_asset: &TranscriptAsset,
+    transcript_doc: &TranscriptDocument,
+    options: &CaptionLayoutOptions,
+) -> Result<Transaction, PluginError> {
+    let commands =
+        build_transcript_caption_commands(composition_id, transcript_asset, transcript_doc, options)?;
+    let label = format!(
+        "Transcribe ({}) {}",
+        transcript_doc.language, transcript_asset.id
+    );
+    let tx = Transaction::new(label, commands)?;
+    Ok(tx)
+}
+
+/// Locates the deterministic `zonda-mock-whisper` binary built alongside `zonda-plugin` tests/CI.
+pub fn find_mock_whisper_binary() -> Result<PathBuf, PluginError> {
+    if let Ok(explicit) = env::var("ZONDA_MOCK_WHISPER_BIN")
+        && !explicit.trim().is_empty()
+    {
+        let path = PathBuf::from(&explicit);
+        validate_no_traversal(&path).map_err(|_| PluginError::PathTraversal { path: path.clone() })?;
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    let bin_name = if cfg!(windows) {
+        "zonda-mock-whisper.exe"
+    } else {
+        "zonda-mock-whisper"
+    };
+
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let direct = dir.join(bin_name);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        if let Some(parent) = dir.parent() {
+            let parent_bin = parent.join(bin_name);
+            if parent_bin.is_file() {
+                return Ok(parent_bin);
+            }
+        }
+    }
+
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(PluginError::MockBinaryNotFound)
+}
+
+fn prob_to_bps(p: f64) -> Option<u16> {
+    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+        return None;
+    }
+    let scaled = (p * 10_000.0).round();
+    if !(0.0..=10_000.0).contains(&scaled) {
+        return None;
+    }
+    Some(scaled as u16)
+}
+
+fn validate_tool_binary(binary: &str) -> Result<(), PluginError> {
+    if binary.trim().is_empty() {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.binary",
+            reason: "binary cannot be empty or whitespace",
+        });
+    }
+    if binary.contains('\0') || binary.chars().any(char::is_control) {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.binary",
+            reason: "binary cannot contain NUL or control characters",
+        });
+    }
+    let path = Path::new(binary);
+    validate_no_traversal(path).map_err(|_| PluginError::PathTraversal {
+        path: path.to_path_buf(),
+    })?;
+
+    const SHELL_META: &[char] = &[';', '|', '&', '$', '`', '<', '>', '(', ')', '\'', '"'];
+    if binary.chars().any(|c| SHELL_META.contains(&c)) {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.binary",
+            reason: "binary path cannot contain shell metacharacters",
+        });
+    }
+    if !path.is_absolute() && binary.chars().any(char::is_whitespace) {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.binary",
+            reason: "relative binary name cannot contain whitespace (pass arguments in args_template)",
+        });
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(PluginError::InvalidField {
+            field: "media_tool.binary",
+            reason: "binary must resolve to a valid UTF-8 executable name",
+        })?;
+    let lower_name = file_name.to_ascii_lowercase();
+    if FORBIDDEN_SHELL_BINARIES.contains(&lower_name.as_str()) {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.binary",
+            reason: "shell interpreters are forbidden as Media Tool executables (ADR-0003)",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_model_path_str(path_str: &str, field: &'static str) -> Result<(), PluginError> {
+    if path_str.trim().is_empty() {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "model path cannot be empty or whitespace",
+        });
+    }
+    if path_str.contains('\0') || path_str.chars().any(char::is_control) {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "model path cannot contain NUL or control characters",
+        });
+    }
+    let path = Path::new(path_str);
+    validate_no_traversal(path).map_err(|_| PluginError::PathTraversal {
+        path: path.to_path_buf(),
+    })?;
+    Ok(())
+}
+
+fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
+    if args_template.is_empty() || args_template.len() > MAX_MEDIA_TOOL_ARGS {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template must contain between 1 and 64 arguments",
+        });
+    }
+
+    let mut references_audio = false;
+    for arg in args_template {
+        if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.args_template",
+                reason: "args_template entry exceeds maximum byte length",
+            });
+        }
+        if arg.contains('\0') {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.args_template",
+                reason: "args_template entry cannot contain NUL bytes",
+            });
+        }
+
+        let mut rest = arg.as_str();
+        while let Some(open_idx) = rest.find('{') {
+            let after_open = rest.get(open_idx..).unwrap_or("");
+            let Some(close_rel) = after_open.find('}') else {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unclosed placeholder in args_template",
+                });
+            };
+            let token = after_open.get(..=close_rel).unwrap_or("");
+            match token {
+                "{audio_path}" => references_audio = true,
+                "{language}" | "{model_path}" => {}
+                _ => {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.args_template",
+                        reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {model_path})",
+                    });
+                }
+            }
+            rest = after_open.get(close_rel + 1..).unwrap_or("");
+        }
+        if rest.contains('}') {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.args_template",
+                reason: "unmatched closing brace in args_template",
+            });
+        }
+    }
+
+    if !references_audio {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template must reference {audio_path} at least once",
+        });
+    }
+
+    Ok(())
+}

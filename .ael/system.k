@@ -182,6 +182,12 @@ ael.Component("git_internals") {
     statement = "Git libraries (git2, gix, libgit2_sys) are forbidden across Zonda; Time Travel Snapshots use SQLite in .zonda/history.db."
 }
 
+ael.Component("whisper_cpp_native") {
+    external = True
+    title = "In-process C++/GGML Whisper bindings"
+    statement = "In-process whisper-rs / GGML bindings are forbidden across Zonda; local Whisper runs as a declarative external-process Media Tool plugin (ADR-0003)."
+}
+
 ael.Component("zonda_upward_layers") {
     external = True
     title = "Upward Zonda layers and heavy runtime substrates"
@@ -247,6 +253,10 @@ ael.Component("zonda_non_ui") {
         ael.Forbid(ref.component("zonda_ui")) {
             per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
             reason = "No non-UI crate may depend upward on L6 zonda-ui."
+        }
+        ael.Forbid(ref.component("whisper_cpp_native")) {
+            per = [ref.decision("downward_crate_dag"), ref.invariant("strict_layer_firewall")]
+            reason = "ADR-0003 forbids in-process whisper-rs/GGML C++ dependencies; Whisper runs as an external-process Media Tool plugin."
         }
     ]
     preserves = [ref.invariant("strict_layer_firewall")]
@@ -685,8 +695,11 @@ ael.Component("zondad") {
     title = "zondad (L5 local control-plane daemon)"
     statement = "Loopback-only HTTP + WebSocket daemon enforcing 0600 bearer auth, Host/Origin defense, per-user locking, Hybrid Project registry, Transaction/Undo/Redo dispatch, monotonic revision diffs, ACP chat streaming + .zonda/chats/ persistence, and authenticated client + mirror helpers."
     uses = [
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Pass exact Ticks offsets when constructing caption Clip Transactions."
+        }
         ael.Use(ref.component("zonda_doc")) {
-            purpose = "Validate paths, parse bounded JSON, and initialize/load Project folders."
+            purpose = "Validate paths, parse bounded JSON, save transcript assets, and initialize/load Project folders."
         }
         ael.Use(ref.component("zonda_proto")) {
             purpose = "Validate typed Transactions and stream versioned DocumentDiffs."
@@ -694,8 +707,11 @@ ael.Component("zondad") {
         ael.Use(ref.component("zonda_engine")) {
             purpose = "Commit atomic Transactions and replay deterministic Undo/Redo history."
         }
+        ael.Use(ref.component("zonda_media")) {
+            purpose = "Extract read-only 16kHz mono PCM16 WAV audio to temp cache files for external Media Tool plugins."
+        }
         ael.Use(ref.component("zonda_plugin")) {
-            purpose = "Discover built-in/global/project-local plugins at startup and on explicit Reload, and generate proto::Transactions for Platform Presets."
+            purpose = "Discover built-in/global/project-local plugins and Media Tools at startup and on explicit Reload, and generate proto::Transactions."
         }
         ael.Use(ref.component("zonda_acp")) {
             purpose = "Manage per-thread ACP agent subprocesses, stream AgentEvents over WebSocket, and persist .zonda/chats/ threads."
@@ -809,6 +825,14 @@ impl.Bind(ref.component("git_internals")) {
     ]
 }
 
+impl.Bind(ref.component("whisper_cpp_native")) {
+    packages = [
+        "whisper_rs"
+        "whisper_rs_sys"
+        "ggml_sys"
+    ]
+}
+
 impl.Bind(ref.component("zonda_upward_layers")) {
     packages = [
         "rusqlite"
@@ -897,6 +921,8 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("variables::VariableId")
         impl.symbol("variables::VariableValue")
         impl.symbol("variables::LayerVariableBinding")
+        impl.symbol("transcript::TranscriptDocument")
+        impl.symbol("transcript::save_transcript_asset")
     ]
 }
 
@@ -916,7 +942,11 @@ impl.Bind(ref.component("zonda_plugin")) {
         impl.symbol("manifest::PluginManifest")
         impl.symbol("manifest::PlatformPreset")
         impl.symbol("manifest::read_applied_platform_preset")
+        impl.symbol("media_tool::MediaToolManifest")
+        impl.symbol("media_tool::parse_whisper_output_bytes")
+        impl.symbol("media_tool::build_transcript_caption_transaction")
         impl.symbol("builtin::builtin_platform_presets_manifest")
+        impl.symbol("builtin::builtin_whisper_media_tool_manifest")
     ]
 }
 
@@ -947,6 +977,7 @@ impl.Bind(ref.component("zonda_render")) {
 impl.Bind(ref.component("zonda_media")) {
     owns = [impl.glob("crates/zonda-media/src/**")]
     code = [
+        impl.symbol("audio::extract_audio_to_wav")
         impl.symbol("import::smart_media_import")
         impl.symbol("decode::AsyncVideoDecoder")
         impl.symbol("decode::VideoDecoderSession")
@@ -977,6 +1008,7 @@ impl.Bind(ref.component("zondad")) {
     owns = [impl.glob("crates/zondad/src/**")]
     code = [
         impl.symbol("chat::ChatManager")
+        impl.symbol("media_tool::run_media_tool_subprocess")
         impl.symbol("discovery::DiscoveryInfo")
         impl.symbol("mcp::DaemonAgentHost")
         impl.symbol("mcp::MCP_ENDPOINT_PATH")
@@ -1022,6 +1054,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-doc/tests/acceptance_variables_and_bindings.rs")
         impl.file("crates/zonda-proto/tests/acceptance_proto_and_bounds.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-media/tests/acceptance_smart_media_and_decode.rs")
@@ -1029,6 +1062,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
+        impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
@@ -1043,12 +1077,14 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-doc/tests/acceptance_static_composition_and_import.rs")
         impl.file("crates/zonda-doc/tests/acceptance_timed_composition_and_eval.rs")
         impl.file("crates/zonda-plugin/tests/acceptance_plugin_registry_and_presets.rs")
+        impl.file("crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs")
         impl.file("crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs")
         impl.file("crates/zonda-engine/tests/acceptance_time_travel_snapshots.rs")
         impl.file("crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs")
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
+        impl.file("crates/zondad/tests/acceptance_whisper_media_tool.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")

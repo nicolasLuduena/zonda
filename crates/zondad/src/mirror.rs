@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use zonda_doc::{CompositionKind, Page, Project};
+use zonda_doc::{CompositionKind, Page, Project, Timeline};
 use zonda_proto::{CompositionDimensions, DiffOp, DocumentDiff};
 
 use crate::client::DaemonClient;
@@ -151,6 +151,27 @@ pub fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), Daemo
         apply_single_op(project, op)?;
     }
     Ok(())
+}
+
+fn find_timeline_mut<'a>(
+    project: &'a mut Project,
+    composition_id: &str,
+) -> Result<&'a mut Timeline, DaemonError> {
+    let comp =
+        project
+            .compositions
+            .get_mut(composition_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("composition `{composition_id}` not found"),
+            })?;
+    match &mut comp.body {
+        CompositionKind::Timed { timeline } => Ok(timeline),
+        CompositionKind::Static { pages: _ } => Err(DaemonError::MirrorApply {
+            reason: format!(
+                "composition `{composition_id}` is static; track operations require a timed composition"
+            ),
+        }),
+    }
 }
 
 fn find_page_mut<'a>(
@@ -476,5 +497,48 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
             old_content: _,
             new_content: _,
         } => Ok(()),
+        DiffOp::TranscriptRegistered { transcript } => {
+            project
+                .transcripts
+                .insert(transcript.id.clone(), transcript.clone());
+            Ok(())
+        }
+        DiffOp::TranscriptRemoved { transcript_id } => {
+            let _ = project.transcripts.remove(transcript_id);
+            Ok(())
+        }
+        DiffOp::TrackAdded {
+            composition_id,
+            index,
+            track,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id)?;
+            if *index > timeline.tracks.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track insert index {index} out of bounds"),
+                });
+            }
+            timeline.tracks.insert(*index, track.clone());
+            Ok(())
+        }
+        DiffOp::TrackRemoved {
+            composition_id,
+            index,
+            track_id,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id)?;
+            let Some(existing) = timeline.tracks.get(*index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track remove index {index} out of bounds"),
+                });
+            };
+            if existing.id != *track_id {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track id mismatch at index {index}"),
+                });
+            }
+            let _ = timeline.tracks.remove(*index);
+            Ok(())
+        }
     }
 }

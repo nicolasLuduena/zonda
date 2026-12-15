@@ -8,12 +8,17 @@
     )
 )]
 
+mod audio;
 mod decode;
 mod encode;
 mod error;
 mod handoff;
 mod import;
 
+pub use audio::{
+    AudioExtractReport, MAX_EXTRACTED_AUDIO_BYTES, WHISPER_AUDIO_CHANNELS,
+    WHISPER_AUDIO_SAMPLE_RATE, extract_audio_to_wav, extract_audio_to_wav_with_limit,
+};
 pub use decode::{
     AsyncVideoDecoder, VideoDecoderSession, VideoProbe, WakeupCallback, decode_frame_at,
     probe_video,

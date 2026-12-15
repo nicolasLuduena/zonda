@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Transform2D, Variable,
-    VariableId, VariableValue, validate_copy_doc_content, validate_copy_doc_path,
-    validate_identifier, validate_label,
+    Deliverable, Layer, LayerProperty, MAX_STATIC_PAGES, Project, Track, TranscriptAsset,
+    Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
+    validate_copy_doc_path, validate_identifier, validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
@@ -191,6 +191,22 @@ pub enum DiffOp {
         old_content: Option<String>,
         #[serde(default)]
         new_content: Option<String>,
+    },
+    TranscriptRegistered {
+        transcript: TranscriptAsset,
+    },
+    TranscriptRemoved {
+        transcript_id: String,
+    },
+    TrackAdded {
+        composition_id: String,
+        index: usize,
+        track: Track,
+    },
+    TrackRemoved {
+        composition_id: String,
+        index: usize,
+        track_id: String,
     },
 }
 
@@ -435,6 +451,34 @@ impl DiffOp {
                 if let Some(new) = new_content {
                     validate_copy_doc_content(new)?;
                 }
+                Ok(())
+            }
+            Self::TranscriptRegistered { transcript } => {
+                transcript.validate_structure()?;
+                Ok(())
+            }
+            Self::TranscriptRemoved { transcript_id } => {
+                validate_identifier(transcript_id, "diff.transcript_id")?;
+                Ok(())
+            }
+            Self::TrackAdded {
+                composition_id,
+                index,
+                track,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                track.validate_structure()?;
+                Ok(())
+            }
+            Self::TrackRemoved {
+                composition_id,
+                index,
+                track_id,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
                 Ok(())
             }
         }

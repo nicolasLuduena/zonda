@@ -1,8 +1,9 @@
 use zonda_time::Ticks;
 
 use crate::document::{
-    Clip, ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, MediaStorage,
-    Page, SmartMedia, TextStyle, Timeline, Track, TrackKind, Transform2D,
+    Clip, ColorRgba, Composition, CompositionKind, Deliverable, Layer, LayerKind, MAX_FONT_SIZE,
+    MIN_FONT_SIZE, MediaStorage, Page, SmartMedia, TextAlignment, TextStyle, Timeline, Track,
+    TrackKind, Transform2D,
 };
 use crate::error::DocError;
 use crate::project::Project;
@@ -348,7 +349,7 @@ fn eval_timed_timeline(
 
             let Clip {
                 id: clip_id,
-                name: _,
+                name: clip_name,
                 media_id,
                 timeline_in,
                 duration: _,
@@ -362,17 +363,16 @@ fn eval_timed_timeline(
             let scaled_offset = offset.checked_mul_rational(*playback_rate)?;
             let source_time = source_in.checked_add(scaled_offset)?;
 
-            let media: &SmartMedia =
-                project
-                    .media
-                    .get(media_id)
-                    .ok_or_else(|| DocError::MissingReference {
-                        kind: "smart_media",
-                        id: media_id.clone(),
-                    })?;
-
             match kind {
                 TrackKind::Video => {
+                    let media: &SmartMedia =
+                        project
+                            .media
+                            .get(media_id)
+                            .ok_or_else(|| DocError::MissingReference {
+                                kind: "smart_media",
+                                id: media_id.clone(),
+                            })?;
                     evaluated_layers.push(EvaluatedLayer::Video(EvaluatedVideoLayer {
                         track_id: track_id.clone(),
                         clip_id: clip_id.clone(),
@@ -387,12 +387,48 @@ fn eval_timed_timeline(
                     }));
                 }
                 TrackKind::Overlay => {
+                    let media: &SmartMedia =
+                        project
+                            .media
+                            .get(media_id)
+                            .ok_or_else(|| DocError::MissingReference {
+                                kind: "smart_media",
+                                id: media_id.clone(),
+                            })?;
                     evaluated_layers.push(EvaluatedLayer::Image(EvaluatedImageLayer {
                         layer_id: clip_id.clone(),
                         media_id: media.id.clone(),
                         asset_path: media.asset_path.clone(),
                         source_width: media.width,
                         source_height: media.height,
+                        transform: *transform,
+                        opacity: *opacity,
+                    }));
+                }
+                TrackKind::Caption => {
+                    let transcript =
+                        project
+                            .transcripts
+                            .get(media_id)
+                            .ok_or_else(|| DocError::MissingReference {
+                                kind: "transcript",
+                                id: media_id.clone(),
+                            })?;
+                    let font_size =
+                        ((*canvas_height as f32) * 0.045).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                    let max_width = ((*canvas_width as f32) * 0.90).clamp(1.0, *canvas_width as f32);
+                    evaluated_layers.push(EvaluatedLayer::Text(EvaluatedTextLayer {
+                        layer_id: clip_id.clone(),
+                        text: clip_name.clone(),
+                        language: transcript.language.clone(),
+                        style: TextStyle {
+                            font_family: "Liberation Sans".to_string(),
+                            font_size,
+                            font_weight: 700,
+                            color: ColorRgba::from_u8(255, 255, 255, 255),
+                            alignment: TextAlignment::Center,
+                            max_width: Some(max_width),
+                        },
                         transform: *transform,
                         opacity: *opacity,
                     }));

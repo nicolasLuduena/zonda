@@ -4,9 +4,19 @@ use zonda_time::FrameRate;
 use crate::manifest::{
     ExportDefaults, PLUGIN_MANIFEST_SCHEMA_VERSION, PlatformPreset, PluginManifest, SafeZoneGuides,
 };
+use crate::media_tool::{
+    DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES, DEFAULT_MEDIA_TOOL_TIMEOUT_MS, MediaToolKind,
+    MediaToolManifest, MediaToolOutputFormat,
+};
 
 /// Canonical plugin ID for Zonda's built-in Platform Presets pack.
 pub const BUILTIN_PLATFORM_PRESETS_PLUGIN_ID: &str = "zonda.builtin.platform-presets";
+
+/// Canonical plugin ID for Zonda's built-in Whisper Media Tool pack.
+pub const BUILTIN_WHISPER_PLUGIN_ID: &str = "zonda.builtin.whisper";
+
+/// Canonical Media Tool ID for Zonda's built-in local Whisper transcription tool (ADR-0003).
+pub const BUILTIN_WHISPER_TOOL_ID: &str = "zonda.tool.whisper";
 
 /// Canonical preset ID for vertical 9:16 social video (TikTok, Instagram Reels, YouTube Shorts).
 pub const PRESET_ID_9_16: &str = "9:16";
@@ -89,5 +99,35 @@ pub fn builtin_platform_presets_manifest() -> PluginManifest {
                 safe_zones: SafeZoneGuides::standard_90_80(),
             },
         ],
+    }
+}
+
+/// Constructs the built-in declarative Whisper external-process Media Tool manifest (`whisper-cli`, ADR-0003).
+pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_WHISPER_TOOL_ID.to_string(),
+        name: "Local Whisper Transcription".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Declarative external-process Whisper CLI Media Tool supporting any BCP-47/ISO language tag (ADR-0003)."
+                .to_string(),
+        ),
+        kind: MediaToolKind::Transcribe,
+        binary: "whisper-cli".to_string(),
+        args_template: vec![
+            "-m".to_string(),
+            "{model_path}".to_string(),
+            "-l".to_string(),
+            "{language}".to_string(),
+            "-f".to_string(),
+            "{audio_path}".to_string(),
+            "--output-json-full".to_string(),
+            "--split-on-word".to_string(),
+        ],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: MediaToolOutputFormat::WhisperJson,
+        default_model_path: None,
     }
 }

@@ -21,6 +21,15 @@ pub enum PluginError {
     #[error("platform preset `{preset_id}` not found")]
     PresetNotFound { preset_id: String },
 
+    #[error("media tool `{tool_id}` not found")]
+    ToolNotFound { tool_id: String },
+
+    #[error("media tool output exceeds maximum size ({actual} bytes > {max} bytes)")]
+    OutputTooLarge { actual: u64, max: usize },
+
+    #[error("could not locate zonda-mock-whisper binary (set ZONDA_MOCK_WHISPER_BIN or build zonda-plugin)")]
+    MockBinaryNotFound,
+
     #[error("path traversal or symlink escape rejected: {}", path.display())]
     PathTraversal { path: PathBuf },
 

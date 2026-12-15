@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
-use zonda_doc::Project;
+use zonda_doc::{Project, TranscriptAsset};
 use zonda_engine::SnapshotMetadata;
-use zonda_plugin::{LoadedPlugin, PluginRegistry, PluginWarning, ResolvedPlatformPreset};
+use zonda_plugin::{
+    LoadedPlugin, PluginRegistry, PluginWarning, ResolvedMediaTool, ResolvedPlatformPreset,
+};
 use zonda_proto::{DocumentDiff, Transaction};
 
 /// Health probe response returned by `GET /v1/health`.
@@ -123,6 +125,8 @@ pub struct ApplyPlatformPresetRequest {
 pub struct PluginsResponse {
     pub plugins: Vec<LoadedPlugin>,
     pub platform_presets: Vec<ResolvedPlatformPreset>,
+    #[serde(default)]
+    pub media_tools: Vec<ResolvedMediaTool>,
     pub warnings: Vec<PluginWarning>,
 }
 
@@ -131,9 +135,48 @@ impl From<&PluginRegistry> for PluginsResponse {
         Self {
             plugins: registry.plugins().into_iter().cloned().collect(),
             platform_presets: registry.platform_presets().into_iter().cloned().collect(),
+            media_tools: registry.media_tools().into_iter().cloned().collect(),
             warnings: registry.warnings().to_vec(),
         }
     }
+}
+
+/// Request payload for `POST /v1/plugins/tools/transcribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscribeMediaRequest {
+    pub project_dir: String,
+    pub composition_id: String,
+    #[serde(default)]
+    pub media_id: Option<String>,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    pub language: String,
+    #[serde(default)]
+    pub tool_id: Option<String>,
+    #[serde(default)]
+    pub model_path: Option<String>,
+    #[serde(default)]
+    pub transcript_id: Option<String>,
+    #[serde(default)]
+    pub track_id: Option<String>,
+    #[serde(default)]
+    pub track_name: Option<String>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/plugins/tools/transcribe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscribeMediaResponse {
+    pub project_dir: String,
+    pub transcript: TranscriptAsset,
+    pub track_id: String,
+    pub clip_count: usize,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }
 
 /// WebSocket message streamed from `zondad` to authenticated subscribers (ADR-0002).

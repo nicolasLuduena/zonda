@@ -10,9 +10,13 @@ use zonda_doc::{
 };
 use zonda_proto::{Command, Transaction};
 
-use crate::builtin::builtin_platform_presets_manifest;
+use crate::builtin::{
+    BUILTIN_WHISPER_PLUGIN_ID, builtin_platform_presets_manifest,
+    builtin_whisper_media_tool_manifest,
+};
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
+use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
 
 /// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
 pub const PLUGINS_DIR_NAME: &str = "plugins";
@@ -71,11 +75,21 @@ pub struct ResolvedPlatformPreset {
     pub source: PluginSource,
 }
 
+/// Resolved external-process Media Tool entry paired with its owning plugin ID and winning tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedMediaTool {
+    pub tool: MediaToolManifest,
+    pub plugin_id: String,
+    pub source: PluginSource,
+}
+
 /// Declarative Plugin registry holding merged Built-in -> Global -> Project-local packs and warnings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginRegistry {
     plugins: BTreeMap<String, LoadedPlugin>,
     platform_presets: BTreeMap<String, ResolvedPlatformPreset>,
+    media_tools: BTreeMap<String, ResolvedMediaTool>,
     warnings: Vec<PluginWarning>,
 }
 
@@ -113,6 +127,7 @@ impl PluginRegistry {
         let mut registry = Self {
             plugins: BTreeMap::new(),
             platform_presets: BTreeMap::new(),
+            media_tools: BTreeMap::new(),
             warnings: Vec::new(),
         };
 
@@ -120,6 +135,14 @@ impl PluginRegistry {
         let builtin_manifest = builtin_platform_presets_manifest();
         builtin_manifest.validate()?;
         registry.register_manifest(builtin_manifest, PluginSource::BuiltIn, None);
+
+        let builtin_whisper = builtin_whisper_media_tool_manifest();
+        builtin_whisper.validate()?;
+        registry.register_media_tool(
+            builtin_whisper,
+            BUILTIN_WHISPER_PLUGIN_ID.to_string(),
+            PluginSource::BuiltIn,
+        );
 
         // 2. Global user plugins (`~/.config/zonda/plugins/`).
         if let Some(cfg_dir) = global_config_dir {
@@ -156,6 +179,16 @@ impl PluginRegistry {
     /// Looks up an active Platform Preset by ID.
     pub fn platform_preset(&self, id: &str) -> Option<&ResolvedPlatformPreset> {
         self.platform_presets.get(id)
+    }
+
+    /// Returns all active external-process Media Tools sorted deterministically by tool ID.
+    pub fn media_tools(&self) -> Vec<&ResolvedMediaTool> {
+        self.media_tools.values().collect()
+    }
+
+    /// Looks up an active external-process Media Tool by ID.
+    pub fn media_tool(&self, id: &str) -> Option<&ResolvedMediaTool> {
+        self.media_tools.get(id)
     }
 
     /// Returns structured warnings emitted while loading untrusted global or project-local manifests.
@@ -215,6 +248,28 @@ impl PluginRegistry {
                 manifest_path,
             },
         );
+    }
+
+    fn register_media_tool(
+        &mut self,
+        tool: MediaToolManifest,
+        plugin_id: String,
+        source: PluginSource,
+    ) {
+        let should_insert = match self.media_tools.get(&tool.id) {
+            Some(existing) => source >= existing.source,
+            None => true,
+        };
+        if should_insert {
+            self.media_tools.insert(
+                tool.id.clone(),
+                ResolvedMediaTool {
+                    tool,
+                    plugin_id,
+                    source,
+                },
+            );
+        }
     }
 
     fn rebuild_platform_presets(&mut self) {
@@ -404,51 +459,60 @@ impl PluginRegistry {
                     self.load_manifest_file(&canonical_entry, source, limits);
                 }
             } else if canonical_entry.is_dir() {
-                match verify_existing_child_within_root(&canonical_entry, PLUGIN_MANIFEST_FILE_NAME)
-                {
-                    Ok(Some(manifest_path)) => {
-                        if !manifest_path.starts_with(&plugins_root) {
+                for manifest_file_name in [PLUGIN_MANIFEST_FILE_NAME, MEDIA_TOOL_MANIFEST_FILE_NAME] {
+                    match verify_existing_child_within_root(&canonical_entry, manifest_file_name) {
+                        Ok(Some(manifest_path)) => {
+                            if !manifest_path.starts_with(&plugins_root) {
+                                self.warnings.push(PluginWarning {
+                                    source,
+                                    path: canonical_entry
+                                        .join(manifest_file_name)
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                    code: PluginWarningCode::PathTraversal,
+                                    message: format!(
+                                        "{manifest_file_name} escapes plugins root via symlink"
+                                    ),
+                                });
+                                continue;
+                            }
+                            if manifest_path.is_file() {
+                                if manifest_file_name == MEDIA_TOOL_MANIFEST_FILE_NAME {
+                                    self.load_media_tool_file(&manifest_path, source, limits);
+                                } else {
+                                    self.load_manifest_file(&manifest_path, source, limits);
+                                }
+                            } else {
+                                self.warnings.push(PluginWarning {
+                                    source,
+                                    path: manifest_path.to_string_lossy().into_owned(),
+                                    code: PluginWarningCode::InvalidManifest,
+                                    message: format!("{manifest_file_name} is not a regular file"),
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(DocError::PathTraversal { path }) => {
+                            self.warnings.push(PluginWarning {
+                                source,
+                                path: path.to_string_lossy().into_owned(),
+                                code: PluginWarningCode::PathTraversal,
+                                message: format!(
+                                    "{manifest_file_name} escapes plugin directory via symlink"
+                                ),
+                            });
+                        }
+                        Err(err) => {
                             self.warnings.push(PluginWarning {
                                 source,
                                 path: canonical_entry
-                                    .join(PLUGIN_MANIFEST_FILE_NAME)
+                                    .join(manifest_file_name)
                                     .to_string_lossy()
                                     .into_owned(),
-                                code: PluginWarningCode::PathTraversal,
-                                message: "plugin.json escapes plugins root via symlink".to_string(),
-                            });
-                            continue;
-                        }
-                        if manifest_path.is_file() {
-                            self.load_manifest_file(&manifest_path, source, limits);
-                        } else {
-                            self.warnings.push(PluginWarning {
-                                source,
-                                path: manifest_path.to_string_lossy().into_owned(),
-                                code: PluginWarningCode::InvalidManifest,
-                                message: "plugin.json is not a regular file".to_string(),
+                                code: PluginWarningCode::IoError,
+                                message: err.to_string(),
                             });
                         }
-                    }
-                    Ok(None) => {}
-                    Err(DocError::PathTraversal { path }) => {
-                        self.warnings.push(PluginWarning {
-                            source,
-                            path: path.to_string_lossy().into_owned(),
-                            code: PluginWarningCode::PathTraversal,
-                            message: "plugin.json escapes plugin directory via symlink".to_string(),
-                        });
-                    }
-                    Err(err) => {
-                        self.warnings.push(PluginWarning {
-                            source,
-                            path: canonical_entry
-                                .join(PLUGIN_MANIFEST_FILE_NAME)
-                                .to_string_lossy()
-                                .into_owned(),
-                            code: PluginWarningCode::IoError,
-                            message: err.to_string(),
-                        });
                     }
                 }
             }
@@ -501,6 +565,19 @@ impl PluginRegistry {
             }
         };
 
+        if looks_like_media_tool_manifest(&bytes) {
+            match MediaToolManifest::from_json_bytes_with_limits(&bytes, limits) {
+                Ok(tool) => {
+                    let plugin_id = tool.id.clone();
+                    self.register_media_tool(tool, plugin_id, source);
+                }
+                Err(err) => {
+                    self.push_manifest_warning(manifest_path, source, err);
+                }
+            }
+            return;
+        }
+
         match PluginManifest::from_json_bytes_with_limits(&bytes, limits) {
             Ok(manifest) => {
                 self.register_manifest(
@@ -510,39 +587,98 @@ impl PluginRegistry {
                 );
             }
             Err(err) => {
-                let code = match &err {
-                    PluginError::ManifestTooLarge { .. } => PluginWarningCode::ManifestTooLarge,
-                    PluginError::NestingTooDeep { .. } => PluginWarningCode::NestingTooDeep,
-                    PluginError::MalformedJson { .. } | PluginError::InvalidUtf8 { .. } => {
-                        PluginWarningCode::MalformedManifest
-                    }
-                    PluginError::UnsupportedSchemaVersion { .. }
-                    | PluginError::InvalidField { .. }
-                    | PluginError::PresetNotFound { .. }
-                    | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
-                    PluginError::PathTraversal { .. } => PluginWarningCode::PathTraversal,
-                    PluginError::Doc(DocError::PathTraversal { .. }) => {
-                        PluginWarningCode::PathTraversal
-                    }
-                    PluginError::Doc(DocError::NestingTooDeep { .. }) => {
-                        PluginWarningCode::NestingTooDeep
-                    }
-                    PluginError::Doc(DocError::FileTooLarge { .. }) => {
-                        PluginWarningCode::ManifestTooLarge
-                    }
-                    PluginError::Doc(DocError::InvalidField { .. })
-                    | PluginError::Doc(DocError::InvalidProjectName { .. }) => {
-                        PluginWarningCode::InvalidManifest
-                    }
-                    PluginError::Doc(_) | PluginError::Io { .. } => PluginWarningCode::IoError,
-                };
-                self.warnings.push(PluginWarning {
-                    source,
-                    path: manifest_path.to_string_lossy().into_owned(),
-                    code,
-                    message: err.to_string(),
-                });
+                self.push_manifest_warning(manifest_path, source, err);
             }
         }
     }
+
+    fn load_media_tool_file(
+        &mut self,
+        manifest_path: &Path,
+        source: PluginSource,
+        limits: PluginParseLimits,
+    ) {
+        let doc_limits = ParseLimits {
+            max_bytes: limits.max_bytes,
+            max_depth: limits.max_depth,
+        };
+        let bytes = match read_bounded_file(manifest_path, doc_limits) {
+            Ok(bytes) => bytes,
+            Err(DocError::FileTooLarge { actual, max }) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::ManifestTooLarge,
+                    message: format!(
+                        "media tool manifest exceeds size limit ({actual} bytes > {max} bytes)"
+                    ),
+                });
+                return;
+            }
+            Err(err) => {
+                self.warnings.push(PluginWarning {
+                    source,
+                    path: manifest_path.to_string_lossy().into_owned(),
+                    code: PluginWarningCode::IoError,
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        match MediaToolManifest::from_json_bytes_with_limits(&bytes, limits) {
+            Ok(tool) => {
+                let plugin_id = tool.id.clone();
+                self.register_media_tool(tool, plugin_id, source);
+            }
+            Err(err) => {
+                self.push_manifest_warning(manifest_path, source, err);
+            }
+        }
+    }
+
+    fn push_manifest_warning(
+        &mut self,
+        manifest_path: &Path,
+        source: PluginSource,
+        err: PluginError,
+    ) {
+        let code = match &err {
+            PluginError::ManifestTooLarge { .. } | PluginError::OutputTooLarge { .. } => {
+                PluginWarningCode::ManifestTooLarge
+            }
+            PluginError::NestingTooDeep { .. } => PluginWarningCode::NestingTooDeep,
+            PluginError::MalformedJson { .. } | PluginError::InvalidUtf8 { .. } => {
+                PluginWarningCode::MalformedManifest
+            }
+            PluginError::UnsupportedSchemaVersion { .. }
+            | PluginError::InvalidField { .. }
+            | PluginError::PresetNotFound { .. }
+            | PluginError::ToolNotFound { .. }
+            | PluginError::MockBinaryNotFound
+            | PluginError::Proto(_) => PluginWarningCode::InvalidManifest,
+            PluginError::PathTraversal { .. } => PluginWarningCode::PathTraversal,
+            PluginError::Doc(DocError::PathTraversal { .. }) => PluginWarningCode::PathTraversal,
+            PluginError::Doc(DocError::NestingTooDeep { .. }) => PluginWarningCode::NestingTooDeep,
+            PluginError::Doc(DocError::FileTooLarge { .. }) => PluginWarningCode::ManifestTooLarge,
+            PluginError::Doc(DocError::InvalidField { .. })
+            | PluginError::Doc(DocError::InvalidProjectName { .. }) => {
+                PluginWarningCode::InvalidManifest
+            }
+            PluginError::Doc(_) | PluginError::Io { .. } => PluginWarningCode::IoError,
+        };
+        self.warnings.push(PluginWarning {
+            source,
+            path: manifest_path.to_string_lossy().into_owned(),
+            code,
+            message: err.to_string(),
+        });
+    }
+}
+
+fn looks_like_media_tool_manifest(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.contains("\"binary\"") && text.contains("\"args_template\"")
 }
