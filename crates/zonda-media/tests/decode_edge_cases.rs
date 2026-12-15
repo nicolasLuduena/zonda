@@ -257,3 +257,49 @@ fn decode_frame_at_adjusts_for_nonzero_stream_start_time_pts_offset() {
         );
     }
 }
+
+#[test]
+fn async_decoder_request_frame_suppresses_duplicate_publishes_between_120hz_ticks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use zonda_media::AsyncVideoDecoder;
+
+    let mp4 = fixture_bt709_mp4();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_cb = Arc::clone(&wake_count);
+    let mut decoder = AsyncVideoDecoder::open(
+        &mp4,
+        Box::new(move || {
+            wake_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .expect("open async decoder");
+    let handoff = decoder.handoff();
+
+    // Simulate 16 ticks at 120Hz over a 30fps video (= 4 video frames, 4 UI ticks per video frame).
+    let tick_120hz = FrameRate::FPS_120.ticks_per_frame().expect("120hz tick");
+    let mut uploaded_seq = 0u64;
+    let mut gpu_uploads = 0u64;
+    for i in 0..16_i64 {
+        let target = Ticks::new(tick_120hz.as_i64() * i);
+        decoder.request_frame(target);
+        assert!(
+            decoder.wait_until_settled(Duration::from_secs(2)),
+            "decoder should settle cleanly at tick {i}"
+        );
+        if let Some(frame) = handoff.try_take_newer(uploaded_seq) {
+            uploaded_seq = frame.seq;
+            gpu_uploads += 1;
+            handoff.recycle(frame);
+        }
+    }
+
+    assert_eq!(
+        gpu_uploads, 4,
+        "16 ticks at 120Hz over a 30fps clip must upload exactly 4 unique video frames (0 redundant uploads)"
+    );
+    assert_eq!(handoff.stats().published_count, 4);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 4);
+    decoder.stop();
+}

@@ -530,9 +530,18 @@ fn drain_session_frames(
     Ok(reached_target)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeRequestKind {
+    /// Explicit seek: always publish the resolved frame even if its PTS matches the last published frame.
+    Seek,
+    /// Continuous playback advance: skip redundant publishes/wakeups if the resolved PTS is unchanged.
+    Playback,
+}
+
 struct MailboxState {
-    pending_seek: Option<Ticks>,
+    pending_seek: Option<(Ticks, DecodeRequestKind)>,
     coalesced_seeks: u64,
+    in_flight: bool,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -548,6 +557,7 @@ impl SeekMailbox {
             state: Mutex::new(MailboxState {
                 pending_seek: None,
                 coalesced_seeks: 0,
+                in_flight: false,
                 shutdown: false,
                 last_error: None,
             }),
@@ -555,7 +565,7 @@ impl SeekMailbox {
         }
     }
 
-    fn request_seek(&self, target: Ticks) {
+    fn request(&self, target: Ticks, kind: DecodeRequestKind) {
         let mut guard = self
             .state
             .lock()
@@ -563,9 +573,25 @@ impl SeekMailbox {
         if guard.pending_seek.is_some() {
             guard.coalesced_seeks = guard.coalesced_seeks.saturating_add(1);
         }
-        guard.pending_seek = Some(target);
+        // Preserve an explicit Seek if one was pending and a Playback tick arrives for the same slot;
+        // otherwise latest target wins.
+        let effective_kind = match (guard.pending_seek, kind) {
+            (Some((_, DecodeRequestKind::Seek)), DecodeRequestKind::Playback) => {
+                DecodeRequestKind::Seek
+            }
+            _ => kind,
+        };
+        guard.pending_seek = Some((target, effective_kind));
         guard.last_error = None;
-        self.condvar.notify_one();
+        self.condvar.notify_all();
+    }
+
+    fn request_seek(&self, target: Ticks) {
+        self.request(target, DecodeRequestKind::Seek);
+    }
+
+    fn request_frame(&self, target: Ticks) {
+        self.request(target, DecodeRequestKind::Playback);
     }
 
     fn has_pending_seek_or_shutdown(&self) -> bool {
@@ -576,22 +602,50 @@ impl SeekMailbox {
         guard.pending_seek.is_some() || guard.shutdown
     }
 
-    fn wait_for_work(&self) -> Option<Ticks> {
+    fn wait_for_work(&self) -> Option<(Ticks, DecodeRequestKind)> {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.in_flight {
+            guard.in_flight = false;
+            self.condvar.notify_all();
+        }
         loop {
             if guard.shutdown {
                 return None;
             }
-            if let Some(target) = guard.pending_seek.take() {
-                return Some(target);
+            if let Some(req) = guard.pending_seek.take() {
+                guard.in_flight = true;
+                return Some(req);
             }
             guard = self
                 .condvar
                 .wait(guard)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn wait_until_settled(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if guard.shutdown || (guard.pending_seek.is_none() && !guard.in_flight) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, _) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
         }
     }
 
@@ -601,6 +655,7 @@ impl SeekMailbox {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.last_error = Some(message);
+        self.condvar.notify_all();
     }
 
     fn last_error(&self) -> Option<String> {
@@ -625,6 +680,7 @@ impl SeekMailbox {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.shutdown = true;
+        guard.in_flight = false;
         self.condvar.notify_all();
     }
 }
@@ -682,9 +738,23 @@ impl AsyncVideoDecoder {
         &self.probe
     }
 
-    /// Overwrites the coalesced `pending_seek` slot and wakes the decode worker.
+    /// Overwrites the coalesced `pending_seek` slot and wakes the decode worker, publishing the
+    /// resolved frame into [`FrameHandoff`].
     pub fn request_seek(&self, target: Ticks) {
         self.mailbox.request_seek(target);
+    }
+
+    /// Coalesced playback request advancing sequentially forward without seeking/flushing when
+    /// `target` stays within the forward decode window, and suppressing duplicate publishes when
+    /// `target` resolves to the already-published video frame PTS.
+    pub fn request_frame(&self, target: Ticks) {
+        self.mailbox.request_frame(target);
+    }
+
+    /// Waits up to `timeout` until all pending decode work has settled (useful in deterministic
+    /// headless test snapshots; never needed on the live 120Hz render thread).
+    pub fn wait_until_settled(&self, timeout: Duration) -> bool {
+        self.mailbox.wait_until_settled(timeout)
     }
 
     /// Returns how many stale seek requests were coalesced before decoding began.
@@ -777,6 +847,53 @@ struct CachedScaler {
     scratch: FfVideoFrame,
 }
 
+fn copy_video_frame_into(src: &VideoFrame, dst: &mut VideoFrame) {
+    dst.ensure_yuv420p_layout(src.width, src.height);
+    dst.pts = src.pts;
+    dst.color_space = src.color_space;
+    dst.color_range = src.color_range;
+    if dst.y_plane.len() == src.y_plane.len() {
+        dst.y_plane.copy_from_slice(&src.y_plane);
+    }
+    if dst.u_plane.len() == src.u_plane.len() {
+        dst.u_plane.copy_from_slice(&src.u_plane);
+    }
+    if dst.v_plane.len() == src.v_plane.len() {
+        dst.v_plane.copy_from_slice(&src.v_plane);
+    }
+}
+
+struct WorkerDecodeState {
+    scaler: Option<CachedScaler>,
+    current: Option<VideoFrame>,
+    buffered_ahead: VecDeque<VideoFrame>,
+    last_decoded_pts: Option<Ticks>,
+    last_published_pts: Option<Ticks>,
+    at_eof: bool,
+    decoded_frame_count: u64,
+}
+
+impl WorkerDecodeState {
+    fn new() -> Self {
+        Self {
+            scaler: None,
+            current: None,
+            buffered_ahead: VecDeque::new(),
+            last_decoded_pts: None,
+            last_published_pts: None,
+            at_eof: false,
+            decoded_frame_count: 0,
+        }
+    }
+
+    fn reset_stream_state(&mut self) {
+        self.current = None;
+        self.buffered_ahead.clear();
+        self.last_decoded_pts = None;
+        self.at_eof = false;
+    }
+}
+
 fn decode_worker_loop(
     path: PathBuf,
     probe: VideoProbe,
@@ -828,32 +945,39 @@ fn decode_worker_loop(
         (stream_index, tb, start_ticks, dec)
     };
 
-    let mut scaler: Option<CachedScaler> = None;
+    let mut state = WorkerDecodeState::new();
 
-    while let Some(target) = mailbox.wait_for_work() {
-        let mut out_frame = handoff.checkout_write_buffer();
-        match seek_and_decode_target(
+    while let Some((target, kind)) = mailbox.wait_for_work() {
+        match decode_worker_target(
             &mut ictx,
             video_stream_idx,
             &mut decoder,
             time_base,
             stream_start_ticks,
             &probe,
-            &mut scaler,
+            &mut state,
             target,
-            &mut out_frame,
             &mailbox,
         ) {
             Ok(SeekOutcome::Decoded) => {
-                let _ = handoff.publish(out_frame);
-                wakeup();
+                if let Some(cur) = state.current.as_ref() {
+                    let suppress_duplicate = kind == DecodeRequestKind::Playback
+                        && state.last_published_pts == Some(cur.pts);
+                    if !suppress_duplicate {
+                        let mut out_frame = handoff.checkout_write_buffer();
+                        copy_video_frame_into(cur, &mut out_frame);
+                        let _ = handoff.publish(out_frame);
+                        state.last_published_pts = Some(cur.pts);
+                        wakeup();
+                    }
+                }
             }
             Ok(SeekOutcome::Preempted) => {
-                // Recycle unused buffer immediately and service the newer pending_seek.
-                handoff.recycle(out_frame);
+                // Reset partially-drained stream state so the newer pending target seeks cleanly.
+                state.reset_stream_state();
             }
             Err(err) => {
-                handoff.recycle(out_frame);
+                state.reset_stream_state();
                 mailbox.set_error(err.to_string());
                 wakeup();
             }
@@ -867,62 +991,67 @@ enum SeekOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seek_and_decode_target(
+fn decode_worker_target(
     ictx: &mut ffmpeg::format::context::Input,
     video_stream_idx: usize,
     decoder: &mut ffmpeg::decoder::Video,
     time_base: ffmpeg::Rational,
     stream_start_ticks: Ticks,
     probe: &VideoProbe,
-    scaler: &mut Option<CachedScaler>,
+    state: &mut WorkerDecodeState,
     target: Ticks,
-    dst: &mut VideoFrame,
     mailbox: &SeekMailbox,
 ) -> Result<SeekOutcome, MediaError> {
-    seek_and_decode_target_with_preempt(
-        ictx,
-        video_stream_idx,
-        decoder,
-        time_base,
-        stream_start_ticks,
-        probe,
-        scaler,
-        target,
-        dst,
-        || mailbox.has_pending_seek_or_shutdown(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn seek_and_decode_target_with_preempt<F: Fn() -> bool>(
-    ictx: &mut ffmpeg::format::context::Input,
-    video_stream_idx: usize,
-    decoder: &mut ffmpeg::decoder::Video,
-    time_base: ffmpeg::Rational,
-    stream_start_ticks: Ticks,
-    probe: &VideoProbe,
-    scaler: &mut Option<CachedScaler>,
-    target: Ticks,
-    dst: &mut VideoFrame,
-    should_preempt: F,
-) -> Result<SeekOutcome, MediaError> {
     let clamped_target = target.max(Ticks::ZERO);
-    let av_tb_den = i64::from(ffmpeg::ffi::AV_TIME_BASE);
-    let abs_target = stream_start_ticks.checked_add(clamped_target)?;
-    let seek_us = abs_target.to_time_base(1, av_tb_den)?;
-    let start_us = stream_start_ticks.to_time_base(1, av_tb_den)?;
-    if ictx.seek(seek_us, ..seek_us).is_err()
-        && ictx.seek(start_us, ..start_us).is_err()
-        && ictx.seek(start_us, ..).is_err()
-    {
-        let _ = ictx.seek(0, ..);
-    }
-    decoder.flush();
+    let forward_window = Ticks::from_seconds(FORWARD_DECODE_WINDOW_SECS)?;
 
-    let mut decoded = FfVideoFrame::empty();
-    let mut has_candidate = false;
-    let mut best_pts = Ticks::ZERO;
-    let mut reached_target = false;
+    let needs_seek = if let Some(cur) = state.current.as_ref() {
+        if clamped_target < cur.pts {
+            true
+        } else {
+            while state
+                .buffered_ahead
+                .front()
+                .is_some_and(|next| next.pts <= clamped_target)
+            {
+                if let Some(next) = state.buffered_ahead.pop_front() {
+                    state.current = Some(next);
+                }
+            }
+            if let Some(cur) = state.current.as_ref() {
+                if cur.pts == clamped_target
+                    || state
+                        .buffered_ahead
+                        .front()
+                        .is_some_and(|next| next.pts > clamped_target)
+                    || state.at_eof
+                {
+                    return Ok(SeekOutcome::Decoded);
+                }
+                let delta = clamped_target.as_i64().saturating_sub(cur.pts.as_i64());
+                delta > forward_window.as_i64()
+            } else {
+                true
+            }
+        }
+    } else {
+        clamped_target > forward_window
+    };
+
+    if needs_seek {
+        let av_tb_den = i64::from(ffmpeg::ffi::AV_TIME_BASE);
+        let abs_target = stream_start_ticks.checked_add(clamped_target)?;
+        let seek_us = abs_target.to_time_base(1, av_tb_den)?;
+        let start_us = stream_start_ticks.to_time_base(1, av_tb_den)?;
+        if ictx.seek(seek_us, ..seek_us).is_err()
+            && ictx.seek(start_us, ..start_us).is_err()
+            && ictx.seek(start_us, ..).is_err()
+        {
+            let _ = ictx.seek(0, ..);
+        }
+        decoder.flush();
+        state.reset_stream_state();
+    }
 
     let tb_num = i64::from(time_base.numerator());
     let tb_den = i64::from(time_base.denominator());
@@ -931,8 +1060,30 @@ fn seek_and_decode_target_with_preempt<F: Fn() -> bool>(
         .ticks_per_frame()
         .unwrap_or_else(|_| Ticks::from_millis(33).unwrap_or(Ticks::ZERO));
 
+    let mut decoded = FfVideoFrame::empty();
+
+    if drain_session_frames(
+        decoder,
+        &mut decoded,
+        tb_num,
+        tb_den,
+        stream_start_ticks,
+        frame_step,
+        probe,
+        &mut state.scaler,
+        clamped_target,
+        &mut state.current,
+        &mut state.buffered_ahead,
+        &mut state.last_decoded_pts,
+        &mut state.decoded_frame_count,
+        false,
+    )? {
+        return finish_worker_target(state);
+    }
+
+    let mut reached_target = false;
     for (stream, packet) in ictx.packets() {
-        if should_preempt() {
+        if mailbox.has_pending_seek_or_shutdown() {
             return Ok(SeekOutcome::Preempted);
         }
         if stream.index() != video_stream_idx {
@@ -941,73 +1092,60 @@ fn seek_and_decode_target_with_preempt<F: Fn() -> bool>(
         if decoder.send_packet(&packet).is_err() {
             continue;
         }
-        while decoder.receive_frame(&mut decoded).is_ok() {
-            let pts_ticks = compute_frame_pts_ticks(
-                &decoded,
-                tb_num,
-                tb_den,
-                stream_start_ticks,
-                has_candidate,
-                best_pts,
-                frame_step,
-            )?;
-            if !has_candidate || pts_ticks <= clamped_target {
-                copy_av_frame_to_yuv420p(
-                    &decoded,
-                    dst,
-                    scaler,
-                    probe.color_space,
-                    probe.color_range,
-                    pts_ticks,
-                )?;
-                has_candidate = true;
-                best_pts = pts_ticks;
-                if pts_ticks == clamped_target {
-                    reached_target = true;
-                    break;
-                }
-            } else {
-                // We decoded past target; keep the preceding best frame (<= target).
-                reached_target = true;
-                break;
-            }
-        }
-        if reached_target {
+        if drain_session_frames(
+            decoder,
+            &mut decoded,
+            tb_num,
+            tb_den,
+            stream_start_ticks,
+            frame_step,
+            probe,
+            &mut state.scaler,
+            clamped_target,
+            &mut state.current,
+            &mut state.buffered_ahead,
+            &mut state.last_decoded_pts,
+            &mut state.decoded_frame_count,
+            false,
+        )? {
+            reached_target = true;
             break;
         }
     }
 
-    if !reached_target && !should_preempt() {
+    if !reached_target && !state.at_eof && !mailbox.has_pending_seek_or_shutdown() {
         let _ = decoder.send_eof();
-        while decoder.receive_frame(&mut decoded).is_ok() {
-            let pts_ticks = compute_frame_pts_ticks(
-                &decoded,
-                tb_num,
-                tb_den,
-                stream_start_ticks,
-                has_candidate,
-                best_pts,
-                frame_step,
-            )?;
-            if !has_candidate || pts_ticks <= clamped_target {
-                copy_av_frame_to_yuv420p(
-                    &decoded,
-                    dst,
-                    scaler,
-                    probe.color_space,
-                    probe.color_range,
-                    pts_ticks,
-                )?;
-                has_candidate = true;
-                best_pts = pts_ticks;
-            } else {
-                break;
-            }
-        }
-        decoder.flush();
+        state.at_eof = true;
+        let _ = drain_session_frames(
+            decoder,
+            &mut decoded,
+            tb_num,
+            tb_den,
+            stream_start_ticks,
+            frame_step,
+            probe,
+            &mut state.scaler,
+            clamped_target,
+            &mut state.current,
+            &mut state.buffered_ahead,
+            &mut state.last_decoded_pts,
+            &mut state.decoded_frame_count,
+            true,
+        )?;
     }
 
-    if has_candidate {
+    if mailbox.has_pending_seek_or_shutdown() {
+        return Ok(SeekOutcome::Preempted);
+    }
+
+    finish_worker_target(state)
+}
+
+fn finish_worker_target(state: &mut WorkerDecodeState) -> Result<SeekOutcome, MediaError> {
+    if state.current.is_some() {
+        Ok(SeekOutcome::Decoded)
+    } else if let Some(first) = state.buffered_ahead.pop_front() {
+        state.current = Some(first);
         Ok(SeekOutcome::Decoded)
     } else {
         Err(MediaError::DecodeFailed {

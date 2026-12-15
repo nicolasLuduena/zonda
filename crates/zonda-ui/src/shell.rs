@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use rune::tok::motion;
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, LiveText, Phase, ScrollSpec, Spring,
-    TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
+    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, ScrollSpec,
+    Spring, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
 use zonda_doc::{ColorRgba, Page};
+use zonda_time::Ticks;
 
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
@@ -19,6 +20,10 @@ use crate::layout::{
     WorkspaceMode,
 };
 use crate::palette::{PaletteAction, PaletteState, build_palette_items};
+use crate::playback::{
+    ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
+    format_frame_rate, format_timecode, seconds_to_ticks,
+};
 use crate::theme::DirectionCTheme;
 use crate::viewport::{
     ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
@@ -34,6 +39,8 @@ const TOP_BAR_H: f32 = 52.0;
 const COMPACT_TIMELINE_H: f32 = 132.0;
 const MULTITRACK_TIMELINE_H: f32 = 200.0;
 const SLIDE_STRIP_H: f32 = 116.0;
+const VIDEO_TRANSPORT_H: f32 = 122.0;
+const PLAYHEAD_NEEDLE_W: f32 = 3.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const PALETTE_INPUT_KEY: &str = "command-palette-input";
 const PALETTE_DIALOG_W: f32 = 580.0;
@@ -54,6 +61,8 @@ pub struct LaunchConfig {
     pub layout: Option<WorkspaceMode>,
     pub composition: Option<String>,
     pub page: Option<String>,
+    pub autoplay: bool,
+    pub start_time_secs: Option<f64>,
 }
 
 impl LaunchConfig {
@@ -136,6 +145,23 @@ impl LaunchConfig {
                         continue;
                     }
                 }
+                "--autoplay" => {
+                    cfg.autoplay = true;
+                    i += 1;
+                    continue;
+                }
+                "--start-time" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(secs) = val.parse::<f64>()
+                            && secs.is_finite()
+                            && secs >= 0.0
+                        {
+                            cfg.start_time_secs = Some(secs);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -176,11 +202,29 @@ struct ShellState {
     selected_page_id: Option<String>,
     pending_select_page_id: Option<String>,
     active_static_canvas: Option<ActiveStaticCanvas>,
+    view_rebuilds: ViewRebuildCounter,
+    video_wakeup: WakeupSlot,
+    video_playback: Option<VideoPlaybackController>,
+    autoplay: bool,
+    initial_start_time_secs: Option<f64>,
+    playhead_track_width: f32,
+    live_timecode: LiveText,
+    live_frame_badge: LiveText,
+    live_transport_status: LiveText,
+    live_video_telemetry: LiveText,
+    live_playhead_progress: Live<f32>,
+    live_playhead_offset: Live<[f32; 2]>,
 }
 
 impl ViewportHost for ShellState {
     fn active_static_canvas(&self) -> Option<&ActiveStaticCanvas> {
         self.active_static_canvas.as_ref()
+    }
+
+    fn active_video_viewport(&self) -> Option<ActiveVideoViewportSnapshot> {
+        self.video_playback
+            .as_ref()
+            .map(VideoPlaybackController::viewport_snapshot)
     }
 }
 
@@ -262,6 +306,18 @@ impl ShellState {
             selected_page_id: config.page,
             pending_select_page_id: None,
             active_static_canvas: None,
+            view_rebuilds: ViewRebuildCounter::new(),
+            video_wakeup: WakeupSlot::new(),
+            video_playback: None,
+            autoplay: config.autoplay,
+            initial_start_time_secs: config.start_time_secs,
+            playhead_track_width: 320.0,
+            live_timecode: LiveText::new(format_timecode(Ticks::ZERO)),
+            live_frame_badge: LiveText::new(String::new()),
+            live_transport_status: LiveText::new(String::new()),
+            live_video_telemetry: LiveText::new(String::new()),
+            live_playhead_progress: Live::new(0.0),
+            live_playhead_offset: Live::new([0.0, 0.0]),
         };
 
         if let Some(ev) = initial_event {
@@ -269,6 +325,7 @@ impl ShellState {
         }
         state.refresh_active_canvas();
         state.refresh_live_metrics();
+        state.refresh_video_live_hud();
         state
     }
 
@@ -343,6 +400,7 @@ impl ShellState {
     fn refresh_active_canvas(&mut self) {
         let Some(mirror) = self.active_mirror.as_ref() else {
             self.active_static_canvas = None;
+            self.video_playback = None;
             return;
         };
         let proj = mirror.project();
@@ -370,8 +428,123 @@ impl ShellState {
         if let Some(canvas) = &evaluated {
             self.selected_composition_id = Some(canvas.composition_id.clone());
             self.selected_page_id = Some(canvas.page_id.clone());
+            self.video_playback = None;
+            self.active_static_canvas = evaluated;
+            return;
         }
-        self.active_static_canvas = evaluated;
+        self.active_static_canvas = None;
+
+        // No static composition active: check for a timed video composition.
+        let same_timed = self.video_playback.as_ref().is_some_and(|vp| {
+            let resolved = crate::playback::resolve_active_timed_composition(
+                proj,
+                selected_deliv,
+                self.selected_composition_id.as_deref(),
+            );
+            resolved.is_some_and(|meta| meta.composition_id == vp.meta().composition_id)
+        });
+
+        if same_timed {
+            let proj_dir = mirror.project_dir().to_path_buf();
+            let rev = mirror.revision();
+            if let Some(vp) = self.video_playback.as_mut()
+                && !vp.sync_project(&proj_dir, proj, rev)
+            {
+                self.video_playback = None;
+            }
+        } else {
+            let initial_ticks = self
+                .initial_start_time_secs
+                .take()
+                .map(seconds_to_ticks)
+                .unwrap_or(Ticks::ZERO);
+            let controller = VideoPlaybackController::open_for_project(
+                mirror.project_dir(),
+                proj,
+                mirror.revision(),
+                selected_deliv,
+                self.selected_composition_id.as_deref(),
+                initial_ticks,
+                self.autoplay,
+                self.video_wakeup.clone(),
+                self.headless,
+            );
+            if let Some(vp) = &controller {
+                self.selected_composition_id = Some(vp.meta().composition_id.clone());
+            }
+            self.video_playback = controller;
+        }
+
+        self.refresh_video_live_hud();
+    }
+
+    fn refresh_video_live_hud(&mut self) {
+        let Some(video) = self.video_playback.as_ref() else {
+            return;
+        };
+        let tc = format_timecode(video.playhead());
+        self.live_timecode.set(tc);
+
+        let frame_idx = video.current_frame_index();
+        let mut frame_args = FluentArgs::new();
+        frame_args.set("frame", format!("{frame_idx:04}"));
+        self.live_frame_badge
+            .set(self.catalog.lookup_args("video-hud-frame-badge", &frame_args));
+
+        let status_key = if video.is_playing() {
+            "transport-status-playing"
+        } else {
+            "transport-status-paused"
+        };
+        self.live_transport_status
+            .set(self.catalog.lookup(status_key));
+
+        let mut fps_args = FluentArgs::new();
+        fps_args.set("fps", format_frame_rate(video.frame_rate()));
+        self.live_video_telemetry.set(
+            self.catalog
+                .lookup_args("video-hud-telemetry-badge", &fps_args),
+        );
+
+        let progress = video.normalized_progress();
+        self.live_playhead_progress.set(progress);
+        let travel = (self.playhead_track_width - PLAYHEAD_NEEDLE_W).max(0.0);
+        self.live_playhead_offset.set([progress * travel, 0.0]);
+    }
+
+    fn set_playhead_track_width(&mut self, width: f32) {
+        if width.is_finite() && width > 0.0 && (width - self.playhead_track_width).abs() > 0.5 {
+            self.playhead_track_width = width;
+            if let Some(video) = self.video_playback.as_ref() {
+                let progress = video.normalized_progress();
+                let travel = (self.playhead_track_width - PLAYHEAD_NEEDLE_W).max(0.0);
+                self.live_playhead_offset.set([progress * travel, 0.0]);
+            }
+        }
+    }
+
+    fn tick_video_playback(&mut self, t: f64) {
+        let stepped = match (&self.active_mirror, self.video_playback.as_mut()) {
+            (Some(mirror), Some(video)) => video.tick(mirror.project(), t),
+            _ => false,
+        };
+        if stepped {
+            self.refresh_video_live_hud();
+        }
+    }
+
+    fn toggle_video_playback(&mut self) {
+        if let Some(video) = self.video_playback.as_mut() {
+            video.toggle_play();
+            self.refresh_video_live_hud();
+        }
+    }
+
+    fn reset_video_playback(&mut self) {
+        if let (Some(mirror), Some(video)) = (&self.active_mirror, self.video_playback.as_mut()) {
+            video.seek_to(mirror.project(), Ticks::ZERO);
+            self.refresh_video_live_hud();
+        }
     }
 
     fn select_slide_page(&mut self, page_id: String) {
@@ -522,6 +695,7 @@ impl ShellState {
                 self.refresh_palette_items();
             }
             self.refresh_live_metrics();
+            self.refresh_video_live_hud();
         }
     }
 
@@ -727,15 +901,29 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    if !s.palette.is_open()
+        && s.video_playback.is_some()
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.logo
+        && matches!(&ev.key, Key::Text(text) if text == " ")
+    {
+        tx.instant();
+        s.toggle_video_playback();
+        return true;
+    }
     false
 }
 
 fn setup(s: &mut ShellState, waker: Waker) {
-    // Wrap `rune::Waker` (`Arc<dyn Fn() + Send + Sync>`) into an opaque closure; invoke as `waker()`.
-    s.bridge.set_waker(Arc::new(move || waker()));
+    // Wrap `rune::Waker` (`Arc<dyn Fn() + Send + Sync>`) into opaque closures; invoke as `waker()`.
+    let bridge_waker = waker.clone();
+    s.bridge.set_waker(Arc::new(move || bridge_waker()));
+    s.video_wakeup.set(Box::new(move || waker()));
 }
 
-fn poll(s: &mut ShellState, _t: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.sync_palette_query();
     let events = s.bridge.drain_events();
     if !events.is_empty() {
@@ -744,10 +932,11 @@ fn poll(s: &mut ShellState, _t: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    s.tick_video_playback(t);
     if changed {
         return true;
     }
-    // Zero-rebuild 120Hz steady state: no structural state changed, skip view() and layout.
+    // Zero-rebuild 120Hz steady state: only Live<T> / LiveText values changed, skip view() and layout.
     tx.live_only();
     false
 }
@@ -2399,18 +2588,479 @@ fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page])
         .child(cards_row)
 }
 
+fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> El {
+    let t = s.theme;
+    let meta = video.meta();
+    let playing = video.is_playing();
+    let aria_label = s.catalog.lookup("viewport-video-aria-label");
+
+    let mut fps_args = FluentArgs::new();
+    fps_args.set("fps", format_frame_rate(meta.frame_rate));
+    let fps_badge = s.catalog.lookup_args("viewport-video-fps-badge", &fps_args);
+    let telemetry_initial = s
+        .catalog
+        .lookup_args("video-hud-telemetry-badge", &fps_args);
+
+    let mut dim_args = FluentArgs::new();
+    dim_args.set("width", i64::from(meta.canvas_width));
+    dim_args.set("height", i64::from(meta.canvas_height));
+    let dims_label = s
+        .catalog
+        .lookup_args("viewport-dimensions-badge", &dim_args);
+
+    let status_initial = s.catalog.lookup(if playing {
+        "transport-status-playing"
+    } else {
+        "transport-status-paused"
+    });
+    let mut frame_args = FluentArgs::new();
+    frame_args.set("frame", format!("{:04}", video.current_frame_index()));
+    let frame_initial = s.catalog.lookup_args("video-hud-frame-badge", &frame_args);
+    let tc_initial = format_timecode(video.playhead());
+    let dur_label = format_timecode(meta.duration);
+
+    let info_bar = row()
+        .key("video-viewport-bar")
+        .w_full()
+        .min_w(0.0)
+        .h(30.0)
+        .px(10.0)
+        .radius(7.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .key("video-viewport-bar-left")
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(7.0)
+                .child(
+                    text(meta.composition_name.clone())
+                        .key("video-active-composition-name")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.5, 600.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    el().key("video-fps-badge")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.accent_amber_soft)
+                        .border(1.0, t.accent_amber.alpha(0.35))
+                        .child(
+                            text(fps_badge)
+                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                                .color(t.accent_amber),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key("video-viewport-bar-right")
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().key("video-dimensions-pill")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.bg_canvas)
+                        .border(1.0, t.border_subtle)
+                        .child(
+                            text(dims_label)
+                                .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    el().key("video-duration-pill")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.bg_surface_raised)
+                        .border(1.0, t.border_strong)
+                        .child(
+                            text(dur_label)
+                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                                .color(t.text_secondary),
+                        ),
+                ),
+        );
+
+    let hud_top_pill = row()
+        .key("video-hud-top-pill")
+        .px(9.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(Color::srgb(0x131315).alpha(0.84))
+        .border(
+            1.0,
+            if playing {
+                t.status_emerald.alpha(0.55)
+            } else {
+                t.border_strong
+            },
+        )
+        .items_center()
+        .gap(7.0)
+        .child(
+            el().key("video-hud-status-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if playing {
+                    t.status_emerald
+                } else {
+                    t.accent_amber
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            text(status_initial)
+                .key("video-hud-status")
+                .w(104.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(9.5, 700.0))
+                .color(if playing {
+                    t.status_emerald
+                } else {
+                    t.accent_amber
+                })
+                .live_text(&s.live_transport_status),
+        )
+        .child(
+            el().key("video-hud-sep")
+                .size(1.0, 10.0)
+                .fill(t.border_strong)
+                .a11y_hidden(),
+        )
+        .child(
+            text(frame_initial)
+                .key("video-hud-frame-badge")
+                .w(168.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                .color(t.text_primary)
+                .live_text(&s.live_frame_badge),
+        );
+
+    let hud_bottom_pill = row()
+        .key("video-hud-bottom-pill")
+        .px(9.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(Color::srgb(0x131315).alpha(0.84))
+        .border(1.0, t.border_strong)
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(tc_initial)
+                .key("video-hud-timecode")
+                .w(92.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                .color(t.text_primary)
+                .live_text(&s.live_timecode),
+        )
+        .child(
+            el().key("video-hud-bottom-sep")
+                .size(1.0, 10.0)
+                .fill(t.border_strong)
+                .a11y_hidden(),
+        )
+        .child(
+            text(telemetry_initial)
+                .key("video-hud-telemetry")
+                .w(108.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                .color(t.text_secondary)
+                .live_text(&s.live_video_telemetry),
+        );
+
+    let hud_overlay = col()
+        .key("video-hud-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .px(10.0)
+        .py(10.0)
+        .justify_between()
+        .child(
+            row()
+                .key("video-hud-top-row")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .child(hud_top_pill),
+        )
+        .child(
+            row()
+                .key("video-hud-bottom-row")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .justify_end()
+                .child(hud_bottom_pill),
+        );
+
+    // Reserve `El::effect(CANVAS_VIEWPORT_SLOT)` before the HUD overlay inside `.clip_rounded(10.0)`
+    // so Rune renders HUD badges cleanly on top of the custom wgpu planar YUV420P video pass.
+    let gpu_stage = col()
+        .key("slot-canvas-viewport-surface")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(160.0)
+        .px(12.0)
+        .py(12.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .child(
+            effect(CANVAS_VIEWPORT_SLOT)
+                .key("canvas-gpu-viewport")
+                .label(aria_label)
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(136.0),
+        )
+        .child(hud_overlay);
+
+    col()
+        .key("slot-canvas-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(200.0)
+        .px(14.0)
+        .py(12.0)
+        .fill(t.bg_canvas)
+        .gap(8.0)
+        .child(info_bar)
+        .child(gpu_stage)
+}
+
+fn view_video_transport_dock(s: &ShellState, video: &VideoPlaybackController) -> El {
+    let t = s.theme;
+    let playing = video.is_playing();
+    let heading = s.catalog.lookup("video-transport-heading");
+    let play_pause_label = s.catalog.lookup(if playing {
+        "transport-pause"
+    } else {
+        "transport-play"
+    });
+    let play_pause_tip = s.catalog.lookup(if playing {
+        "transport-pause-tooltip"
+    } else {
+        "transport-play-tooltip"
+    });
+    let reset_label = s.catalog.lookup("transport-reset");
+    let reset_tip = s.catalog.lookup("transport-reset-tooltip");
+    let track_label = s.catalog.lookup("video-playhead-track-label");
+
+    let tc_initial = format_timecode(video.playhead());
+    let dur_label = format_timecode(video.duration());
+
+    let btn_play_pause = el()
+        .key("btn-transport-play-pause")
+        .role("button")
+        .label(play_pause_label.clone())
+        .help(play_pause_tip)
+        .focusable(true)
+        .focus_selected(playing)
+        .h(28.0)
+        .px(13.0)
+        .radius(6.0)
+        .fill(if playing {
+            t.bg_surface_raised
+        } else {
+            t.accent_amber
+        })
+        .hover_fill(if playing {
+            t.bg_surface_hover
+        } else {
+            t.accent_amber_hover
+        })
+        .border(
+            1.0,
+            if playing {
+                t.status_emerald.alpha(0.55)
+            } else {
+                t.accent_amber
+            },
+        )
+        .center()
+        .motion(Spring::NONE)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.toggle_video_playback();
+            tx.instant();
+        })
+        .child(
+            text(play_pause_label)
+                .font(DirectionCTheme::sans(11.5, 600.0))
+                .color(if playing {
+                    t.status_emerald
+                } else {
+                    t.accent_amber_ink
+                }),
+        );
+
+    let btn_reset = el()
+        .key("btn-transport-reset")
+        .role("button")
+        .label(reset_label.clone())
+        .help(reset_tip)
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .radius(6.0)
+        .fill(t.bg_surface_raised)
+        .hover_fill(t.bg_surface_hover)
+        .border(1.0, t.border_strong)
+        .center()
+        .motion(Spring::NONE)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.reset_video_playback();
+            tx.instant();
+        })
+        .child(
+            text(reset_label)
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(t.text_primary),
+        );
+
+    let controls_row = row()
+        .key("video-transport-controls")
+        .w_full()
+        .min_w(0.0)
+        .h(30.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .key("video-transport-buttons")
+                .items_center()
+                .gap(6.0)
+                .child(btn_play_pause)
+                .child(btn_reset),
+        )
+        .child(
+            row()
+                .key("video-transport-clock")
+                .px(9.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(t.bg_canvas)
+                .border(1.0, t.border_subtle)
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(tc_initial)
+                        .key("video-transport-timecode")
+                        .w(88.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(11.0, 600.0))
+                        .color(t.accent_amber)
+                        .live_text(&s.live_timecode),
+                )
+                .child(
+                    text("/")
+                        .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                        .color(t.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(dur_label)
+                        .key("video-transport-duration")
+                        .w(84.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                        .color(t.text_secondary),
+                ),
+        );
+
+    let playhead_track = el()
+        .key("video-playhead-track")
+        .label(track_label)
+        .w_full()
+        .min_w(0.0)
+        .h(26.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(t.bg_canvas)
+        .border(1.0, t.border_subtle)
+        .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
+            s.set_playhead_track_width(rect[2]);
+            tx.live_only();
+        })
+        .child(
+            el().key("video-playhead-fill")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .origin(0.0, 0.5)
+                .fill(t.accent_amber.alpha(0.28))
+                .live_w_frac(&s.live_playhead_progress)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("video-playhead-needle")
+                .absolute(0.0, 0.0)
+                .size(PLAYHEAD_NEEDLE_W, 26.0)
+                .radius(1.5)
+                .fill(t.accent_amber)
+                .live_offset(&s.live_playhead_offset)
+                .a11y_hidden(),
+        );
+
+    col()
+        .key("slot-video-transport")
+        .w_full()
+        .min_w(0.0)
+        .h(VIDEO_TRANSPORT_H)
+        .px(14.0)
+        .py(10.0)
+        .fill(t.bg_surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(8.0)
+        .child(
+            text(heading)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
+                .color(t.text_muted),
+        )
+        .child(controls_row)
+        .child(playhead_track)
+}
+
 fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     let t = s.theme;
     let mode = s.layout.mode();
     let is_editor_first = mode == WorkspaceMode::EditorFirst;
     let is_static_active = s.active_static_canvas.is_some();
+    let is_video_active = s.video_playback.is_some();
     let title = if is_static_active {
         s.catalog.lookup("pane-canvas-static-title")
+    } else if is_video_active {
+        s.catalog.lookup("pane-canvas-video-title")
     } else {
         s.catalog.lookup(PaneSlot::Canvas.title_key(mode))
     };
     let subtitle = if is_static_active {
         s.catalog.lookup("pane-canvas-static-subtitle")
+    } else if is_video_active {
+        s.catalog.lookup("pane-canvas-video-subtitle")
     } else {
         s.catalog.lookup(PaneSlot::Canvas.subtitle_key(mode))
     };
@@ -2497,6 +3147,23 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
             .child(header)
             .child(view_static_gpu_viewport(s, active))
             .child(view_slide_strip(s, active, pages));
+
+        pane = match fixed_width {
+            Some(w) => pane.w(w),
+            None => pane.grow(1.0).min_w(0.0),
+        };
+        return pane;
+    }
+
+    if let Some(video) = &s.video_playback {
+        let mut pane = col()
+            .key(PaneSlot::Canvas.element_key())
+            .h_full()
+            .fill(t.bg_canvas)
+            .clip_x()
+            .child(header)
+            .child(view_video_gpu_viewport(s, video))
+            .child(view_video_transport_dock(s, video));
 
         pane = match fixed_width {
             Some(w) => pane.w(w),
@@ -3112,6 +3779,7 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
 }
 
 fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
+    let rebuilds = s.view_rebuilds.record_rebuild();
     let t = s.theme;
     let widths = s.layout.resolved_widths();
     let [left_slot, center_slot, right_slot] = s.layout.pane_order();
@@ -3141,6 +3809,7 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
 
     let mut root = col()
         .key("zonda-shell-root")
+        .description(ViewRebuildCounter::format_tree_marker(rebuilds))
         .w_full()
         .h_full()
         .fill(t.bg_canvas)

@@ -802,6 +802,12 @@ ael.Component("zonda_ui") {
         ael.Use(ref.component("zonda_render")) {
             purpose = "Embed pure-wgpu SceneRenderer inside Rune El::effect via ViewportDrawParams without leaking Rune into zonda-render."
         }
+        ael.Use(ref.component("zonda_media")) {
+            purpose = "Link async FFmpeg planar YUV420P triple-buffer decoder in-process for 120Hz video playback via opaque wakeup callbacks without leaking Rune into zonda-media."
+        }
+        ael.Use(ref.component("zonda_time")) {
+            purpose = "Track exact integer/rational playhead Ticks and FrameRate conversions for 120Hz video playback and tabular timecode telemetry."
+        }
     ]
     forbids = [
         ael.Forbid(ref.component("zonda_engine")) {
@@ -1132,6 +1138,12 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("palette::PaletteState")
         impl.symbol("palette::build_palette_items")
         impl.symbol("palette::filter_palette_items")
+        impl.symbol("playback::VideoPlaybackController")
+        impl.symbol("playback::VideoUploadTelemetry")
+        impl.symbol("playback::ViewRebuildCounter")
+        impl.symbol("playback::WakeupSlot")
+        impl.symbol("playback::format_timecode")
+        impl.symbol("playback::resolve_active_timed_composition")
         impl.symbol("viewport::ViewportCompositor")
         impl.symbol("viewport::build_viewport_draw_params")
         impl.symbol("viewport::fit_canvas_rect_in_slot")
@@ -1152,6 +1164,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-acp/tests/acceptance_agent_host_and_mcp_config.rs")
         impl.file("crates/zonda-acp/tests/acceptance_render_frame_host_contract.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
     ]
 }
 
@@ -1336,6 +1349,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
     ]
 }
 
@@ -1347,6 +1361,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_headless_command_palette.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
     ]
 }
 
