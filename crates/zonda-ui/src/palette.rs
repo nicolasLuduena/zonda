@@ -171,12 +171,9 @@ pub fn build_palette_items(
     // 3. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
     let locale_category = catalog.lookup("cmd-category-locale");
     for tag in catalog.available_locales() {
-        let native_name = catalog.lookup_for(&tag, "locale-display-name", None);
-        let display_name = if native_name == "locale-display-name" {
-            tag.to_uppercase()
-        } else {
-            native_name
-        };
+        let display_name = catalog
+            .lookup_exact_locale(&tag, "locale-display-name")
+            .unwrap_or_else(|| tag.to_uppercase());
 
         let mut args = FluentArgs::new();
         args.set("name", display_name.clone());
@@ -233,20 +230,43 @@ pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i64> {
         return None;
     }
 
-    // Greedy left-to-right subsequence match with boundary preference when looking ahead.
+    // Reverse subsequence pass: compute the latest feasible position in `c_chars` for each
+    // query char so forward boundary selection can never strand remaining query characters.
+    let mut latest_pos = vec![0usize; q_chars.len()];
+    let mut rev_cursor = c_chars.len();
+    for qi in (0..q_chars.len()).rev() {
+        let qc = *q_chars.get(qi)?;
+        let mut found = None;
+        for idx in (0..rev_cursor).rev() {
+            if c_chars.get(idx).copied() == Some(qc) {
+                found = Some(idx);
+                break;
+            }
+        }
+        let pos = found?;
+        if let Some(slot) = latest_pos.get_mut(qi) {
+            *slot = pos;
+        }
+        rev_cursor = pos;
+    }
+
+    // Greedy left-to-right subsequence match bounded by `latest_pos[qi]` so every chosen
+    // boundary or consecutive position guarantees the remaining query still matches.
     let mut score: i64 = 0;
     let mut prev_match_idx: Option<usize> = None;
     let mut search_from: usize = 0;
 
     for (qi, &qc) in q_chars.iter().enumerate() {
+        let max_idx = *latest_pos.get(qi)?;
         let mut best_pos: Option<(usize, i64)> = None;
-        let mut first_pos: Option<usize> = None;
 
-        for (idx, &cc) in c_chars.iter().enumerate().skip(search_from) {
+        for (idx, &cc) in c_chars
+            .iter()
+            .enumerate()
+            .skip(search_from)
+            .take(max_idx.saturating_sub(search_from) + 1)
+        {
             if cc == qc {
-                if first_pos.is_none() {
-                    first_pos = Some(idx);
-                }
                 let is_consecutive = prev_match_idx.is_some_and(|p| p + 1 == idx);
                 let is_boundary = idx == 0
                     || c_chars
@@ -277,19 +297,7 @@ pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i64> {
             }
         }
 
-        let (chosen_idx, chosen_bonus) = best_pos?;
-        // Ensure remaining query characters can still fit if we jumped past first_pos;
-        // if not, fall back to first_pos which is guaranteed to preserve feasibility.
-        let remaining_needed = q_chars.len().saturating_sub(qi + 1);
-        let (final_idx, final_bonus) =
-            if c_chars.len().saturating_sub(chosen_idx + 1) < remaining_needed
-                && let Some(fp) = first_pos
-            {
-                (fp, 10)
-            } else {
-                (chosen_idx, chosen_bonus)
-            };
-
+        let (final_idx, final_bonus) = best_pos?;
         score += final_bonus;
         prev_match_idx = Some(final_idx);
         search_from = final_idx + 1;
@@ -436,10 +444,13 @@ impl PaletteState {
     }
 
     pub fn set_items(&mut self, items: Vec<PaletteItem>) {
+        let prev_selected_id = self.selected_item().map(|item| item.id.clone());
         self.items = items;
         if self.open {
             self.filtered = filter_palette_items(&self.items, &self.query);
-            self.clamp_selection();
+            self.selected_index = prev_selected_id
+                .and_then(|id| self.filtered.iter().position(|m| m.item.id == id))
+                .unwrap_or(0);
         }
     }
 
@@ -514,14 +525,6 @@ impl PaletteState {
         self.selected_index = index;
         self.confirm_selected()
     }
-
-    fn clamp_selection(&mut self) {
-        if self.filtered.is_empty() {
-            self.selected_index = 0;
-        } else if self.selected_index >= self.filtered.len() {
-            self.selected_index = self.filtered.len() - 1;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -537,6 +540,70 @@ mod tests {
         assert!(prefix > subseq);
         assert!(fuzzy_match_score("espa", "Cambiar idioma: Español (es)").is_some());
         assert!(fuzzy_match_score("xyz", "Deshacer").is_none());
+        // Boundary character after feasible match must not strand remaining query chars.
+        assert!(
+            fuzzy_match_score("zb", "Xzb Zx").is_some(),
+            "query `zb` must match `Xzb Zx` without getting stranded at the second `Z`"
+        );
+    }
+
+    #[test]
+    fn locale_without_display_name_uses_tag_instead_of_english_fallback() {
+        let catalog = I18nCatalog::from_sources([
+            ("en", include_str!("../locales/en/shell.ftl")),
+            ("es", include_str!("../locales/es/shell.ftl")),
+            ("fr", "app-brand-name = Zonda\n"),
+        ])
+        .expect("build 3-locale catalog");
+        let items = build_palette_items(&catalog, None, &[], None);
+        let fr_item = items
+            .iter()
+            .find(|i| i.id == "locale.switch:fr")
+            .expect("fr locale item");
+        assert!(
+            !fr_item.title.contains("English"),
+            "French locale without locale-display-name must not fall back to English, got: {}",
+            fr_item.title
+        );
+        assert!(
+            fr_item.title.contains("FR"),
+            "French locale without locale-display-name should use tag fallback, got: {}",
+            fr_item.title
+        );
+    }
+
+    #[test]
+    fn set_items_preserves_selected_item_by_id_across_refresh() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let initial_items = build_palette_items(&catalog, None, &[], None);
+        let mut state = PaletteState::new();
+        state.open(initial_items);
+
+        // Initially `project.create` is disabled (offline), so `locale.switch:en` sorts at index 0.
+        assert_eq!(
+            state.selected_item().map(|i| i.id.as_str()),
+            Some("locale.switch:en")
+        );
+
+        // When daemon commands arrive enabling `project.create`, it sorts ahead of `locale.switch:en`,
+        // but selection must follow `locale.switch:en` by ID rather than silently switching to create.
+        let mut refreshed = build_palette_items(&catalog, None, &[], None);
+        if let Some(create) = refreshed.iter_mut().find(|i| i.id == "project.create") {
+            create.enabled = true;
+        }
+        state.set_items(refreshed);
+        assert_eq!(
+            state.selected_item().map(|i| i.id.as_str()),
+            Some("locale.switch:en")
+        );
+
+        // If the selected item disappears, selection resets explicitly to index 0.
+        let without_en: Vec<PaletteItem> = build_palette_items(&catalog, None, &[], None)
+            .into_iter()
+            .filter(|i| i.id != "locale.switch:en")
+            .collect();
+        state.set_items(without_en);
+        assert_eq!(state.selected_index(), 0);
     }
 
     #[test]

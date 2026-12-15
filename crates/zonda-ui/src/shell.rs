@@ -248,9 +248,7 @@ impl ShellState {
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
-                if command_registry.is_some() {
-                    self.command_registry = command_registry;
-                }
+                self.command_registry = command_registry;
                 self.error_banner = None;
             }
             BridgeEvent::Disconnected { reason } => {
@@ -267,9 +265,7 @@ impl ShellState {
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
-                if command_registry.is_some() {
-                    self.command_registry = command_registry;
-                }
+                self.command_registry = command_registry;
                 self.error_banner = None;
             }
             BridgeEvent::CommandsLoaded { registry } => {
@@ -434,12 +430,16 @@ impl ShellState {
         }
     }
 
-    fn confirm_palette_index(&mut self, index: usize) {
-        self.sync_palette_query();
-        if let Some(action) = self.palette.confirm_index(index) {
-            self.palette_input = TextEdit::default();
-            self.execute_palette_action(action);
-        }
+    fn confirm_palette_action(&mut self, action: PaletteAction) {
+        self.close_palette();
+        self.execute_palette_action(action);
+    }
+
+    fn is_daemon_command_enabled(&self, command_id: &str) -> bool {
+        self.command_registry
+            .as_ref()
+            .and_then(|reg| reg.commands.iter().find(|c| c.id == command_id))
+            .is_some_and(|desc| desc.enabled)
     }
 
     fn execute_palette_action(&mut self, action: PaletteAction) {
@@ -544,8 +544,45 @@ fn handle_palette_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+fn is_undo_or_redo_shortcut(ev: &KeyEvent) -> Option<BridgeCommand> {
+    if ev.mods.alt {
+        return None;
+    }
+    let is_z = ev.is_command('z')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("z")));
+    if !is_z {
+        return None;
+    }
+    if ev.mods.shift {
+        Some(BridgeCommand::Redo)
+    } else {
+        Some(BridgeCommand::Undo)
+    }
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    handle_palette_key(s, ev, tx)
+    if handle_palette_key(s, ev, tx) {
+        return true;
+    }
+    // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
+    // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
+    // Undo/Redo through `zondad` when enabled in the command registry.
+    if !s.palette.is_open()
+        && let Some(cmd) = is_undo_or_redo_shortcut(ev)
+    {
+        let command_id = match cmd {
+            BridgeCommand::Undo => "edit.undo",
+            BridgeCommand::Redo => "edit.redo",
+            _ => return false,
+        };
+        if s.is_daemon_command_enabled(command_id) {
+            tx.instant();
+            s.dispatch_bridge_command(cmd);
+            return true;
+        }
+    }
+    false
 }
 
 fn setup(s: &mut ShellState, waker: Waker) {
@@ -2315,6 +2352,9 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                     .a11y_hidden()
             };
 
+            let row_action = item.action.clone();
+            let row_enabled = item.enabled;
+
             let row_el = row()
                 .key(format!("palette-item-{slot_idx}"))
                 .role("option")
@@ -2342,8 +2382,10 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                 .gap(8.0)
                 .motion(Spring::NONE)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    tx.instant();
-                    s.confirm_palette_index(item_idx);
+                    if row_enabled {
+                        tx.instant();
+                        s.confirm_palette_action(row_action.clone());
+                    }
                 })
                 .child(
                     row()
@@ -2437,6 +2479,7 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
         .items_center()
         .fill(Color::srgb(0x09090B).alpha(0.68))
         .raise()
+        .modal_trap()
         .motion(Spring::NONE)
         .instant_changes()
         .instant_entrances()
