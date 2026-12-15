@@ -13,7 +13,7 @@ use crate::image_io::{
     f16_to_f32, linear_to_srgb_channel,
 };
 use crate::pdf::encode_pdf_bytes;
-use crate::renderer::{DeviceKey, SceneRenderer, ViewportDrawParams};
+use crate::renderer::{DeviceKey, GuideOverlayConfig, SceneRenderer, ViewportDrawParams};
 
 /// Summary returned by multi-page offscreen export operations.
 #[derive(Debug, Clone)]
@@ -74,13 +74,26 @@ impl OffscreenGpu {
     }
 
     /// Renders `scene` into an offscreen `wgpu::Texture` matching `params.{size, format}` and reads
-    /// back straight RGBA8 pixels.
+    /// back straight RGBA8 pixels (without guide overlays).
     pub fn render_scene_offscreen(
         &self,
         renderer: &mut SceneRenderer,
         project_dir: &Path,
         scene: &EvaluatedScene,
         params: &ViewportDrawParams,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        self.render_scene_offscreen_with_guides(renderer, project_dir, scene, params, None)
+    }
+
+    /// Renders `scene` into an offscreen `wgpu::Texture` matching `params.{size, format}`,
+    /// optionally drawing toggleable geometric guide overlays on top, and reads back straight RGBA8 pixels.
+    pub fn render_scene_offscreen_with_guides(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        scene: &EvaluatedScene,
+        params: &ViewportDrawParams,
+        guides: Option<&GuideOverlayConfig>,
     ) -> Result<RgbaImageBuffer, RenderError> {
         let width = params.size[0];
         let height = params.size[1];
@@ -156,7 +169,14 @@ impl OffscreenGpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            renderer.render_into_pass(&self.device, &self.queue, &mut pass, scene, params)?;
+            renderer.render_into_pass_with_guides(
+                &self.device,
+                &self.queue,
+                &mut pass,
+                scene,
+                params,
+                guides,
+            )?;
         }
 
         encoder.copy_texture_to_buffer(
@@ -210,13 +230,27 @@ impl OffscreenGpu {
     }
 
     /// Renders `scene` offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes deterministic PNG
-    /// bytes, and atomically writes the file strictly inside `<project>/exports/`.
+    /// bytes (without guide overlays), and atomically writes the file strictly inside `<project>/exports/`.
     pub fn export_scene_png(
         &self,
         renderer: &mut SceneRenderer,
         project_dir: &Path,
         scene: &EvaluatedScene,
         output_path: &Path,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        self.export_scene_png_with_guides(renderer, project_dir, scene, output_path, None)
+    }
+
+    /// Renders `scene` offscreen (`Bgra8Unorm`, `srgb_blend = true`) with optional toggleable
+    /// guide overlays (for QA/preview), encodes deterministic PNG bytes, and atomically writes the
+    /// file strictly inside `<project>/exports/`.
+    pub fn export_scene_png_with_guides(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        scene: &EvaluatedScene,
+        output_path: &Path,
+        guides: Option<&GuideOverlayConfig>,
     ) -> Result<RgbaImageBuffer, RenderError> {
         let validated_path = validate_export_target_path(project_dir, output_path)?;
         let parent_dir = validated_path.parent().ok_or_else(|| {
@@ -239,7 +273,8 @@ impl OffscreenGpu {
             wgpu::TextureFormat::Bgra8Unorm,
             true,
         );
-        let rendered = self.render_scene_offscreen(renderer, project_dir, scene, &params)?;
+        let rendered =
+            self.render_scene_offscreen_with_guides(renderer, project_dir, scene, &params, guides)?;
         let png_bytes = encode_png_bytes(&rendered)?;
         ensure_export_parent_dirs(project_dir, parent_dir)?;
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;
@@ -248,13 +283,27 @@ impl OffscreenGpu {
 
     /// Renders an [`EvaluatedFrame`] (static image and/or pre-uploaded planar `YUV420P` video
     /// layers) into an offscreen `wgpu::Texture` matching `params.{size, format}` and reads back
-    /// straight RGBA8 pixels.
+    /// straight RGBA8 pixels (without guide overlays).
     pub fn render_frame_offscreen(
         &self,
         renderer: &mut SceneRenderer,
         project_dir: &Path,
         frame: &EvaluatedFrame,
         params: &ViewportDrawParams,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        self.render_frame_offscreen_with_guides(renderer, project_dir, frame, params, None)
+    }
+
+    /// Renders an [`EvaluatedFrame`] into an offscreen `wgpu::Texture` matching
+    /// `params.{size, format}`, optionally drawing toggleable geometric guide overlays on top, and
+    /// reads back straight RGBA8 pixels.
+    pub fn render_frame_offscreen_with_guides(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+        params: &ViewportDrawParams,
+        guides: Option<&GuideOverlayConfig>,
     ) -> Result<RgbaImageBuffer, RenderError> {
         let width = params.size[0];
         let height = params.size[1];
@@ -330,7 +379,14 @@ impl OffscreenGpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            renderer.render_frame_into_pass(&self.device, &self.queue, &mut pass, frame, params)?;
+            renderer.render_frame_into_pass_with_guides(
+                &self.device,
+                &self.queue,
+                &mut pass,
+                frame,
+                params,
+                guides,
+            )?;
         }
 
         encoder.copy_texture_to_buffer(
@@ -384,13 +440,28 @@ impl OffscreenGpu {
     }
 
     /// Renders an [`EvaluatedFrame`] offscreen (`Bgra8Unorm`, `srgb_blend = true`), encodes
-    /// deterministic PNG bytes, and atomically writes the file strictly inside `<project>/exports/`.
+    /// deterministic PNG bytes (without guide overlays), and atomically writes the file strictly
+    /// inside `<project>/exports/`.
     pub fn export_frame_png(
         &self,
         renderer: &mut SceneRenderer,
         project_dir: &Path,
         frame: &EvaluatedFrame,
         output_path: &Path,
+    ) -> Result<RgbaImageBuffer, RenderError> {
+        self.export_frame_png_with_guides(renderer, project_dir, frame, output_path, None)
+    }
+
+    /// Renders an [`EvaluatedFrame`] offscreen (`Bgra8Unorm`, `srgb_blend = true`) with optional
+    /// toggleable guide overlays, encodes deterministic PNG bytes, and atomically writes the file
+    /// strictly inside `<project>/exports/`.
+    pub fn export_frame_png_with_guides(
+        &self,
+        renderer: &mut SceneRenderer,
+        project_dir: &Path,
+        frame: &EvaluatedFrame,
+        output_path: &Path,
+        guides: Option<&GuideOverlayConfig>,
     ) -> Result<RgbaImageBuffer, RenderError> {
         let validated_path = validate_export_target_path(project_dir, output_path)?;
         let parent_dir = validated_path.parent().ok_or_else(|| {
@@ -413,7 +484,8 @@ impl OffscreenGpu {
             wgpu::TextureFormat::Bgra8Unorm,
             true,
         );
-        let rendered = self.render_frame_offscreen(renderer, project_dir, frame, &params)?;
+        let rendered =
+            self.render_frame_offscreen_with_guides(renderer, project_dir, frame, &params, guides)?;
         let png_bytes = encode_png_bytes(&rendered)?;
         ensure_export_parent_dirs(project_dir, parent_dir)?;
         let _ = write_atomic(parent_dir, file_name, &png_bytes)?;

@@ -18,5 +18,5 @@ pub use bounds::{
     ProtoParseLimits,
 };
 pub use command::{Command, Transaction};
-pub use diff::{DiffKind, DiffOp, DocumentDiff};
+pub use diff::{CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions};
 pub use error::ProtoError;

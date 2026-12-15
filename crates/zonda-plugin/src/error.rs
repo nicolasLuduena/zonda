@@ -1,0 +1,44 @@
+use std::path::PathBuf;
+
+/// Structured errors returned by `zonda-plugin` manifest parsing, discovery, and preset command builders.
+#[derive(Debug, thiserror::Error)]
+pub enum PluginError {
+    #[error("plugin manifest exceeds maximum size ({actual} bytes > {max} bytes)")]
+    ManifestTooLarge { actual: u64, max: usize },
+
+    #[error("plugin manifest JSON nesting depth exceeds maximum allowed depth of {max_depth}")]
+    NestingTooDeep { max_depth: usize },
+
+    #[error("unsupported plugin manifest schema_version {found} (expected {expected})")]
+    UnsupportedSchemaVersion { found: u32, expected: u32 },
+
+    #[error("invalid plugin field `{field}`: {reason}")]
+    InvalidField {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("platform preset `{preset_id}` not found")]
+    PresetNotFound { preset_id: String },
+
+    #[error("path traversal or symlink escape rejected: {}", path.display())]
+    PathTraversal { path: PathBuf },
+
+    #[error("invalid UTF-8 in plugin manifest: {source}")]
+    InvalidUtf8 { source: std::str::Utf8Error },
+
+    #[error("malformed plugin manifest JSON: {source}")]
+    MalformedJson { source: serde_json::Error },
+
+    #[error(transparent)]
+    Doc(#[from] zonda_doc::DocError),
+
+    #[error(transparent)]
+    Proto(#[from] zonda_proto::ProtoError),
+
+    #[error("I/O error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}

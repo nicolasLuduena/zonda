@@ -27,9 +27,9 @@ pub use discovery::{
 pub use error::DaemonError;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
-    ErrorResponse, HealthResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest,
-    ProjectOpenRequest, ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse,
-    WsServerMessage,
+    ApplyPlatformPresetRequest, ErrorResponse, HealthResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
 pub use security::{SecurityState, validate_loopback_bind};

@@ -577,3 +577,138 @@ fn bulk_byte_trim_drops_hundreds_of_small_entries_in_one_pass_for_large_commit()
             .starts_with("Bulk 127 ")
     );
 }
+
+#[test]
+fn resize_composition_and_set_project_ext_undo_redo_losslessly_for_heterogeneous_static_and_timed() {
+    let mut project = Project::new("Resize & Ext", "2026-12-15T12:00:00Z").expect("project");
+    project.compositions.insert(
+        "static_multi".to_string(),
+        Composition {
+            id: "static_multi".to_string(),
+            name: "Carousel".to_string(),
+            body: CompositionKind::Static {
+                pages: vec![
+                    Page {
+                        id: "p1".to_string(),
+                        name: "Cover".to_string(),
+                        width: 800,
+                        height: 600,
+                        background: ColorRgba::from_u8(10, 10, 10, 255),
+                        layers: Vec::new(),
+                    },
+                    Page {
+                        id: "p2".to_string(),
+                        name: "Wide Slide".to_string(),
+                        width: 1200,
+                        height: 900,
+                        background: ColorRgba::from_u8(20, 20, 20, 255),
+                        layers: Vec::new(),
+                    },
+                ],
+            },
+        },
+    );
+    project.compositions.insert(
+        "timed_cut".to_string(),
+        Composition {
+            id: "timed_cut".to_string(),
+            name: "Reel".to_string(),
+            body: CompositionKind::Timed {
+                timeline: zonda_doc::Timeline {
+                    width: 1280,
+                    height: 720,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: zonda_time::FrameRate::FPS_30,
+                    duration: zonda_time::Ticks::from_seconds(5).expect("5s"),
+                    tracks: Vec::new(),
+                },
+            },
+        },
+    );
+
+    let mut bus = CommandBus::new(project).expect("bus");
+
+    // 1. Resize heterogeneous multi-page static comp + set ext in one atomic Transaction.
+    let tx1 = Transaction::new(
+        "Apply 9:16 to static",
+        vec![
+            Command::ResizeComposition {
+                composition_id: "static_multi".to_string(),
+                width: 1080,
+                height: 1920,
+            },
+            Command::SetProjectExt {
+                namespace: "zonda.platform_preset.static_multi".to_string(),
+                value: Some(serde_json::json!({ "preset_id": "9:16" })),
+            },
+        ],
+    )
+    .expect("tx1");
+    let _ = bus.commit(tx1, "2026-12-15T12:01:00Z").expect("commit tx1");
+    let pages = bus.project().compositions["static_multi"].pages();
+    assert_eq!((pages[0].width, pages[0].height), (1080, 1920));
+    assert_eq!((pages[1].width, pages[1].height), (1080, 1920));
+    assert_eq!(
+        bus.project().ext.get("zonda.platform_preset.static_multi"),
+        Some(&serde_json::json!({ "preset_id": "9:16" }))
+    );
+
+    // 2. Resize timed comp + remove ext entry.
+    let tx2 = Transaction::new(
+        "Resize timed and clear ext",
+        vec![
+            Command::ResizeComposition {
+                composition_id: "timed_cut".to_string(),
+                width: 1080,
+                height: 1350,
+            },
+            Command::SetProjectExt {
+                namespace: "zonda.platform_preset.static_multi".to_string(),
+                value: None,
+            },
+        ],
+    )
+    .expect("tx2");
+    let _ = bus.commit(tx2, "2026-12-15T12:02:00Z").expect("commit tx2");
+    match &bus.project().compositions["timed_cut"].body {
+        CompositionKind::Timed { timeline } => {
+            assert_eq!((timeline.width, timeline.height), (1080, 1350));
+        }
+        CompositionKind::Static { .. } => panic!("expected timed"),
+    }
+    assert!(
+        !bus.project()
+            .ext
+            .contains_key("zonda.platform_preset.static_multi")
+    );
+
+    // 3. Undo both transactions: exact heterogeneous per-page dims (800x600, 1200x900) and timed (1280x720) restored!
+    let _ = bus.undo().expect("undo tx2");
+    match &bus.project().compositions["timed_cut"].body {
+        CompositionKind::Timed { timeline } => {
+            assert_eq!((timeline.width, timeline.height), (1280, 720));
+        }
+        CompositionKind::Static { .. } => panic!("expected timed"),
+    }
+    assert!(
+        bus.project()
+            .ext
+            .contains_key("zonda.platform_preset.static_multi")
+    );
+
+    let _ = bus.undo().expect("undo tx1");
+    let reverted_pages = bus.project().compositions["static_multi"].pages();
+    assert_eq!((reverted_pages[0].width, reverted_pages[0].height), (800, 600));
+    assert_eq!((reverted_pages[1].width, reverted_pages[1].height), (1200, 900));
+    assert!(bus.project().ext.is_empty());
+
+    // 4. Redo restores both cleanly.
+    let _ = bus.redo().expect("redo tx1");
+    let _ = bus.redo().expect("redo tx2");
+    match &bus.project().compositions["timed_cut"].body {
+        CompositionKind::Timed { timeline } => {
+            assert_eq!((timeline.width, timeline.height), (1080, 1350));
+        }
+        CompositionKind::Static { .. } => panic!("expected timed"),
+    }
+}

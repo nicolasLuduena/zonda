@@ -19,6 +19,121 @@ const MAX_CACHED_TEXT_TEXTURES: usize = 128;
 const MAX_TEXT_LAYERS_PER_SCENE: usize = 256;
 /// Total GPU memory budget across cached text layer textures (128 MiB).
 const MAX_TEXT_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_GUIDE_RECTS: usize = 64;
+const GUIDE_RECT_EPSILON: f32 = 1e-4;
+
+/// Generic normalized rectangular guide overlay drawn on top of a rendered canvas when preview
+/// guides are enabled (non-exported by default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuideRect {
+    /// Normalized left edge in `[0.0, 1.0]` relative to canvas width.
+    pub x: f32,
+    /// Normalized top edge in `[0.0, 1.0]` relative to canvas height.
+    pub y: f32,
+    /// Normalized rectangle width in `(0.0, 1.0]`.
+    pub width: f32,
+    /// Normalized rectangle height in `(0.0, 1.0]`.
+    pub height: f32,
+    /// Straight sRGB RGBA stroke color.
+    pub color: ColorRgba,
+    /// Stroke thickness in output pixels (must be finite and strictly positive).
+    pub stroke_px: f32,
+}
+
+impl GuideRect {
+    pub fn validate(&self) -> Result<(), RenderError> {
+        let Self {
+            x,
+            y,
+            width,
+            height,
+            color,
+            stroke_px,
+        } = *self;
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || !stroke_px.is_finite()
+        {
+            return Err(RenderError::Doc(zonda_doc::DocError::InvalidField {
+                field: "guide_rect",
+                reason: "guide rectangle geometry and stroke_px must be finite",
+            }));
+        }
+        if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 || stroke_px <= 0.0 {
+            return Err(RenderError::Doc(zonda_doc::DocError::InvalidField {
+                field: "guide_rect",
+                reason: "guide rectangle must have non-negative origin and strictly positive dimensions/stroke",
+            }));
+        }
+        if x + width > 1.0 + GUIDE_RECT_EPSILON || y + height > 1.0 + GUIDE_RECT_EPSILON {
+            return Err(RenderError::Doc(zonda_doc::DocError::InvalidField {
+                field: "guide_rect",
+                reason: "guide rectangle must stay within [0.0, 1.0] canvas bounds",
+            }));
+        }
+        color.validate()?;
+        Ok(())
+    }
+}
+
+/// Toggleable set of geometric guide overlays rendered on top of the canvas for preview/QA.
+/// Disabled by default so standard exports omit guide lines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GuideOverlayConfig {
+    pub enabled: bool,
+    pub rects: Vec<GuideRect>,
+}
+
+impl GuideOverlayConfig {
+    /// Returns a disabled guide overlay configuration (zero draws, bit-identical to guides-off).
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Constructs an enabled overlay configuration for action-safe and title-safe normalized
+    /// rectangles `[x, y, width, height]` in `[0.0, 1.0]` with visually distinct colors.
+    pub fn safe_zones(action_safe: [f32; 4], title_safe: [f32; 4]) -> Self {
+        Self {
+            enabled: true,
+            rects: vec![
+                GuideRect {
+                    x: action_safe[0],
+                    y: action_safe[1],
+                    width: action_safe[2],
+                    height: action_safe[3],
+                    color: ColorRgba::from_u8(0, 229, 255, 220),
+                    stroke_px: 2.0,
+                },
+                GuideRect {
+                    x: title_safe[0],
+                    y: title_safe[1],
+                    width: title_safe[2],
+                    height: title_safe[3],
+                    color: ColorRgba::from_u8(255, 213, 79, 230),
+                    stroke_px: 2.0,
+                },
+            ],
+        }
+    }
+
+    pub(crate) fn active_rects(&self) -> Result<&[GuideRect], RenderError> {
+        if !self.enabled || self.rects.is_empty() {
+            return Ok(&[]);
+        }
+        if self.rects.len() > MAX_GUIDE_RECTS {
+            return Err(RenderError::Doc(zonda_doc::DocError::InvalidField {
+                field: "guide_overlay.rects",
+                reason: "guide overlay exceeds maximum allowed rectangle count",
+            }));
+        }
+        for rect in &self.rects {
+            rect.validate()?;
+        }
+        Ok(&self.rects)
+    }
+}
 
 /// Color matrix standard used by the GPU planar `YUV420P` shader pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -828,8 +943,22 @@ impl SceneRenderer {
         scene: &EvaluatedScene,
         params: &ViewportDrawParams,
     ) -> Result<(), RenderError> {
+        self.render_into_pass_with_guides(device, queue, pass, scene, params, None)
+    }
+
+    /// Renders `scene` into an existing `&mut wgpu::RenderPass<'_>`, optionally drawing toggleable
+    /// geometric guide overlays on top when `guides` is enabled.
+    pub fn render_into_pass_with_guides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &EvaluatedScene,
+        params: &ViewportDrawParams,
+        guides: Option<&GuideOverlayConfig>,
+    ) -> Result<(), RenderError> {
         let frame = EvaluatedFrame::from(scene);
-        self.render_frame_into_pass(device, queue, pass, &frame, params)
+        self.render_frame_into_pass_with_guides(device, queue, pass, &frame, params, guides)
     }
 
     /// Renders an [`EvaluatedFrame`] (supporting both static RGBA image layers and planar `YUV420P`
@@ -842,6 +971,20 @@ impl SceneRenderer {
         frame: &EvaluatedFrame,
         params: &ViewportDrawParams,
     ) -> Result<(), RenderError> {
+        self.render_frame_into_pass_with_guides(device, queue, pass, frame, params, None)
+    }
+
+    /// Renders an [`EvaluatedFrame`] into an existing `&mut wgpu::RenderPass<'_>`, optionally
+    /// drawing toggleable geometric guide overlays on top when `guides` is enabled.
+    pub fn render_frame_into_pass_with_guides(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &EvaluatedFrame,
+        params: &ViewportDrawParams,
+        guides: Option<&GuideOverlayConfig>,
+    ) -> Result<(), RenderError> {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
 
         if frame.canvas_width == 0 || frame.canvas_height == 0 {
@@ -850,6 +993,10 @@ impl SceneRenderer {
                 height: frame.canvas_height,
             });
         }
+        let active_guides = match guides {
+            Some(cfg) => cfg.active_rects()?,
+            None => &[],
+        };
         if params.size[0] == 0 || params.size[1] == 0 {
             return Ok(());
         }
@@ -858,7 +1005,7 @@ impl SceneRenderer {
             return Ok(());
         };
 
-        // Upload 1x1 white texel once per GPU device lifecycle for solid background quads.
+        // Upload 1x1 white texel once per GPU device lifecycle for solid background and guide quads.
         if !gpu.white_uploaded {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -882,9 +1029,17 @@ impl SceneRenderer {
             gpu.white_uploaded = true;
         }
 
+        let guide_draws = u32::try_from(active_guides.len())
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            })?;
         let draws_needed = u32::try_from(frame.layers.len())
             .ok()
             .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(guide_draws))
             .ok_or(RenderError::InvalidDimensions {
                 width: frame.canvas_width,
                 height: frame.canvas_height,
@@ -1107,6 +1262,24 @@ impl SceneRenderer {
                     pass.draw(0..6, 0..1);
                 }
             }
+        }
+
+        // 3. Optional non-exported geometric guide overlays drawn on top of all frame layers.
+        if !active_guides.is_empty() {
+            if let Some(rgba_pipeline) = gpu.pipelines.get(&params.format) {
+                pass.set_pipeline(rgba_pipeline);
+            }
+            draw_guide_overlays(
+                gpu,
+                queue,
+                pass,
+                frame.canvas_width,
+                frame.canvas_height,
+                params,
+                slot_opacity,
+                srgb_flag,
+                active_guides,
+            );
         }
 
         Ok(())
@@ -1513,6 +1686,94 @@ fn canvas_point_to_ndc(
     let ndc_x = (px / target_w) * 2.0 - 1.0;
     let ndc_y = 1.0 - (py / target_h) * 2.0;
     [ndc_x as f32, ndc_y as f32]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_guide_overlays(
+    gpu: &mut GpuState,
+    queue: &wgpu::Queue,
+    pass: &mut wgpu::RenderPass<'_>,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+    guides: &[GuideRect],
+) {
+    if params.rect[2] <= 0.0 || params.rect[3] <= 0.0 {
+        return;
+    }
+
+    let cw = f64::from(canvas_width);
+    let ch = f64::from(canvas_height);
+    let canvas_per_px_x = cw / f64::from(params.rect[2]);
+    let canvas_per_px_y = ch / f64::from(params.rect[3]);
+
+    for rect in guides {
+        let x0 = f64::from(rect.x) * cw;
+        let y0 = f64::from(rect.y) * ch;
+        let x1 = (f64::from(rect.x) + f64::from(rect.width)) * cw;
+        let y1 = (f64::from(rect.y) + f64::from(rect.height)) * ch;
+
+        let rect_w = (x1 - x0).max(0.0);
+        let rect_h = (y1 - y0).max(0.0);
+        if rect_w <= 0.0 || rect_h <= 0.0 {
+            continue;
+        }
+
+        let stroke = f64::from(rect.stroke_px.max(1.0));
+        let tx = (stroke * canvas_per_px_x).min(rect_w * 0.5);
+        let ty = (stroke * canvas_per_px_y).min(rect_h * 0.5);
+
+        let tint = color_to_array(rect.color);
+        let flags = [slot_opacity, srgb_flag, 0.0, 0.0];
+
+        // Four non-overlapping axis-aligned border segments so corners never double-blend.
+        let segments = [
+            (x0, y0, x1, y0 + ty),             // top
+            (x0, y1 - ty, x1, y1),             // bottom
+            (x0, y0 + ty, x0 + tx, y1 - ty),   // left
+            (x1 - tx, y0 + ty, x1, y1 - ty),   // right
+        ];
+
+        for (sx0, sy0, sx1, sy1) in segments {
+            if sx1 <= sx0 || sy1 <= sy0 {
+                continue;
+            }
+            let corners =
+                compute_rect_quad_ndc(sx0, sy0, sx1, sy1, canvas_width, canvas_height, params);
+            let uniform = LayerUniforms {
+                corners,
+                tint,
+                flags,
+            };
+            let offset = gpu.write_uniform_slot(queue, &uniform);
+            pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+            pass.set_bind_group(1, &gpu.white_bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+    }
+}
+
+fn compute_rect_quad_ndc(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let tl = canvas_point_to_ndc(x0, y0, canvas_width, canvas_height, params);
+    let tr = canvas_point_to_ndc(x1, y0, canvas_width, canvas_height, params);
+    let bl = canvas_point_to_ndc(x0, y1, canvas_width, canvas_height, params);
+    let br = canvas_point_to_ndc(x1, y1, canvas_width, canvas_height, params);
+    [
+        [tl[0], tl[1], 0.0, 0.0],
+        [tr[0], tr[1], 1.0, 0.0],
+        [bl[0], bl[1], 0.0, 1.0],
+        [br[0], br[1], 1.0, 1.0],
+    ]
 }
 
 fn compute_canvas_quad_ndc(

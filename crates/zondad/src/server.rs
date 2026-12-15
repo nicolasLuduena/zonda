@@ -23,6 +23,7 @@ use zonda_doc::{
     verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
+use zonda_plugin::{PluginError, PluginRegistry};
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
 
 use crate::client::DaemonClient;
@@ -33,9 +34,9 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::protocol::{
-    ErrorResponse, HealthResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest,
-    ProjectOpenRequest, ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse,
-    WsServerMessage,
+    ApplyPlatformPresetRequest, ErrorResponse, HealthResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -206,6 +207,7 @@ struct AppState {
     default_config_dir: Option<PathBuf>,
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
+    plugins: Arc<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>>>,
     ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -267,6 +269,70 @@ impl AppState {
             });
         }
         Ok(())
+    }
+
+    fn normalize_optional_project_dir(
+        raw_project_dir: Option<&str>,
+    ) -> Result<Option<PathBuf>, DaemonError> {
+        match raw_project_dir {
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                validate_no_traversal(&path)?;
+                let canonical = fs::canonicalize(&path).map_err(|source| DaemonError::Io {
+                    path,
+                    source,
+                })?;
+                if !canonical.is_dir() {
+                    return Err(DaemonError::Doc(DocError::NotADirectory {
+                        path: canonical,
+                    }));
+                }
+                Ok(Some(canonical))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn normalize_config_cache_key(cfg_dir: &Path) -> PathBuf {
+        fs::canonicalize(cfg_dir).unwrap_or_else(|_| cfg_dir.to_path_buf())
+    }
+
+    async fn get_or_load_plugins(
+        &self,
+        cfg_dir: &Path,
+        project_dir: Option<&Path>,
+    ) -> Result<PluginRegistry, DaemonError> {
+        let cfg_key = Self::normalize_config_cache_key(cfg_dir);
+        let key = (cfg_key, project_dir.map(Path::to_path_buf));
+        let mut cache = self.plugins.lock().await;
+        if let Some(existing) = cache.get(&key) {
+            return Ok(existing.clone());
+        }
+        let discovered = PluginRegistry::discover(Some(cfg_dir), project_dir)?;
+        cache.insert(key, discovered.clone());
+        Ok(discovered)
+    }
+
+    async fn reload_plugins(
+        &self,
+        cfg_dir: &Path,
+        project_dir: Option<&Path>,
+    ) -> Result<PluginRegistry, DaemonError> {
+        let cfg_key = Self::normalize_config_cache_key(cfg_dir);
+        let discovered = PluginRegistry::discover(Some(cfg_dir), project_dir)?;
+        let mut cache = self.plugins.lock().await;
+        match project_dir {
+            Some(proj) => {
+                cache.insert((cfg_key, Some(proj.to_path_buf())), discovered.clone());
+            }
+            None => {
+                // Global reload invalidates cached project-scoped views for this config_dir so
+                // subsequent requests pick up updated global plugins alongside project overrides.
+                cache.retain(|(cached_cfg, _), _| cached_cfg != &cfg_key);
+                cache.insert((cfg_key, None), discovered.clone());
+            }
+        }
+        Ok(discovered)
     }
 }
 
@@ -342,11 +408,22 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
 
                 let (ws_tx, _) = broadcast::channel(WS_BROADCAST_CAPACITY);
                 let security = SecurityState::new(bound_addr.port(), &thread_token);
+
+                // Discover built-in + global plugins at daemon startup (manual Reload refreshes later).
+                let mut initial_plugins = BTreeMap::new();
+                if let Ok(startup_cfg) = resolve_config_dir(thread_cfg_dir.clone())
+                    && let Ok(registry) = PluginRegistry::discover(Some(&startup_cfg), None)
+                {
+                    let key_cfg = AppState::normalize_config_cache_key(&startup_cfg);
+                    initial_plugins.insert((key_cfg, None), registry);
+                }
+
                 let state = AppState {
                     pid,
                     default_config_dir: thread_cfg_dir,
                     default_projects_dir: thread_proj_dir,
                     sessions: Arc::new(Mutex::new(BTreeMap::new())),
+                    plugins: Arc::new(Mutex::new(initial_plugins)),
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
                 };
@@ -363,6 +440,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/projects/tx", post(handle_tx))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
+                    .route("/v1/plugins", get(handle_list_plugins))
+                    .route("/v1/plugins/reload", post(handle_reload_plugins))
+                    .route(
+                        "/v1/plugins/presets/apply",
+                        post(handle_apply_platform_preset),
+                    )
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
                     .layer(DefaultBodyLimit::max(DEFAULT_MAX_PROTO_JSON_BYTES))
@@ -502,6 +585,13 @@ struct ProjectQuery {
 #[serde(deny_unknown_fields)]
 struct WsQuery {
     project: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginsQuery {
+    project: Option<String>,
+    config_dir: Option<String>,
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -721,6 +811,71 @@ async fn handle_redo(
     }))
 }
 
+async fn handle_list_plugins(
+    State(state): State<AppState>,
+    Query(query): Query<PluginsQuery>,
+) -> Result<Json<PluginsResponse>, ApiError> {
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let project_dir = AppState::normalize_optional_project_dir(query.project.as_deref())?;
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, project_dir.as_deref())
+        .await?;
+    Ok(Json(PluginsResponse::from(&registry)))
+}
+
+async fn handle_reload_plugins(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<PluginsResponse>, ApiError> {
+    let req: PluginReloadRequest = read_bounded_optional_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
+    let registry = state
+        .reload_plugins(&cfg_dir, project_dir.as_deref())
+        .await?;
+    Ok(Json(PluginsResponse::from(&registry)))
+}
+
+async fn handle_apply_platform_preset(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ApplyPlatformPresetRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+    let tx = registry
+        .build_apply_platform_preset_transaction(&req.preset_id, &req.composition_id)?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
 async fn handle_shutdown(State(state): State<AppState>) -> Json<ShutdownResponse> {
     let _ = state.shutdown_tx.send(true);
     Json(ShutdownResponse {
@@ -844,6 +999,30 @@ async fn run_ws_connection(
     }
 }
 
+async fn read_bounded_optional_body_json<T: serde::de::DeserializeOwned + Default>(
+    body: Body,
+) -> Result<T, DaemonError> {
+    let bytes = axum::body::to_bytes(body, DEFAULT_MAX_PROTO_JSON_BYTES)
+        .await
+        .map_err(|err| {
+            let boxed = err.into_inner();
+            if boxed.is::<http_body_util::LengthLimitError>() {
+                DaemonError::PayloadTooLarge {
+                    actual: DEFAULT_MAX_PROTO_JSON_BYTES.saturating_add(1),
+                    max: DEFAULT_MAX_PROTO_JSON_BYTES,
+                }
+            } else {
+                DaemonError::Transport {
+                    reason: format!("failed to read HTTP request body: {boxed}"),
+                }
+            }
+        })?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    decode_bounded_json(&bytes)
+}
+
 async fn read_bounded_body_json<T: serde::de::DeserializeOwned>(
     body: Body,
 ) -> Result<T, DaemonError> {
@@ -891,16 +1070,25 @@ impl From<EngineError> for ApiError {
     }
 }
 
+impl From<PluginError> for ApiError {
+    fn from(value: PluginError) -> Self {
+        Self(DaemonError::Plugin(value))
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self.0 {
             DaemonError::PayloadTooLarge { .. }
             | DaemonError::Doc(DocError::FileTooLarge { .. })
-            | DaemonError::Engine(EngineError::Doc(DocError::FileTooLarge { .. })) => {
+            | DaemonError::Engine(EngineError::Doc(DocError::FileTooLarge { .. }))
+            | DaemonError::Plugin(PluginError::ManifestTooLarge { .. }) => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
+            DaemonError::Plugin(PluginError::PresetNotFound { .. }) => StatusCode::NOT_FOUND,
             DaemonError::Doc(DocError::Io { source, .. })
             | DaemonError::Engine(EngineError::Doc(DocError::Io { source, .. }))
+            | DaemonError::Plugin(PluginError::Io { source, .. })
             | DaemonError::Io { source, .. }
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
@@ -909,6 +1097,7 @@ impl IntoResponse for ApiError {
             DaemonError::Doc(_)
             | DaemonError::Proto(_)
             | DaemonError::Engine(_)
+            | DaemonError::Plugin(_)
             | DaemonError::NotAFile { .. }
             | DaemonError::MalformedJson { .. }
             | DaemonError::InvalidUtf8 { .. }

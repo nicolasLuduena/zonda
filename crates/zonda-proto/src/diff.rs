@@ -1,9 +1,80 @@
+<<<<<<< HEAD
 use serde::{Deserialize, Serialize};
 use zonda_doc::{Deliverable, Layer, Project, Transform2D, validate_identifier, validate_label};
+=======
+use std::collections::BTreeSet;
+>>>>>>> cc8aac3 (feat(32): implement zonda-plugin registry, zondad Reload, and Platform Presets with safe-zone render guides)
 
-use crate::bounds::{ProtoParseLimits, decode_bounded_json};
-use crate::command::{validate_deliverable_static, validate_layer_static};
+use serde::{Deserialize, Serialize};
+use zonda_doc::{
+    Deliverable, Layer, MAX_STATIC_PAGES, Transform2D, validate_identifier, validate_label,
+};
+
+use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
+use crate::command::{
+    validate_canvas_dimensions, validate_deliverable_static, validate_ext_namespace,
+    validate_json_value_depth, validate_layer_static,
+};
 use crate::error::ProtoError;
+
+/// Recorded `(width, height)` dimensions for a single [`zonda_doc::Page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageDimensions {
+    pub page_id: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PageDimensions {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let Self {
+            page_id,
+            width,
+            height,
+        } = self;
+        validate_identifier(page_id, "diff.page_id")?;
+        validate_canvas_dimensions(*width, *height, "diff.dimensions")?;
+        Ok(())
+    }
+}
+
+/// Snapshot of a [`zonda_doc::Composition`]'s spatial canvas dimensions for reversible resize diffs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompositionDimensions {
+    Static { pages: Vec<PageDimensions> },
+    Timed { width: u32, height: u32 },
+}
+
+impl CompositionDimensions {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            Self::Static { pages } => {
+                if pages.is_empty() || pages.len() > MAX_STATIC_PAGES {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.pages",
+                        reason: "static composition dimensions must contain between 1 and MAX_STATIC_PAGES pages",
+                    });
+                }
+                let mut seen = BTreeSet::new();
+                for page in pages {
+                    page.validate()?;
+                    if !seen.insert(page.page_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.pages",
+                            reason: "duplicate page_id in composition dimensions",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Self::Timed { width, height } => {
+                validate_canvas_dimensions(*width, *height, "diff.dimensions")
+            }
+        }
+    }
+}
 
 /// Classification of the revision transition represented by a [`DocumentDiff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +149,18 @@ pub enum DiffOp {
     DocumentReplaced {
         previous: Box<Project>,
         next: Box<Project>,
+    },
+    CompositionResized {
+        composition_id: String,
+        old_dimensions: CompositionDimensions,
+        new_dimensions: CompositionDimensions,
+    },
+    ProjectExtUpdated {
+        namespace: String,
+        #[serde(default)]
+        old_value: Option<serde_json::Value>,
+        #[serde(default)]
+        new_value: Option<serde_json::Value>,
     },
 }
 
@@ -192,6 +275,65 @@ impl DiffOp {
             Self::DocumentReplaced { previous, next } => {
                 previous.validate()?;
                 next.validate()?;
+                Ok(())
+            }
+            Self::CompositionResized {
+                composition_id,
+                old_dimensions,
+                new_dimensions,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                old_dimensions.validate()?;
+                new_dimensions.validate()?;
+                match (old_dimensions, new_dimensions) {
+                    (
+                        CompositionDimensions::Static { pages: old_pages },
+                        CompositionDimensions::Static { pages: new_pages },
+                    ) => {
+                        if old_pages.len() != new_pages.len()
+                            || old_pages
+                                .iter()
+                                .zip(new_pages.iter())
+                                .any(|(a, b)| a.page_id != b.page_id)
+                        {
+                            return Err(ProtoError::InvalidField {
+                                field: "diff.pages",
+                                reason: "old_dimensions and new_dimensions must list identical page_ids",
+                            });
+                        }
+                    }
+                    (
+                        CompositionDimensions::Timed { .. },
+                        CompositionDimensions::Timed { .. },
+                    ) => {}
+                    (
+                        CompositionDimensions::Static { .. },
+                        CompositionDimensions::Timed { .. },
+                    )
+                    | (
+                        CompositionDimensions::Timed { .. },
+                        CompositionDimensions::Static { .. },
+                    ) => {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.dimensions",
+                            reason: "old_dimensions and new_dimensions must have matching composition kind",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Self::ProjectExtUpdated {
+                namespace,
+                old_value,
+                new_value,
+            } => {
+                validate_ext_namespace(namespace, "diff.namespace")?;
+                if let Some(val) = old_value {
+                    validate_json_value_depth(val, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+                }
+                if let Some(val) = new_value {
+                    validate_json_value_depth(val, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+                }
                 Ok(())
             }
         }

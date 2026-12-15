@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{CompositionKind, Page, Project};
-use zonda_proto::{DiffOp, DocumentDiff};
+use zonda_proto::{CompositionDimensions, DiffOp, DocumentDiff};
 
 use crate::client::DaemonClient;
 use crate::error::DaemonError;
@@ -333,6 +333,77 @@ fn apply_single_op(project: &mut Project, op: &DiffOp) -> Result<(), DaemonError
         }
         DiffOp::DocumentReplaced { previous: _, next } => {
             *project = (**next).clone();
+            Ok(())
+        }
+        DiffOp::CompositionResized {
+            composition_id,
+            old_dimensions: _,
+            new_dimensions,
+        } => {
+            let comp = project
+                .compositions
+                .get_mut(composition_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("composition `{composition_id}` not found"),
+                })?;
+            match (&mut comp.body, new_dimensions) {
+                (
+                    CompositionKind::Static { pages },
+                    CompositionDimensions::Static { pages: new_pages },
+                ) => {
+                    if pages.len() != new_pages.len() {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` page count mismatch during resize"
+                            ),
+                        });
+                    }
+                    for (page, new_p) in pages.iter_mut().zip(new_pages.iter()) {
+                        if page.id != new_p.page_id {
+                            return Err(DaemonError::MirrorApply {
+                                reason: format!(
+                                    "composition `{composition_id}` page id mismatch during resize"
+                                ),
+                            });
+                        }
+                        page.width = new_p.width;
+                        page.height = new_p.height;
+                    }
+                    Ok(())
+                }
+                (
+                    CompositionKind::Timed { timeline },
+                    CompositionDimensions::Timed { width, height },
+                ) => {
+                    timeline.width = *width;
+                    timeline.height = *height;
+                    Ok(())
+                }
+                (
+                    CompositionKind::Static { .. },
+                    CompositionDimensions::Timed { .. },
+                )
+                | (
+                    CompositionKind::Timed { .. },
+                    CompositionDimensions::Static { .. },
+                ) => Err(DaemonError::MirrorApply {
+                    reason: format!("composition `{composition_id}` kind mismatch during resize"),
+                }),
+            }
+        }
+        DiffOp::ProjectExtUpdated {
+            namespace,
+            old_value: _,
+            new_value,
+        } => {
+            match new_value {
+                Some(val) => {
+                    project.ext.insert(namespace.clone(), val.clone());
+                }
+                None => {
+                    let _ = project.ext.remove(namespace);
+                }
+            }
             Ok(())
         }
     }
