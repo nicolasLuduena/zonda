@@ -12,14 +12,24 @@ mod bounds;
 mod command;
 mod diff;
 mod error;
+mod transcript_delta;
 
 pub use bounds::{
     DEFAULT_MAX_COMMANDS_PER_TX, DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH,
     ProtoParseLimits,
 };
-pub use command::{Command, RippleDeleteTarget, Transaction};
+pub use command::{
+    Command, MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, RippleDeleteTarget,
+    Transaction, TranscriptCutMode, TranscriptCutSpan,
+};
 pub use diff::{
-    AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp, DocumentDiff,
-    PageDimensions, TrackClipsTransition,
+    AudioTrackClipsDelta, AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp,
+    DocumentDiff, IndexedAudioClip, IndexedClip, PageDimensions, TrackClipsDelta,
+    TrackClipsTransition,
 };
 pub use error::ProtoError;
+pub use transcript_delta::{
+    TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta,
+    apply_track_clips_delta, apply_transcript_words_delta, collapse_tick_across_removed_ranges,
+    expand_tick_across_removed_ranges,
+};

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
-use zonda_doc::{MissingMedia, Project, TranscriptAsset};
+use zonda_doc::{MissingMedia, Project, TranscriptAsset, TranscriptDocument};
 use zonda_engine::SnapshotMetadata;
 use zonda_media::{ConsolidateEntry, RelinkOutcome};
 use zonda_plugin::{
@@ -10,7 +10,8 @@ use zonda_plugin::{
     ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool, ResolvedPlatformPreset,
     ResolvedSkill, SkillStateScope,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan};
+use zonda_time::{Ticks, TimeRange};
 
 /// Health probe response returned by `GET /v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,4 +532,50 @@ pub struct ConsolidateMediaResponse {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<DocumentDiff>,
+}
+
+/// Request payload for `POST /v1/projects/transcript/doc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptDocRequest {
+    pub project_dir: String,
+    pub transcript_id: String,
+}
+
+/// Bounded response returned by `POST /v1/projects/transcript/doc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptDocResponse {
+    pub project_dir: String,
+    pub transcript_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<TranscriptDocument>,
+}
+
+/// Request payload for `POST /v1/projects/transcript/cut`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptCutRequest {
+    pub project_dir: String,
+    pub composition_id: String,
+    pub transcript_id: String,
+    pub mode: TranscriptCutMode,
+    pub spans: Vec<TranscriptCutSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_offset: Option<Ticks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Response returned by `POST /v1/projects/transcript/cut`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptCutResponse {
+    pub project_dir: String,
+    pub transcript: TranscriptAsset,
+    pub removed_ranges: Vec<TimeRange>,
+    pub remaining_word_count: u32,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }

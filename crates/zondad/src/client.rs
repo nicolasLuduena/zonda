@@ -33,6 +33,7 @@ use crate::protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
     TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
@@ -302,6 +303,20 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn transcript_doc(
+        &self,
+        project_dir: &Path,
+        transcript_id: &str,
+    ) -> Result<TranscriptDocResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = TranscriptDocRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            transcript_id: transcript_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/projects/transcript/doc", &req)
+            .await
+    }
+
     pub async fn relink_media(
         &self,
         req: &RelinkMediaRequest,
@@ -558,6 +573,15 @@ impl DaemonClient {
         req: &TranscribeMediaRequest,
     ) -> Result<TranscribeMediaResponse, DaemonError> {
         self.request_json(Method::POST, "/v1/plugins/tools/transcribe", req)
+            .await
+    }
+
+    pub async fn transcript_cut(
+        &self,
+        req: &TranscriptCutRequest,
+    ) -> Result<TranscriptCutResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        self.request_json(Method::POST, "/v1/projects/transcript/cut", req)
             .await
     }
 

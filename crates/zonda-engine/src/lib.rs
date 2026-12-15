@@ -14,6 +14,7 @@ mod history;
 mod snapshots;
 mod store;
 mod timeline;
+mod transcript_cut;
 
 pub use bus::CommandBus;
 pub use error::EngineError;
@@ -25,3 +26,4 @@ pub use snapshots::{
     SnapshotKind, SnapshotMetadata, SnapshotStore,
 };
 pub use store::ProjectEngine;
+pub use transcript_cut::{CompiledTranscriptCutPlan, compile_transcript_cut_plan};

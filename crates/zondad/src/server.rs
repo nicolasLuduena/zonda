@@ -38,7 +38,7 @@ use zonda_plugin::{
     build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
     validate_skill_id,
 };
-use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, Transaction};
+use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
 use zonda_time::Ticks;
 
@@ -64,6 +64,7 @@ use crate::protocol::{
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
     TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
@@ -713,6 +714,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         post(handle_restore_time_travel_snapshot),
                     )
                     .route("/v1/projects/tx", post(handle_tx))
+                    .route("/v1/projects/transcript/doc", post(handle_get_transcript_doc))
+                    .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
                     .route("/v1/projects/media/status", post(handle_media_status))
@@ -1094,6 +1097,25 @@ async fn build_snapshot(
     }))
 }
 
+async fn handle_get_transcript_doc(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TranscriptDocResponse>, ApiError> {
+    let req: TranscriptDocRequest = read_bounded_body_json(body).await?;
+    validate_identifier(&req.transcript_id, "transcript_id").map_err(EngineError::Doc)?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let transcript = session.engine.transcript_doc(&req.transcript_id).cloned();
+    drop(session);
+
+    Ok(Json(TranscriptDocResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        transcript_id: req.transcript_id,
+        transcript,
+    }))
+}
+
 async fn handle_list_time_travel_snapshots(
     State(state): State<AppState>,
     body: Body,
@@ -1191,6 +1213,77 @@ async fn handle_tx(
 
     Ok(Json(TxResponse {
         project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+async fn handle_transcript_cut(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TranscriptCutResponse>, ApiError> {
+    let req: TranscriptCutRequest = read_bounded_body_json(body).await?;
+    let label = match req.label {
+        Some(explicit) => {
+            validate_label(&explicit, "label")?;
+            explicit
+        }
+        None => format!("Transcript cut ({})", req.transcript_id),
+    };
+    let tx = Transaction::single(
+        label,
+        Command::TranscriptCut {
+            composition_id: req.composition_id,
+            transcript_id: req.transcript_id.clone(),
+            mode: req.mode,
+            spans: req.spans,
+            timeline_offset: req.timeline_offset,
+        },
+    )?;
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
+
+    let (transcript, removed_ranges) = match diff.ops.first() {
+        Some(DiffOp::TranscriptCutApplied {
+            new_transcript_asset,
+            removed_ranges,
+            ..
+        }) => ((**new_transcript_asset).clone(), removed_ranges.clone()),
+        _ => {
+            return Err(DaemonError::Transport {
+                reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
+                    .to_string(),
+            }
+            .into());
+        }
+    };
+    let remaining_word_count = transcript.word_count;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TranscriptCutResponse {
+        project_dir: project_dir_str,
+        transcript,
+        removed_ranges,
+        remaining_word_count,
         base_revision,
         revision,
         diff,
@@ -1735,7 +1828,9 @@ async fn handle_apply_platform_preset(
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1775,7 +1870,9 @@ async fn handle_apply_brand_kit(
     let tx =
         registry.build_apply_brand_kit_transaction(&req.brand_kit_id, session.engine.project())?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1828,7 +1925,9 @@ async fn handle_instantiate_copy_template(
         &options,
     )?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
-    session.refresh_hashes()?;
+    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
+    // committed response or diff broadcast (and leaves the session eligible for a later reload).
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;

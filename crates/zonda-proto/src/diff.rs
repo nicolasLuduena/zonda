@@ -3,21 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
-    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Page, Project, SmartMedia,
-    Track,
-    TranscriptAsset, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
-    validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
+    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, MAX_TRANSCRIPT_WORDS, Page,
+    Project, SmartMedia, Track, TranscriptAsset, TranscriptWord, Transform2D,
+    Variable, VariableId, VariableValue, validate_copy_doc_content, validate_copy_doc_path,
+    validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
-    validate_audio_clip_static, validate_canvas_dimensions, validate_clip_bounds_static,
-    validate_clip_static, validate_deliverable_static, validate_document_replaced_copy_docs,
-    validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
-    validate_layer_static, validate_positive_nonnegative_range, validate_variable_proto,
+    MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, validate_audio_clip_static,
+    validate_canvas_dimensions, validate_clip_bounds_static, validate_clip_static,
+    validate_deliverable_static, validate_document_replaced_copy_docs, validate_ext_map_proto,
+    validate_ext_namespace, validate_json_value_depth, validate_layer_static,
+    validate_positive_nonnegative_range, validate_variable_proto,
 };
 use crate::error::ProtoError;
+use crate::transcript_delta::TranscriptDocDelta;
 
 /// Recorded `(width, height)` dimensions for a single [`zonda_doc::Page`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +137,132 @@ pub struct AudioTrackClipsTransition {
     pub track_id: String,
     pub old_clips: Vec<AudioClip>,
     pub new_clips: Vec<AudioClip>,
+}
+
+/// Indexed [`Clip`] entry recorded inside a compact [`TrackClipsDelta`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexedClip {
+    pub index: usize,
+    pub clip: Clip,
+}
+
+/// Compact reversible clip delta for a single [`zonda_doc::Track`] affected by a transcript cut.
+///
+/// Records only clips removed, trimmed, or split around the cut ranges; untouched surviving clips
+/// are shifted deterministically using exact `zonda-time` ticks without duplicating unchanged tracks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackClipsDelta {
+    pub track_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_clips: Vec<IndexedClip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserted_clips: Vec<IndexedClip>,
+}
+
+impl TrackClipsDelta {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let Self {
+            track_id,
+            removed_clips,
+            inserted_clips,
+        } = self;
+        validate_identifier(track_id, "diff.track_id")?;
+        validate_indexed_clips(removed_clips, "diff.removed_clips")?;
+        validate_indexed_clips(inserted_clips, "diff.inserted_clips")?;
+        Ok(())
+    }
+}
+
+fn validate_indexed_clips(entries: &[IndexedClip], field: &'static str) -> Result<(), ProtoError> {
+    let mut prev_index: Option<usize> = None;
+    let mut seen_ids = BTreeSet::new();
+    for entry in entries {
+        let _ = validate_clip_static(&entry.clip)?;
+        if let Some(prev) = prev_index
+            && entry.index <= prev
+        {
+            return Err(ProtoError::InvalidField {
+                field,
+                reason: "delta clip indices must be strictly ascending",
+            });
+        }
+        if !seen_ids.insert(entry.clip.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field,
+                reason: "duplicate clip id within track delta",
+            });
+        }
+        prev_index = Some(entry.index);
+    }
+    Ok(())
+}
+
+/// Indexed [`AudioClip`] entry recorded inside a compact [`AudioTrackClipsDelta`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexedAudioClip {
+    pub index: usize,
+    pub clip: AudioClip,
+}
+
+/// Compact reversible clip delta for a single [`zonda_doc::AudioTrack`] affected by a transcript cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioTrackClipsDelta {
+    pub track_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_clips: Vec<IndexedAudioClip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserted_clips: Vec<IndexedAudioClip>,
+}
+
+impl AudioTrackClipsDelta {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let Self {
+            track_id,
+            removed_clips,
+            inserted_clips,
+        } = self;
+        validate_identifier(track_id, "diff.track_id")?;
+        validate_indexed_audio_clips(removed_clips, "diff.removed_audio_clips")?;
+        validate_indexed_audio_clips(inserted_clips, "diff.inserted_audio_clips")?;
+        Ok(())
+    }
+}
+
+fn validate_indexed_audio_clips(
+    entries: &[IndexedAudioClip],
+    field: &'static str,
+) -> Result<(), ProtoError> {
+    if entries.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "audio track delta exceeds maximum allowed clip count",
+        });
+    }
+    let mut prev_index: Option<usize> = None;
+    let mut seen_ids = BTreeSet::new();
+    for entry in entries {
+        let _ = validate_audio_clip_static(&entry.clip)?;
+        if let Some(prev) = prev_index
+            && entry.index <= prev
+        {
+            return Err(ProtoError::InvalidField {
+                field,
+                reason: "audio delta clip indices must be strictly ascending",
+            });
+        }
+        if !seen_ids.insert(entry.clip.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field,
+                reason: "duplicate clip id within audio track delta",
+            });
+        }
+        prev_index = Some(entry.index);
+    }
+    Ok(())
 }
 
 impl AudioTrackClipsTransition {
@@ -338,6 +466,9 @@ pub enum DiffOp {
     TranscriptRemoved {
         transcript_id: String,
     },
+    TranscriptDocsUpdated {
+        updates: BTreeMap<String, TranscriptDocDelta>,
+    },
     TrackAdded {
         composition_id: String,
         index: usize,
@@ -393,6 +524,25 @@ pub enum DiffOp {
         track_transitions: Vec<TrackClipsTransition>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio_track_transitions: Vec<AudioTrackClipsTransition>,
+    },
+    TranscriptCutApplied {
+        composition_id: String,
+        transcript_id: String,
+        removed_ranges: Vec<TimeRange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transcript_removed_ranges: Vec<TimeRange>,
+        old_timeline_duration: Ticks,
+        new_timeline_duration: Ticks,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        track_deltas: Vec<TrackClipsDelta>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio_track_deltas: Vec<AudioTrackClipsDelta>,
+        old_transcript_asset: Box<TranscriptAsset>,
+        new_transcript_asset: Box<TranscriptAsset>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_words: Vec<TranscriptWord>,
+        #[serde(default)]
+        reverted: bool,
     },
     SmartMediaUpdated {
         old_media: SmartMedia,
@@ -713,6 +863,19 @@ impl DiffOp {
                 validate_identifier(transcript_id, "diff.transcript_id")?;
                 Ok(())
             }
+            Self::TranscriptDocsUpdated { updates } => {
+                if updates.is_empty() || updates.len() > MAX_RESTORE_TRANSCRIPT_DOCS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.updates",
+                        reason: "transcript_docs_updated must contain between 1 and MAX_RESTORE_TRANSCRIPT_DOCS entries",
+                    });
+                }
+                for (transcript_id, delta) in updates {
+                    validate_identifier(transcript_id, "diff.updates")?;
+                    delta.validate(transcript_id)?;
+                }
+                Ok(())
+            }
             Self::TrackAdded {
                 composition_id,
                 index,
@@ -884,6 +1047,178 @@ impl DiffOp {
                             reason: "duplicate track_id in timeline ripple diff",
                         });
                     }
+                }
+                Ok(())
+            }
+            Self::TranscriptCutApplied {
+                composition_id,
+                transcript_id,
+                removed_ranges,
+                transcript_removed_ranges,
+                old_timeline_duration,
+                new_timeline_duration,
+                track_deltas,
+                audio_track_deltas,
+                old_transcript_asset,
+                new_transcript_asset,
+                removed_words,
+                reverted,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(transcript_id, "diff.transcript_id")?;
+                if removed_ranges.is_empty()
+                    || removed_ranges.len() > MAX_TRANSCRIPT_CUT_SPANS.saturating_add(1)
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.removed_ranges",
+                        reason: "transcript cut diff must contain between 1 and MAX_TRANSCRIPT_CUT_SPANS + 1 removed ranges",
+                    });
+                }
+                let mut prev_end: Option<Ticks> = None;
+                for range in removed_ranges {
+                    let _ = validate_positive_nonnegative_range(*range, "diff.removed_ranges")?;
+                    if let Some(prev) = prev_end
+                        && range.start <= prev
+                    {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.removed_ranges",
+                            reason: "transcript cut removed_ranges must be sorted, coalesced, and disjoint",
+                        });
+                    }
+                    prev_end = Some(range.end);
+                }
+                if transcript_removed_ranges.len() > MAX_TRANSCRIPT_CUT_SPANS.saturating_add(1) {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_removed_ranges",
+                        reason: "transcript_removed_ranges exceeds maximum allowed count",
+                    });
+                }
+                let mut prev_tr_end: Option<Ticks> = None;
+                for range in transcript_removed_ranges {
+                    let _ = validate_positive_nonnegative_range(
+                        *range,
+                        "diff.transcript_removed_ranges",
+                    )?;
+                    if let Some(prev) = prev_tr_end
+                        && range.start <= prev
+                    {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.transcript_removed_ranges",
+                            reason: "transcript_removed_ranges must be sorted, coalesced, and disjoint",
+                        });
+                    }
+                    prev_tr_end = Some(range.end);
+                }
+                if transcript_removed_ranges.is_empty() && !removed_words.is_empty() {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.removed_words",
+                        reason: "removed_words must be empty when transcript_removed_ranges is empty",
+                    });
+                }
+                if *old_timeline_duration <= Ticks::ZERO || *new_timeline_duration <= Ticks::ZERO {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timeline_duration",
+                        reason: "timeline durations must be strictly positive",
+                    });
+                }
+                if audio_track_deltas.len() > MAX_AUDIO_TRACKS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.audio_track_deltas",
+                        reason: "transcript cut diff exceeds maximum allowed audio tracks",
+                    });
+                }
+                let mut seen_tracks = BTreeSet::new();
+                for delta in track_deltas {
+                    delta.validate()?;
+                    if !seen_tracks.insert(delta.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.track_deltas",
+                            reason: "duplicate track_id in transcript cut diff",
+                        });
+                    }
+                }
+                for delta in audio_track_deltas {
+                    delta.validate()?;
+                    if !seen_tracks.insert(delta.track_id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.audio_track_deltas",
+                            reason: "duplicate track_id in transcript cut diff",
+                        });
+                    }
+                }
+                old_transcript_asset.validate_structure()?;
+                new_transcript_asset.validate_structure()?;
+                if old_transcript_asset.id != *transcript_id
+                    || new_transcript_asset.id != *transcript_id
+                {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_id",
+                        reason: "transcript asset IDs must match transcript_id",
+                    });
+                }
+                if old_transcript_asset.asset_path != new_transcript_asset.asset_path {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_asset",
+                        reason: "transcript asset_path must remain constant across TranscriptCutApplied",
+                    });
+                }
+                if old_transcript_asset.language != new_transcript_asset.language {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.transcript_language",
+                        reason: "transcript asset languages must match across TranscriptCutApplied",
+                    });
+                }
+                if removed_words.len() > MAX_TRANSCRIPT_WORDS {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.removed_words",
+                        reason: "removed_words exceeds MAX_TRANSCRIPT_WORDS",
+                    });
+                }
+                let mut prev_word_index: Option<u32> = None;
+                let mut prev_word_end: Option<Ticks> = None;
+                for word in removed_words {
+                    word.validate(word.index)?;
+                    if let Some(prev_idx) = prev_word_index
+                        && word.index <= prev_idx
+                    {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.removed_words",
+                            reason: "removed_words indices must be strictly ascending",
+                        });
+                    }
+                    if let Some(prev_end_tick) = prev_word_end
+                        && word.start < prev_end_tick
+                    {
+                        return Err(ProtoError::InvalidField {
+                            field: "diff.removed_words",
+                            reason: "removed_words timings must be monotonic and non-overlapping",
+                        });
+                    }
+                    prev_word_index = Some(word.index);
+                    prev_word_end = Some(word.end);
+                }
+                let removed_count = u32::try_from(removed_words.len()).map_err(|_| {
+                    ProtoError::InvalidField {
+                        field: "diff.removed_words",
+                        reason: "removed_words count overflow",
+                    }
+                })?;
+                let (before_count, after_count) = if *reverted {
+                    (
+                        new_transcript_asset.word_count,
+                        old_transcript_asset.word_count,
+                    )
+                } else {
+                    (
+                        old_transcript_asset.word_count,
+                        new_transcript_asset.word_count,
+                    )
+                };
+                if after_count.checked_add(removed_count) != Some(before_count) {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.removed_words",
+                        reason: "removed_words count must equal transcript word_count difference",
+                    });
                 }
                 Ok(())
             }

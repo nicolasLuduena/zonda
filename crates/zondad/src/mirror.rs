@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use zonda_doc::{CompositionKind, MAX_STATIC_PAGES, Page, Project, Timeline};
-use zonda_proto::{CompositionDimensions, DiffOp, DocumentDiff};
+use zonda_doc::{
+    AudioClip, Clip, CompositionKind, MAX_STATIC_PAGES, Page, Project, Timeline,
+    TranscriptDocument, sha256_bytes,
+};
+use zonda_proto::{
+    CompositionDimensions, DiffOp, DocumentDiff, apply_audio_track_clips_delta,
+    apply_track_clips_delta, apply_transcript_words_delta,
+};
 
 use crate::client::DaemonClient;
 use crate::error::DaemonError;
@@ -29,17 +35,23 @@ pub struct DocumentMirror {
     revision: u64,
     project: Project,
     copy_docs: BTreeMap<String, String>,
+    transcript_docs: BTreeMap<String, TranscriptDocument>,
 }
 
 impl DocumentMirror {
-    /// Initializes a mirror by fetching an authenticated full-state snapshot over HTTP.
+    /// Initializes a mirror by fetching an authenticated full-state snapshot over HTTP and
+    /// fetching each registered transcript document in its own bounded response.
     pub async fn baseline(client: &DaemonClient, project_dir: &Path) -> Result<Self, DaemonError> {
         let snapshot = client.snapshot(project_dir).await?;
+        let canonical_dir = PathBuf::from(&snapshot.project_dir);
+        let transcript_docs =
+            fetch_transcript_docs_bounded(client, &canonical_dir, &snapshot.project).await?;
         Ok(Self {
-            project_dir: PathBuf::from(snapshot.project_dir),
+            project_dir: canonical_dir,
             revision: snapshot.revision,
             project: snapshot.project,
             copy_docs: snapshot.copy_docs,
+            transcript_docs,
         })
     }
 
@@ -50,6 +62,7 @@ impl DocumentMirror {
             revision,
             project,
             copy_docs: BTreeMap::new(),
+            transcript_docs: BTreeMap::new(),
         }
     }
 
@@ -73,6 +86,14 @@ impl DocumentMirror {
         self.copy_docs.get(path).map(String::as_str)
     }
 
+    pub fn transcript_docs(&self) -> &BTreeMap<String, TranscriptDocument> {
+        &self.transcript_docs
+    }
+
+    pub fn transcript_doc(&self, id: &str) -> Option<&TranscriptDocument> {
+        self.transcript_docs.get(id)
+    }
+
     /// Reconciles an incoming `(base_revision, revision, diff)` event.
     ///
     /// If `base_revision != self.revision` (or incremental application fails), immediately re-baselines
@@ -94,20 +115,30 @@ impl DocumentMirror {
         if contiguous {
             let mut staged = self.project.clone();
             let mut staged_copy_docs = self.copy_docs.clone();
-            if apply_diff_ops_with_copy_docs(&mut staged, Some(&mut staged_copy_docs), &diff.ops)
-                .is_ok()
+            let mut staged_transcript_docs = self.transcript_docs.clone();
+            if apply_diff_ops_with_assets(
+                &mut staged,
+                Some(&mut staged_copy_docs),
+                Some(&mut staged_transcript_docs),
+                &diff.ops,
+            )
+            .is_ok()
                 && staged.validate().is_ok()
             {
                 self.project = staged;
                 self.copy_docs = staged_copy_docs;
+                self.transcript_docs = staged_transcript_docs;
                 self.revision = revision;
                 return Ok(MirrorSyncOutcome::Applied { revision });
             }
         }
 
         let snapshot = client.snapshot(&self.project_dir).await?;
+        let transcript_docs =
+            fetch_transcript_docs_bounded(client, &self.project_dir, &snapshot.project).await?;
         self.project = snapshot.project;
         self.copy_docs = snapshot.copy_docs;
+        self.transcript_docs = transcript_docs;
         self.revision = snapshot.revision;
         Ok(MirrorSyncOutcome::Resynced {
             expected_base_revision: local_revision,
@@ -151,8 +182,12 @@ impl DocumentMirror {
                 }
                 let local_revision = self.revision;
                 let snapshot = client.snapshot(&self.project_dir).await?;
+                let transcript_docs =
+                    fetch_transcript_docs_bounded(client, &self.project_dir, &snapshot.project)
+                        .await?;
                 self.project = snapshot.project;
                 self.copy_docs = snapshot.copy_docs;
+                self.transcript_docs = transcript_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -164,18 +199,59 @@ impl DocumentMirror {
     }
 }
 
-/// Applies validated `DocumentDiff` operations directly onto a local `Project` mirror.
-pub fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
-    apply_diff_ops_with_copy_docs(project, None, ops)
+async fn fetch_transcript_docs_bounded(
+    client: &DaemonClient,
+    project_dir: &Path,
+    project: &Project,
+) -> Result<BTreeMap<String, TranscriptDocument>, DaemonError> {
+    let mut docs = BTreeMap::new();
+    for id in project.transcripts.keys() {
+        let resp = client.transcript_doc(project_dir, id).await?;
+        if let Some(doc) = resp.transcript {
+            docs.insert(id.clone(), doc);
+        }
+    }
+    Ok(docs)
 }
 
-fn apply_diff_ops_with_copy_docs(
+/// Applies validated `DocumentDiff` operations directly onto a local `Project` mirror.
+pub fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
+    apply_diff_ops_with_assets(project, None, None, ops)
+}
+
+fn apply_diff_ops_with_assets(
     project: &mut Project,
     mut copy_docs: Option<&mut BTreeMap<String, String>>,
+    mut transcript_docs: Option<&mut BTreeMap<String, TranscriptDocument>>,
     ops: &[DiffOp],
 ) -> Result<(), DaemonError> {
+    let mut saw_document_replaced = false;
     for op in ops {
-        apply_single_op(project, copy_docs.as_deref_mut(), op)?;
+        if matches!(op, DiffOp::DocumentReplaced { .. }) {
+            saw_document_replaced = true;
+        }
+        apply_single_op(
+            project,
+            copy_docs.as_deref_mut(),
+            transcript_docs.as_deref_mut(),
+            op,
+        )?;
+    }
+    if saw_document_replaced
+        && let Some(docs) = transcript_docs
+    {
+        docs.retain(|id, doc| match project.transcripts.get(id) {
+            Some(asset) => {
+                doc.id == *id
+                    && doc.language == asset.language
+                    && doc.words.len() == asset.word_count as usize
+                    && doc.duration() == asset.duration
+                    && doc
+                        .to_json_pretty()
+                        .is_ok_and(|rendered| sha256_bytes(rendered.as_bytes()) == asset.sha256)
+            }
+            None => false,
+        });
     }
     Ok(())
 }
@@ -239,6 +315,7 @@ fn find_page_mut<'a>(
 fn apply_single_op(
     project: &mut Project,
     copy_docs: Option<&mut BTreeMap<String, String>>,
+    transcript_docs: Option<&mut BTreeMap<String, TranscriptDocument>>,
     op: &DiffOp,
 ) -> Result<(), DaemonError> {
     match op {
@@ -741,6 +818,40 @@ fn apply_single_op(
         }
         DiffOp::TranscriptRemoved { transcript_id } => {
             let _ = project.transcripts.remove(transcript_id);
+            if let Some(docs) = transcript_docs {
+                let _ = docs.remove(transcript_id);
+            }
+            Ok(())
+        }
+        DiffOp::TranscriptDocsUpdated { updates } => {
+            op.validate().map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+            if let Some(docs) = transcript_docs {
+                let mut staged: Vec<(String, Option<TranscriptDocument>)> =
+                    Vec::with_capacity(updates.len());
+                for (transcript_id, delta) in updates {
+                    let next_doc =
+                        delta
+                            .apply(docs.get(transcript_id))
+                            .map_err(|err| DaemonError::MirrorApply {
+                                reason: format!(
+                                    "transcript `{transcript_id}` document diverged in mirror: {err}"
+                                ),
+                            })?;
+                    staged.push((transcript_id.clone(), next_doc));
+                }
+                for (transcript_id, next_doc) in staged {
+                    match next_doc {
+                        Some(doc) => {
+                            docs.insert(transcript_id, doc);
+                        }
+                        None => {
+                            let _ = docs.remove(&transcript_id);
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         DiffOp::TrackAdded {
@@ -1070,6 +1181,208 @@ fn apply_single_op(
                 }
             }
 
+            Ok(())
+        }
+        DiffOp::TranscriptCutApplied {
+            composition_id,
+            transcript_id,
+            removed_ranges,
+            transcript_removed_ranges,
+            old_timeline_duration,
+            new_timeline_duration,
+            track_deltas,
+            audio_track_deltas,
+            old_transcript_asset,
+            new_transcript_asset,
+            removed_words,
+            reverted,
+        } => {
+            op.validate().map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+            let existing_asset = project.transcripts.get(transcript_id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!("transcript `{transcript_id}` not found in mirror"),
+                }
+            })?;
+            if existing_asset != old_transcript_asset.as_ref() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("transcript `{transcript_id}` asset diverged in mirror"),
+                });
+            }
+
+            let rebuilt_doc = if let Some(docs) = transcript_docs.as_deref() {
+                let existing_doc = docs.get(transcript_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "transcript `{transcript_id}` document missing in mirror during cut"
+                        ),
+                    }
+                })?;
+                let next_doc = apply_transcript_words_delta(
+                    existing_doc,
+                    transcript_removed_ranges,
+                    removed_words,
+                    *reverted,
+                )
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: format!(
+                        "transcript `{transcript_id}` delta failed in mirror: {err}"
+                    ),
+                })?;
+                let rendered = next_doc.to_json_pretty().map_err(|err| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "rebuilt transcript `{transcript_id}` failed serialization in mirror: {err}"
+                        ),
+                    }
+                })?;
+                if next_doc.words.len() != new_transcript_asset.word_count as usize
+                    || next_doc.duration() != new_transcript_asset.duration
+                    || sha256_bytes(rendered.as_bytes()) != new_transcript_asset.sha256
+                {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "rebuilt transcript `{transcript_id}` checksum diverged in mirror"
+                        ),
+                    });
+                }
+                Some(next_doc)
+            } else {
+                None
+            };
+
+            let mut staged_tracks: Vec<(usize, Vec<Clip>)> =
+                Vec::with_capacity(track_deltas.len());
+            {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                if timeline.duration != *old_timeline_duration {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "composition `{composition_id}` timeline duration diverged in mirror"
+                        ),
+                    });
+                }
+                for delta in track_deltas {
+                    let track_idx = timeline
+                        .tracks
+                        .iter()
+                        .position(|t| t.id == delta.track_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("track `{}` not found", delta.track_id),
+                        })?;
+                    let track =
+                        timeline
+                            .tracks
+                            .get(track_idx)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", delta.track_id),
+                            })?;
+                    let next_clips = apply_track_clips_delta(
+                        &track.clips,
+                        track.kind,
+                        transcript_id,
+                        removed_ranges,
+                        transcript_removed_ranges,
+                        delta,
+                        *reverted,
+                    )
+                    .map_err(|err| DaemonError::MirrorApply {
+                        reason: format!(
+                            "track `{}` clips diverged in mirror during transcript cut: {err}",
+                            delta.track_id
+                        ),
+                    })?;
+                    staged_tracks.push((track_idx, next_clips));
+                }
+            }
+
+            let mut staged_audio_tracks: Vec<(usize, Vec<AudioClip>)> =
+                Vec::with_capacity(audio_track_deltas.len());
+            if !audio_track_deltas.is_empty() {
+                let audio_tracks = project.audio_tracks.get(composition_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "composition `{composition_id}` audio tracks not found in mirror"
+                        ),
+                    }
+                })?;
+                for delta in audio_track_deltas {
+                    let audio_idx = audio_tracks
+                        .iter()
+                        .position(|t| t.id == delta.track_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("audio track `{}` not found", delta.track_id),
+                        })?;
+                    let audio_track =
+                        audio_tracks
+                            .get(audio_idx)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: format!(
+                                    "audio track `{}` not found",
+                                    delta.track_id
+                                ),
+                            })?;
+                    let next_clips = apply_audio_track_clips_delta(
+                        &audio_track.clips,
+                        removed_ranges,
+                        delta,
+                        *reverted,
+                    )
+                    .map_err(|err| DaemonError::MirrorApply {
+                        reason: format!(
+                            "audio track `{}` clips diverged in mirror during transcript cut: {err}",
+                            delta.track_id
+                        ),
+                    })?;
+                    staged_audio_tracks.push((audio_idx, next_clips));
+                }
+            }
+
+            {
+                let timeline = find_timeline_mut(project, composition_id)?;
+                timeline.duration = *new_timeline_duration;
+                for (track_idx, next_clips) in staged_tracks {
+                    let track =
+                        timeline
+                            .tracks
+                            .get_mut(track_idx)
+                            .ok_or_else(|| DaemonError::MirrorApply {
+                                reason: "track disappeared during mirror transcript cut"
+                                    .to_string(),
+                            })?;
+                    track.clips = next_clips;
+                }
+            }
+
+            if !staged_audio_tracks.is_empty() {
+                let audio_tracks =
+                    project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` audio tracks not found in mirror"
+                            ),
+                        }
+                    })?;
+                for (audio_idx, next_clips) in staged_audio_tracks {
+                    let audio_track = audio_tracks.get_mut(audio_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: "audio track disappeared during mirror transcript cut"
+                                .to_string(),
+                        }
+                    })?;
+                    audio_track.clips = next_clips;
+                }
+            }
+
+            project
+                .transcripts
+                .insert(transcript_id.clone(), (**new_transcript_asset).clone());
+            if let Some(docs) = transcript_docs
+                && let Some(next_doc) = rebuilt_doc
+            {
+                docs.insert(transcript_id.clone(), next_doc);
+            }
             Ok(())
         }
         DiffOp::SmartMediaUpdated {

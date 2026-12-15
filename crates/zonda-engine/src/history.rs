@@ -203,6 +203,7 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             new_content: _,
         }
         | DiffOp::TranscriptRegistered { transcript: _ }
+        | DiffOp::TranscriptDocsUpdated { updates: _ }
         | DiffOp::TrackAdded {
             composition_id: _,
             index: _,
@@ -243,6 +244,20 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             removed_range: _,
             track_transitions: _,
             audio_track_transitions: _,
+        }
+        | DiffOp::TranscriptCutApplied {
+            composition_id: _,
+            transcript_id: _,
+            removed_ranges: _,
+            transcript_removed_ranges: _,
+            old_timeline_duration: _,
+            new_timeline_duration: _,
+            track_deltas: _,
+            audio_track_deltas: _,
+            old_transcript_asset: _,
+            new_transcript_asset: _,
+            removed_words: _,
+            reverted: _,
         }
         | DiffOp::SmartMediaUpdated {
             old_media: _,
@@ -492,6 +507,15 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             transcript_id: transcript.id.clone(),
         }),
         DiffOp::TranscriptRemoved { transcript_id: _ } => None,
+        DiffOp::TranscriptDocsUpdated { updates } => {
+            let mut inv_updates = std::collections::BTreeMap::new();
+            for (transcript_id, delta) in updates {
+                inv_updates.insert(transcript_id.clone(), delta.invert().ok()?);
+            }
+            Some(DiffOp::TranscriptDocsUpdated {
+                updates: inv_updates,
+            })
+        }
         DiffOp::TrackAdded {
             composition_id,
             index,
@@ -596,6 +620,33 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
                     new_clips: t.old_clips.clone(),
                 })
                 .collect(),
+        }),
+        DiffOp::TranscriptCutApplied {
+            composition_id,
+            transcript_id,
+            removed_ranges,
+            transcript_removed_ranges,
+            old_timeline_duration,
+            new_timeline_duration,
+            track_deltas,
+            audio_track_deltas,
+            old_transcript_asset,
+            new_transcript_asset,
+            removed_words,
+            reverted,
+        } => Some(DiffOp::TranscriptCutApplied {
+            composition_id: composition_id.clone(),
+            transcript_id: transcript_id.clone(),
+            removed_ranges: removed_ranges.clone(),
+            transcript_removed_ranges: transcript_removed_ranges.clone(),
+            old_timeline_duration: *new_timeline_duration,
+            new_timeline_duration: *old_timeline_duration,
+            track_deltas: track_deltas.clone(),
+            audio_track_deltas: audio_track_deltas.clone(),
+            old_transcript_asset: new_transcript_asset.clone(),
+            new_transcript_asset: old_transcript_asset.clone(),
+            removed_words: removed_words.clone(),
+            reverted: !*reverted,
         }),
         DiffOp::SmartMediaUpdated {
             old_media,

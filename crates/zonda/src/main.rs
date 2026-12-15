@@ -32,22 +32,26 @@ use zonda_media::{
     open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder, smart_media_import,
     ticks_to_sample_ceil, ticks_to_sample_floor,
 };
-use zonda_proto::{DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
+use zonda_proto::{
+    DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction, TranscriptCutMode,
+    TranscriptCutSpan,
+};
 use zonda_render::{
     OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
     yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 use zondad::{
-    ConsolidateMediaRequest, DaemonClient, RelinkMediaRequest, resolve_config_dir,
-    resolve_projects_dir, resolve_runtime_dir,
+    ConsolidateMediaRequest, DaemonClient, RelinkMediaRequest, TranscriptCutRequest,
+    resolve_config_dir, resolve_projects_dir, resolve_runtime_dir,
 };
 
 use crate::cli::{
-    Cli, DaemonArgs, DaemonCommand, ExportArgs, HistoryArgs, ImportArgs, MediaArgs, MediaCommand,
-    MediaConsolidateArgs, MediaRelinkArgs, MediaStatusArgs, ProjectArgs, ProjectCommand,
-    RenderFrameArgs, SnapshotArgs, SnapshotCommand, SnapshotCreateArgs, SnapshotLsArgs,
-    SnapshotRestoreArgs, TopCommand, TxApplyArgs, TxArgs, TxCommand,
+    Cli, CliTranscriptCutMode, DaemonArgs, DaemonCommand, ExportArgs, HistoryArgs, ImportArgs,
+    MediaArgs, MediaCommand, MediaConsolidateArgs, MediaRelinkArgs, MediaStatusArgs, ProjectArgs,
+    ProjectCommand, RenderFrameArgs, SnapshotArgs, SnapshotCommand, SnapshotCreateArgs,
+    SnapshotLsArgs, SnapshotRestoreArgs, TopCommand, TranscriptArgs, TranscriptCommand,
+    TranscriptCutArgs, TxApplyArgs, TxArgs, TxCommand,
 };
 use crate::registry::{CliError, RegistryEntry};
 use crate::time::now_rfc3339;
@@ -358,6 +362,80 @@ fn run(cli: Cli) -> Result<(), CliError> {
                             resp.revision
                         );
                     }
+                }
+                Ok(())
+            }
+        },
+        TopCommand::Transcript(TranscriptArgs { command }) => match command {
+            TranscriptCommand::Cut(TranscriptCutArgs {
+                project,
+                composition,
+                transcript,
+                mode,
+                words,
+                silences,
+                silences_over_ms,
+                silences_over_ticks,
+                timeline_offset_ticks,
+                label,
+                json,
+            }) => {
+                let abs_project = absolutize_validated(project)?;
+                let cut_mode = match mode {
+                    CliTranscriptCutMode::DeleteSpans => TranscriptCutMode::DeleteSpans,
+                    CliTranscriptCutMode::KeepSpans => TranscriptCutMode::KeepSpans,
+                };
+                let mut spans = Vec::new();
+                for raw in words {
+                    spans.push(parse_word_span_arg(&raw)?);
+                }
+                for raw in silences {
+                    spans.push(parse_silence_arg(&raw)?);
+                }
+                if let Some(ms_val) = silences_over_ms {
+                    let min_duration = Ticks::from_millis(ms_val)?;
+                    spans.push(TranscriptCutSpan::SilencesOver { min_duration });
+                }
+                if let Some(ticks_val) = silences_over_ticks {
+                    spans.push(TranscriptCutSpan::SilencesOver {
+                        min_duration: Ticks::new(ticks_val),
+                    });
+                }
+                let timeline_offset = timeline_offset_ticks.map(Ticks::new);
+
+                let resolved_runtime_dir =
+                    absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+                let req = TranscriptCutRequest {
+                    project_dir: abs_project.to_string_lossy().into_owned(),
+                    composition_id: composition,
+                    transcript_id: transcript,
+                    mode: cut_mode,
+                    spans,
+                    timeline_offset,
+                    label,
+                };
+                let resp = block_on_daemon(async {
+                    let client = DaemonClient::connect_or_spawn(
+                        &resolved_runtime_dir,
+                        config_dir.as_deref(),
+                        None,
+                    )
+                    .await?;
+                    client.transcript_cut(&req).await
+                })?;
+
+                if json {
+                    let rendered = serde_json::to_string_pretty(&resp)
+                        .map_err(|source| CliError::MalformedMediaJson { source })?;
+                    println!("{rendered}");
+                } else {
+                    println!(
+                        "Cut transcript `{}` ({} range(s) removed, {} words remaining, rev {})",
+                        resp.transcript.id,
+                        resp.removed_ranges.len(),
+                        resp.remaining_word_count,
+                        resp.revision
+                    );
                 }
                 Ok(())
             }
@@ -1192,4 +1270,71 @@ fn derive_media_id(
         }
         suffix = suffix.saturating_add(1);
     }
+}
+
+fn parse_word_span_arg(raw: &str) -> Result<TranscriptCutSpan, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidTranscriptCutArg {
+            arg: raw.to_string(),
+            reason: "word span cannot be empty (expected `IDX`, `START..=END`, or `START-END`)",
+        });
+    }
+    let pair = trimmed
+        .split_once("..=")
+        .or_else(|| trimmed.split_once('-'));
+    match pair {
+        Some((start_str, end_str)) => {
+            let start_index =
+                start_str
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| CliError::InvalidTranscriptCutArg {
+                        arg: raw.to_string(),
+                        reason: "start word index must be a non-negative u32 integer",
+                    })?;
+            let end_index =
+                end_str
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| CliError::InvalidTranscriptCutArg {
+                        arg: raw.to_string(),
+                        reason: "end word index must be a non-negative u32 integer",
+                    })?;
+            Ok(TranscriptCutSpan::Words {
+                start_index,
+                end_index,
+            })
+        }
+        None => {
+            let index = trimmed
+                .parse::<u32>()
+                .map_err(|_| CliError::InvalidTranscriptCutArg {
+                    arg: raw.to_string(),
+                    reason: "word index must be a non-negative u32 integer or `START..=END` span",
+                })?;
+            Ok(TranscriptCutSpan::Words {
+                start_index: index,
+                end_index: index,
+            })
+        }
+    }
+}
+
+fn parse_silence_arg(raw: &str) -> Result<TranscriptCutSpan, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("leading") {
+        return Ok(TranscriptCutSpan::Silence {
+            after_word_index: None,
+        });
+    }
+    let idx = trimmed
+        .parse::<u32>()
+        .map_err(|_| CliError::InvalidTranscriptCutArg {
+            arg: raw.to_string(),
+            reason: "silence target must be `leading` or a non-negative u32 word index",
+        })?;
+    Ok(TranscriptCutSpan::Silence {
+        after_word_index: Some(idx),
+    })
 }
