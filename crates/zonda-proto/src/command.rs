@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty, MAX_CANVAS_DIMENSION,
     MAX_TEXT_LAYER_BYTES, Project, Transform2D, Variable, VariableId, VariableValue,
-    validate_bcp47_language_tag, validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace,
-    validate_identifier, validate_json_value_depth as doc_validate_json_value_depth,
-    validate_label,
+    validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
+    validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
+    validate_json_value_depth as doc_validate_json_value_depth, validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
@@ -113,6 +113,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variable_id: Option<VariableId>,
     },
+
+    /// Creates or replaces a Markdown Copy Doc strictly under `<project>/docs/*.md`.
+    UpsertCopyDoc { path: String, content: String },
+
+    /// Deletes a Markdown Copy Doc strictly under `<project>/docs/*.md`.
+    DeleteCopyDoc { path: String },
 }
 
 impl Command {
@@ -253,6 +259,27 @@ impl Command {
                 }
                 if let Some(var_id) = variable_id {
                     var_id.validate("command.variable_id")?;
+                }
+                Ok(())
+            }
+            Self::UpsertCopyDoc { path, content } => {
+                let normalized = validate_copy_doc_path(path)?;
+                if normalized != *path {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.path",
+                        reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+                    });
+                }
+                validate_copy_doc_content(content)?;
+                Ok(())
+            }
+            Self::DeleteCopyDoc { path } => {
+                let normalized = validate_copy_doc_path(path)?;
+                if normalized != *path {
+                    return Err(ProtoError::InvalidField {
+                        field: "command.path",
+                        reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+                    });
                 }
                 Ok(())
             }

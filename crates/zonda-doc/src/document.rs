@@ -86,6 +86,17 @@ pub struct Transform2D {
 }
 
 impl Transform2D {
+    /// Returns the identity 2D transform (`x = 0, y = 0, scale = 1, rotation = 0`).
+    pub const fn identity() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), DocError> {
         let Self {
             x,

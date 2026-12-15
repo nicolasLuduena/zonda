@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +10,8 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    DocError, ParseLimits, Project, sha256_bytes, validate_identifier, validate_json_depth,
+    DocError, MAX_COPY_DOC_BYTES, MAX_COPY_DOCS_PER_PROJECT, ParseLimits, Project, sha256_bytes,
+    validate_copy_doc_content, validate_copy_doc_path, validate_identifier, validate_json_depth,
     validate_label, verify_existing_child_within_root,
 };
 
@@ -86,10 +88,12 @@ pub struct SnapshotMetadata {
 pub struct SnapshotStore;
 
 impl SnapshotStore {
-    /// Captures and stores a compressed snapshot of `project` in `<project>/.zonda/history.db`.
+    /// Captures and stores a compressed snapshot of `project` and attached `copy_docs` in `<project>/.zonda/history.db`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_snapshot(
         canonical_project_dir: &Path,
         project: &Project,
+        copy_docs: &BTreeMap<String, String>,
         revision: u64,
         label: &str,
         kind: SnapshotKind,
@@ -98,6 +102,56 @@ impl SnapshotStore {
     ) -> Result<SnapshotMetadata, EngineError> {
         validate_snapshot_label(label)?;
         validate_snapshot_timestamp(created_at)?;
+        if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
+            return Err(EngineError::Doc(DocError::InvalidField {
+                field: "copy_docs",
+                reason: "project exceeds maximum allowed Copy Docs (256)",
+            }));
+        }
+
+        let mut encoded_docs: Vec<(&str, i64, i64, String, Vec<u8>)> =
+            Vec::with_capacity(copy_docs.len());
+        for (rel_path, content) in copy_docs {
+            let normalized = validate_copy_doc_path(rel_path)?;
+            if normalized != *rel_path {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "copy_docs",
+                    reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+                }));
+            }
+            validate_copy_doc_content(content)?;
+            let doc_bytes = content.as_bytes();
+            let doc_sha = sha256_bytes(doc_bytes);
+            let doc_compressed = compress_gzip(doc_bytes)?;
+            if doc_compressed.is_empty() {
+                return Err(EngineError::CorruptSnapshot {
+                    reason: "compressed Copy Doc payload cannot be empty",
+                });
+            }
+            if doc_compressed.len() > MAX_COPY_DOC_BYTES.saturating_add(1024) {
+                return Err(EngineError::Doc(DocError::FileTooLarge {
+                    actual: doc_compressed.len() as u64,
+                    max: MAX_COPY_DOC_BYTES,
+                }));
+            }
+            let doc_uncomp_i64 = i64::try_from(doc_bytes.len()).map_err(|_| {
+                EngineError::CorruptSnapshot {
+                    reason: "Copy Doc uncompressed size exceeds SQLite integer range",
+                }
+            })?;
+            let doc_comp_i64 = i64::try_from(doc_compressed.len()).map_err(|_| {
+                EngineError::CorruptSnapshot {
+                    reason: "Copy Doc compressed size exceeds SQLite integer range",
+                }
+            })?;
+            encoded_docs.push((
+                rel_path.as_str(),
+                doc_uncomp_i64,
+                doc_comp_i64,
+                doc_sha,
+                doc_compressed,
+            ));
+        }
 
         let canonical_json = project.to_json_pretty()?;
         let raw_bytes = canonical_json.as_bytes();
@@ -192,6 +246,29 @@ impl SnapshotStore {
                 ],
             )
             .map_err(|source| EngineError::SnapshotDb { source })?;
+
+        for (rel_path, doc_uncomp_i64, doc_comp_i64, doc_sha, doc_compressed) in &encoded_docs {
+            let _ = tx
+                .execute(
+                    "INSERT INTO snapshot_copy_docs (
+                        snapshot_id,
+                        rel_path,
+                        uncompressed_bytes,
+                        compressed_bytes,
+                        payload_sha256,
+                        payload_compressed
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        &snapshot_id,
+                        rel_path,
+                        doc_uncomp_i64,
+                        doc_comp_i64,
+                        doc_sha,
+                        doc_compressed.as_slice(),
+                    ],
+                )
+                .map_err(|source| EngineError::SnapshotDb { source })?;
+        }
 
         let _ = tx
             .execute(
@@ -313,12 +390,13 @@ impl SnapshotStore {
         }
     }
 
-    /// Loads, verifies, decompresses (with pre-decode size/depth bounds), and validates a snapshot.
+    /// Loads, verifies, decompresses (with pre-decode size/depth bounds), and validates a snapshot
+    /// along with all captured `docs/*.md` Copy Docs.
     pub(crate) fn load_snapshot(
         canonical_project_dir: &Path,
         snapshot_id: &str,
         limits: ParseLimits,
-    ) -> Result<(SnapshotMetadata, Project), EngineError> {
+    ) -> Result<(SnapshotMetadata, Project, BTreeMap<String, String>), EngineError> {
         validate_identifier(snapshot_id, "snapshot_id")?;
 
         let sqlite_len_limit = i32::try_from(limits.max_bytes)
@@ -438,8 +516,147 @@ impl SnapshotStore {
         }
 
         let project = Project::from_json_bytes_with_limits(&decompressed, limits)?;
-        Ok((meta, project))
+        let copy_docs = load_snapshot_copy_docs(&conn, snapshot_id)?;
+        Ok((meta, project, copy_docs))
     }
+}
+
+fn load_snapshot_copy_docs(
+    conn: &Connection,
+    snapshot_id: &str,
+) -> Result<BTreeMap<String, String>, EngineError> {
+    if !table_exists(conn, "snapshot_copy_docs")? {
+        return Ok(BTreeMap::new());
+    }
+
+    let doc_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM snapshot_copy_docs WHERE snapshot_id = ?1",
+            [snapshot_id],
+            |row| row.get(0),
+        )
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+    if doc_count < 0
+        || doc_count > i64::try_from(MAX_COPY_DOCS_PER_PROJECT).unwrap_or(i64::MAX)
+    {
+        return Err(EngineError::CorruptSnapshot {
+            reason: "snapshot Copy Doc count exceeds maximum allowed entries",
+        });
+    }
+
+    let mut header_stmt = conn
+        .prepare(
+            "SELECT
+                rel_path,
+                uncompressed_bytes,
+                compressed_bytes,
+                payload_sha256,
+                LENGTH(payload_compressed)
+             FROM snapshot_copy_docs
+             WHERE snapshot_id = ?1
+             ORDER BY rel_path ASC",
+        )
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+
+    let mut headers: Vec<(String, u64, u64, String)> =
+        Vec::with_capacity(usize::try_from(doc_count).unwrap_or(0));
+    let mut rows = header_stmt
+        .query([snapshot_id])
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|source| EngineError::SnapshotDb { source })?
+    {
+        let rel_path: String = row
+            .get(0)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let uncomp_i64: i64 = row
+            .get(1)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let comp_i64: i64 = row
+            .get(2)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let sha: String = row
+            .get(3)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        let blob_len_i64: i64 = row
+            .get(4)
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+
+        let normalized = validate_copy_doc_path(&rel_path)?;
+        if normalized != rel_path {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "non-canonical Copy Doc path in history.db",
+            });
+        }
+        let uncomp = u64::try_from(uncomp_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative Copy Doc uncompressed_bytes in history.db",
+        })?;
+        let comp = u64::try_from(comp_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative Copy Doc compressed_bytes in history.db",
+        })?;
+        let blob_len = u64::try_from(blob_len_i64).map_err(|_| EngineError::CorruptSnapshot {
+            reason: "negative Copy Doc blob length in history.db",
+        })?;
+        if comp == 0 || blob_len != comp {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "Copy Doc compressed blob length mismatch in history.db",
+            });
+        }
+        if uncomp > MAX_COPY_DOC_BYTES as u64
+            || blob_len > (MAX_COPY_DOC_BYTES as u64).saturating_add(1024)
+        {
+            return Err(EngineError::Doc(DocError::FileTooLarge {
+                actual: uncomp.max(blob_len),
+                max: MAX_COPY_DOC_BYTES,
+            }));
+        }
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "invalid Copy Doc sha256 checksum in history.db",
+            });
+        }
+        headers.push((rel_path, uncomp, comp, sha));
+    }
+    drop(rows);
+    drop(header_stmt);
+
+    let mut copy_docs = BTreeMap::new();
+    let mut blob_stmt = conn
+        .prepare(
+            "SELECT payload_compressed
+             FROM snapshot_copy_docs
+             WHERE snapshot_id = ?1 AND rel_path = ?2",
+        )
+        .map_err(|source| EngineError::SnapshotDb { source })?;
+
+    for (rel_path, uncomp, comp, expected_sha) in headers {
+        let compressed: Vec<u8> = blob_stmt
+            .query_row(params![snapshot_id, &rel_path], |row| row.get(0))
+            .map_err(|source| EngineError::SnapshotDb { source })?;
+        if compressed.len() as u64 != comp {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "Copy Doc compressed blob length does not match metadata",
+            });
+        }
+        let decompressed = decompress_gzip_bounded(&compressed, uncomp, MAX_COPY_DOC_BYTES)?;
+        if decompressed.len() as u64 != uncomp {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "Copy Doc decompressed length does not match metadata",
+            });
+        }
+        if sha256_bytes(&decompressed) != expected_sha {
+            return Err(EngineError::CorruptSnapshot {
+                reason: "Copy Doc payload sha256 checksum mismatch",
+            });
+        }
+        let text = std::str::from_utf8(&decompressed)
+            .map_err(|source| EngineError::Doc(DocError::InvalidUtf8 { source }))?;
+        validate_copy_doc_content(text)?;
+        copy_docs.insert(rel_path, text.to_string());
+    }
+
+    Ok(copy_docs)
 }
 
 fn validate_snapshot_label(label: &str) -> Result<(), EngineError> {
@@ -631,6 +848,16 @@ fn open_or_init(canonical_project_dir: &Path) -> Result<Connection, EngineError>
                     compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
                     payload_sha256 TEXT NOT NULL,
                     payload_compressed BLOB NOT NULL
+                ) STRICT;
+
+                CREATE TABLE snapshot_copy_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes >= 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, rel_path)
                 ) STRICT;",
             )
             .map_err(|source| EngineError::SnapshotDb { source })?;
@@ -653,6 +880,18 @@ fn open_or_init(canonical_project_dir: &Path) -> Result<Connection, EngineError>
         }
         (true, true) => {
             validate_schema_version(&tx)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS snapshot_copy_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes >= 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, rel_path)
+                ) STRICT;",
+            )
+            .map_err(|source| EngineError::SnapshotDb { source })?;
         }
         _ => {
             return Err(EngineError::CorruptSnapshot {
@@ -853,9 +1092,11 @@ mod tests {
                 .expect("init");
         let limits = ParseLimits::default();
 
+        let empty_docs = BTreeMap::new();
         let s1 = SnapshotStore::create_snapshot(
             &canonical_dir,
             &project,
+            &empty_docs,
             0,
             "Auto 1",
             SnapshotKind::Auto,
@@ -866,6 +1107,7 @@ mod tests {
         let s2 = SnapshotStore::create_snapshot(
             &canonical_dir,
             &project,
+            &empty_docs,
             1,
             "Named 1",
             SnapshotKind::Named,
@@ -876,6 +1118,7 @@ mod tests {
         let s3 = SnapshotStore::create_snapshot(
             &canonical_dir,
             &project,
+            &empty_docs,
             2,
             "Auto 2",
             SnapshotKind::Auto,
@@ -886,6 +1129,7 @@ mod tests {
         let s4 = SnapshotStore::create_snapshot(
             &canonical_dir,
             &project,
+            &empty_docs,
             3,
             "Named 2",
             SnapshotKind::Named,
@@ -923,6 +1167,7 @@ mod tests {
         let s5 = SnapshotStore::create_snapshot(
             &canonical_dir,
             &project,
+            &empty_docs,
             4,
             "After Eviction",
             SnapshotKind::Named,

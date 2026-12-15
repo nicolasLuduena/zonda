@@ -12,6 +12,7 @@ pub mod chat;
 pub mod client;
 pub mod discovery;
 pub mod error;
+pub mod mcp;
 pub mod mirror;
 pub mod protocol;
 pub mod registry;
@@ -27,14 +28,16 @@ pub use discovery::{
     resolve_runtime_dir,
 };
 pub use error::DaemonError;
+pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
     ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
     ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
     ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
+    SnapshotListResponse, SnapshotRestoreRequest, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
-pub use security::{SecurityState, validate_loopback_bind};
+pub use security::{RequestAuth, SecurityState, validate_loopback_bind};
 pub use server::{DaemonConfig, RunningDaemon, StartOutcome, start_daemon, start_or_converge};

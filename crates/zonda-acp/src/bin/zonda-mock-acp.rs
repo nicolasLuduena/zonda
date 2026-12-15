@@ -5,13 +5,22 @@
     clippy::indexing_slicing
 )]
 
+use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::net::TcpStream;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+#[derive(Clone)]
+struct HttpMcpEndpoint {
+    authority: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+}
 
 enum StdinMsg {
     Line(String),
@@ -75,6 +84,9 @@ fn main() {
     let mut session_counter: u64 = 0;
     let mut turn_counter: u64 = 0;
     let mut active_session_id = String::new();
+    let mut session_cwd = String::new();
+    let mut session_mcp_servers: Vec<Value> = Vec::new();
+    let mut zonda_mcp: Option<HttpMcpEndpoint> = None;
 
     while let Ok(msg) = rx.recv() {
         let line = match msg {
@@ -115,6 +127,19 @@ fn main() {
             "session/new" => {
                 session_counter = session_counter.saturating_add(1);
                 active_session_id = format!("mock-session-{session_counter}");
+                session_cwd = req
+                    .get("params")
+                    .and_then(|p| p.get("cwd"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                session_mcp_servers = req
+                    .get("params")
+                    .and_then(|p| p.get("mcpServers"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                zonda_mcp = extract_zonda_mcp_endpoint(&session_mcp_servers);
                 if let Some(id) = req_id {
                     let resp = json!({
                         "jsonrpc": "2.0",
@@ -143,6 +168,66 @@ fn main() {
                     .unwrap_or(&active_session_id)
                     .to_string();
                 let prompt_text = extract_prompt_text(&req);
+
+                if prompt_text.contains("[mcp-echo-servers]") {
+                    let echoed = serde_json::to_string(&session_mcp_servers)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let msg_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": echoed
+                                }
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &msg_notif).is_err() {
+                        break;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "stopReason": "end_turn"
+                        }
+                    });
+                    if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if prompt_text.contains("[mcp-inspect-only]")
+                    || prompt_text.contains("[mcp-edit]")
+                    || prompt_text.contains("[mcp-multi-tx]")
+                {
+                    let mode = if prompt_text.contains("[mcp-multi-tx]") {
+                        McpWorkflowMode::MultiTx
+                    } else if prompt_text.contains("[mcp-edit]") {
+                        McpWorkflowMode::Edit
+                    } else {
+                        McpWorkflowMode::InspectOnly
+                    };
+                    if run_mcp_workflow(
+                        &mut out,
+                        &session_id,
+                        &id,
+                        turn_counter,
+                        &session_cwd,
+                        zonda_mcp.as_ref(),
+                        mode,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
 
                 if prompt_text.contains("[oversize]") {
                     let huge = "x".repeat(8192);
@@ -472,4 +557,514 @@ fn extract_prompt_text(req: &Value) -> String {
         }
     }
     combined
+}
+
+#[derive(Clone, Copy)]
+enum McpWorkflowMode {
+    InspectOnly,
+    Edit,
+    MultiTx,
+}
+
+fn extract_zonda_mcp_endpoint(servers: &[Value]) -> Option<HttpMcpEndpoint> {
+    for server in servers {
+        let name = server.get("name").and_then(Value::as_str);
+        let transport = server.get("type").and_then(Value::as_str);
+        if name != Some("zonda") || transport != Some("http") {
+            continue;
+        }
+        let url = server.get("url").and_then(Value::as_str)?;
+        let rest = url.strip_prefix("http://")?;
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (rest.get(..idx)?, rest.get(idx..)?),
+            None => (rest, "/"),
+        };
+        let mut headers = BTreeMap::new();
+        if let Some(hdr_map) = server.get("headers").and_then(Value::as_object) {
+            for (k, v) in hdr_map {
+                if let Some(vs) = v.as_str() {
+                    headers.insert(k.clone(), vs.to_string());
+                }
+            }
+        }
+        return Some(HttpMcpEndpoint {
+            authority: authority.to_string(),
+            path: path.to_string(),
+            headers,
+        });
+    }
+    None
+}
+
+fn run_mcp_workflow(
+    out: &mut impl Write,
+    session_id: &str,
+    req_id: &Value,
+    turn_counter: u64,
+    cwd: &str,
+    endpoint: Option<&HttpMcpEndpoint>,
+    mode: McpWorkflowMode,
+) -> io::Result<()> {
+    let Some(mcp) = endpoint else {
+        let err_resp = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": "no Zonda HTTP MCP server provided in session/new mcpServers"
+            }
+        });
+        return write_json(out, &err_resp);
+    };
+
+    let tc_discover = format!("tc-{turn_counter}-discover");
+    write_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_discover,
+                    "title": "Discover Zonda MCP tools",
+                    "kind": "read",
+                    "status": "in_progress"
+                }
+            }
+        }),
+    )?;
+
+    let workflow_res = execute_mcp_steps(out, session_id, turn_counter, cwd, mcp, mode);
+    match workflow_res {
+        Ok(summary) => {
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_discover,
+                            "status": "completed",
+                            "rawOutput": { "summary": summary }
+                        }
+                    }
+                }),
+            )?;
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": summary }
+                        }
+                    }
+                }),
+            )?;
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "stopReason": "end_turn" }
+                }),
+            )
+        }
+        Err(err_msg) => {
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_discover,
+                            "status": "failed",
+                            "rawOutput": { "error": err_msg }
+                        }
+                    }
+                }),
+            )?;
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": err_msg
+                    }
+                }),
+            )
+        }
+    }
+}
+
+fn execute_mcp_steps(
+    out: &mut impl Write,
+    session_id: &str,
+    turn_counter: u64,
+    cwd: &str,
+    mcp: &HttpMcpEndpoint,
+    mode: McpWorkflowMode,
+) -> Result<String, String> {
+    // 1. MCP initialize
+    let _init = call_mcp_rpc(
+        mcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "clientInfo": { "name": "zonda-mock-acp", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {}
+            }
+        }),
+    )?;
+
+    // 2. MCP tools/list
+    let tools_resp = call_mcp_rpc(
+        mcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )?;
+    let tools_arr = tools_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "MCP tools/list missing result.tools array".to_string())?;
+    let tool_names: Vec<&str> = tools_arr
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    for required in [
+        "inspect_project",
+        "inspect_deliverable",
+        "inspect_copy_docs",
+        "inspect_transcript",
+        "dispatch_transaction",
+        "run_media_tool",
+        "reload_plugins",
+    ] {
+        if !tool_names.contains(&required) {
+            return Err(format!("MCP server missing required tool `{required}`"));
+        }
+    }
+
+    // 3. inspect_project
+    let proj_resp = call_mcp_tool(
+        mcp,
+        3,
+        "inspect_project",
+        json!({ "project_dir": cwd }),
+    )?;
+    let title = proj_resp
+        .get("structuredContent")
+        .and_then(|s| s.get("project"))
+        .and_then(|p| p.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+
+    if matches!(mode, McpWorkflowMode::InspectOnly) {
+        return Ok(format!(
+            "Discovered {} MCP tools and inspected project '{title}'.",
+            tool_names.len()
+        ));
+    }
+
+    // 4. inspect_copy_docs
+    let _docs_resp = call_mcp_tool(
+        mcp,
+        4,
+        "inspect_copy_docs",
+        json!({ "project_dir": cwd }),
+    )?;
+
+    // 5. dispatch_transaction(s)
+    let tc_edit = format!("tc-{turn_counter}-edit");
+    let _ = write_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_edit,
+                    "title": "Dispatch Zonda Transaction via MCP",
+                    "kind": "edit",
+                    "status": "in_progress"
+                }
+            }
+        }),
+    );
+
+    match mode {
+        McpWorkflowMode::InspectOnly => Ok(format!(
+            "Discovered {} MCP tools and inspected project '{title}'.",
+            tool_names.len()
+        )),
+        McpWorkflowMode::Edit => {
+            let tx_resp = call_mcp_tool(
+                mcp,
+                5,
+                "dispatch_transaction",
+                json!({
+                    "project_dir": cwd,
+                    "transaction": {
+                        "label": "AI MCP multi-edit (Composition + Copy Docs)",
+                        "commands": [
+                            {
+                                "type": "rename_page",
+                                "composition_id": "comp-main",
+                                "page_id": "page-1",
+                                "name": "AI Updated Slide 1"
+                            },
+                            {
+                                "type": "upsert_copy_doc",
+                                "path": "docs/caption.md",
+                                "content": "# Launch Caption\n\nUpdated by mock ACP agent via Zonda MCP.\n"
+                            },
+                            {
+                                "type": "upsert_copy_doc",
+                                "path": "docs/notes.md",
+                                "content": "# AI Turn Notes\n\nCreated during MCP edit turn.\n"
+                            }
+                        ]
+                    }
+                }),
+            )?;
+            let rev = tx_resp
+                .get("structuredContent")
+                .and_then(|s| s.get("revision"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let _ = write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_edit,
+                            "status": "completed",
+                            "rawOutput": { "revision": rev }
+                        }
+                    }
+                }),
+            );
+            Ok(format!(
+                "Inspected '{title}' and committed multi-edit MCP Transaction (rev {rev})."
+            ))
+        }
+        McpWorkflowMode::MultiTx => {
+            let tx1 = call_mcp_tool(
+                mcp,
+                5,
+                "dispatch_transaction",
+                json!({
+                    "project_dir": cwd,
+                    "transaction": {
+                        "label": "AI MCP edit 1 (Composition)",
+                        "commands": [
+                            {
+                                "type": "rename_page",
+                                "composition_id": "comp-main",
+                                "page_id": "page-1",
+                                "name": "Multi-Tx Slide 1"
+                            }
+                        ]
+                    }
+                }),
+            )?;
+            let tx2 = call_mcp_tool(
+                mcp,
+                6,
+                "dispatch_transaction",
+                json!({
+                    "project_dir": cwd,
+                    "transaction": {
+                        "label": "AI MCP edit 2 (Copy Doc)",
+                        "commands": [
+                            {
+                                "type": "upsert_copy_doc",
+                                "path": "docs/caption.md",
+                                "content": "# Launch Caption\n\nUpdated in second MCP Transaction.\n"
+                            }
+                        ]
+                    }
+                }),
+            )?;
+            let rev1 = tx1
+                .get("structuredContent")
+                .and_then(|s| s.get("revision"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rev2 = tx2
+                .get("structuredContent")
+                .and_then(|s| s.get("revision"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let _ = write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_edit,
+                            "status": "completed",
+                            "rawOutput": { "revisions": [rev1, rev2] }
+                        }
+                    }
+                }),
+            );
+            Ok(format!(
+                "Committed 2 MCP Transactions in one turn (revs {rev1}, {rev2})."
+            ))
+        }
+    }
+}
+
+fn call_mcp_tool(
+    mcp: &HttpMcpEndpoint,
+    id: u64,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let resp = call_mcp_rpc(
+        mcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        }),
+    )?;
+    if let Some(err) = resp.get("error") {
+        return Err(format!("MCP RPC error on `{tool_name}`: {err}"));
+    }
+    let result = resp
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("MCP `{tool_name}` missing result"))?;
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Err(format!("MCP tool `{tool_name}` returned error: {result}"));
+    }
+    Ok(result)
+}
+
+fn call_mcp_rpc(mcp: &HttpMcpEndpoint, payload: &Value) -> Result<Value, String> {
+    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect(&mcp.authority)
+        .map_err(|e| format!("failed to connect to MCP endpoint `{}`: {e}", mcp.authority))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        mcp.path,
+        mcp.authority,
+        body.len()
+    );
+    for (k, v) in &mcp.headers {
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed writing MCP request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing MCP request: {e}"))?;
+
+    let mut raw_resp = Vec::new();
+    stream
+        .read_to_end(&mut raw_resp)
+        .map_err(|e| format!("failed reading MCP response: {e}"))?;
+
+    let resp_text =
+        String::from_utf8(raw_resp).map_err(|e| format!("non-UTF-8 MCP HTTP response: {e}"))?;
+    let (head, raw_body) = resp_text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from MCP server".to_string())?;
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("missing HTTP status code in MCP response: {head}"))?;
+    if status_code != 200 {
+        return Err(format!(
+            "MCP server returned HTTP {status_code}: {raw_body}"
+        ));
+    }
+
+    let is_chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded_body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_string()
+    };
+
+    serde_json::from_str(&decoded_body)
+        .map_err(|e| format!("invalid JSON from MCP server: {e}; body={decoded_body}"))
+}
+
+fn decode_chunked_body(mut input: &str) -> Result<String, String> {
+    let mut out = String::new();
+    loop {
+        let Some((size_line, rest)) = input.split_once("\r\n") else {
+            return Err("truncated chunked HTTP body".to_string());
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size `{size_hex}`"))?;
+        if size == 0 {
+            break;
+        }
+        let Some(chunk) = rest.get(..size) else {
+            return Err("chunk length exceeds body".to_string());
+        };
+        out.push_str(chunk);
+        let Some(after_chunk) = rest.get(size..) else {
+            return Err("missing chunk terminator".to_string());
+        };
+        input = after_chunk
+            .strip_prefix("\r\n")
+            .ok_or_else(|| "missing CRLF after chunk".to_string())?;
+    }
+    Ok(out)
 }

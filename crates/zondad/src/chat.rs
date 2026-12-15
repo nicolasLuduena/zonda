@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,18 +10,33 @@ use tokio::task::JoinHandle;
 use zonda_acp::{
     AcpError, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, ChatStore, ChatThread,
     ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES, StopReason,
-    ToolCallRecord, ToolCallStatus, TurnStatus, generate_thread_id, validate_thread_id,
+    ToolCallRecord, ToolCallStatus, TurnSnapshotContext, TurnStatus, build_zonda_mcp_server_config,
+    generate_thread_id, validate_thread_id,
 };
 
 use crate::error::DaemonError;
+use crate::mcp::MCP_ENDPOINT_PATH;
 use crate::protocol::{
     ChatCancelResponse, ChatCloseResponse, ChatPromptRequest, ChatPromptResponse,
     ChatStartRequest, ChatThreadListResponse, ChatThreadResponse, WsServerMessage,
 };
+use crate::security::SecurityState;
 use crate::time::now_rfc3339;
 
 const CLOSE_TASK_GRACE: Duration = Duration::from_secs(2);
 const MAX_STEPS_PER_TURN: usize = 512;
+
+/// Async callback invoked by [`ChatManager`] upon completion of a mutating AI turn to capture
+/// the automatic post-turn `.zonda/history.db` Time Travel Snapshot.
+pub(crate) type PostTurnSnapshotCallback = Arc<
+    dyn Fn(PathBuf, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+struct TurnMutationState {
+    turn_id: String,
+    pre_turn_snapshot_id: Option<String>,
+    mutation_count: u64,
+}
 
 struct InFlightTurn {
     turn_id: String,
@@ -32,6 +49,7 @@ struct ActiveThreadRuntime {
     profile: Mutex<Option<AgentProfile>>,
     acp: Mutex<Option<Arc<AcpSession>>>,
     in_flight: Mutex<Option<InFlightTurn>>,
+    turn_mutation: Mutex<Option<TurnMutationState>>,
     store_lock: Mutex<()>,
 }
 
@@ -42,21 +60,98 @@ impl ActiveThreadRuntime {
             profile: Mutex::new(profile),
             acp: Mutex::new(None),
             in_flight: Mutex::new(None),
+            turn_mutation: Mutex::new(None),
             store_lock: Mutex::new(()),
         }
     }
 }
 
 /// Manages active per-thread ACP subprocess sessions, streaming WS broadcasts, cancellation,
-/// and `.zonda/chats/` persistence across projects inside `zondad`.
+/// per-session MCP bearer tokens, per-turn snapshot tracking, and `.zonda/chats/` persistence
+/// across projects inside `zondad`.
 #[derive(Default)]
 pub struct ChatManager {
     threads: Mutex<BTreeMap<(PathBuf, String), Arc<ActiveThreadRuntime>>>,
+    mcp_security: Option<SecurityState>,
 }
 
 impl ChatManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_mcp_security(security: SecurityState) -> Self {
+        Self {
+            threads: Mutex::new(BTreeMap::new()),
+            mcp_security: Some(security),
+        }
+    }
+
+    /// Returns the active AI turn correlation context for `(canonical_project, thread_id)`, if any.
+    pub(crate) async fn active_turn_context(
+        &self,
+        canonical_project: &Path,
+        thread_id: &str,
+    ) -> Option<TurnSnapshotContext> {
+        let key = (canonical_project.to_path_buf(), thread_id.to_string());
+        let runtime = {
+            let map = self.threads.lock().await;
+            map.get(&key).cloned()
+        }?;
+        let guard = runtime.turn_mutation.lock().await;
+        guard.as_ref().map(|m| TurnSnapshotContext {
+            thread_id: thread_id.to_string(),
+            turn_id: m.turn_id.clone(),
+        })
+    }
+
+    /// Returns the automatic pre-turn snapshot label if `ctx` represents the first mutation of an
+    /// active AI turn; returns `None` once the pre-turn snapshot has already been captured.
+    pub(crate) async fn pre_turn_snapshot_label_if_needed(
+        &self,
+        canonical_project: &Path,
+        ctx: &TurnSnapshotContext,
+    ) -> Option<String> {
+        let key = (canonical_project.to_path_buf(), ctx.thread_id.clone());
+        let runtime = {
+            let map = self.threads.lock().await;
+            map.get(&key).cloned()
+        }?;
+        let guard = runtime.turn_mutation.lock().await;
+        let state = guard.as_ref()?;
+        if state.turn_id == ctx.turn_id && state.pre_turn_snapshot_id.is_none() {
+            Some(format!(
+                "AI turn {} ({}): pre-turn",
+                ctx.thread_id, ctx.turn_id
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Records a committed mutation during an active AI turn (along with any pre-turn snapshot ID).
+    pub(crate) async fn record_turn_mutation(
+        &self,
+        canonical_project: &Path,
+        ctx: &TurnSnapshotContext,
+        pre_turn_snapshot_id: Option<String>,
+    ) {
+        let key = (canonical_project.to_path_buf(), ctx.thread_id.clone());
+        let runtime_opt = {
+            let map = self.threads.lock().await;
+            map.get(&key).cloned()
+        };
+        if let Some(runtime) = runtime_opt {
+            let mut guard = runtime.turn_mutation.lock().await;
+            if let Some(state) = guard.as_mut()
+                && state.turn_id == ctx.turn_id
+            {
+                if state.pre_turn_snapshot_id.is_none() && pre_turn_snapshot_id.is_some() {
+                    state.pre_turn_snapshot_id = pre_turn_snapshot_id;
+                }
+                state.mutation_count = state.mutation_count.saturating_add(1);
+            }
+        }
     }
 
     async fn get_or_insert_runtime(
@@ -157,6 +252,17 @@ impl ChatManager {
         req: &ChatPromptRequest,
         ws_tx: broadcast::Sender<WsServerMessage>,
     ) -> Result<ChatPromptResponse, DaemonError> {
+        self.send_prompt_with_snapshot_hook(canonical_project, req, ws_tx, None)
+            .await
+    }
+
+    pub(crate) async fn send_prompt_with_snapshot_hook(
+        &self,
+        canonical_project: &Path,
+        req: &ChatPromptRequest,
+        ws_tx: broadcast::Sender<WsServerMessage>,
+        post_turn_snapshot: Option<PostTurnSnapshotCallback>,
+    ) -> Result<ChatPromptResponse, DaemonError> {
         validate_thread_id(&req.thread_id)?;
         if req.prompt.trim().is_empty() {
             return Err(DaemonError::InvalidChatPrompt {
@@ -254,6 +360,17 @@ impl ChatManager {
         };
         let turn_byte_budget = DEFAULT_MAX_CHAT_FILE_BYTES.saturating_sub(saved_bytes);
 
+        // Initialize turn mutation tracking BEFORE starting the ACP turn so immediate MCP tool
+        // calls correlate cleanly with this turn.
+        {
+            let mut mut_guard = runtime.turn_mutation.lock().await;
+            *mut_guard = Some(TurnMutationState {
+                turn_id: turn_id.clone(),
+                pre_turn_snapshot_id: None,
+                mutation_count: 0,
+            });
+        }
+
         // Ensure live ACP subprocess session and start the prompt; roll back the saved turn if
         // spawning or sending `session/prompt` fails so no dangling Running turn persists.
         let start_result: Result<(Arc<AcpSession>, zonda_acp::PromptTurnHandle), DaemonError> =
@@ -262,6 +379,8 @@ impl ChatManager {
                     &runtime,
                     &effective_profile,
                     canonical_project,
+                    &req.thread_id,
+                    self.mcp_security.as_ref(),
                     force_respawn,
                 )
                 .await?;
@@ -273,6 +392,8 @@ impl ChatManager {
                             &runtime,
                             &effective_profile,
                             canonical_project,
+                            &req.thread_id,
+                            self.mcp_security.as_ref(),
                             true,
                         )
                         .await?;
@@ -287,6 +408,12 @@ impl ChatManager {
         let (session, turn_handle) = match start_result {
             Ok(pair) => pair,
             Err(err) => {
+                {
+                    let mut mut_guard = runtime.turn_mutation.lock().await;
+                    if mut_guard.as_ref().is_some_and(|m| m.turn_id == turn_id) {
+                        *mut_guard = None;
+                    }
+                }
                 let _store_guard = runtime.store_lock.lock().await;
                 let _ = store.save_thread(&previous_thread);
                 return Err(err);
@@ -295,6 +422,7 @@ impl ChatManager {
 
         let runtime_bg = Arc::clone(&runtime);
         let session_bg = Arc::clone(&session);
+        let project_path_bg = canonical_project.to_path_buf();
         let project_dir_bg = project_str.clone();
         let thread_id_bg = req.thread_id.clone();
         let turn_id_bg = turn_id.clone();
@@ -308,6 +436,7 @@ impl ChatManager {
                     runtime_bg,
                     session_bg,
                     store,
+                    project_path_bg,
                     project_dir_bg,
                     thread_id_bg,
                     turn_id_bg,
@@ -315,6 +444,7 @@ impl ChatManager {
                     turn_byte_budget,
                     turn_handle,
                     ws_tx,
+                    post_turn_snapshot,
                 )
                 .await;
             });
@@ -388,6 +518,9 @@ impl ChatManager {
 
         let project_str = canonical_project.to_string_lossy().into_owned();
         if let Some(runtime) = runtime_opt {
+            if let Some(sec) = &self.mcp_security {
+                sec.revoke_mcp_session_tokens(canonical_project, thread_id);
+            }
             teardown_runtime(&runtime).await;
             return Ok(ChatCloseResponse {
                 project_dir: project_str,
@@ -405,8 +538,12 @@ impl ChatManager {
         })
     }
 
-    /// Cancels and reaps every live ACP subprocess when `zondad` shuts down cleanly.
+    /// Cancels and reaps every live ACP subprocess and revokes all session MCP tokens when
+    /// `zondad` shuts down cleanly.
     pub async fn shutdown_all(&self) {
+        if let Some(sec) = &self.mcp_security {
+            sec.revoke_all_mcp_session_tokens();
+        }
         let runtimes: Vec<Arc<ActiveThreadRuntime>> = {
             let mut map = self.threads.lock().await;
             std::mem::take(&mut *map).into_values().collect()
@@ -442,6 +579,8 @@ async fn ensure_live_session(
     runtime: &ActiveThreadRuntime,
     profile: &AgentProfile,
     canonical_project: &Path,
+    thread_id: &str,
+    mcp_security: Option<&SecurityState>,
     force_respawn: bool,
 ) -> Result<Arc<AcpSession>, DaemonError> {
     let old_session = {
@@ -456,13 +595,40 @@ async fn ensure_live_session(
         let _ = old.shutdown().await;
     }
 
-    let spawned = Arc::new(AcpSession::spawn(profile, canonical_project, Vec::new()).await?);
+    let mcp_servers = match mcp_security {
+        Some(sec) => {
+            let session_token =
+                sec.issue_mcp_session_token(canonical_project.to_path_buf(), thread_id.to_string())?;
+            let url = format!(
+                "http://127.0.0.1:{}{}",
+                sec.expected_port(),
+                MCP_ENDPOINT_PATH
+            );
+            let cfg = build_zonda_mcp_server_config(&url, &session_token)?;
+            vec![cfg]
+        }
+        None => Vec::new(),
+    };
+
+    let spawned = match AcpSession::spawn(profile, canonical_project, mcp_servers).await {
+        Ok(session) => Arc::new(session),
+        Err(err) => {
+            if let Some(sec) = mcp_security {
+                sec.revoke_mcp_session_tokens(canonical_project, thread_id);
+            }
+            return Err(DaemonError::Acp(err));
+        }
+    };
     let mut guard = runtime.acp.lock().await;
     *guard = Some(Arc::clone(&spawned));
     Ok(spawned)
 }
 
 async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
+    {
+        let mut mut_guard = runtime.turn_mutation.lock().await;
+        *mut_guard = None;
+    }
     let in_flight = {
         let mut guard = runtime.in_flight.lock().await;
         guard.take()
@@ -494,6 +660,7 @@ async fn drive_turn_stream(
     runtime: Arc<ActiveThreadRuntime>,
     session: Arc<AcpSession>,
     store: ChatStore,
+    canonical_project: PathBuf,
     project_dir: String,
     thread_id: String,
     turn_id: String,
@@ -501,6 +668,7 @@ async fn drive_turn_stream(
     turn_byte_budget: usize,
     mut handle: zonda_acp::PromptTurnHandle,
     ws_tx: broadcast::Sender<WsServerMessage>,
+    post_turn_snapshot: Option<PostTurnSnapshotCallback>,
 ) {
     let mut sequence: u64 = 0;
     let mut accumulated_bytes: usize = 0;
@@ -808,6 +976,23 @@ async fn drive_turn_stream(
         if let Some(broken) = should_shutdown {
             let _ = broken.shutdown().await;
         }
+    }
+
+    // If this AI turn performed at least one mutation via Zonda MCP, capture an automatic
+    // post-turn Time Travel Snapshot in `.zonda/history.db` BEFORE clearing in-flight state
+    // and broadcasting the terminal WebSocket event.
+    let had_mutations = {
+        let mut mut_guard = runtime.turn_mutation.lock().await;
+        if mut_guard.as_ref().is_some_and(|m| m.turn_id == turn_id) {
+            mut_guard
+                .take()
+                .is_some_and(|m| m.mutation_count > 0)
+        } else {
+            false
+        }
+    };
+    if had_mutations && let Some(hook) = post_turn_snapshot {
+        hook(canonical_project, thread_id.clone(), turn_id.clone()).await;
     }
 
     // Clear in-flight state BEFORE sending terminal WS frame so immediate follow-up turns succeed.

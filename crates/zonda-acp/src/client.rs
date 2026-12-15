@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::bounds::{AcpLimits, validate_json_depth, validate_no_traversal};
 use crate::error::AcpError;
+use crate::host::validate_mcp_server_config;
 use crate::profile::{AgentProfile, AgentProfileKind, McpServerConfig};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, StopReason, parse_session_update,
@@ -124,6 +125,9 @@ impl AcpSession {
         mcp_servers: Vec<McpServerConfig>,
     ) -> Result<Self, AcpError> {
         profile.validate()?;
+        for server in &mcp_servers {
+            validate_mcp_server_config(server)?;
+        }
         validate_no_traversal(cwd)?;
         let canonical_cwd = fs::canonicalize(cwd).map_err(|source| AcpError::Io {
             path: cwd.to_path_buf(),

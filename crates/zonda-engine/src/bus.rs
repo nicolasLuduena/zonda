@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use zonda_doc::{
-    Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer, MAX_VARIABLE_BINDINGS,
-    MAX_VARIABLES, Page, Project, validate_ext_map, validate_label,
+    Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project,
+    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
@@ -14,6 +17,7 @@ use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandBus {
     project: Project,
+    copy_docs: BTreeMap<String, String>,
     revision: u64,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
@@ -25,6 +29,7 @@ impl CommandBus {
         project.validate()?;
         Ok(Self {
             project,
+            copy_docs: BTreeMap::new(),
             revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -38,7 +43,34 @@ impl CommandBus {
         undo_stack: Vec<HistoryEntry>,
         redo_stack: Vec<HistoryEntry>,
     ) -> Result<Self, EngineError> {
+        Self::from_parts_with_copy_docs(project, BTreeMap::new(), revision, undo_stack, redo_stack)
+    }
+
+    /// Reconstructs a [`CommandBus`] from validated document, Copy Docs, and persisted Undo/Redo stacks.
+    pub fn from_parts_with_copy_docs(
+        project: Project,
+        copy_docs: BTreeMap<String, String>,
+        revision: u64,
+        undo_stack: Vec<HistoryEntry>,
+        redo_stack: Vec<HistoryEntry>,
+    ) -> Result<Self, EngineError> {
         project.validate()?;
+        if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
+            return Err(EngineError::Doc(DocError::InvalidField {
+                field: "copy_docs",
+                reason: "project exceeds maximum allowed Copy Docs (256)",
+            }));
+        }
+        for (path, content) in &copy_docs {
+            let normalized = validate_copy_doc_path(path)?;
+            if normalized != *path {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "copy_docs",
+                    reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+                }));
+            }
+            validate_copy_doc_content(content)?;
+        }
         if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
             return Err(EngineError::CorruptHistory {
                 reason: "non-empty undo/redo history cannot have revision 0",
@@ -57,6 +89,7 @@ impl CommandBus {
         }
         Ok(Self {
             project,
+            copy_docs,
             revision,
             undo_stack,
             redo_stack,
@@ -65,6 +98,10 @@ impl CommandBus {
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    pub fn copy_docs(&self) -> &BTreeMap<String, String> {
+        &self.copy_docs
     }
 
     pub fn revision(&self) -> u64 {
@@ -132,11 +169,12 @@ impl CommandBus {
         let previous_updated_at = self.project.updated_at.clone();
 
         let mut candidate = self.project.clone();
+        let mut candidate_docs = self.copy_docs.clone();
         let mut forward_ops = Vec::with_capacity(commands.len());
         let mut inverse_ops = Vec::with_capacity(commands.len());
 
         for cmd in commands {
-            let (fwd, inv) = apply_command(&mut candidate, cmd)?;
+            let (fwd, inv) = apply_command(&mut candidate, &mut candidate_docs, cmd)?;
             forward_ops.push(fwd);
             inverse_ops.push(inv);
         }
@@ -169,6 +207,7 @@ impl CommandBus {
         entry.validate()?;
 
         self.project = candidate;
+        self.copy_docs = candidate_docs;
         self.revision = next_revision;
         self.undo_stack.push(entry);
         self.redo_stack.clear();
@@ -194,8 +233,9 @@ impl CommandBus {
 
         let inverse_ops = entry.resolved_inverse_ops()?;
         let mut candidate = self.project.clone();
+        let mut candidate_docs = self.copy_docs.clone();
         for op in &inverse_ops {
-            apply_diff_op(&mut candidate, op)?;
+            apply_diff_op(&mut candidate, &mut candidate_docs, op)?;
         }
         candidate.updated_at = entry.previous_updated_at.clone();
         candidate.validate()?;
@@ -215,6 +255,7 @@ impl CommandBus {
             .ok_or(EngineError::NothingToUndo)?;
         self.redo_stack.push(popped);
         self.project = candidate;
+        self.copy_docs = candidate_docs;
         self.revision = next_revision;
 
         Ok(diff)
@@ -233,8 +274,9 @@ impl CommandBus {
             .ok_or(EngineError::RevisionOverflow)?;
 
         let mut candidate = self.project.clone();
+        let mut candidate_docs = self.copy_docs.clone();
         for op in &entry.forward_ops {
-            apply_diff_op(&mut candidate, op)?;
+            apply_diff_op(&mut candidate, &mut candidate_docs, op)?;
         }
         candidate.updated_at = entry.next_updated_at.clone();
         candidate.validate()?;
@@ -254,6 +296,7 @@ impl CommandBus {
             .ok_or(EngineError::NothingToRedo)?;
         self.undo_stack.push(popped);
         self.project = candidate;
+        self.copy_docs = candidate_docs;
         self.revision = next_revision;
 
         Ok(diff)
@@ -350,7 +393,11 @@ fn find_layer_mut<'a>(page: &'a mut Page, layer_id: &str) -> Result<&'a mut Laye
         })
 }
 
-fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp), EngineError> {
+fn apply_command(
+    project: &mut Project,
+    copy_docs: &mut BTreeMap<String, String>,
+    cmd: Command,
+) -> Result<(DiffOp, DiffOp), EngineError> {
     cmd.validate()?;
 
     match cmd {
@@ -843,10 +890,53 @@ fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp)
                 },
             ))
         }
+        Command::UpsertCopyDoc { path, content } => {
+            if !copy_docs.contains_key(&path) && copy_docs.len() >= MAX_COPY_DOCS_PER_PROJECT {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "copy_docs",
+                    reason: "project exceeds maximum allowed Copy Docs (256)",
+                }));
+            }
+            let old_content = copy_docs.insert(path.clone(), content.clone());
+            Ok((
+                DiffOp::CopyDocUpdated {
+                    path: path.clone(),
+                    old_content: old_content.clone(),
+                    new_content: Some(content.clone()),
+                },
+                DiffOp::CopyDocUpdated {
+                    path,
+                    old_content: Some(content),
+                    new_content: old_content,
+                },
+            ))
+        }
+        Command::DeleteCopyDoc { path } => {
+            let old_content = copy_docs.remove(&path).ok_or_else(|| EngineError::NotFound {
+                kind: "copy_doc",
+                id: path.clone(),
+            })?;
+            Ok((
+                DiffOp::CopyDocUpdated {
+                    path: path.clone(),
+                    old_content: Some(old_content.clone()),
+                    new_content: None,
+                },
+                DiffOp::CopyDocUpdated {
+                    path,
+                    old_content: None,
+                    new_content: Some(old_content),
+                },
+            ))
+        }
     }
 }
 
-fn apply_diff_op(project: &mut Project, op: &DiffOp) -> Result<(), EngineError> {
+fn apply_diff_op(
+    project: &mut Project,
+    copy_docs: &mut BTreeMap<String, String>,
+    op: &DiffOp,
+) -> Result<(), EngineError> {
     op.validate()?;
 
     match op {
@@ -1232,6 +1322,34 @@ fn apply_diff_op(project: &mut Project, op: &DiffOp) -> Result<(), EngineError> 
                 *property,
                 new_variable_id.clone(),
             );
+            Ok(())
+        }
+        DiffOp::CopyDocUpdated {
+            path,
+            old_content,
+            new_content,
+        } => {
+            if copy_docs.get(path) != old_content.as_ref() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "Copy Doc content diverged from undo history",
+                });
+            }
+            match new_content {
+                Some(content) => {
+                    if !copy_docs.contains_key(path)
+                        && copy_docs.len() >= MAX_COPY_DOCS_PER_PROJECT
+                    {
+                        return Err(EngineError::Doc(DocError::InvalidField {
+                            field: "copy_docs",
+                            reason: "project exceeds maximum allowed Copy Docs (256)",
+                        }));
+                    }
+                    copy_docs.insert(path.clone(), content.clone());
+                }
+                None => {
+                    let _ = copy_docs.remove(path);
+                }
+            }
             Ok(())
         }
     }

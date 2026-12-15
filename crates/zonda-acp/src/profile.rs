@@ -159,7 +159,7 @@ impl AgentProfile {
 /// Standard MCP server entry passed inside ACP `session/new` (`mcpServers`), keeping the seam
 /// clean for AI2's token-gated Zonda MCP server (ADR-0001 §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     pub name: String,
     #[serde(flatten)]

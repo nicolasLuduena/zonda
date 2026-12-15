@@ -176,6 +176,11 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             property: _,
             old_variable_id: _,
             new_variable_id: _,
+        }
+        | DiffOp::CopyDocUpdated {
+            path: _,
+            old_content: _,
+            new_content: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::LayerRemoved {
@@ -336,6 +341,15 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             property: *property,
             old_variable_id: new_variable_id.clone(),
             new_variable_id: old_variable_id.clone(),
+        }),
+        DiffOp::CopyDocUpdated {
+            path,
+            old_content,
+            new_content,
+        } => Some(DiffOp::CopyDocUpdated {
+            path: path.clone(),
+            old_content: new_content.clone(),
+            new_content: old_content.clone(),
         }),
     }
 }

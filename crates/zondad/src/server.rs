@@ -19,14 +19,14 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_doc::{
     DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits, init_project_in_dir,
-    init_project_in_root, read_bounded_file, sha256_bytes, validate_no_traversal,
+    init_project_in_root, read_bounded_file, read_copy_docs, sha256_bytes, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_plugin::{PluginError, PluginRegistry};
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
 
-use crate::chat::ChatManager;
+use crate::chat::{ChatManager, PostTurnSnapshotCallback};
 use crate::client::DaemonClient;
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
@@ -34,12 +34,14 @@ use crate::discovery::{
     write_discovery_atomic,
 };
 use crate::error::DaemonError;
+use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::protocol::{
     ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse, ChatPromptRequest,
     ChatPromptResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
     ChatThreadResponse, ErrorResponse, HealthResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    ProjectSnapshot, ShutdownResponse, SnapshotCreateRequest, SnapshotCreateResponse,
+    SnapshotListResponse, SnapshotRestoreRequest, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -136,45 +138,55 @@ impl RunningDaemon {
     }
 }
 
-struct ProjectSession {
-    engine: ProjectEngine,
+pub(crate) struct ProjectSession {
+    pub(crate) engine: ProjectEngine,
     last_doc_sha256: String,
     last_history_sha256: Option<String>,
+    last_copy_docs_sha256: String,
 }
 
 impl ProjectSession {
     fn open(canonical_dir: &Path) -> Result<Self, DaemonError> {
         let engine = ProjectEngine::open(canonical_dir)?;
-        let (last_doc_sha256, last_history_sha256) = compute_project_hashes(canonical_dir)?;
+        let (last_doc_sha256, last_history_sha256, last_copy_docs_sha256) =
+            compute_project_hashes(canonical_dir)?;
         Ok(Self {
             engine,
             last_doc_sha256,
             last_history_sha256,
+            last_copy_docs_sha256,
         })
     }
 
     fn reload_if_modified_on_disk(&mut self) -> Result<bool, DaemonError> {
         let dir = self.engine.project_dir().to_path_buf();
-        let (doc_hash, hist_hash) = compute_project_hashes(&dir)?;
-        if doc_hash != self.last_doc_sha256 || hist_hash != self.last_history_sha256 {
+        let (doc_hash, hist_hash, docs_hash) = compute_project_hashes(&dir)?;
+        if doc_hash != self.last_doc_sha256
+            || hist_hash != self.last_history_sha256
+            || docs_hash != self.last_copy_docs_sha256
+        {
             self.engine = ProjectEngine::open(&dir)?;
             self.last_doc_sha256 = doc_hash;
             self.last_history_sha256 = hist_hash;
+            self.last_copy_docs_sha256 = docs_hash;
             return Ok(true);
         }
         Ok(false)
     }
 
-    fn refresh_hashes(&mut self) -> Result<(), DaemonError> {
+    pub(crate) fn refresh_hashes(&mut self) -> Result<(), DaemonError> {
         let dir = self.engine.project_dir().to_path_buf();
-        let (doc_hash, hist_hash) = compute_project_hashes(&dir)?;
+        let (doc_hash, hist_hash, docs_hash) = compute_project_hashes(&dir)?;
         self.last_doc_sha256 = doc_hash;
         self.last_history_sha256 = hist_hash;
+        self.last_copy_docs_sha256 = docs_hash;
         Ok(())
     }
 }
 
-fn compute_project_hashes(canonical_dir: &Path) -> Result<(String, Option<String>), DaemonError> {
+fn compute_project_hashes(
+    canonical_dir: &Path,
+) -> Result<(String, Option<String>, String), DaemonError> {
     let limits = ParseLimits::default();
     let doc_path = verify_existing_child_within_root(canonical_dir, PROJECT_FILE_NAME)?
         .ok_or_else(|| DaemonError::Io {
@@ -202,25 +214,38 @@ fn compute_project_hashes(canonical_dir: &Path) -> Result<(String, Option<String
             None
         };
 
-    Ok((doc_hash, hist_hash))
+    let copy_docs = read_copy_docs(canonical_dir)?;
+    let mut docs_fingerprint = String::new();
+    for (rel_path, content) in &copy_docs {
+        docs_fingerprint.push_str(rel_path);
+        docs_fingerprint.push('\0');
+        docs_fingerprint.push_str(&sha256_bytes(content.as_bytes()));
+        docs_fingerprint.push('\n');
+    }
+    let docs_hash = sha256_bytes(docs_fingerprint.as_bytes());
+
+    Ok((doc_hash, hist_hash, docs_hash))
 }
 
 type PluginCache = Arc<Mutex<BTreeMap<(PathBuf, Option<PathBuf>), PluginRegistry>>>;
 
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     pid: u32,
     default_config_dir: Option<PathBuf>,
     default_projects_dir: Option<PathBuf>,
     sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
-    chats: Arc<ChatManager>,
-    ws_tx: broadcast::Sender<WsServerMessage>,
+    pub(crate) chats: Arc<ChatManager>,
+    pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
-    fn resolve_effective_config_dir(&self, req_override: Option<&str>) -> Result<PathBuf, DaemonError> {
+    pub(crate) fn resolve_effective_config_dir(
+        &self,
+        req_override: Option<&str>,
+    ) -> Result<PathBuf, DaemonError> {
         match req_override {
             Some(raw) => {
                 let path = PathBuf::from(raw);
@@ -242,7 +267,7 @@ impl AppState {
         }
     }
 
-    async fn get_or_open_session(
+    pub(crate) async fn get_or_open_session(
         &self,
         raw_project_dir: &str,
     ) -> Result<(PathBuf, Arc<Mutex<ProjectSession>>), DaemonError> {
@@ -264,7 +289,7 @@ impl AppState {
         Ok((canonical, handle))
     }
 
-    fn reload_session_and_notify(
+    pub(crate) fn reload_session_and_notify(
         &self,
         canonical_dir: &Path,
         session: &mut ProjectSession,
@@ -278,7 +303,7 @@ impl AppState {
         Ok(())
     }
 
-    fn normalize_optional_project_dir(
+    pub(crate) fn normalize_optional_project_dir(
         raw_project_dir: Option<&str>,
     ) -> Result<Option<PathBuf>, DaemonError> {
         match raw_project_dir {
@@ -360,7 +385,7 @@ impl AppState {
         Ok(discovered)
     }
 
-    async fn reload_plugins(
+    pub(crate) async fn reload_plugins(
         &self,
         cfg_dir: &Path,
         project_dir: Option<&Path>,
@@ -389,6 +414,24 @@ impl AppState {
             }
         }
         Ok(discovered)
+    }
+
+    async fn capture_post_turn_snapshot(
+        &self,
+        canonical_dir: &Path,
+        thread_id: &str,
+        turn_id: &str,
+    ) {
+        let raw = canonical_dir.to_string_lossy();
+        let Ok((canon, session_lock)) = self.get_or_open_session(&raw).await else {
+            return;
+        };
+        let mut session = session_lock.lock().await;
+        let _ = self.reload_session_and_notify(&canon, &mut session);
+        let label = format!("AI turn {thread_id} ({turn_id}): post-turn");
+        let _ = session
+            .engine
+            .create_auto_snapshot(Some(&label), now_rfc3339());
     }
 }
 
@@ -474,7 +517,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     initial_plugins.insert((key_cfg, None), registry);
                 }
 
-                let chats = Arc::new(ChatManager::new());
+                let chats = Arc::new(ChatManager::with_mcp_security(security.clone()));
                 let chats_for_shutdown = Arc::clone(&chats);
                 let state = AppState {
                     pid,
@@ -496,6 +539,18 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         "/v1/projects/snapshot",
                         get(handle_snapshot_get).post(handle_snapshot_post),
                     )
+                    .route(
+                        "/v1/projects/snapshots/list",
+                        post(handle_list_time_travel_snapshots),
+                    )
+                    .route(
+                        "/v1/projects/snapshots/create",
+                        post(handle_create_time_travel_snapshot),
+                    )
+                    .route(
+                        "/v1/projects/snapshots/restore",
+                        post(handle_restore_time_travel_snapshot),
+                    )
                     .route("/v1/projects/tx", post(handle_tx))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
@@ -511,6 +566,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/prompt", post(handle_chat_prompt))
                     .route("/v1/chats/cancel", post(handle_chat_cancel))
                     .route("/v1/chats/close", post(handle_chat_close))
+                    .route(MCP_ENDPOINT_PATH, post(handle_mcp))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
                     .layer(DefaultBodyLimit::max(DEFAULT_MAX_PROTO_JSON_BYTES))
@@ -778,6 +834,74 @@ async fn build_snapshot(
     }))
 }
 
+async fn handle_list_time_travel_snapshots(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SnapshotListResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let snapshots = session.engine.list_snapshots()?;
+    drop(session);
+
+    Ok(Json(SnapshotListResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        snapshots,
+    }))
+}
+
+async fn handle_create_time_travel_snapshot(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SnapshotCreateResponse>, ApiError> {
+    let req: SnapshotCreateRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let snapshot = session
+        .engine
+        .create_named_snapshot(req.label, now_rfc3339())?;
+    drop(session);
+
+    Ok(Json(SnapshotCreateResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        snapshot,
+    }))
+}
+
+async fn handle_restore_time_travel_snapshot(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: SnapshotRestoreRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let diff = session.engine.restore_snapshot(&req.snapshot_id)?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
 async fn handle_tx(
     State(state): State<AppState>,
     body: Body,
@@ -978,9 +1102,22 @@ async fn handle_chat_prompt(
 ) -> Result<Json<ChatPromptResponse>, ApiError> {
     let req: ChatPromptRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let hook_state = state.clone();
+    let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
+        let st = hook_state.clone();
+        Box::pin(async move {
+            st.capture_post_turn_snapshot(&proj_dir, &thread_id, &turn_id)
+                .await;
+        })
+    });
     let resp = state
         .chats
-        .send_prompt(&canonical_dir, &req, state.ws_tx.clone())
+        .send_prompt_with_snapshot_hook(
+            &canonical_dir,
+            &req,
+            state.ws_tx.clone(),
+            Some(post_turn_hook),
+        )
         .await?;
     Ok(Json(resp))
 }
@@ -1153,7 +1290,7 @@ async fn read_bounded_optional_body_json<T: serde::de::DeserializeOwned + Defaul
     decode_bounded_json(&bytes)
 }
 
-async fn read_bounded_body_json<T: serde::de::DeserializeOwned>(
+pub(crate) async fn read_bounded_body_json<T: serde::de::DeserializeOwned>(
     body: Body,
 ) -> Result<T, DaemonError> {
     let bytes = axum::body::to_bytes(body, DEFAULT_MAX_PROTO_JSON_BYTES)
@@ -1174,7 +1311,7 @@ async fn read_bounded_body_json<T: serde::de::DeserializeOwned>(
     decode_bounded_json(&bytes)
 }
 
-struct ApiError(DaemonError);
+pub(crate) struct ApiError(DaemonError);
 
 impl From<DaemonError> for ApiError {
     fn from(value: DaemonError) -> Self {
@@ -1219,7 +1356,10 @@ impl IntoResponse for ApiError {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
             DaemonError::Plugin(PluginError::PresetNotFound { .. })
-            | DaemonError::Acp(AcpError::ThreadNotFound { .. }) => StatusCode::NOT_FOUND,
+            | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
+            | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {
+                StatusCode::NOT_FOUND
+            }
             DaemonError::Doc(DocError::Io { source, .. })
             | DaemonError::Engine(EngineError::Doc(DocError::Io { source, .. }))
             | DaemonError::Plugin(PluginError::Io { source, .. })
@@ -1244,7 +1384,8 @@ impl IntoResponse for ApiError {
                 | AcpError::UnsupportedSchemaVersion { .. }
                 | AcpError::ThreadIdMismatch { .. }
                 | AcpError::InvalidUtf8 { .. }
-                | AcpError::MalformedJson { .. },
+                | AcpError::MalformedJson { .. }
+                | AcpError::HostRejected { .. },
             )
             | DaemonError::InvalidChatPrompt { .. }
             | DaemonError::NotAFile { .. }
