@@ -153,6 +153,8 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, MediaError> {
     })
 }
 
+const MAX_PROBE_PACKET_SCAN: u64 = 1_000_000;
+
 fn count_video_packets(
     ictx: &mut ffmpeg::format::context::Input,
     video_stream_idx: usize,
@@ -160,7 +162,12 @@ fn count_video_packets(
     frame_rate: FrameRate,
 ) -> u64 {
     let mut count: u64 = 0;
+    let mut scanned: u64 = 0;
     for (stream, _packet) in ictx.packets() {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_PROBE_PACKET_SCAN {
+            break;
+        }
         if stream.index() == video_stream_idx {
             count = count.saturating_add(1);
         }

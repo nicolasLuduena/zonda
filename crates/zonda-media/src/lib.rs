@@ -19,8 +19,9 @@ pub use decode::{
     probe_video,
 };
 pub use encode::{
-    ExportJobProgress, ExportJobState, Mp4EncodeConfig, Mp4EncodeReport, ProgressCallback,
-    VideoFrameEncoder, open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder,
+    ExportJobProgress, ExportJobState, MAX_MP4_EXPORT_FRAMES, Mp4EncodeConfig, Mp4EncodeReport,
+    ProgressCallback, VideoFrameEncoder, open_h264_mp4_encoder_in_dir,
+    open_project_h264_mp4_encoder,
 };
 pub use error::MediaError;
 pub use handoff::{ColorRange, ColorSpace, FrameHandoff, HandoffStats, VideoFrame};

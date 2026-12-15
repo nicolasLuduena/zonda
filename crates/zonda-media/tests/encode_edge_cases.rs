@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use zonda_doc::init_project_in_dir;
 use zonda_media::{
-    ColorRange, ColorSpace, ExportJobState, MediaError, Mp4EncodeConfig, VideoDecoderSession,
-    VideoFrame, decode_frame_at, open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder,
-    probe_video,
+    ColorRange, ColorSpace, ExportJobState, MAX_MP4_EXPORT_FRAMES, MediaError, Mp4EncodeConfig,
+    VideoDecoderSession, VideoFrame, decode_frame_at, open_h264_mp4_encoder_in_dir,
+    open_project_h264_mp4_encoder, probe_video,
 };
 use zonda_time::{FrameRate, Ticks};
 
@@ -182,5 +182,44 @@ fn video_frame_to_rgba8_handles_bt601_full_range_and_rejects_malformed_planes() 
             width: 0,
             height: 0
         })
+    ));
+}
+
+#[test]
+fn mp4_encoder_enforces_frame_limit_bounds_overflow_and_directory_target_rejection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, _) =
+        init_project_in_dir(&tmp.path().join("bounds-proj"), "Bounds", "2026-12-15T10:00:00Z")
+            .expect("init");
+
+    // 1. Exceeding MAX_MP4_EXPORT_FRAMES is rejected before creating exports/.
+    let huge_cfg = Mp4EncodeConfig::new(64, 64, FrameRate::FPS_30, MAX_MP4_EXPORT_FRAMES + 1);
+    assert!(matches!(
+        open_project_h264_mp4_encoder(&project_dir, "huge.mp4", huge_cfg, None),
+        Err(MediaError::EncodeFailed { .. })
+    ));
+    assert!(!project_dir.join("exports").exists());
+
+    // 2. Encoding past total_frames fails cleanly and marks ExportJobState::Failed.
+    let two_frame_cfg = Mp4EncodeConfig::new(64, 64, FrameRate::FPS_30, 2);
+    let mut enc = open_project_h264_mp4_encoder(&project_dir, "overflow.mp4", two_frame_cfg, None)
+        .expect("open 2-frame encoder");
+    let frame = make_gradient_rgba(64, 64, 0);
+    enc.encode_rgba_frame(&frame, 0).expect("f0");
+    enc.encode_rgba_frame(&frame, 1).expect("f1");
+    let over_err = enc
+        .encode_rgba_frame(&frame, 2)
+        .expect_err("frame_index >= total_frames must fail");
+    assert!(matches!(over_err, MediaError::EncodeFailed { .. }));
+    assert_eq!(enc.progress().state, ExportJobState::Failed);
+    drop(enc);
+    assert!(!project_dir.join("exports").join("overflow.mp4").exists());
+
+    // 3. Existing directory at target `.mp4` path fails cleanly upfront.
+    let dir_collision = project_dir.join("exports").join("dir-target.mp4");
+    fs::create_dir_all(&dir_collision).expect("mkdir target dir");
+    assert!(matches!(
+        open_project_h264_mp4_encoder(&project_dir, "dir-target.mp4", two_frame_cfg, None),
+        Err(MediaError::EncodeFailed { .. })
     ));
 }

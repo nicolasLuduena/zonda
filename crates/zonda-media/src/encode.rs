@@ -18,6 +18,10 @@ use crate::error::MediaError;
 
 static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum number of frames accepted for a single MP4 export job (~9.2 hours at 30fps),
+/// preventing unbounded encode loops from untrusted `zonda.json` durations.
+pub const MAX_MP4_EXPORT_FRAMES: u64 = 1_000_000;
+
 /// Lifecycle state of a tracked Zonda `Export Job` (shared with `zondad` and `U5e`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +160,13 @@ impl Mp4EncodeConfig {
                 message: "total_frames must be greater than zero".to_string(),
             });
         }
+        if total_frames > MAX_MP4_EXPORT_FRAMES {
+            return Err(MediaError::EncodeFailed {
+                message: format!(
+                    "total_frames {total_frames} exceeds maximum supported limit ({MAX_MP4_EXPORT_FRAMES})"
+                ),
+            });
+        }
 
         if crf > 51 {
             return Err(MediaError::EncodeFailed {
@@ -209,6 +220,7 @@ pub fn open_project_h264_mp4_encoder(
         source,
     })?;
     let final_path = resolve_project_export_path(&canonical_project, rel_out)?;
+    reject_existing_directory(&final_path)?;
     let parent_dir = final_path
         .parent()
         .ok_or_else(|| {
@@ -241,6 +253,7 @@ pub fn open_h264_mp4_encoder_in_dir(
     validate_no_traversal(output_dir)?;
 
     let final_path = resolve_export_path_in_dir(output_dir, rel_out)?;
+    reject_existing_directory(&final_path)?;
     let parent_dir = final_path
         .parent()
         .ok_or_else(|| {
@@ -273,6 +286,8 @@ struct ActiveFfmpegMux {
     encoder_time_base: ffmpeg::Rational,
     stream_time_base: ffmpeg::Rational,
     yuv_frame: FfVideoFrame,
+    u_scratch: Vec<u8>,
+    v_scratch: Vec<u8>,
 }
 
 struct FfmpegH264Mp4Encoder {
@@ -436,6 +451,7 @@ impl FfmpegH264Mp4Encoder {
         let mut yuv_frame = FfVideoFrame::new(Pixel::YUV420P, config.width, config.height);
         yuv_frame.set_color_space(FfSpace::BT709);
         yuv_frame.set_color_range(FfRange::MPEG);
+        let uv_len = ((config.width as usize) / 2).saturating_mul((config.height as usize) / 2);
 
         Ok(ActiveFfmpegMux {
             octx,
@@ -444,6 +460,8 @@ impl FfmpegH264Mp4Encoder {
             encoder_time_base,
             stream_time_base,
             yuv_frame,
+            u_scratch: vec![128u8; uv_len],
+            v_scratch: vec![128u8; uv_len],
         })
     }
 
@@ -523,6 +541,14 @@ impl VideoFrameEncoder for FfmpegH264Mp4Encoder {
                 ),
             }));
         }
+        if frame_index >= self.config.total_frames {
+            return Err(self.fail_with(MediaError::EncodeFailed {
+                message: format!(
+                    "frame index {frame_index} exceeds configured total_frames {}",
+                    self.config.total_frames
+                ),
+            }));
+        }
         let pts = match i64::try_from(frame_index) {
             Ok(v) => v,
             Err(_) => {
@@ -541,7 +567,14 @@ impl VideoFrameEncoder for FfmpegH264Mp4Encoder {
             }));
         };
 
-        if let Err(err) = write_rgba8_to_bt709_yuv420p(rgba8, width, height, &mut mux.yuv_frame) {
+        if let Err(err) = write_rgba8_to_bt709_yuv420p(
+            rgba8,
+            width,
+            height,
+            &mut mux.yuv_frame,
+            &mut mux.u_scratch,
+            &mut mux.v_scratch,
+        ) {
             return Err(self.fail_with(err));
         }
         mux.yuv_frame.set_pts(Some(pts));
@@ -603,8 +636,11 @@ impl VideoFrameEncoder for FfmpegH264Mp4Encoder {
         // Explicitly drop muxer and encoder so FFmpeg flushes and closes the staged temp file.
         drop(mux);
 
-        // Re-verify parent directory remains inside its canonical export root before atomic rename.
+        // Re-verify parent directory and target destination remain safe before atomic rename.
         if let Err(err) = verify_export_parent_unchanged(&self.root_check, &self.parent_dir) {
+            return Err(self.fail_with(err));
+        }
+        if let Err(err) = verify_final_target_not_symlink_or_dir(&self.final_path) {
             return Err(self.fail_with(err));
         }
 
@@ -654,12 +690,15 @@ fn select_h264_encoder() -> Result<ffmpeg::Codec, MediaError> {
 }
 
 /// Converts tightly packed straight sRGB RGBA8 into BT.709 limited-range planar `YUV420P`,
-/// exact mathematical inverse of `zonda-render`'s `yuv420p.wgsl`.
+/// exact mathematical inverse of `zonda-render`'s `yuv420p.wgsl`, reusing pre-allocated chroma
+/// scratch buffers for zero per-frame heap allocations.
 fn write_rgba8_to_bt709_yuv420p(
     rgba8: &[u8],
     width: u32,
     height: u32,
     dst: &mut FfVideoFrame,
+    u_tmp: &mut Vec<u8>,
+    v_tmp: &mut Vec<u8>,
 ) -> Result<(), MediaError> {
     let w = width as usize;
     let h = height as usize;
@@ -704,9 +743,10 @@ fn write_rgba8_to_bt709_yuv420p(
         }
     }
 
-    // 2. Compute 2x2 box-averaged BT.709 Cb (U) and Cr (V) chroma planes.
-    let mut u_tmp = vec![128u8; uv_w.saturating_mul(uv_h)];
-    let mut v_tmp = vec![128u8; uv_w.saturating_mul(uv_h)];
+    // 2. Compute 2x2 box-averaged BT.709 Cb (U) and Cr (V) chroma planes in reusable scratch buffers.
+    let uv_len = uv_w.saturating_mul(uv_h);
+    u_tmp.resize(uv_len, 128);
+    v_tmp.resize(uv_len, 128);
 
     for by in 0..uv_h {
         let r0 = by.saturating_mul(2);
@@ -768,9 +808,36 @@ fn write_rgba8_to_bt709_yuv420p(
         }
     }
 
-    copy_packed_plane_to_strided(&u_tmp, uv_w, uv_h, dst.data_mut(1), u_stride)?;
-    copy_packed_plane_to_strided(&v_tmp, uv_w, uv_h, dst.data_mut(2), v_stride)?;
+    copy_packed_plane_to_strided(u_tmp, uv_w, uv_h, dst.data_mut(1), u_stride)?;
+    copy_packed_plane_to_strided(v_tmp, uv_w, uv_h, dst.data_mut(2), v_stride)?;
     Ok(())
+}
+
+fn reject_existing_directory(path: &Path) -> Result<(), MediaError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MediaError::Doc(DocError::PathTraversal {
+                    path: path.to_path_buf(),
+                }));
+            }
+            if meta.is_dir() {
+                return Err(MediaError::EncodeFailed {
+                    message: format!("export destination {} is a directory", path.display()),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(MediaError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn verify_final_target_not_symlink_or_dir(path: &Path) -> Result<(), MediaError> {
+    reject_existing_directory(path)
 }
 
 #[inline]

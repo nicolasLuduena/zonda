@@ -806,6 +806,7 @@ fn run_mp4_export(
         None => open_project_h264_mp4_encoder(canonical_dir, &rel_out, encode_config, None)?,
     };
 
+    const MAX_CACHED_VIDEO_DECODERS: usize = 16;
     let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
 
     for frame_idx in 0..total_frames {
@@ -825,6 +826,11 @@ fn run_mp4_export(
                             id: vlayer.media_id.clone(),
                         })?;
                 let source_path = resolve_smart_media_path(canonical_dir, media)?;
+                if !video_decoders.contains_key(&source_path)
+                    && video_decoders.len() >= MAX_CACHED_VIDEO_DECODERS
+                {
+                    video_decoders.clear();
+                }
                 let session = match video_decoders.entry(source_path.clone()) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
