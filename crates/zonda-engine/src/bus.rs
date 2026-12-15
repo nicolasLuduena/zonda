@@ -2,7 +2,7 @@ use zonda_doc::{Composition, CompositionKind, Layer, Page, Project, validate_lab
 use zonda_proto::{Command, DiffKind, DiffOp, DocumentDiff, Transaction};
 
 use crate::error::EngineError;
-use crate::history::HistoryEntry;
+use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES};
 
 /// In-memory typed Command Bus owning a [`Project`], monotonic `revision: u64`,
 /// and deterministic Undo/Redo stacks.
@@ -37,6 +37,11 @@ impl CommandBus {
         if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
             return Err(EngineError::CorruptHistory {
                 reason: "non-empty undo/redo history cannot have revision 0",
+            });
+        }
+        if undo_stack.len().saturating_add(redo_stack.len()) > MAX_HISTORY_ENTRIES {
+            return Err(EngineError::CorruptHistory {
+                reason: "persisted undo/redo history exceeds maximum allowed entries",
             });
         }
         for entry in &undo_stack {
@@ -83,6 +88,15 @@ impl CommandBus {
 
     pub fn redo_stack(&self) -> &[HistoryEntry] {
         &self.redo_stack
+    }
+
+    pub(crate) fn drop_oldest_undo(&mut self) -> bool {
+        if self.undo_stack.is_empty() {
+            false
+        } else {
+            let _ = self.undo_stack.remove(0);
+            true
+        }
     }
 
     /// Validates and executes every [`Command`] in `tx` atomically.
@@ -149,6 +163,10 @@ impl CommandBus {
         self.revision = next_revision;
         self.undo_stack.push(entry);
         self.redo_stack.clear();
+        if self.undo_stack.len() > MAX_HISTORY_ENTRIES {
+            let overflow = self.undo_stack.len() - MAX_HISTORY_ENTRIES;
+            let _ = self.undo_stack.drain(..overflow);
+        }
 
         Ok(diff)
     }

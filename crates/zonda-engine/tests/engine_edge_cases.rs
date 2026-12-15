@@ -6,7 +6,10 @@ use zonda_doc::{
     LayerKind, MediaKind, MediaStorage, PROJECT_FILE_NAME, Page, ParseLimits, Project, SmartMedia,
     Transform2D, init_project_in_dir, save_project_dir,
 };
-use zonda_engine::{CommandBus, EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
+use zonda_engine::{
+    CommandBus, EngineError, HISTORY_SCHEMA_VERSION, MAX_HISTORY_ENTRIES, ProjectEngine,
+    UNDO_HISTORY_FILE_NAME,
+};
 use zonda_proto::{Command, Transaction};
 
 fn sample_project() -> Project {
@@ -340,5 +343,155 @@ fn non_power_of_two_f32_transforms_and_diverged_disk_state_handled_deterministic
     assert_eq!(
         fs::read(canonical_dir.join(PROJECT_FILE_NAME)).expect("zonda.json untouched"),
         before_doc
+    );
+}
+
+#[test]
+fn committing_past_max_history_entries_evicts_oldest_and_reopens_cleanly() {
+    // 1. In-memory CommandBus trims oldest entries once undo_stack exceeds MAX_HISTORY_ENTRIES.
+    let mut bus = CommandBus::new(sample_project()).expect("bus");
+    let total_commits = MAX_HISTORY_ENTRIES + 5;
+    for i in 1..=total_commits {
+        let tx = Transaction::single(
+            format!("Rename #{i}"),
+            Command::RenameDeliverable {
+                deliverable_id: "d1".to_string(),
+                name: format!("Name {i}"),
+            },
+        )
+        .expect("tx");
+        let diff = bus
+            .commit(tx, format!("2026-12-15T10:00:{:02}Z", i % 60))
+            .expect("commit past MAX_HISTORY_ENTRIES must succeed");
+        assert_eq!(diff.revision, i as u64);
+    }
+
+    assert_eq!(bus.revision(), total_commits as u64);
+    assert_eq!(bus.undo_len(), MAX_HISTORY_ENTRIES);
+    assert_eq!(bus.undo_stack().first().expect("oldest").label, "Rename #6");
+    assert_eq!(
+        bus.undo_stack().last().expect("newest").label,
+        format!("Rename #{total_commits}")
+    );
+
+    // 2. Disk-backed ProjectEngine at MAX_HISTORY_ENTRIES commits past the cap and reopens cleanly.
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("cap-entries");
+    let (canonical_dir, _) =
+        init_project_in_dir(&project_dir, "Edge Cases", "2026-12-15T10:00:00Z").expect("init");
+    save_project_dir(&canonical_dir, bus.project()).expect("save project at cap");
+
+    let history_path = canonical_dir
+        .join(INTERNALS_DIR_NAME)
+        .join(UNDO_HISTORY_FILE_NAME);
+    let seeded_history = serde_json::json!({
+        "schema_version": HISTORY_SCHEMA_VERSION,
+        "revision": bus.revision(),
+        "undo_stack": bus.undo_stack(),
+        "redo_stack": bus.redo_stack(),
+    });
+    fs::write(
+        &history_path,
+        serde_json::to_string_pretty(&seeded_history).expect("serialize history"),
+    )
+    .expect("write history at cap");
+
+    let mut engine = ProjectEngine::open(&canonical_dir).expect("open project at cap");
+    assert_eq!(engine.undo_len(), MAX_HISTORY_ENTRIES);
+
+    for step in 1..=3 {
+        let next_num = total_commits + step;
+        let tx = Transaction::single(
+            format!("Rename #{next_num}"),
+            Command::RenameDeliverable {
+                deliverable_id: "d1".to_string(),
+                name: format!("Name {next_num}"),
+            },
+        )
+        .expect("tx");
+        let _ = engine
+            .commit(tx, "2026-12-15T11:00:00Z")
+            .expect("commit past cap on disk must succeed");
+    }
+    assert_eq!(engine.undo_len(), MAX_HISTORY_ENTRIES);
+    assert_eq!(engine.revision(), (total_commits + 3) as u64);
+
+    // Reopen from disk and verify undo/redo still work deterministically.
+    let mut reopened = ProjectEngine::open(&canonical_dir).expect("reopen after cap eviction");
+    assert_eq!(reopened.undo_len(), MAX_HISTORY_ENTRIES);
+    assert_eq!(reopened.revision(), (total_commits + 3) as u64);
+    let _ = reopened.undo().expect("undo newest entry after reopen");
+    assert_eq!(
+        reopened.project().deliverables["d1"].name,
+        format!("Name {}", total_commits + 2)
+    );
+    let _ = reopened.redo().expect("redo newest entry after reopen");
+    assert_eq!(
+        reopened.project().deliverables["d1"].name,
+        format!("Name {}", total_commits + 3)
+    );
+}
+
+#[test]
+fn persisting_history_past_byte_limit_evicts_oldest_entries_so_project_reopens_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("cap-bytes");
+    let (canonical_dir, _) =
+        init_project_in_dir(&project_dir, "Edge Cases", "2026-12-15T10:00:00Z").expect("init");
+    let seeded = sample_project();
+    save_project_dir(&canonical_dir, &seeded).expect("save seeded");
+
+    // Tight byte budget: fits zonda.json and a couple of history entries, but far smaller than 12 entries.
+    let limits = ParseLimits {
+        max_bytes: 3072,
+        max_depth: 64,
+    };
+    let mut engine = ProjectEngine::open_with_limits(&canonical_dir, limits).expect("open");
+
+    for i in 1..=12 {
+        let tx = Transaction::single(
+            format!("Long label {i} {}", "x".repeat(60)),
+            Command::RenameDeliverable {
+                deliverable_id: "d1".to_string(),
+                name: format!("Deliverable {i} {}", "y".repeat(60)),
+            },
+        )
+        .expect("tx");
+        let diff = engine
+            .commit(tx, format!("2026-12-15T10:00:{:02}Z", i))
+            .expect("commit under byte budget must succeed by trimming oldest undo entries");
+        assert_eq!(diff.revision, i as u64);
+    }
+
+    let history_path = canonical_dir
+        .join(INTERNALS_DIR_NAME)
+        .join(UNDO_HISTORY_FILE_NAME);
+    let history_size = fs::metadata(&history_path).expect("history meta").len() as usize;
+    assert!(
+        history_size <= limits.max_bytes,
+        "persisted history ({history_size} bytes) must never exceed max_bytes ({})",
+        limits.max_bytes
+    );
+    assert!(
+        engine.undo_len() < 12 && engine.undo_len() >= 1,
+        "oldest entries should be evicted while keeping recent entries (undo_len={})",
+        engine.undo_len()
+    );
+
+    // Reopening with the same limits must succeed and undo/redo the newest edit cleanly.
+    let mut reopened = ProjectEngine::open_with_limits(&canonical_dir, limits)
+        .expect("project must reopen cleanly with same ParseLimits");
+    assert_eq!(reopened.revision(), 12);
+    let _ = reopened.undo().expect("undo newest entry");
+    assert!(
+        reopened.project().deliverables["d1"]
+            .name
+            .starts_with("Deliverable 11 ")
+    );
+    let _ = reopened.redo().expect("redo newest entry");
+    assert!(
+        reopened.project().deliverables["d1"]
+            .name
+            .starts_with("Deliverable 12 ")
     );
 }

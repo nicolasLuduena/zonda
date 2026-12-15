@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use zonda_doc::{ParseLimits, Project, load_project_dir_with_limits, save_project_dir};
+use zonda_doc::{
+    DocError, ParseLimits, Project, load_project_dir_with_limits, save_project_dir,
+    validate_json_depth,
+};
 use zonda_proto::{DocumentDiff, Transaction};
 
 use crate::bus::CommandBus;
@@ -16,6 +19,7 @@ use crate::history::{
 #[derive(Debug, Clone)]
 pub struct ProjectEngine {
     project_dir: PathBuf,
+    limits: ParseLimits,
     bus: CommandBus,
 }
 
@@ -38,6 +42,7 @@ impl ProjectEngine {
         let bus = CommandBus::from_parts(project, revision, undo_stack, redo_stack)?;
         Ok(Self {
             project_dir: canonical_dir,
+            limits,
             bus,
         })
     }
@@ -98,15 +103,36 @@ impl ProjectEngine {
         Ok(diff)
     }
 
-    fn persist_and_swap(&mut self, staged: CommandBus) -> Result<(), EngineError> {
-        // Validate and serialize both payloads completely in memory before touching disk.
-        let _ = staged.project().to_json_pretty()?;
-        let history = PersistedHistory::new(
-            staged.revision(),
-            staged.undo_stack().to_vec(),
-            staged.redo_stack().to_vec(),
-        )?;
-        let history_json = history.to_json_pretty()?;
+    fn persist_and_swap(&mut self, mut staged: CommandBus) -> Result<(), EngineError> {
+        // Validate and serialize both payloads completely in memory before touching disk,
+        // enforcing the same ParseLimits that open_with_limits enforces on reload.
+        let project_json = staged.project().to_json_pretty()?;
+        if project_json.len() > self.limits.max_bytes {
+            return Err(EngineError::Doc(DocError::FileTooLarge {
+                actual: project_json.len() as u64,
+                max: self.limits.max_bytes,
+            }));
+        }
+        validate_json_depth(project_json.as_bytes(), self.limits.max_depth)?;
+
+        let history_json = loop {
+            let history = PersistedHistory::new(
+                staged.revision(),
+                staged.undo_stack().to_vec(),
+                staged.redo_stack().to_vec(),
+            )?;
+            let rendered = history.to_json_pretty()?;
+            if rendered.len() <= self.limits.max_bytes {
+                validate_json_depth(rendered.as_bytes(), self.limits.max_depth)?;
+                break rendered;
+            }
+            if !staged.drop_oldest_undo() {
+                return Err(EngineError::Doc(DocError::FileTooLarge {
+                    actual: rendered.len() as u64,
+                    max: self.limits.max_bytes,
+                }));
+            }
+        };
 
         // Pre-verify .zonda/ and undo_history.json boundaries before mutating zonda.json on disk.
         let _ = verify_history_write_target(&self.project_dir)?;
