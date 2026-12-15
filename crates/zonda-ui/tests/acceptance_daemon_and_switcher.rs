@@ -123,7 +123,8 @@ async fn projects_switcher_creates_default_opens_arbitrary_folder_and_switches_r
     let projects_dir = tmp.path().join("ZondaProjects");
     let arbitrary_dir = tmp.path().join("external-client-work").join("SummerReel");
 
-    init_project_in_dir(&arbitrary_dir, "Summer Reel").expect("init external folder");
+    init_project_in_dir(&arbitrary_dir, "Summer Reel", "2026-12-15T00:00:00Z")
+        .expect("init external folder");
 
     let paths = DaemonPaths {
         runtime_dir: runtime_dir.clone(),

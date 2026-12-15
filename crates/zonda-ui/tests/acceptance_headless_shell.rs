@@ -192,7 +192,8 @@ fn headless_rune_shell_en_es_goldens_auto_spawn_and_switcher_e2e() {
     let config_dir = tmp.path().join("config");
     let projects_dir = tmp.path().join("ZondaProjects");
     let external_dir = tmp.path().join("external").join("ClientSpot");
-    init_project_in_dir(&external_dir, "Client Spot").expect("init external project");
+    init_project_in_dir(&external_dir, "Client Spot", "2026-12-15T00:00:00Z")
+        .expect("init external project");
 
     // --- Step 1: Launch headless `en` with NO pre-started daemon (tests auto-spawn + Direction C + golden) ---
     let en_snap = tmp.path().join("shell_en.png");
