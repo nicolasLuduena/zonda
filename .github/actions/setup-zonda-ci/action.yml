@@ -1,0 +1,221 @@
+name: Setup Zonda CI Environment
+description: >-
+  Provisions Rust 1.99.1 (matching rust-toolchain.toml), Cargo caching,
+  pinned and cached FFmpeg 9.1 SDK, libclang, pkg-config, Mesa lavapipe
+  software Vulkan ICD, and pinned/cached ael.
+
+inputs:
+  rust-version:
+    description: Expected Rust toolchain channel matching rust-toolchain.toml
+    required: false
+    default: "1.99.1"
+  cache-key:
+    description: Shared key suffix for Swatinem/rust-cache isolation across jobs
+    required: false
+    default: "check-and-test"
+  ffmpeg-release-tag:
+    description: Pinned FFmpeg-Builds release tag (end-of-month immutable build)
+    required: false
+    default: "autobuild-2026-11-30-12-45"
+  ffmpeg-archive:
+    description: Pinned FFmpeg 9.1 shared SDK archive filename
+    required: false
+    default: "ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-shared-9.1.tar.xz"
+  ffmpeg-sha256:
+    description: Expected SHA-256 digest of the pinned FFmpeg 9.1 SDK archive
+    required: false
+    default: "85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5"
+  ael-version:
+    description: Pinned 0xff-ai/ael release tag
+    required: false
+    default: "v0.2.0"
+  ael-archive:
+    description: Pinned ael Linux x86_64 archive filename
+    required: false
+    default: "ael-x86_64-unknown-linux-gnu.tar.gz"
+  ael-sha256:
+    description: Expected SHA-256 digest of the pinned ael archive
+    required: false
+    default: "297e39eb608b076fefc2034f05e9b40861d70a663608e2b874427d4cd12f6d29"
+  run-smoke-checks:
+    description: Run toolchain, FFmpeg 9.x, libclang, ael, and lavapipe smoke checks
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Verify rust-toolchain.toml matches pinned Rust channel
+      shell: bash
+      env:
+        EXPECTED_RUST_VERSION: ${{ inputs.rust-version }}
+      run: |
+        set -euo pipefail
+        if [ ! -f rust-toolchain.toml ]; then
+          echo "ERROR: rust-toolchain.toml not found at repository root" >&2
+          exit 1
+        fi
+        if ! grep -Fq "channel = \"${EXPECTED_RUST_VERSION}\"" rust-toolchain.toml; then
+          echo "ERROR: rust-toolchain.toml does not pin channel = \"${EXPECTED_RUST_VERSION}\"" >&2
+          cat rust-toolchain.toml >&2
+          exit 1
+        fi
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ inputs.rust-version }}
+        components: clippy, rustfmt
+
+    - name: Cache Cargo dependencies and build artifacts
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-key }}
+
+    - name: Install libclang, pkg-config, and Mesa lavapipe Vulkan ICD
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -o Acquire::Retries=3
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+          pkg-config \
+          libclang-dev \
+          libvulkan1 \
+          mesa-vulkan-drivers \
+          vulkan-tools
+
+        LIBCLANG_FILE="$(find /usr/lib/llvm-* /usr/lib/x86_64-linux-gnu -maxdepth 3 \( -name 'libclang.so' -o -name 'libclang-*.so' \) 2>/dev/null | head -n 1 || true)"
+        if [ -z "$LIBCLANG_FILE" ] || [ ! -e "$LIBCLANG_FILE" ]; then
+          echo "ERROR: libclang shared library not found after installing libclang-dev" >&2
+          exit 1
+        fi
+        echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
+
+        LVP_ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' 2>/dev/null | sort | head -n 1 || true)"
+        if [ -z "$LVP_ICD" ] || [ ! -f "$LVP_ICD" ]; then
+          echo "ERROR: Mesa lavapipe Vulkan ICD manifest not found under /usr/share/vulkan/icd.d/" >&2
+          ls -la /usr/share/vulkan/icd.d/ >&2 || true
+          exit 1
+        fi
+        echo "VK_ICD_FILENAMES=${LVP_ICD}" >> "$GITHUB_ENV"
+        echo "VK_DRIVER_FILES=${LVP_ICD}" >> "$GITHUB_ENV"
+
+    - name: Cache pinned FFmpeg 9.x SDK
+      id: cache-ffmpeg
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.local/share/zonda-ci/ffmpeg-9.1
+        key: ffmpeg-sdk-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ffmpeg-release-tag }}-${{ inputs.ffmpeg-sha256 }}
+
+    - name: Provision pinned FFmpeg 9.x SDK
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.cache-ffmpeg.outputs.cache-hit }}
+        FFMPEG_RELEASE_TAG: ${{ inputs.ffmpeg-release-tag }}
+        FFMPEG_ARCHIVE: ${{ inputs.ffmpeg-archive }}
+        FFMPEG_SHA256: ${{ inputs.ffmpeg-sha256 }}
+      run: |
+        set -euo pipefail
+        FFMPEG_DIR="${HOME}/.local/share/zonda-ci/ffmpeg-9.1"
+
+        if [ "$CACHE_HIT" != "true" ] || [ ! -f "${FFMPEG_DIR}/lib/pkgconfig/libavcodec.pc" ]; then
+          ARCHIVE_PATH="${RUNNER_TEMP}/${FFMPEG_ARCHIVE}"
+          URL="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE_TAG}/${FFMPEG_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$URL" -o "$ARCHIVE_PATH"
+          printf '%s  %s\n' "$FFMPEG_SHA256" "$ARCHIVE_PATH" | sha256sum -c -
+          rm -rf "$FFMPEG_DIR"
+          mkdir -p "$FFMPEG_DIR"
+          tar -xf "$ARCHIVE_PATH" --strip-components=1 -C "$FFMPEG_DIR"
+          rm -f "$ARCHIVE_PATH"
+        fi
+
+        echo "FFMPEG_DIR=${FFMPEG_DIR}" >> "$GITHUB_ENV"
+        if [ -n "${PKG_CONFIG_PATH:-}" ]; then
+          echo "PKG_CONFIG_PATH=${FFMPEG_DIR}/lib/pkgconfig:${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+        else
+          echo "PKG_CONFIG_PATH=${FFMPEG_DIR}/lib/pkgconfig" >> "$GITHUB_ENV"
+        fi
+        if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+          echo "LD_LIBRARY_PATH=${FFMPEG_DIR}/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        else
+          echo "LD_LIBRARY_PATH=${FFMPEG_DIR}/lib" >> "$GITHUB_ENV"
+        fi
+        echo "${FFMPEG_DIR}/bin" >> "$GITHUB_PATH"
+
+    - name: Cache pinned ael
+      id: cache-ael
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.local/share/zonda-ci/ael
+        key: ael-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ael-version }}-${{ inputs.ael-sha256 }}
+
+    - name: Provision pinned ael
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.cache-ael.outputs.cache-hit }}
+        AEL_VERSION: ${{ inputs.ael-version }}
+        AEL_ARCHIVE: ${{ inputs.ael-archive }}
+        AEL_SHA256: ${{ inputs.ael-sha256 }}
+      run: |
+        set -euo pipefail
+        AEL_DIR="${HOME}/.local/share/zonda-ci/ael"
+
+        if [ "$CACHE_HIT" != "true" ] || [ ! -x "${AEL_DIR}/ael" ]; then
+          ARCHIVE_PATH="${RUNNER_TEMP}/${AEL_ARCHIVE}"
+          URL="https://github.com/0xff-ai/ael/releases/download/${AEL_VERSION}/${AEL_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$URL" -o "$ARCHIVE_PATH"
+          printf '%s  %s\n' "$AEL_SHA256" "$ARCHIVE_PATH" | sha256sum -c -
+          rm -rf "$AEL_DIR"
+          mkdir -p "$AEL_DIR"
+          tar -xzf "$ARCHIVE_PATH" -C "$AEL_DIR"
+          chmod +x "${AEL_DIR}/ael"
+          rm -f "$ARCHIVE_PATH"
+        fi
+
+        echo "${AEL_DIR}" >> "$GITHUB_PATH"
+        echo "AEL_NO_DAEMON=1" >> "$GITHUB_ENV"
+
+    - name: Smoke-check Rust 1.99.1, FFmpeg 9.x, libclang, ael, and lavapipe Vulkan
+      if: inputs.run-smoke-checks == 'true'
+      shell: bash
+      env:
+        EXPECTED_RUST_VERSION: ${{ inputs.rust-version }}
+      run: |
+        set -euo pipefail
+
+        echo "=== Rust toolchain ==="
+        RUSTC_VER="$(rustc --version)"
+        echo "$RUSTC_VER"
+        echo "$RUSTC_VER" | grep -Fq "rustc ${EXPECTED_RUST_VERSION} "
+        cargo clippy --version
+
+        echo "=== FFmpeg 9.x SDK (pkg-config) ==="
+        AVCODEC_VER="$(pkg-config --modversion libavcodec)"
+        AVFORMAT_VER="$(pkg-config --modversion libavformat)"
+        SWSCALE_VER="$(pkg-config --modversion libswscale)"
+        AVCODEC_PREFIX="$(realpath "$(pkg-config --variable=prefix libavcodec)")"
+        EXPECTED_PREFIX="$(realpath "$FFMPEG_DIR")"
+        echo "prefix=${AVCODEC_PREFIX} libavcodec=${AVCODEC_VER} libavformat=${AVFORMAT_VER} libswscale=${SWSCALE_VER}"
+
+        test "$AVCODEC_PREFIX" = "$EXPECTED_PREFIX"
+        test "${AVCODEC_VER%%.*}" -ge 63
+        test "${AVFORMAT_VER%%.*}" -ge 63
+        test "${SWSCALE_VER%%.*}" -ge 10
+        pkg-config --cflags --libs libavcodec libavformat libswscale >/dev/null
+        test -f "${FFMPEG_DIR}/include/libavcodec/avcodec.h"
+        ffmpeg -version | sed -n '1,2p'
+
+        echo "=== libclang ==="
+        echo "LIBCLANG_PATH=${LIBCLANG_PATH}"
+        ls -la "${LIBCLANG_PATH}"/libclang*.so*
+
+        echo "=== ael ==="
+        ael --version
+
+        echo "=== Software Vulkan (lavapipe) ==="
+        echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES}"
+        echo "VK_DRIVER_FILES=${VK_DRIVER_FILES}"
+        VULKAN_SUMMARY="$(env -u DISPLAY -u WAYLAND_DISPLAY vulkaninfo --summary)"
+        echo "$VULKAN_SUMMARY"
+        echo "$VULKAN_SUMMARY" | grep -qiE 'llvmpipe|lavapipe'
+        echo "$VULKAN_SUMMARY" | grep -Fq 'PHYSICAL_DEVICE_TYPE_CPU'

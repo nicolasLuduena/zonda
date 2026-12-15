@@ -13,6 +13,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-doc/tests/acceptance_project_persistence.rs`
 - `crates/zonda/tests/acceptance_cli_and_registry.rs`
 - `crates/zonda/tests/acceptance_workspace_and_ael.rs`
+- `crates/zonda/tests/acceptance_ci_workflow.rs`
 
 ## Threat model and adversarial checks
 
