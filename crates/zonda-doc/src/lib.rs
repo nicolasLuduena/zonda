@@ -22,13 +22,17 @@ pub use bounds::{
 };
 pub use document::{
     ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind,
-    MAX_CANVAS_DIMENSION, MediaKind, MediaStorage, Page, SmartMedia, Transform2D,
+    MAX_CANVAS_DIMENSION, MAX_STATIC_PAGES, MediaKind, MediaStorage, Page, SmartMedia, Transform2D,
 };
 pub use error::DocError;
-pub use eval::{EvaluatedImageLayer, EvaluatedScene, eval_deliverable, eval_static_composition};
+pub use eval::{
+    EvaluatedImageLayer, EvaluatedScene, eval_deliverable, eval_deliverable_pages,
+    eval_static_composition, eval_static_composition_pages,
+};
 pub use media::{
-    ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, import_image_copy,
-    resolve_project_asset_path, resolve_project_export_path, sha256_bytes, sha256_file,
+    ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, format_export_page_rel_path,
+    import_image_copy, resolve_export_path_in_dir, resolve_project_asset_path,
+    resolve_project_export_path, sha256_bytes, sha256_file,
 };
 pub use paths::{validate_no_traversal, validate_project_name, verify_existing_child_within_root};
 pub use project::{

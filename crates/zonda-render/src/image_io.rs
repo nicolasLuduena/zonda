@@ -2,11 +2,16 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::codecs::webp::WebPEncoder;
 use image::{ColorType, ImageEncoder, ImageReader, Limits};
 use zonda_doc::{MAX_CANVAS_DIMENSION, MAX_COPY_IMPORT_BYTES};
 
 use crate::error::RenderError;
+
+/// Default JPEG quality (1–100) for static raster and PDF image exports (`PSNR >= 35 dB`).
+pub const DEFAULT_JPG_QUALITY: u8 = 92;
 
 /// Straight (non-premultiplied) 8-bit sRGB RGBA pixel buffer in row-major order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,8 +88,17 @@ pub fn compare_rgba_images(
     })
 }
 
-/// Deterministically encodes a straight RGBA8 buffer into PNG bytes.
-pub fn encode_png_bytes(img: &RgbaImageBuffer) -> Result<Vec<u8>, RenderError> {
+fn validate_rgba_buffer(img: &RgbaImageBuffer) -> Result<(), RenderError> {
+    if img.width == 0
+        || img.height == 0
+        || img.width > MAX_CANVAS_DIMENSION
+        || img.height > MAX_CANVAS_DIMENSION
+    {
+        return Err(RenderError::InvalidDimensions {
+            width: img.width,
+            height: img.height,
+        });
+    }
     let expected = (img.width as usize)
         .checked_mul(img.height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -98,6 +112,34 @@ pub fn encode_png_bytes(img: &RgbaImageBuffer) -> Result<Vec<u8>, RenderError> {
             actual: img.pixels.len(),
         });
     }
+    Ok(())
+}
+
+/// Converts a straight RGBA8 buffer into opaque RGB8 by compositing transparent pixels over white.
+pub(crate) fn rgba8_to_rgb8_over_white(img: &RgbaImageBuffer) -> Result<Vec<u8>, RenderError> {
+    validate_rgba_buffer(img)?;
+    let pixel_count = (img.width as usize).saturating_mul(img.height as usize);
+    let mut rgb = Vec::with_capacity(pixel_count.saturating_mul(3));
+    for &[r, g, b, a] in img.pixels.as_chunks::<4>().0 {
+        if a == 255 {
+            rgb.extend_from_slice(&[r, g, b]);
+        } else if a == 0 {
+            rgb.extend_from_slice(&[255, 255, 255]);
+        } else {
+            let alpha = u16::from(a);
+            let inv = 255u16.saturating_sub(alpha);
+            let cr = ((u16::from(r) * alpha + 255u16 * inv + 127) / 255) as u8;
+            let cg = ((u16::from(g) * alpha + 255u16 * inv + 127) / 255) as u8;
+            let cb = ((u16::from(b) * alpha + 255u16 * inv + 127) / 255) as u8;
+            rgb.extend_from_slice(&[cr, cg, cb]);
+        }
+    }
+    Ok(rgb)
+}
+
+/// Deterministically encodes a straight RGBA8 buffer into PNG bytes.
+pub fn encode_png_bytes(img: &RgbaImageBuffer) -> Result<Vec<u8>, RenderError> {
+    validate_rgba_buffer(img)?;
 
     let mut out = Vec::new();
     let encoder =
@@ -108,6 +150,43 @@ pub fn encode_png_bytes(img: &RgbaImageBuffer) -> Result<Vec<u8>, RenderError> {
             message: err.to_string(),
         })?;
     Ok(out)
+}
+
+/// Deterministically encodes a straight RGBA8 buffer into baseline JPEG bytes at `quality` (`1..=100`).
+pub fn encode_jpg_bytes(img: &RgbaImageBuffer, quality: u8) -> Result<Vec<u8>, RenderError> {
+    if quality == 0 || quality > 100 {
+        return Err(RenderError::ImageEncode {
+            message: format!("JPEG quality {quality} must be within 1..=100"),
+        });
+    }
+    let rgb = rgba8_to_rgb8_over_white(img)?;
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .write_image(&rgb, img.width, img.height, ColorType::Rgb8.into())
+        .map_err(|err| RenderError::ImageEncode {
+            message: err.to_string(),
+        })?;
+    Ok(out)
+}
+
+/// Deterministically encodes a straight RGBA8 buffer into WebP (`VP8L`) bytes.
+pub fn encode_webp_bytes(img: &RgbaImageBuffer) -> Result<Vec<u8>, RenderError> {
+    validate_rgba_buffer(img)?;
+    let mut out = Vec::new();
+    let encoder = WebPEncoder::new_lossless(&mut out);
+    encoder
+        .write_image(&img.pixels, img.width, img.height, ColorType::Rgba8.into())
+        .map_err(|err| RenderError::ImageEncode {
+            message: err.to_string(),
+        })?;
+    Ok(out)
+}
+
+/// Decodes bounded image bytes (PNG, JPEG, WebP, BMP) into straight RGBA8 pixels with pre-decode
+/// dimension & allocation limits.
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
+    decode_image_bytes_bounded(bytes)
 }
 
 /// Decodes bounded PNG bytes into straight RGBA8 pixels with pre-decode dimension & allocation limits.
@@ -251,5 +330,49 @@ mod tests {
         let bytes = encode_png_bytes(&img).expect("encode");
         let decoded = decode_png_bytes(&bytes).expect("decode");
         assert_eq!(decoded, img);
+    }
+
+    #[test]
+    fn jpg_and_webp_encode_decode_roundtrip_and_quality_bounds() {
+        let mut pixels = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                pixels.extend_from_slice(&[x * 16, y * 16, 128, 255]);
+            }
+        }
+        let img = RgbaImageBuffer::new(16, 16, pixels).expect("valid buffer");
+
+        assert!(encode_jpg_bytes(&img, 0).is_err());
+        assert!(encode_jpg_bytes(&img, 101).is_err());
+
+        let jpg_bytes = encode_jpg_bytes(&img, DEFAULT_JPG_QUALITY).expect("encode jpg");
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let jpg_decoded = decode_image_bytes(&jpg_bytes).expect("decode jpg");
+        let jpg_metrics = compare_rgba_images(&img, &jpg_decoded).expect("compare jpg");
+        assert!(
+            jpg_metrics.psnr_db >= 35.0,
+            "JPG PSNR below threshold: {:.2} dB",
+            jpg_metrics.psnr_db
+        );
+
+        let webp_bytes = encode_webp_bytes(&img).expect("encode webp");
+        assert!(webp_bytes.len() >= 12 && &webp_bytes[0..4] == b"RIFF" && &webp_bytes[8..12] == b"WEBP");
+        let webp_decoded = decode_image_bytes(&webp_bytes).expect("decode webp");
+        assert_eq!(webp_decoded, img);
+    }
+
+    #[test]
+    fn rgba8_to_rgb8_over_white_flattens_alpha_deterministically() {
+        let img = RgbaImageBuffer::new(
+            2,
+            1,
+            vec![
+                0, 0, 0, 0, // fully transparent -> white
+                100, 50, 200, 255, // fully opaque -> exact
+            ],
+        )
+        .expect("valid buffer");
+        let rgb = rgba8_to_rgb8_over_white(&img).expect("flatten");
+        assert_eq!(rgb, vec![255, 255, 255, 100, 50, 200]);
     }
 }

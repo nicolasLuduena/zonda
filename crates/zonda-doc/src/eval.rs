@@ -33,11 +33,24 @@ pub struct EvaluatedScene {
     pub layers: Vec<EvaluatedImageLayer>,
 }
 
-/// Purely evaluates a 1-Page static [`Composition`] at `t = 0` without I/O or timeline overhead.
+/// Purely evaluates page 0 of a static [`Composition`] at `t = 0` without I/O or timeline overhead.
 pub fn eval_static_composition(
     project: &Project,
     composition_id: &str,
 ) -> Result<EvaluatedScene, DocError> {
+    let pages = eval_static_composition_pages(project, composition_id)?;
+    pages.into_iter().next().ok_or(DocError::InvalidField {
+        field: "composition.pages",
+        reason: "static composition is missing page 0",
+    })
+}
+
+/// Purely evaluates all ordered [`Page`]s of a static [`Composition`] at `t = 0` without I/O or
+/// timeline overhead.
+pub fn eval_static_composition_pages(
+    project: &Project,
+    composition_id: &str,
+) -> Result<Vec<EvaluatedScene>, DocError> {
     project.validate()?;
     let composition =
         project
@@ -48,14 +61,32 @@ pub fn eval_static_composition(
                 id: composition_id.to_string(),
             })?;
 
-    eval_composition_inner(project, composition, None)
+    eval_composition_pages_inner(project, composition, None)
 }
 
-/// Purely evaluates a [`Deliverable`] referencing a 1-Page static [`Composition`] at `t = 0`.
+/// Purely evaluates page 0 of a [`Deliverable`] referencing a static [`Composition`] at `t = 0`.
 pub fn eval_deliverable(
     project: &Project,
     deliverable_id: &str,
 ) -> Result<EvaluatedScene, DocError> {
+    let pages = eval_deliverable_pages(project, deliverable_id)?;
+    pages.into_iter().next().ok_or(DocError::InvalidField {
+        field: "composition.pages",
+        reason: "static composition is missing page 0",
+    })
+}
+
+/// Purely evaluates all ordered [`Page`]s of a [`Deliverable`] referencing a static [`Composition`]
+/// at `t = 0`.
+///
+/// When all pages share identical canvas dimensions, the deliverable's `(width, height)` determines
+/// each page's `(output_width, output_height)`. When pages have heterogeneous dimensions, each page
+/// preserves its own `(page.width, page.height)` so multi-page exports (including PDF) match per-page
+/// dimensions without distortion.
+pub fn eval_deliverable_pages(
+    project: &Project,
+    deliverable_id: &str,
+) -> Result<Vec<EvaluatedScene>, DocError> {
     project.validate()?;
     let deliverable =
         project
@@ -84,35 +115,61 @@ pub fn eval_deliverable(
                 id: composition_id.clone(),
             })?;
 
-    eval_composition_inner(project, composition, Some((*width, *height)))
+    let uniform_page_dims = match &composition.body {
+        CompositionKind::Static { pages } => pages
+            .first()
+            .is_some_and(|first| pages.iter().all(|p| p.width == first.width && p.height == first.height)),
+    };
+    let output_override = if uniform_page_dims {
+        Some((*width, *height))
+    } else {
+        None
+    };
+
+    eval_composition_pages_inner(project, composition, output_override)
 }
 
-fn eval_composition_inner(
+fn eval_composition_pages_inner(
     project: &Project,
     composition: &Composition,
     output_override: Option<(u32, u32)>,
-) -> Result<EvaluatedScene, DocError> {
+) -> Result<Vec<EvaluatedScene>, DocError> {
     let Composition {
         id: composition_id,
         name: _,
         body,
     } = composition;
 
-    let page = match body {
+    let pages = match body {
         CompositionKind::Static { pages } => {
-            if pages.len() != 1 {
+            if pages.is_empty() {
                 return Err(DocError::InvalidField {
                     field: "composition.pages",
-                    reason: "static composition must contain exactly 1 page in A2",
+                    reason: "static composition must contain at least 1 page",
                 });
             }
-            pages.first().ok_or(DocError::InvalidField {
-                field: "composition.pages",
-                reason: "static composition is missing page 0",
-            })?
+            pages
         }
     };
 
+    let mut evaluated = Vec::with_capacity(pages.len());
+    for page in pages {
+        evaluated.push(eval_page_inner(
+            project,
+            composition_id,
+            page,
+            output_override,
+        )?);
+    }
+    Ok(evaluated)
+}
+
+fn eval_page_inner(
+    project: &Project,
+    composition_id: &str,
+    page: &Page,
+    output_override: Option<(u32, u32)>,
+) -> Result<EvaluatedScene, DocError> {
     let Page {
         id: page_id,
         name: _,
@@ -164,7 +221,7 @@ fn eval_composition_inner(
 
     Ok(EvaluatedScene {
         time_ticks: 0,
-        composition_id: composition_id.clone(),
+        composition_id: composition_id.to_string(),
         page_id: page_id.clone(),
         canvas_width: *canvas_width,
         canvas_height: *canvas_height,

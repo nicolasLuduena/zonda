@@ -4,7 +4,9 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::document::{MAX_CANVAS_DIMENSION, MediaKind, MediaStorage, SmartMedia, validate_identifier};
+use crate::document::{
+    ExportFormat, MAX_CANVAS_DIMENSION, MediaKind, MediaStorage, SmartMedia, validate_identifier,
+};
 use crate::error::DocError;
 use crate::paths::{validate_no_traversal, verify_existing_child_within_root};
 use crate::project::write_atomic;
@@ -170,15 +172,7 @@ pub fn resolve_project_asset_path(
     Ok(current)
 }
 
-/// Validates and resolves an export output path strictly inside canonical `<project>/exports/`.
-///
-/// Rejects empty paths, NUL bytes, backslashes, `..` traversal, absolute paths, and symlinked
-/// `exports/` or ancestor directories escaping the project root.
-pub fn resolve_project_export_path(
-    project_dir: &Path,
-    export_rel_path: &str,
-) -> Result<PathBuf, DocError> {
-    validate_no_traversal(project_dir)?;
+fn validate_export_relative_segments(export_rel_path: &str) -> Result<Vec<String>, DocError> {
     if export_rel_path.is_empty()
         || export_rel_path.contains('\0')
         || export_rel_path.contains('\\')
@@ -224,6 +218,96 @@ pub fn resolve_project_export_path(
             path: rel.to_path_buf(),
         });
     }
+    Ok(segments)
+}
+
+fn strip_format_extension(file_name: &str, format: ExportFormat) -> &str {
+    let lower = file_name.to_ascii_lowercase();
+    let suffix_len = match format {
+        ExportFormat::Png if lower.ends_with(".png") => 4,
+        ExportFormat::Jpg if lower.ends_with(".jpg") => 4,
+        ExportFormat::Jpg if lower.ends_with(".jpeg") => 5,
+        ExportFormat::Webp if lower.ends_with(".webp") => 5,
+        ExportFormat::Pdf if lower.ends_with(".pdf") => 4,
+        ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Webp | ExportFormat::Pdf => 0,
+    };
+    if suffix_len > 0 {
+        file_name
+            .get(..file_name.len().saturating_sub(suffix_len))
+            .unwrap_or(file_name)
+    } else {
+        file_name
+    }
+}
+
+/// Computes a deterministic, traversal-checked relative export path for a given page index.
+///
+/// - For [`ExportFormat::Pdf`] or single-page raster exports (`page_count == 1`), returns a single
+///   relative filename (appending `.<ext>` if the final segment has no extension).
+/// - For multi-page raster exports (`page_count > 1`), appends `-page-XX.<ext>` with 1-based
+///   zero-padded numbering (at least 2 digits, e.g. `<deliverable>-page-01.jpg`).
+pub fn format_export_page_rel_path(
+    base_rel_path: &str,
+    format: ExportFormat,
+    page_index: usize,
+    page_count: usize,
+) -> Result<String, DocError> {
+    let mut segments = validate_export_relative_segments(base_rel_path)?;
+    if page_count == 0 || page_index >= page_count {
+        return Err(DocError::InvalidField {
+            field: "export.page_index",
+            reason: "page index out of bounds for export",
+        });
+    }
+
+    let ext = format.extension();
+    let last_seg = segments.pop().ok_or_else(|| DocError::PathTraversal {
+        path: PathBuf::from(base_rel_path),
+    })?;
+    if last_seg.starts_with('.') {
+        return Err(DocError::PathTraversal {
+            path: PathBuf::from(base_rel_path),
+        });
+    }
+
+    let final_name = if format == ExportFormat::Pdf || page_count == 1 {
+        let stem = strip_format_extension(&last_seg, format);
+        if stem.trim().is_empty() || stem == "." || stem == ".." {
+            return Err(DocError::PathTraversal {
+                path: PathBuf::from(base_rel_path),
+            });
+        }
+        if last_seg.contains('.') {
+            last_seg
+        } else {
+            format!("{last_seg}.{ext}")
+        }
+    } else {
+        let stem = strip_format_extension(&last_seg, format);
+        if stem.trim().is_empty() || stem == "." || stem == ".." {
+            return Err(DocError::PathTraversal {
+                path: PathBuf::from(base_rel_path),
+            });
+        }
+        let pad_width = page_count.to_string().len().max(2);
+        let page_num = page_index.saturating_add(1);
+        format!("{stem}-page-{page_num:0pad_width$}.{ext}")
+    };
+
+    segments.push(final_name);
+    Ok(segments.join("/"))
+}
+
+/// Validates and resolves an export output path strictly inside canonical `<project>/exports/`.
+///
+/// Rejects empty paths, NUL bytes, backslashes, `..` traversal, absolute paths, and symlinked
+/// `exports/` or ancestor directories escaping the project root.
+pub fn resolve_project_export_path(
+    project_dir: &Path,
+    export_rel_path: &str,
+) -> Result<PathBuf, DocError> {
+    validate_no_traversal(project_dir)?;
+    let segments = validate_export_relative_segments(export_rel_path)?;
 
     let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
         path: project_dir.to_path_buf(),
@@ -236,7 +320,7 @@ pub fn resolve_project_export_path(
     }
 
     // Verify `<project>/exports` does not symlink outside `<project>` without creating directories yet.
-    let mut current = match verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
+    let exports_root = match verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
     {
         Some(existing) => {
             if !existing.is_dir() {
@@ -246,11 +330,118 @@ pub fn resolve_project_export_path(
         }
         None => canonical_project.join(EXPORTS_DIR_NAME),
     };
-    let exports_root = current.clone();
 
-    // Walk existing prefixes/file inside `exports/` to ensure zero symlink escapes.
+    resolve_segments_within_root(&exports_root, &segments, Path::new(export_rel_path))
+}
+
+/// Validates and resolves a relative export output path strictly inside an explicit validated
+/// `output_dir` without creating any directories or files.
+///
+/// Rejects traversal (`..`), NUL bytes, backslashes, absolute relative targets, and symlink escapes
+/// outside `output_dir`.
+pub fn resolve_export_path_in_dir(
+    output_dir: &Path,
+    export_rel_path: &str,
+) -> Result<PathBuf, DocError> {
+    validate_no_traversal(output_dir)?;
+    let segments = validate_export_relative_segments(export_rel_path)?;
+
+    let resolved_base = match fs::symlink_metadata(output_dir) {
+        Ok(_) => {
+            let canonical_base = fs::canonicalize(output_dir).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    DocError::PathTraversal {
+                        path: output_dir.to_path_buf(),
+                    }
+                } else {
+                    DocError::Io {
+                        path: output_dir.to_path_buf(),
+                        source: err,
+                    }
+                }
+            })?;
+            if !canonical_base.is_dir() {
+                return Err(DocError::NotADirectory {
+                    path: canonical_base,
+                });
+            }
+            canonical_base
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            resolve_nonexistent_dir_anchor(output_dir)?
+        }
+        Err(source) => {
+            return Err(DocError::Io {
+                path: output_dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    resolve_segments_within_root(&resolved_base, &segments, Path::new(export_rel_path))
+}
+
+fn resolve_nonexistent_dir_anchor(target_dir: &Path) -> Result<PathBuf, DocError> {
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = target_dir.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                let canonical = fs::canonicalize(&cursor).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        DocError::PathTraversal {
+                            path: cursor.clone(),
+                        }
+                    } else {
+                        DocError::Io {
+                            path: cursor.clone(),
+                            source: err,
+                        }
+                    }
+                })?;
+                if !canonical.is_dir() {
+                    return Err(DocError::NotADirectory { path: canonical });
+                }
+                let mut anchored = canonical;
+                for seg in missing_tail.into_iter().rev() {
+                    anchored.push(seg);
+                }
+                return Ok(anchored);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name().map(std::ffi::OsStr::to_os_string) else {
+                    return Err(DocError::PathTraversal {
+                        path: target_dir.to_path_buf(),
+                    });
+                };
+                missing_tail.push(name);
+                if !cursor.pop() {
+                    return Err(DocError::PathTraversal {
+                        path: target_dir.to_path_buf(),
+                    });
+                }
+                if cursor.as_os_str().is_empty() {
+                    cursor = PathBuf::from(".");
+                }
+            }
+            Err(source) => {
+                return Err(DocError::Io {
+                    path: cursor,
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn resolve_segments_within_root(
+    root_dir: &Path,
+    segments: &[String],
+    original_rel: &Path,
+) -> Result<PathBuf, DocError> {
+    let mut current = root_dir.to_path_buf();
     let last_idx = segments.len().saturating_sub(1);
-    let mut missing_ancestor = !exports_root.exists();
+    let mut missing_ancestor = !root_dir.exists();
     for (idx, seg) in segments.iter().enumerate() {
         if missing_ancestor {
             current = current.join(seg);
@@ -258,9 +449,9 @@ pub fn resolve_project_export_path(
         }
         match verify_existing_child_within_root(&current, seg)? {
             Some(existing) => {
-                if !existing.starts_with(&exports_root) {
+                if !existing.starts_with(root_dir) {
                     return Err(DocError::PathTraversal {
-                        path: rel.to_path_buf(),
+                        path: original_rel.to_path_buf(),
                     });
                 }
                 if idx < last_idx && !existing.is_dir() {
@@ -743,5 +934,57 @@ mod tests {
             fs::read(project_dir.join(&disambiguated.asset_path)).expect("read disambiguated"),
             bytes_b
         );
+    }
+
+    #[test]
+    fn format_export_page_rel_path_rejects_empty_stems_and_handles_padding() {
+        for bad in [".png", ".jpg", ".webp", ".pdf", "sub/.png"] {
+            assert!(
+                matches!(
+                    format_export_page_rel_path(bad, ExportFormat::Png, 0, 1),
+                    Err(DocError::PathTraversal { .. })
+                ),
+                "expected PathTraversal for single-page `{bad}`"
+            );
+            assert!(
+                matches!(
+                    format_export_page_rel_path(bad, ExportFormat::Pdf, 0, 3),
+                    Err(DocError::PathTraversal { .. })
+                ),
+                "expected PathTraversal for pdf `{bad}`"
+            );
+        }
+        assert_eq!(
+            format_export_page_rel_path("carousel", ExportFormat::Pdf, 0, 3).expect("pdf default"),
+            "carousel.pdf"
+        );
+        assert_eq!(
+            format_export_page_rel_path("deck", ExportFormat::Jpg, 99, 100).expect("3-digit pad"),
+            "deck-page-100.jpg"
+        );
+        assert_eq!(
+            format_export_page_rel_path("deck", ExportFormat::Jpg, 0, 100).expect("3-digit pad 1"),
+            "deck-page-001.jpg"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_export_path_in_dir_rejects_dangling_symlink_as_path_traversal() {
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let dangling = tmp.path().join("dangling-out");
+        symlink(tmp.path().join("does-not-exist"), &dangling).expect("dangling symlink");
+
+        let err = resolve_export_path_in_dir(&dangling, "deck.pdf")
+            .expect_err("dangling symlink output_dir must be rejected");
+        assert!(matches!(err, DocError::PathTraversal { .. }));
+
+        let nested_under_dangling = dangling.join("sub");
+        let err_nested = resolve_export_path_in_dir(&nested_under_dangling, "deck.pdf")
+            .expect_err("nested path under dangling symlink must be rejected");
+        assert!(matches!(err_nested, DocError::PathTraversal { .. }));
     }
 }
