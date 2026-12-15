@@ -19,18 +19,18 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_doc::{
     CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
-    init_project_in_dir, init_project_in_root, read_bounded_file, read_copy_docs,
-    resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset, sha256_bytes,
-    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
-    verify_existing_child_within_root,
+    init_project_in_dir, init_project_in_root, load_project_dir_with_limits, read_bounded_file,
+    read_copy_docs, resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
+    sha256_bytes, validate_bcp47_language_tag, validate_identifier, validate_label,
+    validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{MediaError, extract_audio_to_wav};
 use zonda_plugin::{
     BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, GlobalSkillsState, MediaToolKind, PluginError,
-    PluginRegistry, SkillStateScope, build_set_project_skill_enabled_transaction,
-    build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
-    validate_skill_id,
+    PluginRegistry, ProjectSkillsExt, SkillStateScope,
+    build_set_project_skill_enabled_transaction, build_transcript_caption_transaction,
+    parse_whisper_output_bytes, read_project_skills_ext, validate_skill_id,
 };
 use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
 use zonda_render::{OffscreenGpu, RenderError};
@@ -398,6 +398,52 @@ impl AppState {
         }
         Self::insert_bounded_plugin_cache(&mut cache, key, discovered.clone());
         Ok(discovered)
+    }
+
+    /// Recomputes per-project skill overrides from the authoritative open session (or `zonda.json`
+    /// on disk) without rescanning `.md` files so undo/redo/snapshot restore/direct `SetProjectExt`
+    /// transactions and external `zonda.json` edits never leave cached skill state stale.
+    async fn refresh_project_skill_state(
+        &self,
+        registry: &mut PluginRegistry,
+        project_dir: Option<&Path>,
+    ) {
+        let Some(canonical_proj) = project_dir else {
+            return;
+        };
+
+        let open_session = {
+            let map = self.sessions.lock().await;
+            map.get(canonical_proj).cloned()
+        };
+
+        let project_ext: Option<ProjectSkillsExt> = if let Some(session_lock) = open_session {
+            let mut session = session_lock.lock().await;
+            let _ = self.reload_session_and_notify(canonical_proj, &mut session);
+            read_project_skills_ext(session.engine.project())
+                .ok()
+                .flatten()
+        } else {
+            let proj_path = canonical_proj.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let has_project_file =
+                    verify_existing_child_within_root(&proj_path, PROJECT_FILE_NAME)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if !has_project_file {
+                    return None;
+                }
+                load_project_dir_with_limits(&proj_path, ParseLimits::default())
+                    .ok()
+                    .and_then(|(_dir, project)| read_project_skills_ext(&project).ok().flatten())
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+
+        registry.apply_project_disable_state(project_ext.as_ref());
     }
 
     pub(crate) async fn reload_plugins(
@@ -1045,9 +1091,12 @@ async fn handle_list_plugins(
 ) -> Result<Json<PluginsResponse>, ApiError> {
     let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
     let project_dir = AppState::normalize_optional_project_dir(query.project.as_deref())?;
-    let registry = state
+    let mut registry = state
         .get_or_load_plugins(&cfg_dir, project_dir.as_deref())
         .await?;
+    state
+        .refresh_project_skill_state(&mut registry, project_dir.as_deref())
+        .await;
     Ok(Json(PluginsResponse::from(&registry)))
 }
 
@@ -1073,9 +1122,12 @@ async fn handle_list_skills(
     }
     let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
     let project_dir = AppState::normalize_optional_project_dir(query.project.as_deref())?;
-    let registry = state
+    let mut registry = state
         .get_or_load_plugins(&cfg_dir, project_dir.as_deref())
         .await?;
+    state
+        .refresh_project_skill_state(&mut registry, project_dir.as_deref())
+        .await;
     Ok(Json(SkillsResponse::from_registry(
         &registry,
         query.active_only.unwrap_or(false),
@@ -1143,14 +1195,19 @@ async fn handle_toggle_skill(
                 }
             }
             let view_key = (cfg_key, project_dir.clone());
-            if let Some(existing) = cache.get(&view_key).cloned() {
+            let mut updated = if let Some(existing) = cache.get(&view_key).cloned() {
                 existing
             } else {
                 let mut updated = initial_registry;
                 updated.apply_global_disable_state(&global_state);
                 AppState::insert_bounded_plugin_cache(&mut cache, view_key, updated.clone());
                 updated
-            }
+            };
+            drop(cache);
+            state
+                .refresh_project_skill_state(&mut updated, project_dir.as_deref())
+                .await;
+            updated
         }
         SkillStateScope::Project => {
             let Some(canonical_proj) = project_dir.clone() else {
