@@ -15,10 +15,11 @@ mod eval;
 mod media;
 mod paths;
 mod project;
+mod variables;
 
 pub use bounds::{
     DEFAULT_MAX_JSON_BYTES, DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file,
-    validate_json_depth,
+    validate_json_depth, validate_json_value_depth,
 };
 pub use document::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind,
@@ -44,4 +45,9 @@ pub use project::{
     INTERNALS_DIR_NAME, PROJECT_FILE_NAME, Project, SCHEMA_VERSION, init_project_in_dir,
     init_project_in_root, load_project_dir, load_project_dir_with_limits, save_project_dir,
     write_atomic,
+};
+pub use variables::{
+    LayerProperty, LayerVariableBinding, MAX_EXT_ENTRIES, MAX_EXT_NAMESPACE_BYTES,
+    MAX_VARIABLE_BINDINGS, MAX_VARIABLE_ID_BYTES, MAX_VARIABLE_STRING_BYTES, MAX_VARIABLES,
+    Variable, VariableId, VariableType, VariableValue, validate_ext_map, validate_ext_namespace,
 };

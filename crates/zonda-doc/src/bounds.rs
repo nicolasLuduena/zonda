@@ -63,6 +63,42 @@ pub fn validate_json_depth(bytes: &[u8], max_depth: usize) -> Result<(), DocErro
     Ok(())
 }
 
+/// Validates JSON container nesting depth of an already-parsed [`serde_json::Value`] using an
+/// iterative stack walk (no recursion) against `max_depth`.
+pub fn validate_json_value_depth(
+    value: &serde_json::Value,
+    max_depth: usize,
+) -> Result<(), DocError> {
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
+    while let Some((current, depth)) = stack.pop() {
+        match current {
+            serde_json::Value::Array(items) => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > max_depth {
+                    return Err(DocError::NestingTooDeep { max_depth });
+                }
+                for item in items {
+                    stack.push((item, next_depth));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let next_depth = depth.saturating_add(1);
+                if next_depth > max_depth {
+                    return Err(DocError::NestingTooDeep { max_depth });
+                }
+                for item in map.values() {
+                    stack.push((item, next_depth));
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Reads a file from disk while enforcing `limits.max_bytes` prior to full allocation
 /// via both metadata inspection and bounded `Read::take`.
 pub fn read_bounded_file(path: &Path, limits: ParseLimits) -> Result<Vec<u8>, DocError> {

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::variables::{LayerProperty, VariableType};
+
 /// Structured errors returned by `zonda-doc` persistence, validation, and path guards.
 #[derive(Debug, thiserror::Error)]
 pub enum DocError {
@@ -38,6 +40,23 @@ pub enum DocError {
 
     #[error("missing {kind} reference `{id}`")]
     MissingReference { kind: &'static str, id: String },
+
+    #[error("variable `{variable_id}` has type `{actual}` (expected `{expected}`)")]
+    VariableTypeMismatch {
+        variable_id: String,
+        expected: VariableType,
+        actual: VariableType,
+    },
+
+    #[error("cannot bind property `{property}` on layer `{layer_id}`: {reason}")]
+    UnsupportedBindingTarget {
+        layer_id: String,
+        property: LayerProperty,
+        reason: &'static str,
+    },
+
+    #[error("string variable exceeds maximum allowed length ({actual} bytes > {max} bytes)")]
+    VariableStringTooLong { actual: usize, max: usize },
 
     #[error("JSON nesting depth exceeds maximum allowed depth of {max_depth}")]
     NestingTooDeep { max_depth: usize },

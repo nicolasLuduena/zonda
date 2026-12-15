@@ -160,6 +160,22 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             namespace: _,
             old_value: _,
             new_value: _,
+        }
+        | DiffOp::VariableDefined { variable: _ }
+        | DiffOp::VariableUpdated {
+            variable_id: _,
+            old_value: _,
+            new_value: _,
+            old_ext: _,
+            new_ext: _,
+        }
+        | DiffOp::LayerVariableBound {
+            composition_id: _,
+            page_id: _,
+            layer_id: _,
+            property: _,
+            old_variable_id: _,
+            new_variable_id: _,
         } => true,
         DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::LayerRemoved {
@@ -167,7 +183,8 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             page_id: _,
             index: _,
             layer_id: _,
-        } => false,
+        }
+        | DiffOp::VariableRemoved { variable_id: _ } => false,
     }
 }
 
@@ -287,6 +304,38 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             namespace: namespace.clone(),
             old_value: new_value.clone(),
             new_value: old_value.clone(),
+        }),
+        DiffOp::VariableDefined { variable } => Some(DiffOp::VariableRemoved {
+            variable_id: variable.id.clone(),
+        }),
+        DiffOp::VariableRemoved { variable_id: _ } => None,
+        DiffOp::VariableUpdated {
+            variable_id,
+            old_value,
+            new_value,
+            old_ext,
+            new_ext,
+        } => Some(DiffOp::VariableUpdated {
+            variable_id: variable_id.clone(),
+            old_value: new_value.clone(),
+            new_value: old_value.clone(),
+            old_ext: new_ext.clone(),
+            new_ext: old_ext.clone(),
+        }),
+        DiffOp::LayerVariableBound {
+            composition_id,
+            page_id,
+            layer_id,
+            property,
+            old_variable_id,
+            new_variable_id,
+        } => Some(DiffOp::LayerVariableBound {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            property: *property,
+            old_variable_id: new_variable_id.clone(),
+            new_variable_id: old_variable_id.clone(),
         }),
     }
 }

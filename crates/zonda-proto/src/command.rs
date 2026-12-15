@@ -1,14 +1,16 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    Deliverable, DocError, ExportFormat, Layer, LayerKind, MAX_CANVAS_DIMENSION,
-    MAX_TEXT_LAYER_BYTES, Project, Transform2D, validate_bcp47_language_tag, validate_identifier,
+    Deliverable, DocError, ExportFormat, Layer, LayerKind, LayerProperty, MAX_CANVAS_DIMENSION,
+    MAX_TEXT_LAYER_BYTES, Project, Transform2D, Variable, VariableId, VariableValue,
+    validate_bcp47_language_tag, validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace,
+    validate_identifier, validate_json_value_depth as doc_validate_json_value_depth,
     validate_label,
 };
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::error::ProtoError;
-
-const MAX_EXT_NAMESPACE_BYTES: usize = 256;
 
 /// A single typed, validated intent describing one atomic edit operation against a Zonda document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +89,29 @@ pub enum Command {
         namespace: String,
         #[serde(default)]
         value: Option<serde_json::Value>,
+    },
+
+    /// Defines a new generic [`Variable`] / Token in `Project.variables`.
+    DefineVariable { variable: Variable },
+
+    /// Updates the typed [`VariableValue`] (and optionally namespaced `ext` metadata) of an
+    /// existing [`Variable`], preserving its [`zonda_doc::VariableType`].
+    SetVariable {
+        variable_id: VariableId,
+        value: VariableValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ext: Option<BTreeMap<String, serde_json::Value>>,
+    },
+
+    /// Binds (when `Some`) or unbinds (when `None`) a [`LayerProperty`] on an unlocked [`Layer`]
+    /// to an existing typed [`Variable`].
+    BindLayerVariable {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        property: LayerProperty,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variable_id: Option<VariableId>,
     },
 }
 
@@ -190,6 +215,44 @@ impl Command {
                 validate_ext_namespace(namespace, "command.namespace")?;
                 if let Some(val) = value {
                     validate_json_value_depth(val, DEFAULT_MAX_PROTO_JSON_DEPTH)?;
+                }
+                Ok(())
+            }
+            Self::DefineVariable { variable } => {
+                validate_variable_proto(variable)?;
+                Ok(())
+            }
+            Self::SetVariable {
+                variable_id,
+                value,
+                ext,
+            } => {
+                variable_id.validate("command.variable_id")?;
+                value.validate()?;
+                if let Some(map) = ext {
+                    validate_ext_map_proto(map, "command.ext")?;
+                }
+                Ok(())
+            }
+            Self::BindLayerVariable {
+                composition_id,
+                page_id,
+                layer_id,
+                property,
+                variable_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                match property {
+                    LayerProperty::TextColor
+                    | LayerProperty::TextFontFamily
+                    | LayerProperty::TextFontSize
+                    | LayerProperty::TextContent
+                    | LayerProperty::Opacity => {}
+                }
+                if let Some(var_id) = variable_id {
+                    var_id.validate("command.variable_id")?;
                 }
                 Ok(())
             }
@@ -334,61 +397,40 @@ pub(crate) fn validate_ext_namespace(
     namespace: &str,
     field: &'static str,
 ) -> Result<(), ProtoError> {
-    validate_identifier(namespace, field)?;
-    if namespace.len() > MAX_EXT_NAMESPACE_BYTES {
-        return Err(ProtoError::InvalidField {
-            field,
-            reason: "extension namespace exceeds maximum length",
-        });
-    }
-    if namespace.chars().any(char::is_whitespace) {
-        return Err(ProtoError::InvalidField {
-            field,
-            reason: "extension namespace cannot contain whitespace",
-        });
-    }
-    let segments: Vec<&str> = namespace.split('.').collect();
-    if segments.len() < 2 || segments.iter().any(|seg| seg.is_empty()) {
-        return Err(ProtoError::InvalidField {
-            field,
-            reason: "extension namespace must contain at least two non-empty dot-separated segments",
-        });
-    }
-    Ok(())
+    doc_validate_ext_namespace(namespace, field).map_err(|err| match err {
+        DocError::InvalidField { field, reason } => ProtoError::InvalidField { field, reason },
+        other => ProtoError::Doc(other),
+    })
 }
 
 pub(crate) fn validate_json_value_depth(
     value: &serde_json::Value,
     max_depth: usize,
 ) -> Result<(), ProtoError> {
-    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
-    while let Some((current, depth)) = stack.pop() {
-        match current {
-            serde_json::Value::Array(items) => {
-                let next_depth = depth.saturating_add(1);
-                if next_depth > max_depth {
-                    return Err(ProtoError::NestingTooDeep { max_depth });
-                }
-                for item in items {
-                    stack.push((item, next_depth));
-                }
-            }
-            serde_json::Value::Object(map) => {
-                let next_depth = depth.saturating_add(1);
-                if next_depth > max_depth {
-                    return Err(ProtoError::NestingTooDeep { max_depth });
-                }
-                for item in map.values() {
-                    stack.push((item, next_depth));
-                }
-            }
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::String(_) => {}
-        }
-    }
-    Ok(())
+    doc_validate_json_value_depth(value, max_depth).map_err(|err| match err {
+        DocError::NestingTooDeep { max_depth } => ProtoError::NestingTooDeep { max_depth },
+        other => ProtoError::Doc(other),
+    })
+}
+
+pub(crate) fn validate_ext_map_proto(
+    ext: &BTreeMap<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<(), ProtoError> {
+    validate_ext_map(ext, field, DEFAULT_MAX_PROTO_JSON_DEPTH).map_err(|err| match err {
+        DocError::NestingTooDeep { max_depth } => ProtoError::NestingTooDeep { max_depth },
+        DocError::InvalidField { field, reason } => ProtoError::InvalidField { field, reason },
+        other => ProtoError::Doc(other),
+    })
+}
+
+pub(crate) fn validate_variable_proto(variable: &Variable) -> Result<(), ProtoError> {
+    variable
+        .validate_with_depth(DEFAULT_MAX_PROTO_JSON_DEPTH)
+        .map_err(|err| match err {
+            DocError::NestingTooDeep { max_depth } => ProtoError::NestingTooDeep { max_depth },
+            other => ProtoError::Doc(other),
+        })
 }
 
 pub(crate) fn validate_deliverable_static(deliverable: &Deliverable) -> Result<(), ProtoError> {

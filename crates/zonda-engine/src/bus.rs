@@ -1,4 +1,7 @@
-use zonda_doc::{Composition, CompositionKind, Layer, Page, Project, validate_label};
+use zonda_doc::{
+    Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer, MAX_VARIABLE_BINDINGS,
+    MAX_VARIABLES, Page, Project, validate_ext_map, validate_label,
+};
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
 };
@@ -254,6 +257,41 @@ impl CommandBus {
         self.revision = next_revision;
 
         Ok(diff)
+    }
+}
+
+fn find_page<'a>(
+    project: &'a Project,
+    composition_id: &str,
+    page_id: &str,
+) -> Result<&'a Page, EngineError> {
+    let composition =
+        project
+            .compositions
+            .get(composition_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "composition",
+                id: composition_id.to_string(),
+            })?;
+    let Composition {
+        id: _,
+        name: _,
+        body,
+    } = composition;
+    match body {
+        CompositionKind::Static { pages } => pages
+            .iter()
+            .find(|page| page.id == page_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "page",
+                id: page_id.to_string(),
+            }),
+        CompositionKind::Timed { timeline: _ } => {
+            Err(EngineError::Doc(DocError::InvalidField {
+                field: "composition_id",
+                reason: "page commands require a static composition",
+            }))
+        }
     }
 }
 
@@ -655,6 +693,156 @@ fn apply_command(project: &mut Project, cmd: Command) -> Result<(DiffOp, DiffOp)
                 },
             ))
         }
+        Command::DefineVariable { variable } => {
+            variable.validate()?;
+            if project.variables.contains_key(&variable.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "variable",
+                    id: variable.id.as_str().to_string(),
+                });
+            }
+            if project.variables.len() >= MAX_VARIABLES {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "variables",
+                    reason: "project exceeds maximum allowed variable definitions",
+                }));
+            }
+            let variable_id = variable.id.clone();
+            project
+                .variables
+                .insert(variable_id.clone(), variable.clone());
+            Ok((
+                DiffOp::VariableDefined { variable },
+                DiffOp::VariableRemoved { variable_id },
+            ))
+        }
+        Command::SetVariable {
+            variable_id,
+            value,
+            ext,
+        } => {
+            value.validate()?;
+            if let Some(ref map) = ext {
+                validate_ext_map(map, "variable.ext", DEFAULT_MAX_JSON_DEPTH)?;
+            }
+            let existing = project
+                .variables
+                .get_mut(&variable_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "variable",
+                    id: variable_id.as_str().to_string(),
+                })?;
+            let expected_type = existing.value_type();
+            let actual_type = value.value_type();
+            if actual_type != expected_type {
+                return Err(EngineError::VariableTypeMismatch {
+                    variable_id: variable_id.as_str().to_string(),
+                    expected: expected_type,
+                    actual: actual_type,
+                });
+            }
+            let old_value = std::mem::replace(&mut existing.value, value.clone());
+            let old_ext = existing.ext.clone();
+            let new_ext = match ext {
+                Some(updated_ext) => {
+                    existing.ext = updated_ext.clone();
+                    updated_ext
+                }
+                None => old_ext.clone(),
+            };
+            Ok((
+                DiffOp::VariableUpdated {
+                    variable_id: variable_id.clone(),
+                    old_value: old_value.clone(),
+                    new_value: value.clone(),
+                    old_ext: old_ext.clone(),
+                    new_ext: new_ext.clone(),
+                },
+                DiffOp::VariableUpdated {
+                    variable_id,
+                    old_value: value,
+                    new_value: old_value,
+                    old_ext: new_ext,
+                    new_ext: old_ext,
+                },
+            ))
+        }
+        Command::BindLayerVariable {
+            composition_id,
+            page_id,
+            layer_id,
+            property,
+            variable_id,
+        } => {
+            let page = find_page(project, &composition_id, &page_id)?;
+            let layer = page
+                .layers
+                .iter()
+                .find(|l| l.id == layer_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "layer",
+                    id: layer_id.clone(),
+                })?;
+            if layer.locked {
+                return Err(EngineError::LayerLocked { layer_id });
+            }
+            property.validate_target_layer(layer)?;
+
+            if let Some(ref target_var_id) = variable_id {
+                let variable = project.variables.get(target_var_id).ok_or_else(|| {
+                    EngineError::NotFound {
+                        kind: "variable",
+                        id: target_var_id.as_str().to_string(),
+                    }
+                })?;
+                let expected = property.expected_type();
+                let actual = variable.value_type();
+                if actual != expected {
+                    return Err(EngineError::VariableTypeMismatch {
+                        variable_id: target_var_id.as_str().to_string(),
+                        expected,
+                        actual,
+                    });
+                }
+                property.validate_for_layer(layer, &variable.value, target_var_id)?;
+
+                let is_new_slot = project
+                    .layer_binding(&composition_id, &page_id, &layer_id, property)
+                    .is_none();
+                if is_new_slot && project.variable_bindings.len() >= MAX_VARIABLE_BINDINGS {
+                    return Err(EngineError::Doc(DocError::InvalidField {
+                        field: "variable_bindings",
+                        reason: "project exceeds maximum allowed variable bindings",
+                    }));
+                }
+            }
+
+            let old_variable_id = project.set_layer_binding(
+                composition_id.clone(),
+                page_id.clone(),
+                layer_id.clone(),
+                property,
+                variable_id.clone(),
+            );
+            Ok((
+                DiffOp::LayerVariableBound {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    property,
+                    old_variable_id: old_variable_id.clone(),
+                    new_variable_id: variable_id.clone(),
+                },
+                DiffOp::LayerVariableBound {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    property,
+                    old_variable_id: variable_id,
+                    new_variable_id: old_variable_id,
+                },
+            ))
+        }
     }
 }
 
@@ -978,6 +1166,74 @@ fn apply_diff_op(project: &mut Project, op: &DiffOp) -> Result<(), EngineError> 
             }
             Ok(())
         }
+        DiffOp::VariableDefined { variable } => {
+            variable.validate()?;
+            if project.variables.contains_key(&variable.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay VariableDefined: variable id already exists",
+                });
+            }
+            project
+                .variables
+                .insert(variable.id.clone(), variable.clone());
+            Ok(())
+        }
+        DiffOp::VariableRemoved { variable_id } => {
+            if project.variables.remove(variable_id).is_none() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay VariableRemoved: variable not found",
+                });
+            }
+            Ok(())
+        }
+        DiffOp::VariableUpdated {
+            variable_id,
+            old_value,
+            new_value,
+            old_ext,
+            new_ext,
+        } => {
+            new_value.validate()?;
+            validate_ext_map(new_ext, "variable.ext", DEFAULT_MAX_JSON_DEPTH)?;
+            let existing =
+                project
+                    .variables
+                    .get_mut(variable_id)
+                    .ok_or(EngineError::CorruptHistory {
+                        reason: "cannot replay VariableUpdated: variable not found",
+                    })?;
+            if existing.value != *old_value || existing.ext != *old_ext {
+                return Err(EngineError::CorruptHistory {
+                    reason: "variable state diverged from undo history",
+                });
+            }
+            existing.value = new_value.clone();
+            existing.ext = new_ext.clone();
+            Ok(())
+        }
+        DiffOp::LayerVariableBound {
+            composition_id,
+            page_id,
+            layer_id,
+            property,
+            old_variable_id,
+            new_variable_id,
+        } => {
+            let current = project.layer_binding(composition_id, page_id, layer_id, *property);
+            if current != old_variable_id.as_ref() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "layer variable binding diverged from undo history",
+                });
+            }
+            let _ = project.set_layer_binding(
+                composition_id.clone(),
+                page_id.clone(),
+                layer_id.clone(),
+                *property,
+                new_variable_id.clone(),
+            );
+            Ok(())
+        }
     }
 }
 
@@ -988,6 +1244,8 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         created_at: a_created_at,
         updated_at: _,
         media: a_media,
+        variables: a_variables,
+        variable_bindings: a_variable_bindings,
         compositions: a_compositions,
         deliverables: a_deliverables,
         ext: a_ext,
@@ -998,6 +1256,8 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         created_at: b_created_at,
         updated_at: _,
         media: b_media,
+        variables: b_variables,
+        variable_bindings: b_variable_bindings,
         compositions: b_compositions,
         deliverables: b_deliverables,
         ext: b_ext,
@@ -1007,6 +1267,8 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         && a_title == b_title
         && a_created_at == b_created_at
         && a_media == b_media
+        && a_variables == b_variables
+        && a_variable_bindings == b_variable_bindings
         && a_compositions == b_compositions
         && a_deliverables == b_deliverables
         && a_ext == b_ext

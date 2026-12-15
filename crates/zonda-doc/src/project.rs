@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,11 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bounds::{ParseLimits, read_bounded_file, validate_json_depth};
-use crate::document::{Composition, Deliverable, SmartMedia};
+use crate::bounds::{
+    DEFAULT_MAX_JSON_DEPTH, ParseLimits, read_bounded_file, validate_json_depth,
+    validate_json_value_depth,
+};
+use crate::document::{Composition, CompositionKind, Deliverable, SmartMedia};
 use crate::error::DocError;
 use crate::paths::{
     validate_no_traversal, validate_project_name, verify_existing_child_within_root,
+};
+use crate::variables::{
+    LayerProperty, LayerVariableBinding, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Variable, VariableId,
 };
 
 /// Current `zonda.json` schema version.
@@ -27,7 +33,8 @@ const GITIGNORE_INTERNALS_ENTRY: &str = ".zonda/";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Core metadata, static Compositions, Deliverables, Smart Media records, and namespaced extensions persisted in `zonda.json`.
+/// Core metadata, static and timed Compositions, Deliverables, Smart Media records, generic
+/// Variables / Tokens, Layer bindings, and namespaced extensions persisted in `zonda.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -37,6 +44,10 @@ pub struct Project {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub media: BTreeMap<String, SmartMedia>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<VariableId, Variable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variable_bindings: Vec<LayerVariableBinding>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compositions: BTreeMap<String, Composition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -56,12 +67,89 @@ impl Project {
             created_at: ts.clone(),
             updated_at: ts,
             media: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            variable_bindings: Vec::new(),
             compositions: BTreeMap::new(),
             deliverables: BTreeMap::new(),
             ext: BTreeMap::new(),
         };
         project.validate()?;
         Ok(project)
+    }
+
+    /// Looks up a generic [`Variable`] by its identifier string.
+    pub fn variable(&self, id: &str) -> Option<&Variable> {
+        self.variables.get(id)
+    }
+
+    /// Looks up the [`VariableId`] bound to a specific `(composition_id, page_id, layer_id, property)`.
+    pub fn layer_binding(
+        &self,
+        composition_id: &str,
+        page_id: &str,
+        layer_id: &str,
+        property: LayerProperty,
+    ) -> Option<&VariableId> {
+        self.variable_bindings
+            .iter()
+            .find(|binding| {
+                binding.composition_id == composition_id
+                    && binding.page_id == page_id
+                    && binding.layer_id == layer_id
+                    && binding.property == property
+            })
+            .map(|binding| &binding.variable_id)
+    }
+
+    /// Sets (when `Some`) or clears (when `None`) a [`LayerVariableBinding`] deterministically,
+    /// replacing in-place when updating an existing slot and maintaining sorted order when inserting.
+    /// Returns the previously bound [`VariableId`], if any.
+    pub fn set_layer_binding(
+        &mut self,
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        property: LayerProperty,
+        variable_id: Option<VariableId>,
+    ) -> Option<VariableId> {
+        if let Some(pos) = self.variable_bindings.iter().position(|binding| {
+            binding.composition_id == composition_id
+                && binding.page_id == page_id
+                && binding.layer_id == layer_id
+                && binding.property == property
+        }) {
+            match variable_id {
+                Some(new_id) => {
+                    let prev = self
+                        .variable_bindings
+                        .get_mut(pos)
+                        .map(|binding| std::mem::replace(&mut binding.variable_id, new_id));
+                    return prev;
+                }
+                None => {
+                    let removed = self.variable_bindings.remove(pos);
+                    return Some(removed.variable_id);
+                }
+            }
+        }
+
+        if let Some(new_id) = variable_id {
+            let new_binding = LayerVariableBinding {
+                composition_id,
+                page_id,
+                layer_id,
+                property,
+                variable_id: new_id,
+            };
+            let insert_at = self
+                .variable_bindings
+                .iter()
+                .position(|existing| existing.target_key() > new_binding.target_key())
+                .unwrap_or(self.variable_bindings.len());
+            self.variable_bindings.insert(insert_at, new_binding);
+        }
+
+        None
     }
 
     /// Validates all fields of `Project` exhaustively.
@@ -72,6 +160,8 @@ impl Project {
             created_at,
             updated_at,
             media,
+            variables,
+            variable_bindings,
             compositions,
             deliverables,
             ext,
@@ -122,6 +212,22 @@ impl Project {
             item.validate()?;
         }
 
+        if variables.len() > MAX_VARIABLES {
+            return Err(DocError::InvalidField {
+                field: "variables",
+                reason: "project exceeds maximum allowed variable definitions",
+            });
+        }
+        for (key, variable) in variables {
+            if key != &variable.id {
+                return Err(DocError::InvalidField {
+                    field: "variables",
+                    reason: "variables map key must match Variable.id",
+                });
+            }
+            variable.validate()?;
+        }
+
         for (key, comp) in compositions {
             if key != &comp.id {
                 return Err(DocError::InvalidField {
@@ -130,6 +236,60 @@ impl Project {
                 });
             }
             comp.validate(media)?;
+        }
+
+        if variable_bindings.len() > MAX_VARIABLE_BINDINGS {
+            return Err(DocError::InvalidField {
+                field: "variable_bindings",
+                reason: "project exceeds maximum allowed variable bindings",
+            });
+        }
+        let mut seen_binding_targets = BTreeSet::new();
+        for binding in variable_bindings {
+            binding.validate_structure()?;
+            if !seen_binding_targets.insert(binding.target_key()) {
+                return Err(DocError::InvalidField {
+                    field: "variable_bindings",
+                    reason: "duplicate variable binding for the same layer property",
+                });
+            }
+
+            let Some(comp) = compositions.get(&binding.composition_id) else {
+                return Err(DocError::MissingReference {
+                    kind: "composition",
+                    id: binding.composition_id.clone(),
+                });
+            };
+            let pages = match &comp.body {
+                CompositionKind::Static { pages } => pages,
+                CompositionKind::Timed { timeline: _ } => {
+                    return Err(DocError::InvalidField {
+                        field: "variable_bindings",
+                        reason: "layer variable bindings require a static composition",
+                    });
+                }
+            };
+            let Some(page) = pages.iter().find(|p| p.id == binding.page_id) else {
+                return Err(DocError::MissingReference {
+                    kind: "page",
+                    id: binding.page_id.clone(),
+                });
+            };
+            let Some(layer) = page.layers.iter().find(|l| l.id == binding.layer_id) else {
+                return Err(DocError::MissingReference {
+                    kind: "layer",
+                    id: binding.layer_id.clone(),
+                });
+            };
+            let Some(variable) = variables.get(&binding.variable_id) else {
+                return Err(DocError::MissingReference {
+                    kind: "variable",
+                    id: binding.variable_id.as_str().to_string(),
+                });
+            };
+            binding
+                .property
+                .validate_for_layer(layer, &variable.value, &binding.variable_id)?;
         }
 
         for (key, deliv) in deliverables {
@@ -142,7 +302,15 @@ impl Project {
             deliv.validate(compositions)?;
         }
 
-        let _ = ext;
+        for (key, value) in ext {
+            if key.trim().is_empty() || key.contains('\0') || key.chars().any(char::is_control) {
+                return Err(DocError::InvalidField {
+                    field: "ext",
+                    reason: "project extension key cannot be empty or contain control characters",
+                });
+            }
+            validate_json_value_depth(value, DEFAULT_MAX_JSON_DEPTH)?;
+        }
         Ok(())
     }
 
