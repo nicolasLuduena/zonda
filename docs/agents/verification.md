@@ -96,7 +96,7 @@ The one place suite commands live: `verify-<app>` points here and never copies t
 | `architecture-check` | `ael check` | `local` |
 | `ui-headless-smoke` | Headless `zonda-ui` `--snap`/`--tree`/`--script` check (`warnings == []`, tree structure & snapshot goldens; `0 frames > 8.33 ms` on `local` reference hardware only) | `local` |
 | `ui-headless-ci` | Headless `zonda-ui` under software Vulkan (`lavapipe`): asserts `warnings == []`, element tree structure, and snapshot goldens (no hardware frame-budget gate) | `ci` |
-| `release-and-e2e` | `cargo test --workspace --release` *(CI full build & Campaign Pack export E2E)* | `ci` |
+| `release-and-e2e` | `cargo test --workspace --release` *(CI on `main` push & `workflow_dispatch`; full build & Campaign Pack export E2E)* | `ci` |
 
 ### Frame-budget & render parity tolerances
 
