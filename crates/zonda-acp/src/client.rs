@@ -538,12 +538,6 @@ impl AcpSession {
 
     async fn send_rpc(&self, method: &str, params: Value) -> Result<Value, AcpError> {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut state = self.reader_state.lock().await;
-            state.pending_rpc.insert(request_id, tx);
-        }
-
         let msg = json!({
             "jsonrpc": "2.0",
             "id": request_id,
@@ -554,21 +548,36 @@ impl AcpSession {
             .map_err(|source| AcpError::MalformedJson { source })?
             .len();
         if encoded_len > self.limits.max_message_bytes {
-            let mut state = self.reader_state.lock().await;
-            state.pending_rpc.remove(&request_id);
             return Err(AcpError::MessageTooLarge {
                 actual: encoded_len,
                 max: self.limits.max_message_bytes,
             });
         }
 
-        if let Err(err) = write_json_line(&self.stdin, &msg).await {
+        let (tx, rx) = oneshot::channel();
+        {
             let mut state = self.reader_state.lock().await;
-            state.pending_rpc.remove(&request_id);
-            return Err(err);
+            state.pending_rpc.insert(request_id, tx);
         }
 
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        match tokio::time::timeout_at(deadline, write_json_line(&self.stdin, &msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let mut state = self.reader_state.lock().await;
+                state.pending_rpc.remove(&request_id);
+                return Err(err);
+            }
+            Err(_) => {
+                let mut state = self.reader_state.lock().await;
+                state.pending_rpc.remove(&request_id);
+                return Err(AcpError::Protocol {
+                    reason: format!("timed out writing ACP `{method}` request"),
+                });
+            }
+        }
+
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(AcpError::SessionClosed),
             Err(_) => {
