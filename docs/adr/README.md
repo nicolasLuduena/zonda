@@ -2,6 +2,15 @@
 
 This directory holds system-wide Architecture Decision Records for Zonda (single-context layout; see `docs/agents/domain.md`).
 
+## Index
+
+| ADR | Title | Status | Summary |
+| --- | --- | --- | --- |
+| [0001](0001-crate-dag-and-boundaries.md) | Fixed Downward Crate DAG, ACP/Plugin Boundaries, and First-Use Rune Patches | Accepted | Enforces L0–L6 crate DAG, pure `eval(doc, t)` in `zonda-doc`, core L5 `zonda-acp` with `AgentHost` + Zonda MCP server, `zonda-plugin` returning `proto::Command`s, and Rune 5-patch lockstep at first use. |
+| [0002](0002-daemon-lifecycle-transport-and-security.md) | Daemon Lifecycle, WebSocket State Sync, and Localhost Security | Accepted | Single-instance-per-user `zondad` auto-spawned by `zonda-ui`, `0600` runtime discovery file, loopback HTTP + WebSocket with monotonic `revision` & resync, and `Origin`/`Host`/token/path-traversal security. |
+| [0003](0003-whisper-external-process-tool-plugin.md) | Whisper as an External-Process Tool Plugin | Accepted | Runs Whisper via a declarative external-process manifest (e.g. `whisper-cli`) emitting bounded JSON word timings; CI-mockable and keeps C++/GGML builds out of `zonda-plugin`. |
+| [0004](0004-ffmpeg-packaging-and-licensing.md) | FFmpeg Packaging, CI Pinning, and H.264 Licensing Trade-Offs | Accepted | Uses `ffmpeg-next 9.1` isolated in `zonda-media`, pins/caches FFmpeg 9.x + `libclang` in CI, and gates public binary release on an explicit GPL vs. LGPL/OpenH264/HW-encoder choice. |
+
 ## Naming & format
 
 - Name files sequentially with a 4-digit prefix and kebab-case slug: `0001-short-decision-title.md`.

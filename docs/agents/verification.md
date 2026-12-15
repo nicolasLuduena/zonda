@@ -15,9 +15,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 
 Read by the Adversarial subagent in `code-review`.
 
-- **Strict layer firewall**: `anomalyco/rune` must NEVER be imported outside `zonda-ui`; marketing/Brand Kit concepts must NEVER leak into `zonda-doc` Core; enforce the downward crate DAG via Cargo + `ael check`.
-- **Safe untrusted parsing & bounds**: check size and depth limits before decoding or allocating from untrusted `.zonda` JSON, plugin manifests, `.wgsl` shaders, or media metadata; no panics, unwraps, or unchecked indexing on untrusted input.
-- **Non-destructive media & exact time**: source media files must NEVER be mutated; timed edits must use exact rational/integer `zonda-time` ticks (never raw floats); match domain structs/enums exhaustively without dropping fields via `..`.
+- **Strict layer firewall**: `anomalyco/rune` must NEVER be imported outside `zonda-ui`; marketing/Brand Kit concepts must NEVER leak into `zonda-doc` Core; enforce the downward crate DAG (ADR-0001) via Cargo + `ael check`.
+- **Localhost daemon security**: `zondad` and its token-gated Zonda MCP server MUST bind strictly to loopback (`127.0.0.1` / `[::1]`), require a per-user `0600` bearer token (stored in `$XDG_RUNTIME_DIR` or `~/.config/zonda`), validate `Origin` and `Host` headers to block DNS rebinding and drive-by browser requests, and enforce canonical path-traversal guards on project open, Copy Doc access, and media import/export. Adversarial tests must verify that requests with a foreign `Origin`, invalid `Host`, missing/invalid token, or traversal path are rejected.
+- **Safe untrusted parsing & bounds**: check size and depth limits before decoding or allocating from untrusted `zonda.json`, plugin manifests, `.wgsl` shaders, or media metadata; no panics, unwraps, or unchecked indexing on untrusted input.
+- **Non-destructive media & exact time**: source media files must NEVER be mutated (path references—never hardlinks or symlinks—when reflinks are unavailable); timed edits must use exact rational/integer `zonda-time` ticks (never raw floats); match domain structs/enums exhaustively without dropping fields via `..`.
 - **Generic BCP-47 i18n**: no hardcoded UI display strings or hardcoded two-language enums; all UI copy flows through Fluent (`.ftl`) catalogs.
 
 ## Verification suites and execution tiers
@@ -29,5 +30,14 @@ The one place suite commands live: `verify-<app>` points here and never copies t
 | `unit-tests` | `cargo test --workspace` | `local` |
 | `lint-and-types` | `cargo clippy --workspace --all-targets -- -D warnings` | `local` |
 | `architecture-check` | `ael check` | `local` |
-| `ui-headless-smoke` | `rune headless --snap/--tree check (warnings == [], 0 over-budget frames)` | `local` |
+| `ui-headless-smoke` | Headless `zonda-ui` `--snap`/`--tree`/`--script` check (`warnings == []`, tree structure & snapshot goldens; `0 frames > 8.33 ms` on `local` reference hardware only) | `local` |
+| `ui-headless-ci` | Headless `zonda-ui` under software Vulkan (`lavapipe`): asserts `warnings == []`, element tree structure, and snapshot goldens (no hardware frame-budget gate) | `ci` |
 | `release-and-e2e` | `cargo test --workspace --release` *(CI full build & Campaign Pack export E2E)* | `ci` |
+
+### Frame-budget & render parity tolerances
+
+- **120Hz frame-budget assertions (`0 frames > 8.33 ms`)**: Run on `local` reference GPU hardware (e.g., AMD Radeon 780M / RADV, per `docs/spikes/p0-1-viewport-120hz.md`). Software Vulkan rasterizers in `ci` (`lavapipe` / `llvmpipe`) do not gate on 8.33 ms frame times and instead assert `warnings == []`, structured element tree invariants, and snapshot goldens.
+- **Render parity**:
+  - **Same-process, same-format headless renders** (e.g., offscreen PNG export vs. golden): **exact** pixel equality.
+  - **Cross-format or cross-process comparisons** (e.g., live `zonda-ui` isolated `Rgba16Float` / `srgb_blend` viewport layer vs. offscreen `Bgra8Unorm` / PNG export, or across Vulkan adapters): **max per-channel Δ ≤ 2/255** or **PSNR ≥ 45 dB**.
+  - **Lossy codecs** (H.264 MP4, JPG, WebP): decoded frame comparison against golden within explicit codec-appropriate tolerances.

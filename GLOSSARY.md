@@ -2,42 +2,101 @@
 
 Canonical vocabulary for Zonda. Use these terms consistently across issues, specs, ADRs, code, and tests. Refine and expand via `/domain-modeling` as architecture decisions settle.
 
+## Project
+
+A local workspace folder on disk (defaulting to `~/ZondaProjects/<name>`, or any user-selected directory via Hybrid Projects) that holds a Zonda creative workspace. Every Project distinguishes two distinct paths:
+
+- **`zonda.json`**: the canonical, human-readable, Git-friendly project document file owned by `zonda-doc` (Deliverables, Compositions, Layers, Variables, Template Slots/Variants, and namespaced `ext` metadata).
+- **`.zonda/`**: the gitignored local internals directory holding regenerable and machine-local state (`history.db` SQLite snapshots, `chats/` ACP threads, `proxies/`, and `cache/`). Never refer to `zonda.json` as "`.zonda` JSON".
+
+Alongside those, a Project folder contains `docs/` (attached Markdown Copy Docs), `assets/` (imported media, transcripts, and AI outputs), `exports/` (rendered outputs), and optional project-local `plugins/`.
+
 ## Deliverable
 
-A concrete exportable output unit produced from a Zonda project (for example, a still graphic, video cut, or variant inside a Campaign Pack) that binds a target format, dimensions, locale, or distribution preset to one or more Compositions.
+A concrete exportable output unit inside a Project (for example, a still graphic, multi-page carousel, video cut, or locale variant inside a Campaign Pack) that binds a target output format, dimensions, locale, attached Copy Docs, or Platform Preset to one or more Compositions.
 
 ## Composition
 
-A bounded spatial and/or temporal canvas defined in `zonda-doc` Core containing an ordered hierarchy of Layers, an exact `zonda-time` timeline (when timed), and bound Variables/Tokens. Compositions are rendered non-destructively from immutable source media.
+A bounded spatial and/or temporal canvas defined in `zonda-doc` Core containing an ordered hierarchy of Layers and bound Variables/Tokens, rendered non-destructively from immutable source media. Timed vs. static is a property of a **Composition** (not a Deliverable):
+
+- A **static Composition** contains one or more **Pages** evaluated at `t = 0` without timeline overhead.
+- A **timed Composition** carries an exact `zonda-time` **Timeline** of **Tracks** and **Clips**.
+
+## Page
+
+A discrete 2D spatial frame within a static Composition (such as a single image, carousel slide, or PDF page) evaluated at `t = 0` with no timeline overhead.
+
+## Timeline / Track / Clip
+
+The temporal structure of a timed Composition expressed in exact rational/integer `zonda-time` ticks (never raw floats):
+
+- **Timeline**: the ordered temporal container for a timed Composition, defining frame rate and duration.
+- **Track**: a horizontal lane within a Timeline (for video, audio, captions, or graphical overlays) establishing stacking and routing order.
+- **Clip**: a bounded temporal segment placed on a Track that maps a source media interval or generated element onto exact Timeline in/out points and playback rate.
 
 ## Layer
 
-An addressable element inside a Composition (such as vector geometry, typography, shader effect, media clip, or nested Composition) carrying transform, styling, blend, and exact rational/integer `zonda-time` timing properties.
+An addressable element inside a Composition (such as vector geometry, typography, shader effect, image/media element, or nested Composition) carrying transform, styling, blend, and—in timed Compositions—exact `zonda-time` timing properties.
+
+## Copy Doc
+
+A first-class plain-text Markdown file stored under `docs/` in a Project and attached to a Deliverable (for scripts, social captions, ad copy, or creative notes). Copy Docs are edited via Commands and captured alongside `zonda.json` in Time Travel Snapshots.
 
 ## Variable / Token
 
-A typed, reusable design or content value (color, typography, spacing, copy key, or parameter) that Layers and Compositions reference instead of hardcoding literals. Higher-level Brand Kit or campaign-layer presets bind concrete values to Variables/Tokens without leaking marketing concepts into `zonda-doc` Core.
+A typed, reusable design or content value (color, typography, spacing, copy key, or parameter) that Layers and Compositions reference instead of hardcoding literals. Higher-level Brand Kit or campaign-layer packs bind concrete values to Variables/Tokens without leaking marketing concepts into `zonda-doc` Core.
+
+## Template Slot / Variant
+
+Reusable parameterization primitives in `zonda-doc`:
+
+- **Template Slot**: a named, typed placeholder in a Composition (text, media, or Variable binding) whose content can be swapped without altering layout structure.
+- **Variant**: a concrete set of Template Slot and Variable overrides producing an alternate cut, aspect adaptation, locale, or campaign iteration from a shared Composition structure.
+
+## Command
+
+A single typed, validated intent describing one atomic edit operation against a Zonda document (`zonda-doc`) or attached Copy Doc. Commands are defined in `zonda-proto` and emitted by UI interactions, Plugins, or ACP agents; they do not mutate state directly until executed inside a Transaction.
 
 ## Transaction
 
-An atomic, validated mutation against a Zonda document (`zonda-doc`). Every human edit, Plugin action, or agent operation applies through a Transaction so invariants hold, undo/redo stays deterministic, and document history remains replayable.
+An atomic, all-or-nothing batch of one or more **Commands** validated and applied through `zonda-engine`'s Command Bus. Every human edit, Plugin action, or AI agent turn executes as a Transaction so document invariants hold, undo/redo stays deterministic, revision numbers advance monotonically, and history remains replayable.
 
 ## Time Travel Snapshot
 
-An immutable, point-in-time checkpoint of document state captured along the Transaction history, enabling instant scrubbing, diffing, branching, and non-destructive recovery without mutating source media or prior history.
-
-## Plugin
-
-A sandboxed extension loaded via a validated manifest (with bounded parsing and capability limits) that adds custom Layers, effects, `.wgsl` shaders, importers, or exporters while respecting Zonda's strict layer firewall.
-
-## Skill
-
-A structured, reusable agent capability or workflow definition that teaches an AI agent how to inspect, author, transform, or verify Zonda documents and assets through safe, documented interfaces.
-
-## ACP
-
-Agent Client Protocol — the structured protocol Zonda uses to interoperate with external and embedded AI coding/creative agents for tool invocation, document inspection, and Transaction-backed edits.
+An immutable, point-in-time checkpoint of `zonda.json` and attached Markdown Copy Docs stored compressed in `.zonda/history.db` (SQLite) along the Transaction history, enabling instant scrubbing, diffing, and non-destructive recovery without mutating source media or requiring Git internals.
 
 ## Smart Media
 
-A non-destructive media reference inside a Composition that links to immutable source audio, video, or image assets along with metadata, proxies, and exact `zonda-time` in/out/rate mappings—never mutating the underlying source files on disk.
+A non-destructive media reference record inside `zonda-doc` that links a Composition, Layer, or Clip to an immutable source audio, video, or image asset along with probed metadata, checksum/size, proxy references, and exact `zonda-time` in/out/rate mappings—never mutating the underlying source file on disk.
+
+## Smart Media Import
+
+The non-destructive ingestion workflow in `zonda-media` that creates a **Smart Media** record while balancing portability and disk usage without ever mutating source files:
+
+- **Copy**: small assets (images, logos, audio ≤ 25 MB) and all AI-generated outputs are copied into `assets/`.
+- **OS Reflink**: large video assets (> 25 MB) use zero-byte copy-on-write clones (`clonefile` on APFS, `FICLONE` on Btrfs/XFS) into `assets/` when supported on the same filesystem.
+- **Path Reference (Fallback)**: on filesystems without reflinks (ext4/NTFS) or across devices, Zonda stores a **path reference** (never a hardlink or symlink, preventing accidental source mutation) paired with 1-click **Relink Missing Media** and **Consolidate Into Project** workflows.
+
+## Export Job
+
+A tracked, asynchronous render/encode task coordinated by `zondad` (executing via `zonda-render` and `zonda-media`) that materializes a Deliverable into output files under `exports/` (PNG, JPG, WebP, PDF, or H.264/AAC MP4) with structured progress, cancellation, and error reporting.
+
+## Plugin
+
+A declarative extension loaded at startup or via explicit **Reload** through a validated manifest (with bounded parsing and capability limits) that provides packs (Brand Kits, Platform Presets, Copy Helpers, Caption/WGSL style packs), `.md` Skills, or external-process Media Tool invocations (such as Whisper). Plugins never mutate core state directly; they return `proto::Command`s for `zondad` to dispatch while respecting Zonda's strict layer firewall.
+
+## Brand Kit
+
+A Plugin-layer declarative pack (never modeled in `zonda-doc` Core) bundling brand palette, typography, logo assets, and tone/voice notes. Applying a Brand Kit emits `proto::Command`s that bind concrete values to core Variables/Tokens and namespaced `ext` metadata.
+
+## Platform Preset
+
+A Plugin-layer declarative pack defining target aspect ratio, pixel dimensions, frame rate, export defaults, and visual safe-zone overlays (for example `9:16`, `4:5`, `1:1`, `16:9`) without embedding platform-specific rules in `zonda-doc` Core.
+
+## Skill
+
+A configurable, plain-Markdown (`.md`) agent workflow definition (built-in Starter Skills, global user overrides in `~/.config/zonda/`, or project-local overrides in `plugins/`, each individually editable or disableable) that teaches an AI agent how to inspect, author, transform, or verify Zonda Projects through Zonda's tools.
+
+## ACP
+
+Agent Client Protocol — the structured protocol implemented in core crate `zonda-acp` that connects Zonda to external coding and creative agents (such as Claude Code, Gemini CLI, and Codex), exposing Zonda's inspection, rendering, and Transaction-backed editing tools via a token-gated Zonda MCP server passed in `session/new`.
