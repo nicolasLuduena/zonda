@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -8,8 +9,8 @@ use zonda_doc::{
 };
 use zonda_media::{
     AudioEncodeConfig, ImportOptions, MediaError, Mp4EncodeConfig, PcmMixClip, StereoPcmBuffer,
-    TARGET_AUDIO_SAMPLE_RATE, mix_audio_plan, mix_pcm_clips, open_project_h264_mp4_encoder,
-    smart_media_import,
+    TARGET_AUDIO_SAMPLE_RATE, decode_audio_pcm_48k_stereo, mix_audio_plan, mix_pcm_clips,
+    open_project_h264_mp4_encoder, smart_media_import,
 };
 use zonda_time::{FrameRate, Rational, Ticks};
 
@@ -251,5 +252,252 @@ fn audio_encode_config_validation_and_video_only_encoder_reject_pcm_cleanly() {
             .expect("read exports after failed finish")
             .next()
             .is_none()
+    );
+}
+
+/// Writes an 8 kHz mono 8-bit unsigned PCM WAV of `total_secs` seconds (~8 KB/s) with silence
+/// before `tone_start_secs` and a 440 Hz sine wave from `tone_start_secs` to `total_secs`.
+fn write_long_pcm_u8_wav(path: &Path, total_secs: u32, tone_start_secs: u32) {
+    let sample_rate: u32 = 8_000;
+    let channels: u16 = 1;
+    let total_samples = total_secs * sample_rate;
+    let data_bytes = total_samples;
+    let byte_rate = sample_rate * u32::from(channels);
+    let block_align: u16 = channels;
+
+    let mut f = File::create(path).expect("create long wav");
+    f.write_all(b"RIFF").expect("riff");
+    f.write_all(&(36u32 + data_bytes).to_le_bytes())
+        .expect("chunk size");
+    f.write_all(b"WAVE").expect("wave");
+    f.write_all(b"fmt ").expect("fmt");
+    f.write_all(&16u32.to_le_bytes()).expect("fmt len");
+    f.write_all(&1u16.to_le_bytes()).expect("pcm format");
+    f.write_all(&channels.to_le_bytes()).expect("channels");
+    f.write_all(&sample_rate.to_le_bytes())
+        .expect("sample rate");
+    f.write_all(&byte_rate.to_le_bytes()).expect("byte rate");
+    f.write_all(&block_align.to_le_bytes())
+        .expect("block align");
+    f.write_all(&8u16.to_le_bytes()).expect("bits per sample");
+    f.write_all(b"data").expect("data");
+    f.write_all(&data_bytes.to_le_bytes()).expect("data size");
+
+    let silent_samples = (tone_start_secs * sample_rate) as usize;
+    let silent_chunk = [128u8; 64 * 1024];
+    let mut remaining = silent_samples;
+    while remaining > 0 {
+        let n = remaining.min(silent_chunk.len());
+        f.write_all(&silent_chunk[..n]).expect("write silence");
+        remaining -= n;
+    }
+
+    let tone_samples = ((total_secs - tone_start_secs) * sample_rate) as usize;
+    let mut tone_buf = Vec::with_capacity(tone_samples);
+    let two_pi = 2.0 * std::f64::consts::PI;
+    for i in 0..tone_samples {
+        let t = (i as f64) / f64::from(sample_rate);
+        let s = (two_pi * 440.0 * t).sin() * 0.8;
+        let u = (128.0 + s * 127.0).round().clamp(0.0, 255.0) as u8;
+        tone_buf.push(u);
+    }
+    f.write_all(&tone_buf).expect("write tone");
+    f.sync_all().expect("sync long wav");
+}
+
+#[test]
+fn mix_audio_plan_decodes_short_excerpt_past_max_mix_limit_via_windowed_seek() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, mut project) =
+        init_project_in_dir(&tmp.path().join("long-src"), "Long Src", "2026-12-15T10:00:00Z")
+            .expect("init");
+
+    // 11 minutes (660s) at 48 kHz = 31,680,000 frames > MAX_AUDIO_MIX_SAMPLES (28,800,000 = 10 min).
+    // Silence for [0s, 650s), 440 Hz tone for [650s, 660s).
+    let long_wav = tmp.path().join("podcast_11min.wav");
+    write_long_pcm_u8_wav(&long_wav, 660, 650);
+
+    // Full decode of the entire 11-minute source must still hit the MAX_AUDIO_MIX_SAMPLES cap.
+    assert!(
+        decode_audio_pcm_48k_stereo(&long_wav).is_err(),
+        "full decode of 11-minute source must hit MAX_AUDIO_MIX_SAMPLES"
+    );
+
+    let media = smart_media_import(
+        &project_dir,
+        &long_wav,
+        "media-podcast",
+        ImportOptions::default(),
+    )
+    .expect("import 11min wav");
+    project.media.insert(media.id.clone(), media);
+
+    let one_sec = Ticks::from_seconds(1).expect("1s");
+    let two_secs = Ticks::from_seconds(2).expect("2s");
+    project.compositions.insert(
+        "comp-excerpt".to_string(),
+        Composition {
+            id: "comp-excerpt".to_string(),
+            name: "Short Excerpt From 11min Source".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: two_secs,
+                    tracks: vec![],
+                },
+            },
+        },
+    );
+
+    project
+        .add_audio_track(
+            "comp-excerpt",
+            AudioTrack {
+                id: "ta-podcast".to_string(),
+                name: "Podcast Excerpts".to_string(),
+                gain: 1.0,
+                muted: false,
+                clips: vec![
+                    AudioClip {
+                        id: "clip-silent-part".to_string(),
+                        name: "Excerpt at 100s (silent)".to_string(),
+                        media_id: "media-podcast".to_string(),
+                        timeline_in: Ticks::ZERO,
+                        duration: one_sec,
+                        source_in: Ticks::from_seconds(100).expect("100s"),
+                        playback_rate: Rational::ONE,
+                        gain: 1.0,
+                        muted: false,
+                    },
+                    AudioClip {
+                        id: "clip-tone-part".to_string(),
+                        name: "Excerpt at 652s (440Hz tone past 10min)".to_string(),
+                        media_id: "media-podcast".to_string(),
+                        timeline_in: one_sec,
+                        duration: one_sec,
+                        source_in: Ticks::from_seconds(652).expect("652s"),
+                        playback_rate: Rational::ONE,
+                        gain: 1.0,
+                        muted: false,
+                    },
+                ],
+            },
+        )
+        .expect("add audio track");
+
+    let plan = eval_audio_plan(&project, "comp-excerpt").expect("eval audio plan");
+    let mixed = mix_audio_plan(&project_dir, &project, &plan)
+        .expect("windowed mix of 11min source must succeed")
+        .expect("expected mixed audio");
+
+    assert_eq!(mixed.frame_count(), 96_000);
+    let rms_silent = mixed
+        .rms_in_range(
+            Ticks::from_millis(100).expect("100ms"),
+            Ticks::from_millis(900).expect("900ms"),
+        )
+        .expect("rms silent");
+    let rms_tone = mixed
+        .rms_in_range(
+            Ticks::from_millis(1_100).expect("1100ms"),
+            Ticks::from_millis(1_900).expect("1900ms"),
+        )
+        .expect("rms tone");
+
+    assert!(
+        rms_silent < 0.01,
+        "excerpt from silent region at 100s should be near-zero, got {rms_silent}"
+    );
+    assert!(
+        rms_tone > 0.35,
+        "excerpt from 440Hz tone region at 652s should be strongly non-zero, got {rms_tone}"
+    );
+}
+
+#[test]
+fn mix_audio_plan_windowed_decode_aligns_trimmed_2x_playback_rate_excerpt() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, mut project) =
+        init_project_in_dir(&tmp.path().join("trim-2x"), "Trim 2x", "2026-12-15T10:00:00Z")
+            .expect("init");
+
+    // 4s WAV: silent [0s, 2s), 440Hz tone [2s, 4s).
+    let wav = tmp.path().join("split_4s.wav");
+    write_long_pcm_u8_wav(&wav, 4, 2);
+    let media =
+        smart_media_import(&project_dir, &wav, "media-split", ImportOptions::default())
+            .expect("import split wav");
+    project.media.insert(media.id.clone(), media);
+
+    // Clip at timeline [0, 1.0s), source_in = 1.0s, playback_rate = 2x:
+    //   - timeline [0.0s, 0.5s) reads source [1.0s, 2.0s) -> silent!
+    //   - timeline [0.5s, 1.0s) reads source [2.0s, 3.0s) -> 440Hz tone!
+    let one_sec = Ticks::from_seconds(1).expect("1s");
+    project.compositions.insert(
+        "comp-2x".to_string(),
+        Composition {
+            id: "comp-2x".to_string(),
+            name: "Trimmed 2x".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: one_sec,
+                    tracks: vec![],
+                },
+            },
+        },
+    );
+    project
+        .add_audio_track(
+            "comp-2x",
+            AudioTrack {
+                id: "ta-2x".to_string(),
+                name: "2x Track".to_string(),
+                gain: 1.0,
+                muted: false,
+                clips: vec![AudioClip {
+                    id: "clip-2x".to_string(),
+                    name: "Trimmed 2x".to_string(),
+                    media_id: "media-split".to_string(),
+                    timeline_in: Ticks::ZERO,
+                    duration: one_sec,
+                    source_in: one_sec,
+                    playback_rate: Rational::new(2, 1).expect("2x"),
+                    gain: 1.0,
+                    muted: false,
+                }],
+            },
+        )
+        .expect("add 2x track");
+
+    let plan = eval_audio_plan(&project, "comp-2x").expect("eval plan");
+    let mixed = mix_audio_plan(&project_dir, &project, &plan)
+        .expect("mix 2x")
+        .expect("expected audio");
+    let first_half = mixed
+        .rms_in_range(
+            Ticks::from_millis(50).expect("50ms"),
+            Ticks::from_millis(450).expect("450ms"),
+        )
+        .expect("rms first half");
+    let second_half = mixed
+        .rms_in_range(
+            Ticks::from_millis(550).expect("550ms"),
+            Ticks::from_millis(950).expect("950ms"),
+        )
+        .expect("rms second half");
+    assert!(
+        first_half < 0.01,
+        "first half (source 1.0..2.0s) should be silent, got {first_half}"
+    );
+    assert!(
+        second_half > 0.35,
+        "second half (source 2.0..3.0s) should be active tone, got {second_half}"
     );
 }
