@@ -11,7 +11,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `tests/fixtures/**`
 - `tests/snapshots/**`
 - `crates/zonda-doc/tests/acceptance_project_persistence.rs`
+- `crates/zonda-doc/tests/acceptance_static_composition_and_import.rs`
+- `crates/zonda-render/tests/acceptance_renderer_and_parity.rs`
 - `crates/zonda/tests/acceptance_cli_and_registry.rs`
+- `crates/zonda/tests/acceptance_import_and_export_cli.rs`
 - `crates/zonda/tests/acceptance_workspace_and_ael.rs`
 - `crates/zonda/tests/acceptance_ci_workflow.rs`
 

@@ -1,0 +1,49 @@
+use std::path::PathBuf;
+
+use zonda_doc::DocError;
+
+/// Structured errors returned by `zonda-render`.
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error(transparent)]
+    Doc(#[from] DocError),
+
+    #[error("no compatible wgpu adapter available for offscreen rendering")]
+    NoAdapter,
+
+    #[error("failed to create wgpu device: {message}")]
+    RequestDevice { message: String },
+
+    #[error("renderer has no initialized GPU device; call ensure_device first")]
+    DeviceNotInitialized,
+
+    #[error("invalid render dimensions {width}x{height}")]
+    InvalidDimensions { width: u32, height: u32 },
+
+    #[error("invalid pixel buffer length: expected {expected} bytes, got {actual}")]
+    InvalidBufferLength { expected: usize, actual: usize },
+
+    #[error("image dimensions mismatch: {left:?} vs {right:?}")]
+    ImageDimensionMismatch { left: (u32, u32), right: (u32, u32) },
+
+    #[error("missing uploaded GPU texture for media `{media_id}`")]
+    MissingUploadedTexture { media_id: String },
+
+    #[error("unsupported offscreen readback texture format: {format:?}")]
+    UnsupportedTargetFormat { format: wgpu::TextureFormat },
+
+    #[error("failed to map GPU readback buffer")]
+    BufferMapFailed,
+
+    #[error("failed to decode image: {message}")]
+    ImageDecode { message: String },
+
+    #[error("failed to encode PNG image: {message}")]
+    ImageEncode { message: String },
+
+    #[error("I/O error at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::bounds::{ParseLimits, read_bounded_file, validate_json_depth};
+use crate::document::{Composition, Deliverable, SmartMedia};
 use crate::error::DocError;
 use crate::paths::{
     validate_no_traversal, validate_project_name, verify_existing_child_within_root,
@@ -26,20 +27,26 @@ const GITIGNORE_INTERNALS_ENTRY: &str = ".zonda/";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Core metadata and namespaced extensions persisted in `zonda.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Core metadata, static Compositions, Deliverables, Smart Media records, and namespaced extensions persisted in `zonda.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub schema_version: u32,
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub media: BTreeMap<String, SmartMedia>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compositions: BTreeMap<String, Composition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deliverables: BTreeMap<String, Deliverable>,
     #[serde(default)]
     pub ext: BTreeMap<String, serde_json::Value>,
 }
 
 impl Project {
-    /// Creates a new `Project` document with `SCHEMA_VERSION` and empty `ext` metadata.
+    /// Creates a new `Project` document with `SCHEMA_VERSION` and empty collections.
     pub fn new(title: impl Into<String>, timestamp: impl Into<String>) -> Result<Self, DocError> {
         let title = title.into();
         let ts = timestamp.into();
@@ -48,6 +55,9 @@ impl Project {
             title,
             created_at: ts.clone(),
             updated_at: ts,
+            media: BTreeMap::new(),
+            compositions: BTreeMap::new(),
+            deliverables: BTreeMap::new(),
             ext: BTreeMap::new(),
         };
         project.validate()?;
@@ -61,6 +71,9 @@ impl Project {
             title,
             created_at,
             updated_at,
+            media,
+            compositions,
+            deliverables,
             ext,
         } = self;
 
@@ -97,6 +110,36 @@ impl Project {
                 field: "updated_at",
                 reason: "timestamp cannot be empty",
             });
+        }
+
+        for (key, item) in media {
+            if key != &item.id {
+                return Err(DocError::InvalidField {
+                    field: "media",
+                    reason: "media map key must match SmartMedia.id",
+                });
+            }
+            item.validate()?;
+        }
+
+        for (key, comp) in compositions {
+            if key != &comp.id {
+                return Err(DocError::InvalidField {
+                    field: "compositions",
+                    reason: "compositions map key must match Composition.id",
+                });
+            }
+            comp.validate(media)?;
+        }
+
+        for (key, deliv) in deliverables {
+            if key != &deliv.id {
+                return Err(DocError::InvalidField {
+                    field: "deliverables",
+                    reason: "deliverables map key must match Deliverable.id",
+                });
+            }
+            deliv.validate(compositions)?;
         }
 
         let _ = ext;

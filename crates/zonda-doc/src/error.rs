@@ -27,6 +27,15 @@ pub enum DocError {
     #[error("file exceeds maximum allowed size ({actual} bytes > {max} bytes)")]
     FileTooLarge { actual: u64, max: usize },
 
+    #[error("asset exceeds maximum allowed copy-import size ({actual} bytes > {max} bytes)")]
+    AssetTooLarge { actual: u64, max: u64 },
+
+    #[error("invalid or unsupported image at {}: {reason}", path.display())]
+    InvalidImage { path: PathBuf, reason: &'static str },
+
+    #[error("missing {kind} reference `{id}`")]
+    MissingReference { kind: &'static str, id: String },
+
     #[error("JSON nesting depth exceeds maximum allowed depth of {max_depth}")]
     NestingTooDeep { max_depth: usize },
 

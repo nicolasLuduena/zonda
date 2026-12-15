@@ -6,6 +6,7 @@ use zonda_doc::{
     DocError, ParseLimits, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root, write_atomic,
 };
+use zonda_render::RenderError;
 
 pub const REGISTRY_FILE_NAME: &str = "projects.json";
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -15,6 +16,21 @@ pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 pub enum CliError {
     #[error(transparent)]
     Doc(#[from] DocError),
+
+    #[error(transparent)]
+    Render(#[from] RenderError),
+
+    #[error("missing export format flag; pass --png")]
+    MissingExportFormat,
+
+    #[error("project defines no deliverables to export")]
+    NoDeliverables,
+
+    #[error("project defines {count} deliverables; pass --deliverable <id>")]
+    AmbiguousDeliverable { count: usize },
+
+    #[error("smart media id `{id}` already exists in zonda.json")]
+    DuplicateMediaId { id: String },
 
     #[error("unable to determine default home directory; pass --config-dir / --projects-dir")]
     MissingHomeDir,

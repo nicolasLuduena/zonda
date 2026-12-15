@@ -1,0 +1,747 @@
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::document::{MAX_CANVAS_DIMENSION, MediaKind, MediaStorage, SmartMedia, validate_identifier};
+use crate::error::DocError;
+use crate::paths::{validate_no_traversal, verify_existing_child_within_root};
+use crate::project::write_atomic;
+
+/// Project subdirectory holding copied Smart Media assets.
+pub const ASSETS_DIR_NAME: &str = "assets";
+
+/// Project subdirectory holding rendered export outputs.
+pub const EXPORTS_DIR_NAME: &str = "exports";
+
+/// Maximum file size eligible for Smart Media copy import into `<project>/assets/` (25 MiB).
+pub const MAX_COPY_IMPORT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Computes the lowercase 64-character SHA-256 hex digest of `bytes`.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Streams a file read-only from disk and returns its lowercase SHA-256 hex digest.
+pub fn sha256_file(path: &Path) -> Result<String, DocError> {
+    validate_no_traversal(path)?;
+    let mut file = File::open(path).map_err(|source| DocError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read_len = file.read(&mut chunk).map_err(|source| DocError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if read_len == 0 {
+            break;
+        }
+        if let Some(slice) = chunk.get(..read_len) {
+            hasher.update(slice);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+/// Validates a project-relative POSIX asset path strictly under `assets/` (no traversal or separators escape).
+pub(crate) fn validate_relative_asset_path(asset_rel_path: &str) -> Result<PathBuf, DocError> {
+    if asset_rel_path.is_empty()
+        || asset_rel_path.contains('\0')
+        || asset_rel_path.contains('\\')
+    {
+        return Err(DocError::PathTraversal {
+            path: PathBuf::from(asset_rel_path),
+        });
+    }
+
+    let path = Path::new(asset_rel_path);
+    if path.is_absolute() {
+        return Err(DocError::PathTraversal {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let mut segments: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(seg) => segments.push(seg),
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(DocError::PathTraversal {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    }
+
+    let first = segments.first().and_then(|s| s.to_str());
+    if first != Some(ASSETS_DIR_NAME) || segments.len() < 2 {
+        return Err(DocError::PathTraversal {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let mut normalized = PathBuf::new();
+    for seg in segments {
+        normalized.push(seg);
+    }
+    Ok(normalized)
+}
+
+/// Validates and resolves a project-relative `assets/...` path strictly inside canonical `<project>/assets/`.
+pub fn resolve_project_asset_path(
+    project_dir: &Path,
+    asset_rel_path: &str,
+) -> Result<PathBuf, DocError> {
+    validate_no_traversal(project_dir)?;
+    let rel = validate_relative_asset_path(asset_rel_path)?;
+
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_project,
+        });
+    }
+
+    let Some(canonical_assets) =
+        verify_existing_child_within_root(&canonical_project, ASSETS_DIR_NAME)?
+    else {
+        return Err(DocError::Io {
+            path: canonical_project.join(&rel),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "assets directory missing"),
+        });
+    };
+    if !canonical_assets.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_assets,
+        });
+    }
+
+    // Walk segments after `assets/` checking each existing component against symlink escapes.
+    let mut current = canonical_assets.clone();
+    for component in rel.components().skip(1) {
+        if let Component::Normal(seg) = component {
+            let seg_str = seg.to_str().ok_or_else(|| DocError::PathTraversal {
+                path: PathBuf::from(asset_rel_path),
+            })?;
+            match verify_existing_child_within_root(&current, seg_str)? {
+                Some(next) => {
+                    if !next.starts_with(&canonical_assets) {
+                        return Err(DocError::PathTraversal {
+                            path: PathBuf::from(asset_rel_path),
+                        });
+                    }
+                    current = next;
+                }
+                None => {
+                    return Err(DocError::Io {
+                        path: current.join(seg_str),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "asset file not found",
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(current)
+}
+
+/// Validates and resolves an export output path strictly inside canonical `<project>/exports/`.
+///
+/// Rejects empty paths, NUL bytes, backslashes, `..` traversal, absolute paths, and symlinked
+/// `exports/` or ancestor directories escaping the project root.
+pub fn resolve_project_export_path(
+    project_dir: &Path,
+    export_rel_path: &str,
+) -> Result<PathBuf, DocError> {
+    validate_no_traversal(project_dir)?;
+    if export_rel_path.is_empty()
+        || export_rel_path.contains('\0')
+        || export_rel_path.contains('\\')
+    {
+        return Err(DocError::PathTraversal {
+            path: PathBuf::from(export_rel_path),
+        });
+    }
+
+    let rel = Path::new(export_rel_path);
+    if rel.is_absolute() {
+        return Err(DocError::PathTraversal {
+            path: rel.to_path_buf(),
+        });
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) => {
+                let seg_str = seg.to_str().ok_or_else(|| DocError::PathTraversal {
+                    path: rel.to_path_buf(),
+                })?;
+                if seg_str.trim().is_empty() {
+                    return Err(DocError::PathTraversal {
+                        path: rel.to_path_buf(),
+                    });
+                }
+                segments.push(seg_str.to_string());
+            }
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(DocError::PathTraversal {
+                    path: rel.to_path_buf(),
+                });
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(DocError::PathTraversal {
+            path: rel.to_path_buf(),
+        });
+    }
+
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_project,
+        });
+    }
+
+    // Verify `<project>/exports` does not symlink outside `<project>` without creating directories yet.
+    let mut current = match verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
+    {
+        Some(existing) => {
+            if !existing.is_dir() {
+                return Err(DocError::NotADirectory { path: existing });
+            }
+            existing
+        }
+        None => canonical_project.join(EXPORTS_DIR_NAME),
+    };
+    let exports_root = current.clone();
+
+    // Walk existing prefixes/file inside `exports/` to ensure zero symlink escapes.
+    let last_idx = segments.len().saturating_sub(1);
+    let mut missing_ancestor = !exports_root.exists();
+    for (idx, seg) in segments.iter().enumerate() {
+        if missing_ancestor {
+            current = current.join(seg);
+            continue;
+        }
+        match verify_existing_child_within_root(&current, seg)? {
+            Some(existing) => {
+                if !existing.starts_with(&exports_root) {
+                    return Err(DocError::PathTraversal {
+                        path: rel.to_path_buf(),
+                    });
+                }
+                if idx < last_idx && !existing.is_dir() {
+                    return Err(DocError::NotADirectory { path: existing });
+                }
+                current = existing;
+            }
+            None => {
+                missing_ancestor = true;
+                current = current.join(seg);
+            }
+        }
+    }
+
+    Ok(current)
+}
+
+/// Copies a small image asset (`<= 25 MiB`) into `<project>/assets/` without mutating the source
+/// file on disk, returning the probed [`SmartMedia`] record.
+pub fn import_image_copy(
+    project_dir: &Path,
+    source_path: &Path,
+    media_id: &str,
+    asset_file_name: Option<&str>,
+) -> Result<SmartMedia, DocError> {
+    validate_no_traversal(project_dir)?;
+    validate_no_traversal(source_path)?;
+    validate_identifier(media_id, "media.id")?;
+
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_project,
+        });
+    }
+
+    // Validate destination file name up front before opening or copying.
+    let requested_name = match asset_file_name {
+        Some(explicit) => validate_asset_file_name(explicit)?,
+        None => {
+            let inferred = source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(DocError::InvalidField {
+                    field: "asset_file_name",
+                    reason: "source path must end with a valid UTF-8 file name",
+                })?;
+            validate_asset_file_name(inferred)?
+        }
+    };
+
+    // Open source read-only; never open for write, never hardlink, never symlink.
+    let source_file = File::open(source_path).map_err(|source| DocError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    let metadata = source_file.metadata().map_err(|source| DocError::Io {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(DocError::InvalidImage {
+            path: source_path.to_path_buf(),
+            reason: "source asset must be a regular file",
+        });
+    }
+    if metadata.len() > MAX_COPY_IMPORT_BYTES {
+        return Err(DocError::AssetTooLarge {
+            actual: metadata.len(),
+            max: MAX_COPY_IMPORT_BYTES,
+        });
+    }
+
+    let initial_cap = usize::try_from(metadata.len())
+        .unwrap_or(0)
+        .min(MAX_COPY_IMPORT_BYTES as usize);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    source_file
+        .take(MAX_COPY_IMPORT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| DocError::Io {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+    let size_bytes = bytes.len() as u64;
+    if size_bytes == 0 {
+        return Err(DocError::InvalidImage {
+            path: source_path.to_path_buf(),
+            reason: "image file is empty",
+        });
+    }
+    if size_bytes > MAX_COPY_IMPORT_BYTES {
+        return Err(DocError::AssetTooLarge {
+            actual: size_bytes,
+            max: MAX_COPY_IMPORT_BYTES,
+        });
+    }
+
+    let (width, height) = probe_image_dimensions(&bytes, source_path)?;
+    let sha256 = sha256_bytes(&bytes);
+
+    // Ensure `<project>/assets/` exists and cannot escape via symlink.
+    let canonical_assets = match verify_existing_child_within_root(
+        &canonical_project,
+        ASSETS_DIR_NAME,
+    )? {
+        Some(existing) => {
+            if !existing.is_dir() {
+                return Err(DocError::NotADirectory { path: existing });
+            }
+            existing
+        }
+        None => {
+            let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
+            fs::create_dir(&assets_dir).map_err(|source| DocError::Io {
+                path: assets_dir.clone(),
+                source,
+            })?;
+            fs::canonicalize(&assets_dir).map_err(|source| DocError::Io {
+                path: assets_dir,
+                source,
+            })?
+        }
+    };
+
+    // Determine final filename inside `assets/` without colliding with distinct content.
+    let final_name = match verify_existing_child_within_root(&canonical_assets, &requested_name)? {
+        Some(existing_path) => {
+            if !existing_path.is_file() {
+                return Err(DocError::InvalidImage {
+                    path: existing_path,
+                    reason: "existing asset path is not a regular file",
+                });
+            }
+            let existing_sha = sha256_file(&existing_path)?;
+            if existing_sha == sha256 {
+                requested_name
+            } else if asset_file_name.is_some() {
+                return Err(DocError::InvalidField {
+                    field: "asset_file_name",
+                    reason: "asset name already in use with different content",
+                });
+            } else {
+                let disambiguated = disambiguate_file_name(&requested_name, &sha256);
+                match verify_existing_child_within_root(&canonical_assets, &disambiguated)? {
+                    Some(existing_disambig) => {
+                        if !existing_disambig.is_file() {
+                            return Err(DocError::InvalidImage {
+                                path: existing_disambig,
+                                reason: "existing disambiguated asset path is not a regular file",
+                            });
+                        }
+                        if sha256_file(&existing_disambig)? != sha256 {
+                            return Err(DocError::InvalidField {
+                                field: "asset_file_name",
+                                reason: "disambiguated asset name already in use with different content",
+                            });
+                        }
+                    }
+                    None => {
+                        let _ = write_atomic(&canonical_assets, &disambiguated, &bytes)?;
+                    }
+                }
+                disambiguated
+            }
+        }
+        None => {
+            let _ = write_atomic(&canonical_assets, &requested_name, &bytes)?;
+            requested_name
+        }
+    };
+
+    let media = SmartMedia {
+        id: media_id.to_string(),
+        kind: MediaKind::Image,
+        storage: MediaStorage::CopiedAsset,
+        asset_path: format!("{ASSETS_DIR_NAME}/{final_name}"),
+        sha256,
+        size_bytes,
+        width,
+        height,
+    };
+    media.validate()?;
+    Ok(media)
+}
+
+fn validate_asset_file_name(name: &str) -> Result<String, DocError> {
+    if name.trim().is_empty() {
+        return Err(DocError::InvalidField {
+            field: "asset_file_name",
+            reason: "asset file name cannot be empty or whitespace",
+        });
+    }
+    if name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(DocError::PathTraversal {
+            path: PathBuf::from(name),
+        });
+    }
+    let mut components = Path::new(name).components();
+    let first = components.next();
+    let second = components.next();
+    match (first, second) {
+        (Some(Component::Normal(_)), None) => Ok(name.to_string()),
+        (
+            Some(
+                Component::ParentDir
+                | Component::CurDir
+                | Component::RootDir
+                | Component::Prefix(_),
+            ),
+            _,
+        )
+        | (Some(Component::Normal(_)), Some(_))
+        | (None, _) => Err(DocError::PathTraversal {
+            path: PathBuf::from(name),
+        }),
+    }
+}
+
+fn disambiguate_file_name(file_name: &str, sha256: &str) -> String {
+    let prefix = sha256.get(..8).unwrap_or("copy");
+    match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}-{prefix}.{ext}")
+        }
+        _ => format!("{file_name}-{prefix}"),
+    }
+}
+
+/// Safely probes image dimensions from bounded in-memory bytes (PNG, JPEG, BMP, WebP, GIF)
+/// without panicking or unchecked indexing.
+pub(crate) fn probe_image_dimensions(bytes: &[u8], path: &Path) -> Result<(u32, u32), DocError> {
+    let dims = probe_png(bytes)
+        .or_else(|| probe_jpeg(bytes))
+        .or_else(|| probe_bmp(bytes))
+        .or_else(|| probe_webp(bytes))
+        .or_else(|| probe_gif(bytes));
+
+    let Some((width, height)) = dims else {
+        return Err(DocError::InvalidImage {
+            path: path.to_path_buf(),
+            reason: "unrecognized or corrupted image header",
+        });
+    };
+
+    if width == 0 || height == 0 {
+        return Err(DocError::InvalidImage {
+            path: path.to_path_buf(),
+            reason: "image dimensions must be non-zero",
+        });
+    }
+    if width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        return Err(DocError::InvalidImage {
+            path: path.to_path_buf(),
+            reason: "image dimensions exceed maximum supported limit",
+        });
+    }
+
+    Ok((width, height))
+}
+
+fn probe_png(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.get(..8)? != PNG_SIG {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
+    if ihdr_len < 13 || bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    Some((width, height))
+}
+
+fn probe_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i: usize = 2;
+    while i < bytes.len() {
+        while bytes.get(i) == Some(&0xFF) {
+            i = i.checked_add(1)?;
+        }
+        let marker = *bytes.get(i)?;
+        i = i.checked_add(1)?;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let len_end = i.checked_add(2)?;
+        let seg_len = usize::from(u16::from_be_bytes(bytes.get(i..len_end)?.try_into().ok()?));
+        if seg_len < 2 {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if seg_len < 7 {
+                return None;
+            }
+            let h_start = i.checked_add(3)?;
+            let h_end = i.checked_add(5)?;
+            let w_end = i.checked_add(7)?;
+            let height = u32::from(u16::from_be_bytes(bytes.get(h_start..h_end)?.try_into().ok()?));
+            let width = u32::from(u16::from_be_bytes(bytes.get(h_end..w_end)?.try_into().ok()?));
+            return Some((width, height));
+        }
+        i = i.checked_add(seg_len)?;
+    }
+    None
+}
+
+fn probe_bmp(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..2)? != b"BM" {
+        return None;
+    }
+    let dib_size = u32::from_le_bytes(bytes.get(14..18)?.try_into().ok()?);
+    if dib_size < 40 {
+        return None;
+    }
+    let w = i32::from_le_bytes(bytes.get(18..22)?.try_into().ok()?);
+    let h = i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
+    if w <= 0 || h == 0 {
+        return None;
+    }
+    Some((w.unsigned_abs(), h.unsigned_abs()))
+}
+
+fn probe_webp(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    let chunk = bytes.get(12..16)?;
+    if chunk == b"VP8X" {
+        let w_minus_1 = u32::from_le_bytes([
+            *bytes.get(24)?,
+            *bytes.get(25)?,
+            *bytes.get(26)?,
+            0,
+        ]);
+        let h_minus_1 = u32::from_le_bytes([
+            *bytes.get(27)?,
+            *bytes.get(28)?,
+            *bytes.get(29)?,
+            0,
+        ]);
+        return Some((w_minus_1.checked_add(1)?, h_minus_1.checked_add(1)?));
+    }
+    if chunk == b"VP8 " {
+        if bytes.get(23..26)? != [0x9D, 0x01, 0x2A] {
+            return None;
+        }
+        let w = u32::from(u16::from_le_bytes(bytes.get(26..28)?.try_into().ok()?) & 0x3FFF);
+        let h = u32::from(u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?) & 0x3FFF);
+        return Some((w, h));
+    }
+    if chunk == b"VP8L" {
+        if bytes.get(20) != Some(&0x2F) {
+            return None;
+        }
+        let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+        let w = (bits & 0x3FFF).checked_add(1)?;
+        let h = ((bits >> 14) & 0x3FFF).checked_add(1)?;
+        return Some((w, h));
+    }
+    None
+}
+
+fn probe_gif(bytes: &[u8]) -> Option<(u32, u32)> {
+    let header = bytes.get(..6)?;
+    if header != b"GIF87a" && header != b"GIF89a" {
+        return None;
+    }
+    let w = u32::from(u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?));
+    let h = u32::from(u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?));
+    Some((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_standard_vector() {
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn probe_rejects_zero_dimension_png() {
+        let mut fake = Vec::new();
+        fake.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake.extend_from_slice(&13u32.to_be_bytes());
+        fake.extend_from_slice(b"IHDR");
+        fake.extend_from_slice(&0u32.to_be_bytes());
+        fake.extend_from_slice(&16u32.to_be_bytes());
+        assert!(probe_image_dimensions(&fake, Path::new("zero.png")).is_err());
+    }
+
+    #[test]
+    fn explicit_asset_name_collision_with_different_content_fails_without_overwriting() {
+        use crate::project::init_project_in_dir;
+        use tempfile::TempDir;
+
+        fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&width.to_be_bytes());
+            png.extend_from_slice(&height.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            png
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (project_dir, _) =
+            init_project_in_dir(&tmp.path().join("proj"), "Collision", "2026-12-15T10:00:00Z")
+                .expect("init");
+
+        let img_a = tmp.path().join("a.png");
+        let img_b = tmp.path().join("b.png");
+        let bytes_a = minimal_png(16, 16);
+        let bytes_b = minimal_png(32, 24);
+        fs::write(&img_a, &bytes_a).expect("write a");
+        fs::write(&img_b, &bytes_b).expect("write b");
+
+        let first = import_image_copy(&project_dir, &img_a, "media-a", Some("hero.png"))
+            .expect("import a");
+        assert_eq!(first.asset_path, "assets/hero.png");
+
+        // Same content with the same explicit name reuses the asset idempotently.
+        let same = import_image_copy(&project_dir, &img_a, "media-a-dup", Some("hero.png"))
+            .expect("re-import identical bytes");
+        assert_eq!(same.asset_path, "assets/hero.png");
+        assert_eq!(same.sha256, first.sha256);
+
+        // Different content with the same explicit name must fail and preserve original bytes.
+        let err = import_image_copy(&project_dir, &img_b, "media-b", Some("hero.png"))
+            .expect_err("explicit name collision with different content must be rejected");
+        assert!(matches!(
+            err,
+            DocError::InvalidField {
+                field: "asset_file_name",
+                ..
+            }
+        ));
+        assert_eq!(
+            fs::read(project_dir.join("assets").join("hero.png")).expect("read hero.png"),
+            bytes_a,
+            "original copied asset must remain intact on collision"
+        );
+
+        // Inferred name collision disambiguates non-destructively while keeping original intact.
+        let img_a2_dir = tmp.path().join("other");
+        fs::create_dir_all(&img_a2_dir).expect("mkdir");
+        let img_b_same_name = img_a2_dir.join("hero.png");
+        fs::write(&img_b_same_name, &bytes_b).expect("write b as hero.png");
+        let disambiguated = import_image_copy(&project_dir, &img_b_same_name, "media-b2", None)
+            .expect("inferred name collision disambiguates");
+        assert_ne!(disambiguated.asset_path, "assets/hero.png");
+        assert_eq!(
+            fs::read(project_dir.join("assets").join("hero.png")).expect("read original"),
+            bytes_a
+        );
+        assert_eq!(
+            fs::read(project_dir.join(&disambiguated.asset_path)).expect("read disambiguated"),
+            bytes_b
+        );
+    }
+}
