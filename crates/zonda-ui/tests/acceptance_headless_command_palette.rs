@@ -5,7 +5,7 @@ use std::process::Command;
 use image::GenericImageView;
 use serde_json::Value;
 use tempfile::TempDir;
-use zonda_doc::load_project_from_dir;
+use zonda_doc::load_project_dir;
 use zonda_proto::{Command as DocCommand, Transaction};
 use zonda_ui::daemon::{DaemonConnection, DaemonPaths};
 
@@ -187,7 +187,7 @@ fn prepare_undoable_project(
 
     // Apply a RestoreDocument transaction through `zonda tx apply` changing the Project title
     // from "Initial Cut" to "Edited Cut" so Undo is enabled in zondad and observable in the UI.
-    let mut edited_doc = load_project_from_dir(&project_dir).expect("load initial project");
+    let (_, mut edited_doc) = load_project_dir(&project_dir).expect("load initial project");
     edited_doc.title = "Edited Cut".to_string();
     let tx = Transaction::new(
         "rename-to-edited",
@@ -522,7 +522,7 @@ fn headless_command_palette_open_filter_undo_locale_escape_and_goldens() {
     );
 
     // Verify zonda.json on disk also reflects the undone state (not redone!)
-    let persisted = load_project_from_dir(&project_dir).expect("load persisted zonda.json");
+    let (_, persisted) = load_project_dir(&project_dir).expect("load persisted zonda.json");
     assert_eq!(
         persisted.title, "Initial Cut",
         "Undo via Command Palette must persist through zondad and Escape must not trigger Redo"
