@@ -1073,6 +1073,11 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                     new_variable_id.clone(),
                 );
             }
+            DiffOp::CopyDocUpdated {
+                path: _,
+                old_content: _,
+                new_content: _,
+            } => {}
         }
     }
     Ok(())
