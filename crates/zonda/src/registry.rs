@@ -46,6 +46,9 @@ pub enum CliError {
     #[error("failed to serialize export JSON: {source}")]
     MalformedExportJson { source: serde_json::Error },
 
+    #[error("failed to serialize media JSON: {source}")]
+    MalformedMediaJson { source: serde_json::Error },
+
     #[error("missing export format flag; pass one of --png, --jpg, --webp, --pdf, or --mp4")]
     MissingExportFormat,
 

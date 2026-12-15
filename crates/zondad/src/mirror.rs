@@ -1072,5 +1072,22 @@ fn apply_single_op(
 
             Ok(())
         }
+        DiffOp::SmartMediaUpdated {
+            old_media,
+            new_media,
+        } => {
+            let existing = project.media.get_mut(&old_media.id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!("smart media `{}` not found in mirror", old_media.id),
+                }
+            })?;
+            if existing != old_media {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("smart media `{}` state diverged in mirror", old_media.id),
+                });
+            }
+            *existing = new_media.clone();
+            Ok(())
+        }
     }
 }

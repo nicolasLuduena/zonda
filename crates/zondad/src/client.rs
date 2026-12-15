@@ -26,13 +26,14 @@ use crate::error::DaemonError;
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, EvaluateCopyGuideRequest,
-    EvaluateCopyGuideResponse, HealthResponse, InstantiateCopyTemplateRequest, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
-    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
-    TranscribeMediaRequest, TranscribeMediaResponse, TxDispatchRequest, TxResponse,
-    WsServerMessage,
+    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
+    InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
+    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
+    SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
+    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -286,6 +287,34 @@ impl DaemonClient {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/redo", &req)
+            .await
+    }
+
+    pub async fn media_status(
+        &self,
+        project_dir: &Path,
+    ) -> Result<MediaStatusResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/media/status", &req)
+            .await
+    }
+
+    pub async fn relink_media(
+        &self,
+        req: &RelinkMediaRequest,
+    ) -> Result<RelinkMediaResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/projects/media/relink", req)
+            .await
+    }
+
+    pub async fn consolidate_media(
+        &self,
+        req: &ConsolidateMediaRequest,
+    ) -> Result<ConsolidateMediaResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/projects/media/consolidate", req)
             .await
     }
 

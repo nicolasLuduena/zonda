@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
-    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Page, Project, Track,
+    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, Page, Project, SmartMedia,
+    Track,
     TranscriptAsset, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
     validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
@@ -392,6 +393,10 @@ pub enum DiffOp {
         track_transitions: Vec<TrackClipsTransition>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio_track_transitions: Vec<AudioTrackClipsTransition>,
+    },
+    SmartMediaUpdated {
+        old_media: SmartMedia,
+        new_media: SmartMedia,
     },
 }
 
@@ -879,6 +884,26 @@ impl DiffOp {
                             reason: "duplicate track_id in timeline ripple diff",
                         });
                     }
+                }
+                Ok(())
+            }
+            Self::SmartMediaUpdated {
+                old_media,
+                new_media,
+            } => {
+                old_media.validate()?;
+                new_media.validate()?;
+                if old_media.id != new_media.id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.smart_media",
+                        reason: "old_media.id and new_media.id must match",
+                    });
+                }
+                if old_media.kind != new_media.kind {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.smart_media",
+                        reason: "old_media.kind and new_media.kind must match",
+                    });
                 }
                 Ok(())
             }

@@ -39,13 +39,15 @@ use zonda_render::{
 };
 use zonda_time::Ticks;
 use zondad::{
-    DaemonClient, resolve_config_dir, resolve_projects_dir, resolve_runtime_dir,
+    ConsolidateMediaRequest, DaemonClient, RelinkMediaRequest, resolve_config_dir,
+    resolve_projects_dir, resolve_runtime_dir,
 };
 
 use crate::cli::{
-    Cli, DaemonArgs, DaemonCommand, ExportArgs, HistoryArgs, ImportArgs, ProjectArgs,
-    ProjectCommand, RenderFrameArgs, SnapshotArgs, SnapshotCommand, SnapshotCreateArgs,
-    SnapshotLsArgs, SnapshotRestoreArgs, TopCommand, TxApplyArgs, TxArgs, TxCommand,
+    Cli, DaemonArgs, DaemonCommand, ExportArgs, HistoryArgs, ImportArgs, MediaArgs, MediaCommand,
+    MediaConsolidateArgs, MediaRelinkArgs, MediaStatusArgs, ProjectArgs, ProjectCommand,
+    RenderFrameArgs, SnapshotArgs, SnapshotCommand, SnapshotCreateArgs, SnapshotLsArgs,
+    SnapshotRestoreArgs, TopCommand, TxApplyArgs, TxArgs, TxCommand,
 };
 use crate::registry::{CliError, RegistryEntry};
 use crate::time::now_rfc3339;
@@ -109,7 +111,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     println!("Created project `{}` at {}", resp.title, resp.project_dir);
                     Ok(())
                 }
-                ProjectCommand::Open { path } => {
+                ProjectCommand::Open { path, json } => {
                     let abs_path = absolutize_validated(path)?;
                     let resp = block_on_daemon(async {
                         let client = DaemonClient::connect_or_spawn(
@@ -123,7 +125,29 @@ fn run(cli: Cli) -> Result<(), CliError> {
                             .await
                     })?;
 
-                    println!("Opened project `{}` at {}", resp.title, resp.project_dir);
+                    if json {
+                        let rendered = serde_json::to_string_pretty(&resp)
+                            .map_err(|source| CliError::MalformedMediaJson { source })?;
+                        println!("{rendered}");
+                    } else {
+                        println!("Opened project `{}` at {}", resp.title, resp.project_dir);
+                        if !resp.missing_media.is_empty() {
+                            println!(
+                                "Missing media detected ({} asset(s)):",
+                                resp.missing_media.len()
+                            );
+                            for item in &resp.missing_media {
+                                println!(
+                                    "  {} ({:?}): {} [sha256={}, size={}B]",
+                                    item.media_id,
+                                    item.reason,
+                                    item.expected_path,
+                                    item.last_known_sha256,
+                                    item.last_known_size_bytes
+                                );
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 ProjectCommand::Ls { json } => {
@@ -191,6 +215,153 @@ fn run(cli: Cli) -> Result<(), CliError> {
             println!("Imported media `{media_id}` -> {asset_path} ({width}x{height})");
             Ok(())
         }
+        TopCommand::Media(MediaArgs { command }) => match command {
+            MediaCommand::Status(MediaStatusArgs { project, json }) => {
+                let abs_project = absolutize_validated(project)?;
+                let resolved_runtime_dir =
+                    absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+                let resp = block_on_daemon(async {
+                    let client = DaemonClient::connect_or_spawn(
+                        &resolved_runtime_dir,
+                        config_dir.as_deref(),
+                        None,
+                    )
+                    .await?;
+                    client.media_status(&abs_project).await
+                })?;
+
+                if json {
+                    let rendered = serde_json::to_string_pretty(&resp)
+                        .map_err(|source| CliError::MalformedMediaJson { source })?;
+                    println!("{rendered}");
+                } else if resp.missing_media.is_empty() {
+                    println!(
+                        "All {} smart media asset(s) resolved cleanly in {}.",
+                        resp.total_media, resp.project_dir
+                    );
+                } else {
+                    println!(
+                        "Missing media: {} of {} asset(s) missing in {}:",
+                        resp.missing_media.len(),
+                        resp.total_media,
+                        resp.project_dir
+                    );
+                    for item in &resp.missing_media {
+                        println!(
+                            "  {}\t{:?}\t{}\tsha256={}\tsize={}B",
+                            item.media_id,
+                            item.reason,
+                            item.expected_path,
+                            item.last_known_sha256,
+                            item.last_known_size_bytes
+                        );
+                    }
+                }
+                Ok(())
+            }
+            MediaCommand::Relink(MediaRelinkArgs {
+                project,
+                id,
+                path,
+                search_dir,
+                require_checksum,
+                json,
+            }) => {
+                let abs_project = absolutize_validated(project)?;
+                let abs_path = match path {
+                    Some(p) => Some(absolutize_validated(p)?.to_string_lossy().into_owned()),
+                    None => None,
+                };
+                let abs_search = match search_dir {
+                    Some(d) => Some(absolutize_validated(d)?.to_string_lossy().into_owned()),
+                    None => None,
+                };
+                let resolved_runtime_dir =
+                    absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+                let req = RelinkMediaRequest {
+                    project_dir: abs_project.to_string_lossy().into_owned(),
+                    media_id: id,
+                    candidate_path: abs_path,
+                    search_dir: abs_search,
+                    require_checksum_match: require_checksum,
+                };
+                let resp = block_on_daemon(async {
+                    let client = DaemonClient::connect_or_spawn(
+                        &resolved_runtime_dir,
+                        config_dir.as_deref(),
+                        None,
+                    )
+                    .await?;
+                    client.relink_media(&req).await
+                })?;
+
+                if json {
+                    let rendered = serde_json::to_string_pretty(&resp)
+                        .map_err(|source| CliError::MalformedMediaJson { source })?;
+                    println!("{rendered}");
+                } else if resp.relinked.is_empty() {
+                    println!(
+                        "No media assets relinked (remaining missing: {}).",
+                        resp.missing_media.len()
+                    );
+                } else {
+                    for entry in &resp.relinked {
+                        println!(
+                            "Relinked `{}` -> {} ({:?}, rev {})",
+                            entry.media_id, entry.new_path, entry.match_kind, resp.revision
+                        );
+                    }
+                    if !resp.missing_media.is_empty() {
+                        println!(
+                            "Remaining missing media: {}",
+                            resp.missing_media.len()
+                        );
+                    }
+                }
+                Ok(())
+            }
+            MediaCommand::Consolidate(MediaConsolidateArgs { project, ids, json }) => {
+                let abs_project = absolutize_validated(project)?;
+                let resolved_runtime_dir =
+                    absolutize_validated(resolve_runtime_dir(runtime_dir, config_dir.clone())?)?;
+                let req = ConsolidateMediaRequest {
+                    project_dir: abs_project.to_string_lossy().into_owned(),
+                    media_ids: ids,
+                };
+                let resp = block_on_daemon(async {
+                    let client = DaemonClient::connect_or_spawn(
+                        &resolved_runtime_dir,
+                        config_dir.as_deref(),
+                        None,
+                    )
+                    .await?;
+                    client.consolidate_media(&req).await
+                })?;
+
+                if json {
+                    let rendered = serde_json::to_string_pretty(&resp)
+                        .map_err(|source| CliError::MalformedMediaJson { source })?;
+                    println!("{rendered}");
+                } else if resp.consolidated.is_empty() {
+                    println!(
+                        "All {} media asset(s) are already consolidated in assets/.",
+                        resp.already_local_count
+                    );
+                } else {
+                    for entry in &resp.consolidated {
+                        println!(
+                            "Consolidated `{}` -> {} ({:?}, {}B, rev {})",
+                            entry.media_id,
+                            entry.new_path,
+                            entry.storage,
+                            entry.size_bytes,
+                            resp.revision
+                        );
+                    }
+                }
+                Ok(())
+            }
+        },
         TopCommand::Export(ExportArgs {
             png,
             jpg,

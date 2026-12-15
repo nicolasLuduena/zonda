@@ -19,13 +19,17 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_doc::{
     CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
-    init_project_in_dir, init_project_in_root, load_project_dir_with_limits, read_bounded_file,
+    init_project_in_dir, init_project_in_root, inspect_missing_media, load_project_dir_with_limits,
+    read_bounded_file,
     read_copy_docs, resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
     sha256_bytes, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_identifier, validate_label, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
-use zonda_media::{MediaError, extract_audio_to_wav};
+use zonda_media::{
+    MediaError, RelinkOptions, consolidate_project_media, extract_audio_to_wav,
+    relink_missing_media_from_dir, relink_smart_media,
+};
 use zonda_plugin::{
     BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, CopyTemplateInstantiateOptions,
     GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry, ProjectSkillsExt,
@@ -33,7 +37,7 @@ use zonda_plugin::{
     build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
     validate_skill_id,
 };
-use zonda_proto::DEFAULT_MAX_PROTO_JSON_BYTES;
+use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
 use zonda_time::Ticks;
 
@@ -51,13 +55,14 @@ use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess}
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyPlatformPresetRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ErrorResponse, EvaluateCopyGuideRequest,
-    EvaluateCopyGuideResponse, HealthResponse, InstantiateCopyTemplateRequest, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
-    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
-    TranscribeMediaRequest, TranscribeMediaResponse, TxDispatchRequest, TxResponse,
-    WsServerMessage,
+    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
+    InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
+    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
+    SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
+    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::security::{
@@ -623,6 +628,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/projects/tx", post(handle_tx))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
+                    .route("/v1/projects/media/status", post(handle_media_status))
+                    .route("/v1/projects/media/relink", post(handle_media_relink))
+                    .route(
+                        "/v1/projects/media/consolidate",
+                        post(handle_media_consolidate),
+                    )
                     .route("/v1/plugins", get(handle_list_plugins))
                     .route("/v1/plugins/reload", post(handle_reload_plugins))
                     .route("/v1/skills", get(handle_list_skills))
@@ -922,6 +933,7 @@ async fn handle_new_project(
         title: project.title.clone(),
         revision,
         project,
+        missing_media: Vec::new(),
     }))
 }
 
@@ -938,6 +950,7 @@ async fn handle_open_project(
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
     let project = session.engine.project().clone();
     let revision = session.engine.revision();
+    let missing_media = inspect_missing_media(&canonical_dir, &project)?;
     drop(session);
 
     let now = now_rfc3339();
@@ -949,6 +962,7 @@ async fn handle_open_project(
         title: project.title.clone(),
         revision,
         project,
+        missing_media,
     }))
 }
 
@@ -974,14 +988,17 @@ async fn build_snapshot(
     let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
     let mut session = session_lock.lock().await;
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let project = session.engine.project().clone();
+    let missing_media = inspect_missing_media(&canonical_dir, &project)?;
 
     Ok(Json(ProjectSnapshot {
         project_dir: canonical_dir.to_string_lossy().into_owned(),
         revision: session.engine.revision(),
         can_undo: session.engine.can_undo(),
         can_redo: session.engine.can_redo(),
-        project: session.engine.project().clone(),
+        project,
         copy_docs: session.engine.copy_docs().clone(),
+        missing_media,
     }))
 }
 
@@ -1085,6 +1102,250 @@ async fn handle_tx(
         base_revision,
         revision,
         diff,
+    }))
+}
+
+async fn handle_media_status(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaStatusResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let project = session.engine.project();
+    let total_media = project.media.len();
+    let missing_media = inspect_missing_media(&canonical_dir, project)?;
+    drop(session);
+
+    Ok(Json(MediaStatusResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        total_media,
+        missing_media,
+    }))
+}
+
+async fn handle_media_relink(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<RelinkMediaResponse>, ApiError> {
+    let req: RelinkMediaRequest = read_bounded_body_json(body).await?;
+    match (&req.candidate_path, &req.search_dir) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError(DaemonError::InvalidMediaRequest {
+                reason: "specify either candidate_path or search_dir, not both",
+            }));
+        }
+        (None, None) => {
+            return Err(ApiError(DaemonError::InvalidMediaRequest {
+                reason: "must specify candidate_path or search_dir",
+            }));
+        }
+        (Some(_), None) | (None, Some(_)) => {}
+    }
+
+    if let Some(ref media_id) = req.media_id {
+        validate_identifier(media_id, "media_id")?;
+    }
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let options = RelinkOptions {
+        require_checksum_match: req.require_checksum_match,
+    };
+
+    let outcomes = if let Some(raw_candidate) = req.candidate_path {
+        let Some(media_id) = req.media_id else {
+            return Err(ApiError(DaemonError::InvalidMediaRequest {
+                reason: "media_id is required when candidate_path is provided",
+            }));
+        };
+        let candidate_path = PathBuf::from(&raw_candidate);
+        validate_no_traversal(&candidate_path)?;
+        let existing = session
+            .engine
+            .project()
+            .media
+            .get(&media_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError(DaemonError::Media(MediaError::MediaNotFound { media_id }))
+            })?;
+        let dir_for_probe = canonical_dir.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            relink_smart_media(&dir_for_probe, &existing, &candidate_path, options)
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("relink task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Media(err)))?;
+        vec![outcome]
+    } else if let Some(raw_search_dir) = req.search_dir {
+        let search_dir = PathBuf::from(&raw_search_dir);
+        validate_no_traversal(&search_dir)?;
+        let project_snapshot = session.engine.project().clone();
+        let media_id_filter = req.media_id.clone();
+        let dir_for_scan = canonical_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            relink_missing_media_from_dir(
+                &dir_for_scan,
+                &project_snapshot,
+                &search_dir,
+                media_id_filter.as_deref(),
+                options,
+            )
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("relink scan task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Media(err)))?
+    } else {
+        Vec::new()
+    };
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    if outcomes.is_empty() {
+        let rev = session.engine.revision();
+        let missing_media = inspect_missing_media(&canonical_dir, session.engine.project())?;
+        drop(session);
+        return Ok(Json(RelinkMediaResponse {
+            project_dir: project_dir_str,
+            relinked: Vec::new(),
+            missing_media,
+            base_revision: rev,
+            revision: rev,
+            diff: None,
+        }));
+    }
+
+    let label = if outcomes.len() == 1
+        && let Some(only) = outcomes.first()
+    {
+        format!("Relink missing media `{}`", only.media_id)
+    } else {
+        format!("Relink {} missing media assets", outcomes.len())
+    };
+    let commands: Vec<Command> = outcomes
+        .iter()
+        .map(|o| Command::UpdateSmartMedia {
+            media: o.media.clone(),
+        })
+        .collect();
+    let tx = Transaction::new(label, commands)?;
+    let diff = session.engine.commit(tx, now_rfc3339())?;
+    session.refresh_hashes()?;
+
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+    let missing_media = inspect_missing_media(&canonical_dir, session.engine.project())?;
+
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(RelinkMediaResponse {
+        project_dir: project_dir_str,
+        relinked: outcomes,
+        missing_media,
+        base_revision,
+        revision,
+        diff: Some(diff),
+    }))
+}
+
+async fn handle_media_consolidate(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ConsolidateMediaResponse>, ApiError> {
+    let req: ConsolidateMediaRequest = read_bounded_body_json(body).await?;
+    for id in &req.media_ids {
+        validate_identifier(id, "media_ids")?;
+    }
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let project_snapshot = session.engine.project().clone();
+    let dir_for_consolidate = canonical_dir.clone();
+    let media_ids = req.media_ids;
+    let report = tokio::task::spawn_blocking(move || {
+        consolidate_project_media(&dir_for_consolidate, &project_snapshot, &media_ids)
+    })
+    .await
+    .map_err(|err| {
+        ApiError(DaemonError::Transport {
+            reason: format!("consolidate task failed: {err}"),
+        })
+    })?
+    .map_err(|err| ApiError(DaemonError::Media(err)))?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    if report.consolidated.is_empty() {
+        let rev = session.engine.revision();
+        drop(session);
+        return Ok(Json(ConsolidateMediaResponse {
+            project_dir: project_dir_str,
+            consolidated: Vec::new(),
+            already_local_count: report.already_local_count,
+            base_revision: rev,
+            revision: rev,
+            diff: None,
+        }));
+    }
+
+    let commands: Vec<Command> = report
+        .consolidated
+        .iter()
+        .map(|entry| Command::UpdateSmartMedia {
+            media: entry.media.clone(),
+        })
+        .collect();
+    let tx = match Transaction::new("Consolidate media into project", commands) {
+        Ok(tx) => tx,
+        Err(err) => {
+            report.rollback_created_files();
+            return Err(ApiError(DaemonError::Proto(err)));
+        }
+    };
+    let diff = match session.engine.commit(tx, now_rfc3339()) {
+        Ok(diff) => diff,
+        Err(err) => {
+            report.rollback_created_files();
+            return Err(ApiError(DaemonError::Engine(err)));
+        }
+    };
+    session.refresh_hashes()?;
+
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(ConsolidateMediaResponse {
+        project_dir: project_dir_str,
+        consolidated: report.consolidated,
+        already_local_count: report.already_local_count,
+        base_revision,
+        revision,
+        diff: Some(diff),
     }))
 }
 
@@ -2225,6 +2486,11 @@ impl IntoResponse for ApiError {
                 | PluginError::CopyTemplateNotFound { .. },
             )
             | DaemonError::CopyDocNotFound { .. }
+            | DaemonError::Media(
+                MediaError::MediaNotFound { .. }
+                | MediaError::MissingSource { .. }
+                | MediaError::RelinkCandidateNotFound { .. },
+            )
             | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
             | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {
                 StatusCode::NOT_FOUND
@@ -2253,7 +2519,9 @@ impl IntoResponse for ApiError {
                 | MediaError::NoAudioStream { .. }
                 | MediaError::OpenFailed { .. }
                 | MediaError::InvalidDimensions { .. }
-                | MediaError::UnsupportedFormat { .. },
+                | MediaError::UnsupportedFormat { .. }
+                | MediaError::KindMismatch { .. }
+                | MediaError::ChecksumMismatch { .. },
             )
             | DaemonError::Render(
                 RenderError::Doc(_)
@@ -2266,6 +2534,7 @@ impl IntoResponse for ApiError {
             )
             | DaemonError::InvalidMediaToolRequest { .. }
             | DaemonError::InvalidCopyGuideRequest { .. }
+            | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
                 | AcpError::InvalidThreadId { .. }

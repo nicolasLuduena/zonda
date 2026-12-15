@@ -149,7 +149,7 @@ pub fn smart_media_import(
 
     let (storage, asset_path) = if should_copy {
         let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
-        let final_name = stream_copy_into_assets(
+        let (final_name, _created) = stream_copy_into_assets(
             &canonical_assets,
             source_path,
             &requested_name,
@@ -176,7 +176,7 @@ pub fn smart_media_import(
                 options.asset_file_name.is_some(),
                 &sha256,
             )? {
-                Some(final_name) => (
+                Some((final_name, _created)) => (
                     MediaStorage::ReflinkedAsset,
                     format!("{ASSETS_DIR_NAME}/{final_name}"),
                 ),
@@ -208,7 +208,15 @@ pub fn smart_media_import(
     Ok(media)
 }
 
-fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {
+pub(crate) fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {
+    let assets_candidate = canonical_project.join(ASSETS_DIR_NAME);
+    if let Ok(lstat) = fs::symlink_metadata(&assets_candidate)
+        && lstat.file_type().is_symlink()
+    {
+        return Err(MediaError::Doc(DocError::PathTraversal {
+            path: assets_candidate,
+        }));
+    }
     match verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)? {
         Some(existing) => {
             if !existing.is_dir() {
@@ -231,20 +239,20 @@ fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, Medi
     }
 }
 
-fn stream_copy_into_assets(
+pub(crate) fn stream_copy_into_assets(
     canonical_assets: &Path,
     source_path: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
-) -> Result<String, MediaError> {
+) -> Result<(String, bool), MediaError> {
     let target_name =
         resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
-    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)?
-        && existing.is_file()
-        && sha256_file(&existing)? == sha256
-    {
-        return Ok(target_name);
+    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)? {
+        reject_symlink_child(canonical_assets, &target_name)?;
+        if existing.is_file() && sha256_file(&existing)? == sha256 {
+            return Ok((target_name, false));
+        }
     }
 
     let tmp_name = unique_temp_name(&target_name);
@@ -287,23 +295,23 @@ fn stream_copy_into_assets(
         });
     }
 
-    Ok(target_name)
+    Ok((target_name, true))
 }
 
-fn try_reflink_into_assets(
+pub(crate) fn try_reflink_into_assets(
     canonical_assets: &Path,
     canonical_source: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
-) -> Result<Option<String>, MediaError> {
+) -> Result<Option<(String, bool)>, MediaError> {
     let target_name =
         resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
-    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)?
-        && existing.is_file()
-        && sha256_file(&existing)? == sha256
-    {
-        return Ok(Some(target_name));
+    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)? {
+        reject_symlink_child(canonical_assets, &target_name)?;
+        if existing.is_file() && sha256_file(&existing)? == sha256 {
+            return Ok(Some((target_name, false)));
+        }
     }
 
     let tmp_name = unique_temp_name(&target_name);
@@ -319,7 +327,7 @@ fn try_reflink_into_assets(
                     source,
                 });
             }
-            Ok(Some(target_name))
+            Ok(Some((target_name, true)))
         }
         ReflinkResult::Unsupported => {
             let _ = fs::remove_file(&tmp_path);
@@ -335,12 +343,23 @@ fn try_reflink_into_assets(
     }
 }
 
+fn reject_symlink_child(canonical_assets: &Path, child_name: &str) -> Result<(), MediaError> {
+    let candidate = canonical_assets.join(child_name);
+    if let Ok(lstat) = fs::symlink_metadata(&candidate)
+        && lstat.file_type().is_symlink()
+    {
+        return Err(MediaError::Doc(DocError::PathTraversal { path: candidate }));
+    }
+    Ok(())
+}
+
 fn resolve_destination_asset_name(
     canonical_assets: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
 ) -> Result<String, MediaError> {
+    reject_symlink_child(canonical_assets, requested_name)?;
     match verify_existing_child_within_root(canonical_assets, requested_name)? {
         Some(existing_path) => {
             if !existing_path.is_file() {
@@ -358,6 +377,7 @@ fn resolve_destination_asset_name(
                 }))
             } else {
                 let disambiguated = disambiguate_file_name(requested_name, sha256);
+                reject_symlink_child(canonical_assets, &disambiguated)?;
                 if let Some(existing_disambig) =
                     verify_existing_child_within_root(canonical_assets, &disambiguated)?
                     && (!existing_disambig.is_file() || sha256_file(&existing_disambig)? != sha256)
@@ -390,7 +410,7 @@ fn unique_temp_name(target_name: &str) -> String {
     format!(".{target_name}.tmp.{pid}.{seq}")
 }
 
-fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
+pub(crate) fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
     path.to_str()
         .map(ToOwned::to_owned)
         .ok_or(MediaError::Doc(DocError::InvalidField {
@@ -399,7 +419,7 @@ fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
         }))
 }
 
-fn is_known_image_magic(bytes: &[u8]) -> bool {
+pub(crate) fn is_known_image_magic(bytes: &[u8]) -> bool {
     let is_png = bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice());
     let is_jpeg = bytes.get(..2) == Some([0xFF, 0xD8].as_slice());
     let is_bmp = bytes.get(..2) == Some(b"BM".as_slice());
@@ -411,7 +431,7 @@ fn is_known_image_magic(bytes: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn is_same_filesystem(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_filesystem(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (fs::metadata(a), fs::metadata(b)) {
         (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
@@ -420,7 +440,7 @@ fn is_same_filesystem(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_same_filesystem(_a: &Path, _b: &Path) -> bool {
+pub(crate) fn is_same_filesystem(_a: &Path, _b: &Path) -> bool {
     false
 }
 

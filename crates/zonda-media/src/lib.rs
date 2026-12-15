@@ -15,6 +15,7 @@ mod encode;
 mod error;
 mod handoff;
 mod import;
+mod relink;
 
 pub use audio::{
     AudioExtractReport, AudioProbe, MAX_AUDIO_MIX_SAMPLES, MAX_EXTRACTED_AUDIO_BYTES, PcmMixClip,
@@ -35,3 +36,8 @@ pub use encode::{
 pub use error::MediaError;
 pub use handoff::{ColorRange, ColorSpace, FrameHandoff, HandoffStats, VideoFrame};
 pub use import::{ImportOptions, smart_media_import};
+pub use relink::{
+    ConsolidateEntry, ConsolidateReport, MAX_RELINK_SEARCH_DEPTH, MAX_RELINK_SEARCH_ENTRIES,
+    RelinkMatchKind, RelinkOptions, RelinkOutcome, consolidate_project_media,
+    find_relink_candidate, relink_missing_media_from_dir, relink_smart_media,
+};

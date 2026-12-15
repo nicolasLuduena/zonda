@@ -30,6 +30,9 @@ pub enum TopCommand {
     /// Import an image, video, or audio asset non-destructively via Smart Media Import.
     Import(ImportArgs),
 
+    /// Inspect missing Smart Media, relink moved sources, and consolidate external assets into `assets/`.
+    Media(MediaArgs),
+
     /// Render and export a Deliverable into `<project>/exports/`.
     Export(ExportArgs),
 
@@ -87,6 +90,77 @@ pub struct ImportArgs {
     /// Mark asset as AI-generated so it is always copied into `<project>/assets/` regardless of size.
     #[arg(long)]
     pub ai_generated: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MediaArgs {
+    #[command(subcommand)]
+    pub command: MediaCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MediaCommand {
+    /// Inspect Smart Media records and report structured MissingMedia diagnostics.
+    Status(MediaStatusArgs),
+
+    /// Relink missing Smart Media to a relocated file or search directory via an atomic Transaction.
+    Relink(MediaRelinkArgs),
+
+    /// Consolidate external path-referenced Smart Media into `<project>/assets/` (copy or OS reflink).
+    Consolidate(MediaConsolidateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MediaStatusArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Output structured status and `MissingMedia` diagnostics as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MediaRelinkArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Target Smart Media ID to relink (required with --path; optional filter with --search-dir).
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Relocated source file path to relink `--id` to (mutually exclusive with --search-dir).
+    #[arg(long, conflicts_with = "search_dir", required_unless_present = "search_dir")]
+    pub path: Option<PathBuf>,
+
+    /// Directory to scan for relocated missing media by SHA-256 checksum or filename.
+    #[arg(long, conflicts_with = "path", required_unless_present = "path")]
+    pub search_dir: Option<PathBuf>,
+
+    /// Require the relinked candidate's SHA-256 checksum to match the recorded checksum.
+    #[arg(long)]
+    pub require_checksum: bool,
+
+    /// Output structured relink result and committed `DocumentDiff` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MediaConsolidateArgs {
+    /// Path to the Zonda Project directory (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    pub project: PathBuf,
+
+    /// Optional Smart Media IDs to consolidate (repeatable; defaults to all PathReference assets).
+    #[arg(long = "id")]
+    pub ids: Vec<String>,
+
+    /// Output structured consolidate report and committed `DocumentDiff` as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -285,6 +359,10 @@ pub enum ProjectCommand {
     Open {
         /// Path to an existing Zonda Project directory containing `zonda.json`.
         path: PathBuf,
+
+        /// Output opened Project info and any `MissingMedia` diagnostics as pretty-printed JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// List recently opened Zonda Projects from the Hybrid Project registry.
