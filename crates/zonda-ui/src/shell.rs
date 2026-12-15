@@ -2341,7 +2341,8 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                 .justify_between()
                 .gap(8.0)
                 .motion(Spring::NONE)
-                .on_press(move |s: &mut ShellState| {
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
                     s.confirm_palette_index(item_idx);
                 })
                 .child(
