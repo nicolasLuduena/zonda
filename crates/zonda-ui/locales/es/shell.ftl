@@ -340,3 +340,7 @@ deliverables-tx-create-timed = Crear entregable temporal
 deliverables-tx-rename = Renombrar entregable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = Sin entregable activo
+deliverables-err-invalid-name = El nombre del entregable no puede estar vacío, ser solo espacios ni contener bytes NUL.
+deliverables-err-not-found = No se encontró el entregable { $id } en el proyecto.
+deliverables-err-unchanged-name = El entregable { $id } ya tiene ese nombre.
+deliverables-err-protocol = No se pudo construir una transacción de protocolo válida: { $reason }

@@ -297,13 +297,13 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                 );
 
             let mut item_group = col()
-                .key(format!("deliverable-row-{deliv_id}"))
+                .key(format!("deliverable-entry-group-{deliv_id}"))
                 .w_full()
                 .min_w(0.0)
                 .gap(4.0)
                 .child(
                     row()
-                        .key(format!("deliverable-row-main-{deliv_id}"))
+                        .key(format!("deliverable-entry-header-{deliv_id}"))
                         .w_full()
                         .min_w(0.0)
                         .items_center()
@@ -314,7 +314,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
 
             if is_renaming {
                 let rename_input_el = row()
-                    .key(format!("deliverable-rename-input-box-{deliv_id}"))
+                    .key(format!("deliverable-rename-field-wrap-{deliv_id}"))
                     .grow(1.0)
                     .min_w(0.0)
                     .h(24.0)
@@ -397,7 +397,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
 
                 item_group = item_group.child(
                     row()
-                        .key(format!("deliverable-rename-controls-{deliv_id}"))
+                        .key(format!("deliverable-rename-toolbar-{deliv_id}"))
                         .w_full()
                         .min_w(0.0)
                         .items_center()

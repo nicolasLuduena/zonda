@@ -340,3 +340,7 @@ deliverables-tx-create-timed = Create timed deliverable
 deliverables-tx-rename = Rename deliverable
 deliverables-active-indicator = { $name } · { $kind }
 deliverables-active-none = No active deliverable
+deliverables-err-invalid-name = Deliverable name cannot be empty, whitespace, or contain NUL bytes.
+deliverables-err-not-found = Deliverable { $id } was not found in the project.
+deliverables-err-unchanged-name = Deliverable { $id } already has that name.
+deliverables-err-protocol = Could not construct valid protocol transaction: { $reason }

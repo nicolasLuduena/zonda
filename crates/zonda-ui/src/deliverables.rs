@@ -5,6 +5,8 @@ use zonda_doc::{
 use zonda_proto::{Command, Transaction};
 use zonda_time::{FrameRate, Ticks};
 
+use crate::i18n::{FluentArgs, I18nCatalog};
+
 /// Default canvas width (in pixels) for a newly created static Deliverable & Composition.
 pub const DEFAULT_STATIC_WIDTH: u32 = 1080;
 /// Default canvas height (in pixels) for a newly created static Deliverable & Composition.
@@ -72,11 +74,7 @@ impl DeliverableCompositionKind {
 pub struct DeliverableListItem {
     pub id: String,
     pub name: String,
-    pub composition_id: String,
     pub kind: DeliverableCompositionKind,
-    pub format: ExportFormat,
-    pub width: u32,
-    pub height: u32,
     pub is_active: bool,
 }
 
@@ -94,6 +92,31 @@ pub enum DeliverableActionError {
 
     #[error("failed to construct valid protocol transaction: {reason}")]
     Protocol { reason: String },
+}
+
+/// Maps a [`DeliverableActionError`] into a localized Fluent string for UI error banners.
+pub fn localize_deliverable_action_error(
+    catalog: &I18nCatalog,
+    err: &DeliverableActionError,
+) -> String {
+    match err {
+        DeliverableActionError::InvalidName => catalog.lookup("deliverables-err-invalid-name"),
+        DeliverableActionError::DeliverableNotFound { id } => {
+            let mut args = FluentArgs::new();
+            args.set("id", id.clone());
+            catalog.lookup_args("deliverables-err-not-found", &args)
+        }
+        DeliverableActionError::UnchangedName { id } => {
+            let mut args = FluentArgs::new();
+            args.set("id", id.clone());
+            catalog.lookup_args("deliverables-err-unchanged-name", &args)
+        }
+        DeliverableActionError::Protocol { reason } => {
+            let mut args = FluentArgs::new();
+            args.set("reason", reason.clone());
+            catalog.lookup_args("deliverables-err-protocol", &args)
+        }
+    }
 }
 
 /// Output of [`build_create_deliverable_transaction`], bundling generated IDs and the atomic [`Transaction`].
@@ -148,19 +171,52 @@ impl DeliverablesPanelState {
         project: &Project,
         current_selected: Option<&str>,
     ) -> Option<String> {
+        self.reconcile_with_project_and_composition(project, current_selected, None)
+            .0
+    }
+
+    /// Reconciles transient panel state against `project`, honoring an initial
+    /// `preferred_composition` (e.g. from `--composition`) when no Deliverable is selected yet.
+    ///
+    /// Returns `(resolved_deliverable_id, should_clear_canvas_selection)`. Canvas selection
+    /// (`selected_composition_id`, `selected_page_id`, `selected_timeline_clip`) is only cleared
+    /// when switching away from an existing Deliverable or when the resolved Deliverable points
+    /// to a different Composition than `preferred_composition`.
+    pub fn reconcile_with_project_and_composition(
+        &mut self,
+        project: &Project,
+        current_selected: Option<&str>,
+        preferred_composition: Option<&str>,
+    ) -> (Option<String>, bool) {
         if let Some(renaming) = self.renaming_deliverable_id.as_deref()
             && !project.deliverables.contains_key(renaming)
         {
             self.renaming_deliverable_id = None;
         }
 
-        if let Some(pending) = self.pending_select_deliverable_id.as_deref()
+        let next_selected = if let Some(pending) = self.pending_select_deliverable_id.as_deref()
             && project.deliverables.contains_key(pending)
         {
-            return self.pending_select_deliverable_id.take();
+            self.pending_select_deliverable_id.take()
+        } else {
+            resolve_deliverable_id_for_composition(project, current_selected, preferred_composition)
+        };
+
+        if next_selected.as_deref() == current_selected {
+            return (next_selected, false);
         }
 
-        resolve_active_deliverable_id(project, current_selected)
+        let resolved_comp_id = next_selected
+            .as_deref()
+            .and_then(|id| project.deliverables.get(id))
+            .map(|d| d.composition_id.as_str());
+
+        let should_clear_canvas_selection = current_selected.is_some()
+            || (preferred_composition.is_some()
+                && resolved_comp_id.is_some()
+                && resolved_comp_id != preferred_composition);
+
+        (next_selected, should_clear_canvas_selection)
     }
 
     /// Resets transient editing state when switching Projects or closing the active mirror.
@@ -183,6 +239,56 @@ pub fn resolve_active_deliverable_id(project: &Project, preferred: Option<&str>)
     project.deliverables.keys().next().cloned()
 }
 
+/// Resolves the active [`Deliverable`] ID while inferring the first Deliverable referencing
+/// `preferred_composition` when `preferred_deliverable` is absent.
+pub fn resolve_deliverable_id_for_composition(
+    project: &Project,
+    preferred_deliverable: Option<&str>,
+    preferred_composition: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = preferred_deliverable
+        && project.deliverables.contains_key(id)
+    {
+        return Some(id.to_string());
+    }
+    if preferred_deliverable.is_none()
+        && let Some(comp_id) = preferred_composition
+        && let Some((deliv_id, _)) = project
+            .deliverables
+            .iter()
+            .find(|(_, deliv)| deliv.composition_id == comp_id)
+    {
+        return Some(deliv_id.clone());
+    }
+    project.deliverables.keys().next().cloned()
+}
+
+fn deliverable_composition_kind(project: &Project, composition_id: &str) -> DeliverableCompositionKind {
+    project
+        .compositions
+        .get(composition_id)
+        .map(|comp| match &comp.body {
+            CompositionKind::Static { pages: _ } => DeliverableCompositionKind::Static,
+            CompositionKind::Timed { timeline: _ } => DeliverableCompositionKind::Timed,
+        })
+        .unwrap_or(DeliverableCompositionKind::Static)
+}
+
+/// Resolves only the active [`DeliverableListItem`] in `O(log N)` without allocating a full list.
+pub fn resolve_active_deliverable_item(
+    project: &Project,
+    active_deliverable_id: Option<&str>,
+) -> Option<DeliverableListItem> {
+    let resolved_id = resolve_active_deliverable_id(project, active_deliverable_id)?;
+    let deliv = project.deliverables.get(&resolved_id)?;
+    Some(DeliverableListItem {
+        id: resolved_id,
+        name: deliv.name.clone(),
+        kind: deliverable_composition_kind(project, &deliv.composition_id),
+        is_active: true,
+    })
+}
+
 /// Projects all [`Deliverable`]s in `project` into deterministic [`DeliverableListItem`]s with
 /// static vs. timed [`DeliverableCompositionKind`] indicators and active selection flags.
 pub fn list_project_deliverables(
@@ -193,23 +299,12 @@ pub fn list_project_deliverables(
     let mut items = Vec::with_capacity(project.deliverables.len());
 
     for (deliv_id, deliv) in &project.deliverables {
-        let kind = project
-            .compositions
-            .get(&deliv.composition_id)
-            .map(|comp| match &comp.body {
-                CompositionKind::Static { pages: _ } => DeliverableCompositionKind::Static,
-                CompositionKind::Timed { timeline: _ } => DeliverableCompositionKind::Timed,
-            })
-            .unwrap_or(DeliverableCompositionKind::Static);
+        let kind = deliverable_composition_kind(project, &deliv.composition_id);
 
         items.push(DeliverableListItem {
             id: deliv_id.clone(),
             name: deliv.name.clone(),
-            composition_id: deliv.composition_id.clone(),
             kind,
-            format: deliv.format,
-            width: deliv.width,
-            height: deliv.height,
             is_active: resolved_active.as_deref() == Some(deliv_id.as_str()),
         });
     }

@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, Clip, Composition, CompositionKind, CopyDoc, Deliverable, DocError, ExportFormat,
-    Layer, LayerKind, LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION,
-    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
-    MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Timeline, Track, TranscriptAsset,
-    TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
+    Layer, LayerKind, LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS,
+    MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT,
+    MAX_STATIC_PAGES, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Timeline, Track,
+    TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
     validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
     validate_json_value_depth as doc_validate_json_value_depth, validate_label,
@@ -1067,9 +1067,21 @@ pub(crate) fn validate_composition_static(composition: &Composition) -> Result<(
                     reason: "timeline duration must be strictly positive",
                 });
             }
+            if tracks.len() > MAX_AUDIO_TRACKS {
+                return Err(ProtoError::InvalidField {
+                    field: "timeline.tracks",
+                    reason: "timed composition exceeds maximum supported track count",
+                });
+            }
             let mut seen_track_ids = BTreeSet::new();
             let mut seen_clip_ids = BTreeSet::new();
             for track in tracks {
+                if track.clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+                    return Err(ProtoError::InvalidField {
+                        field: "timeline.tracks",
+                        reason: "track exceeds maximum supported clip count",
+                    });
+                }
                 track.validate_structure()?;
                 if !seen_track_ids.insert(track.id.as_str()) {
                     return Err(ProtoError::InvalidField {
@@ -1078,7 +1090,7 @@ pub(crate) fn validate_composition_static(composition: &Composition) -> Result<(
                     });
                 }
                 for clip in &track.clips {
-                    let clip_range = validate_clip_static(clip)?;
+                    let clip_range = clip.timeline_range()?;
                     if clip_range.end > *duration {
                         return Err(ProtoError::InvalidField {
                             field: "timeline.tracks",

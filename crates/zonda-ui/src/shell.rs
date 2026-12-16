@@ -29,7 +29,8 @@ use crate::daemon::{
 use crate::deliverables::{
     DeliverableActionError, DeliverableCompositionKind, DeliverableListItem,
     DeliverablesPanelState, build_create_deliverable_transaction,
-    build_rename_deliverable_transaction, list_project_deliverables,
+    build_rename_deliverable_transaction, localize_deliverable_action_error,
+    resolve_active_deliverable_item,
 };
 use crate::deliverables_view::{view_active_deliverable_badge, view_deliverables_sidebar_panel};
 use crate::export::{
@@ -769,14 +770,20 @@ impl ShellState {
         };
         let proj = mirror.project();
         let prev_selected_deliv = self.layout.selection().selected_deliverable_id.clone();
-        let next_selected_deliv = self
+        let (next_selected_deliv, should_clear_canvas_selection) = self
             .deliverables_panel
-            .reconcile_with_project(proj, prev_selected_deliv.as_deref());
+            .reconcile_with_project_and_composition(
+                proj,
+                prev_selected_deliv.as_deref(),
+                self.selected_composition_id.as_deref(),
+            );
         if next_selected_deliv != prev_selected_deliv {
             self.layout.selection_mut().selected_deliverable_id = next_selected_deliv;
-            self.selected_composition_id = None;
-            self.selected_page_id = None;
-            self.selected_timeline_clip = None;
+            if should_clear_canvas_selection {
+                self.selected_composition_id = None;
+                self.selected_page_id = None;
+                self.selected_timeline_clip = None;
+            }
         }
         let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
 
@@ -1052,12 +1059,10 @@ impl ShellState {
 
     pub(crate) fn active_deliverable_item(&self) -> Option<DeliverableListItem> {
         let mirror = self.active_mirror.as_ref()?;
-        list_project_deliverables(
+        resolve_active_deliverable_item(
             mirror.project(),
             self.layout.selection().selected_deliverable_id.as_deref(),
         )
-        .into_iter()
-        .find(|item| item.is_active)
     }
 
     pub(crate) fn trigger_create_deliverable(&mut self, kind: DeliverableCompositionKind) {
@@ -1092,8 +1097,9 @@ impl ShellState {
                 });
             }
             Err(err) => {
+                let reason = localize_deliverable_action_error(&self.catalog, &err);
                 let mut args = FluentArgs::new();
-                args.set("reason", err.to_string());
+                args.set("reason", reason);
                 self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
             }
         }
@@ -1129,12 +1135,13 @@ impl ShellState {
                 self.deliverables_rename_input = TextEdit::default();
                 self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
             }
-            Err(DeliverableActionError::UnchangedName { .. }) => {
+            Err(DeliverableActionError::UnchangedName { id: _ }) => {
                 self.cancel_rename_deliverable();
             }
             Err(err) => {
+                let reason = localize_deliverable_action_error(&self.catalog, &err);
                 let mut args = FluentArgs::new();
-                args.set("reason", err.to_string());
+                args.set("reason", reason);
                 self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
             }
         }
@@ -3482,7 +3489,12 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     let slot_card = if active_tab == ChatPaneTab::CopyDoc
         && let Some(mirror) = &s.active_mirror
     {
-        view_copy_docs_panel(&s.catalog, t, mirror)
+        view_copy_docs_panel(
+            &s.catalog,
+            t,
+            mirror,
+            view_active_deliverable_badge(s, "chat-active-deliverable-badge"),
+        )
     } else {
         let active_tab_title = s.catalog.lookup(active_tab.label_key());
         let slot_hint = s.catalog.lookup("chat-slot-ready-hint");

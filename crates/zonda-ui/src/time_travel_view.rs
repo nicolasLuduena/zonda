@@ -693,6 +693,7 @@ pub(crate) fn view_copy_docs_panel(
     catalog: &I18nCatalog,
     theme: DirectionCTheme,
     mirror: &ReadOnlyMirror,
+    active_deliverable_badge: El,
 ) -> El {
     let t = theme;
     let tab_title = catalog.lookup("chat-tab-copy");
@@ -710,6 +711,23 @@ pub(crate) fn view_copy_docs_panel(
         }
     }
 
+    let header = row()
+        .key("slot-copy-doc-active-header")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(tab_title)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(12.5, 600.0))
+                .color(t.text_primary),
+        )
+        .child(active_deliverable_badge);
+
     let mut container = col()
         .key("copy-doc-preview-list")
         .w_full()
@@ -720,14 +738,7 @@ pub(crate) fn view_copy_docs_panel(
         .fill(t.bg_surface)
         .border(1.0, t.border_subtle)
         .gap(8.0)
-        .child(
-            text(tab_title)
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(12.5, 600.0))
-                .color(t.text_primary),
-        );
+        .child(header);
 
     if docs_list.is_empty() {
         container = container.child(
