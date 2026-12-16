@@ -7,6 +7,7 @@ use crate::daemon::{
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
+use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
 
 /// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
 /// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
@@ -25,8 +26,9 @@ pub enum PaletteAction {
     SwitchLocale { tag: String },
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { preset_id: String },
+    ReloadPlugins,
     ToggleSafeZones,
-    /// Extensible hook for daemon commands registered by later slices (`U3e`).
+    /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
 
@@ -155,6 +157,7 @@ pub fn build_palette_items_with_snapshots(
                 "edit.redo" => PaletteAction::Redo,
                 "snapshot.open" => PaletteAction::OpenTimeTravel,
                 "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
+                PALETTE_CMD_RELOAD_PLUGINS_ID => PaletteAction::ReloadPlugins,
                 PALETTE_CMD_TOGGLE_SAFE_ZONES_ID => PaletteAction::ToggleSafeZones,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
@@ -253,6 +256,23 @@ pub fn build_palette_items_with_snapshots(
             ],
             enabled: false,
             action: PaletteAction::CreateTimeTravelSnapshot,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_RELOAD_PLUGINS_ID.to_string(),
+            title: catalog.lookup("cmd-plugins-reload-title"),
+            category: catalog.lookup("cmd-category-plugins"),
+            subtitle: None,
+            shortcut: None,
+            keywords: vec![
+                "reload".to_string(),
+                "plugins".to_string(),
+                "skills".to_string(),
+                "recargar".to_string(),
+                "complementos".to_string(),
+                "habilidades".to_string(),
+            ],
+            enabled: false,
+            action: PaletteAction::ReloadPlugins,
         });
     }
 

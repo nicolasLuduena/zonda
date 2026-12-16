@@ -38,6 +38,7 @@ use crate::chat::{
     ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatThread, ChatThreadSummary,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
+use crate::skills::{SkillToggleScope, SkillsCatalog, validate_skill_id};
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
@@ -436,6 +437,17 @@ pub struct ChatPromptAck {
     pub thread_id: String,
     pub turn_id: String,
     pub turn_index: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillToggleBody {
+    skill_id: String,
+    enabled: bool,
+    scope: SkillToggleScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1132,26 +1144,123 @@ impl DaemonConnection {
         &self,
         project_dir: Option<&Path>,
         config_dir: Option<&Path>,
-    ) -> Result<(BrandPresetsCatalog, SocialCopyCatalog), DaemonError> {
+    ) -> Result<(BrandPresetsCatalog, SocialCopyCatalog, SkillsCatalog), DaemonError> {
         let raw = self.fetch_plugins_raw(project_dir, config_dir).await?;
         let brand_presets = BrandPresetsCatalog::from_plugins_json(&raw)
             .map_err(|reason| DaemonError::MirrorApply { reason })?;
         let social_copy = SocialCopyCatalog::from_plugins_json(&raw)
             .map_err(|reason| DaemonError::MirrorApply { reason })?;
-        Ok((brand_presets, social_copy))
+        let skills = SkillsCatalog::from_skills_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })?;
+        Ok((brand_presets, social_copy, skills))
     }
 
     async fn reload_plugins_bundle(
         &self,
         project_dir: Option<&Path>,
         config_dir: Option<&Path>,
-    ) -> Result<(BrandPresetsCatalog, SocialCopyCatalog), DaemonError> {
+    ) -> Result<(BrandPresetsCatalog, SocialCopyCatalog, SkillsCatalog), DaemonError> {
         let raw = self.reload_plugins_raw(project_dir, config_dir).await?;
         let brand_presets = BrandPresetsCatalog::from_plugins_json(&raw)
             .map_err(|reason| DaemonError::MirrorApply { reason })?;
         let social_copy = SocialCopyCatalog::from_plugins_json(&raw)
             .map_err(|reason| DaemonError::MirrorApply { reason })?;
-        Ok((brand_presets, social_copy))
+        let skills = SkillsCatalog::from_skills_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })?;
+        Ok((brand_presets, social_copy, skills))
+    }
+
+    /// Discovers built-in, global, and project-local Markdown Skills via `GET /v1/skills`.
+    pub async fn list_skills(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        locale: Option<&str>,
+    ) -> Result<SkillsCatalog, DaemonError> {
+        let mut params = Vec::new();
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(tag) = locale.map(str::trim).filter(|s| !s.is_empty()) {
+            validate_bcp47_language_tag(tag)?;
+            params.push(format!("locale={}", percent_encode_query_value(tag)));
+        }
+        let uri = if params.is_empty() {
+            "/v1/skills".to_string()
+        } else {
+            format!("/v1/skills?{}", params.join("&"))
+        };
+        let raw: serde_json::Value = self.request_no_body(Method::GET, &uri).await?;
+        SkillsCatalog::from_skills_json(&raw).map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Explicitly reloads Markdown Skills (and plugins) in `zondad` via `POST /v1/skills/reload`.
+    pub async fn reload_skills(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<SkillsCatalog, DaemonError> {
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = PluginReloadBody {
+            project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let raw: serde_json::Value = self
+            .request_json(Method::POST, "/v1/skills/reload", &body)
+            .await?;
+        SkillsCatalog::from_skills_json(&raw).map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Toggles and persists a Markdown Skill's enabled/disabled state via `POST /v1/skills/toggle`.
+    pub async fn set_skill_enabled(
+        &self,
+        skill_id: &str,
+        enabled: bool,
+        scope: SkillToggleScope,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<SkillsCatalog, DaemonError> {
+        validate_skill_id(skill_id).map_err(|err_key| DaemonError::MirrorApply {
+            reason: err_key.to_string(),
+        })?;
+        if scope == SkillToggleScope::Project && project_dir.is_none() {
+            return Err(DaemonError::MirrorApply {
+                reason: "skills-err-no-active-project".to_string(),
+            });
+        }
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SkillToggleBody {
+            skill_id: skill_id.to_string(),
+            enabled,
+            scope,
+            project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let raw: serde_json::Value = self
+            .request_json(Method::POST, "/v1/skills/toggle", &body)
+            .await?;
+        SkillsCatalog::from_skills_json(&raw).map_err(|reason| DaemonError::MirrorApply { reason })
     }
 
     /// Discovers built-in, global, and project-local Brand Kits and Platform Presets via `GET /v1/plugins`.
@@ -2960,6 +3069,15 @@ pub enum BridgeCommand {
     RefreshProjects,
     FetchCommands,
     ReloadPlugins,
+    FetchSkills {
+        request_gen: u64,
+    },
+    ToggleSkill {
+        skill_id: String,
+        enabled: bool,
+        scope: SkillToggleScope,
+        request_gen: u64,
+    },
     ApplyBrandKit {
         brand_kit_id: String,
     },
@@ -3036,6 +3154,7 @@ pub enum BridgeEvent {
         command_registry: Option<CommandRegistryResponse>,
         plugins_catalog: Option<BrandPresetsCatalog>,
         social_copy_catalog: Option<SocialCopyCatalog>,
+        skills_catalog: Option<SkillsCatalog>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
     },
     Disconnected {
@@ -3048,15 +3167,29 @@ pub enum BridgeEvent {
         command_registry: Option<CommandRegistryResponse>,
         plugins_catalog: Option<BrandPresetsCatalog>,
         social_copy_catalog: Option<SocialCopyCatalog>,
+        skills_catalog: Option<SkillsCatalog>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
     },
     CommandsLoaded {
         registry: CommandRegistryResponse,
     },
     PluginsLoaded {
+        project_dir: Option<PathBuf>,
         catalog: BrandPresetsCatalog,
         social_copy_catalog: Option<SocialCopyCatalog>,
+        skills_catalog: Option<SkillsCatalog>,
         command_registry: Option<CommandRegistryResponse>,
+    },
+    SkillsLoaded {
+        project_dir: Option<PathBuf>,
+        catalog: SkillsCatalog,
+        request_gen: u64,
+    },
+    SkillToggled {
+        project_dir: Option<PathBuf>,
+        skill_id: String,
+        catalog: SkillsCatalog,
+        request_gen: u64,
     },
     MirrorSynced {
         mirror: ReadOnlyMirror,
@@ -3152,6 +3285,8 @@ pub enum BridgeActionErrorKind {
     Redo,
     FetchCommands,
     FetchPlugins,
+    FetchSkills,
+    ToggleSkill,
     ApplyBrandKit,
     ApplyPlatformPreset,
     InstantiateCopyTemplate,
@@ -3316,15 +3451,15 @@ impl DaemonBridge {
                             .list_commands(active_dir, Some(&paths.config_dir))
                             .await
                             .ok();
-                        let (plugins_catalog, social_copy_catalog) = match c
+                        let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
                             .list_plugins_bundle(
                                 active_mirror.as_ref().map(|m| m.project_dir()),
                                 Some(&paths.config_dir),
                             )
                             .await
                         {
-                            Ok((bp, sc)) => (Some(bp), Some(sc)),
-                            Err(_) => (None, None),
+                            Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                            Err(_) => (None, None, None),
                         };
                         let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
 
@@ -3338,6 +3473,7 @@ impl DaemonBridge {
                             command_registry,
                             plugins_catalog,
                             social_copy_catalog,
+                            skills_catalog,
                             snapshots,
                         };
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
@@ -3371,12 +3507,12 @@ impl DaemonBridge {
                                         .list_commands(ws_target, Some(&paths.config_dir))
                                         .await
                                         .ok();
-                                    let (plugins_catalog, social_copy_catalog) = match reconnected
+                                    let (plugins_catalog, social_copy_catalog, skills_catalog) = match reconnected
                                         .list_plugins_bundle(ws_target, Some(&paths.config_dir))
                                         .await
                                     {
-                                        Ok((bp, sc)) => (Some(bp), Some(sc)),
-                                        Err(_) => (None, None),
+                                        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                                        Err(_) => (None, None, None),
                                     };
                                     let snapshots =
                                         fetch_snapshots_best_effort(&reconnected, ws_target).await;
@@ -3393,6 +3529,7 @@ impl DaemonBridge {
                                             command_registry,
                                             plugins_catalog,
                                             social_copy_catalog,
+                                            skills_catalog,
                                             snapshots,
                                         },
                                     );
@@ -3702,10 +3839,10 @@ async fn handle_ws_disconnect(
             .map(|r| r.projects)
             .unwrap_or_default();
         let command_registry = c.list_commands(None, Some(&paths.config_dir)).await.ok();
-        let (plugins_catalog, social_copy_catalog) =
+        let (plugins_catalog, social_copy_catalog, skills_catalog) =
             match c.list_plugins_bundle(None, Some(&paths.config_dir)).await {
-                Ok((bp, sc)) => (Some(bp), Some(sc)),
-                Err(_) => (None, None),
+                Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                Err(_) => (None, None, None),
             };
         push_event(
             inbox,
@@ -3717,6 +3854,7 @@ async fn handle_ws_disconnect(
                 command_registry,
                 plugins_catalog,
                 social_copy_catalog,
+                skills_catalog,
                 snapshots: None,
             },
         );
@@ -3864,15 +4002,15 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
-                    let (plugins_catalog, social_copy_catalog) = match c
+                    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
                         .list_plugins_bundle(
                             active_mirror.as_ref().map(|m| m.project_dir()),
                             Some(&paths.config_dir),
                         )
                         .await
                     {
-                        Ok((bp, sc)) => (Some(bp), Some(sc)),
-                        Err(_) => (None, None),
+                        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                        Err(_) => (None, None, None),
                     };
                     let snapshots =
                         fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
@@ -3884,6 +4022,7 @@ async fn handle_bridge_command(
                             command_registry,
                             plugins_catalog,
                             social_copy_catalog,
+                            skills_catalog,
                             snapshots,
                         },
                         None,
@@ -3912,15 +4051,15 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
-                    let (plugins_catalog, social_copy_catalog) = match c
+                    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
                         .list_plugins_bundle(
                             active_mirror.as_ref().map(|m| m.project_dir()),
                             Some(&paths.config_dir),
                         )
                         .await
                     {
-                        Ok((bp, sc)) => (Some(bp), Some(sc)),
-                        Err(_) => (None, None),
+                        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                        Err(_) => (None, None, None),
                     };
                     let snapshots =
                         fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
@@ -3932,6 +4071,7 @@ async fn handle_bridge_command(
                             command_registry,
                             plugins_catalog,
                             social_copy_catalog,
+                            skills_catalog,
                             snapshots,
                         },
                         None,
@@ -3949,15 +4089,15 @@ async fn handle_bridge_command(
                     .list_commands(active_dir, Some(&paths.config_dir))
                     .await
                     .ok();
-                let (plugins_catalog, social_copy_catalog) = match c
+                let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
                     .list_plugins_bundle(
                         active_mirror.as_ref().map(|m| m.project_dir()),
                         Some(&paths.config_dir),
                     )
                     .await
                 {
-                    Ok((bp, sc)) => (Some(bp), Some(sc)),
-                    Err(_) => (None, None),
+                    Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                    Err(_) => (None, None, None),
                 };
                 let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
                 (
@@ -3968,6 +4108,7 @@ async fn handle_bridge_command(
                         command_registry,
                         plugins_catalog,
                         social_copy_catalog,
+                        skills_catalog,
                         snapshots,
                     },
                     None,
@@ -3997,19 +4138,22 @@ async fn handle_bridge_command(
         }
         BridgeCommand::ReloadPlugins => {
             let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let project_dir = active_dir.map(Path::to_path_buf);
             match c
                 .reload_plugins_bundle(active_dir, Some(&paths.config_dir))
                 .await
             {
-                Ok((catalog, social_copy_catalog)) => {
+                Ok((catalog, social_copy_catalog, skills_catalog)) => {
                     let command_registry = c
                         .list_commands(active_dir, Some(&paths.config_dir))
                         .await
                         .ok();
                     (
                         BridgeEvent::PluginsLoaded {
+                            project_dir,
                             catalog,
                             social_copy_catalog: Some(social_copy_catalog),
+                            skills_catalog: Some(skills_catalog),
                             command_registry,
                         },
                         None,
@@ -4031,6 +4175,49 @@ async fn handle_bridge_command(
                         },
                         transport_lost,
                     )
+                }
+            }
+        }
+        BridgeCommand::FetchSkills { request_gen } => {
+            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let project_dir = active_dir.map(Path::to_path_buf);
+            match c.list_skills(active_dir, Some(&paths.config_dir), None).await {
+                Ok(catalog) => (
+                    BridgeEvent::SkillsLoaded {
+                        project_dir,
+                        catalog,
+                        request_gen,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::FetchSkills, err)
+                }
+            }
+        }
+        BridgeCommand::ToggleSkill {
+            skill_id,
+            enabled,
+            scope,
+            request_gen,
+        } => {
+            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let project_dir = active_dir.map(Path::to_path_buf);
+            match c
+                .set_skill_enabled(&skill_id, enabled, scope, active_dir, Some(&paths.config_dir))
+                .await
+            {
+                Ok(catalog) => (
+                    BridgeEvent::SkillToggled {
+                        project_dir,
+                        skill_id,
+                        catalog,
+                        request_gen,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ToggleSkill, err)
                 }
             }
         }

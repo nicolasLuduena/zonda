@@ -71,6 +71,10 @@ use crate::safe_zones::{
     ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
     view_safe_zone_indicator, view_safe_zone_toggle_button,
 };
+use crate::skills::{
+    SkillToggleScope, SkillsPanelState, localize_skill_error_reason, validate_skill_id,
+};
+use crate::skills_view::view_skills_sidebar_panel;
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::time_travel::{
     TIME_TRAVEL_LABEL_INPUT_KEY, TimeTravelState, checkpoint_label_error_key,
@@ -341,6 +345,7 @@ pub(crate) struct ShellState {
     media_pending_relink_path: Option<String>,
     default_media_import_path: Option<PathBuf>,
     default_media_relink_path: Option<PathBuf>,
+    pub(crate) skills_panel: SkillsPanelState,
     palette: PaletteState,
     palette_input: TextEdit,
     pub(crate) time_travel: TimeTravelState,
@@ -534,6 +539,7 @@ impl ShellState {
             media_pending_relink_path: None,
             default_media_import_path: config.media_import_path,
             default_media_relink_path: config.media_relink_path,
+            skills_panel: SkillsPanelState::new(),
             palette: PaletteState::new(),
             palette_input: TextEdit::default(),
             time_travel: TimeTravelState::new(),
@@ -688,6 +694,7 @@ impl ShellState {
                 command_registry,
                 plugins_catalog,
                 social_copy_catalog,
+                skills_catalog,
                 snapshots,
             } => {
                 self.status = DaemonStatus::Connected { pid, port };
@@ -705,6 +712,11 @@ impl ShellState {
                     .active_mirror
                     .as_ref()
                     .map(|m| m.project_dir().to_path_buf());
+                if prev_dir != new_dir
+                    || self.skills_panel.active_project_dir() != new_dir.as_deref()
+                {
+                    self.skills_panel.reset_for_project_switch(new_dir.clone());
+                }
                 if prev_dir != new_dir {
                     self.reset_media_panel_state();
                     self.time_travel.clear_for_project_switch();
@@ -732,6 +744,13 @@ impl ShellState {
                     self.layers_panel.reset();
                     force_copy_sync = true;
                 }
+                if let Some(sk) = skills_catalog {
+                    let locale = self.catalog.active_locale_tag();
+                    let active_badges = sk.active_badges(&locale);
+                    if self.skills_panel.apply_catalog(new_dir.as_deref(), None, sk) {
+                        self.chat.set_active_skills(active_badges);
+                    }
+                }
                 if self.chat_bootstrapped && new_dir.is_some() {
                     self.bridge.send_async(BridgeCommand::LoadChatState {
                         locale: self.catalog.active_locale().to_string(),
@@ -755,6 +774,7 @@ impl ShellState {
                 self.command_registry = None;
                 self.plugins_catalog = None;
                 self.social_copy_catalog = None;
+                self.skills_panel.reset_for_disconnect();
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
                 self.media_requests_in_flight = 0;
@@ -774,6 +794,7 @@ impl ShellState {
                 command_registry,
                 plugins_catalog,
                 social_copy_catalog,
+                skills_catalog,
                 snapshots,
             } => {
                 let prev_dir = self
@@ -790,6 +811,7 @@ impl ShellState {
                     self.deliverables_rename_input = TextEdit::default();
                     self.layers_panel.reset();
                     self.reset_media_panel_state();
+                    self.skills_panel.reset_for_project_switch(next_dir.clone());
                     self.layout.selection_mut().selected_deliverable_id = None;
                     self.selected_composition_id = None;
                     self.selected_page_id = None;
@@ -842,6 +864,13 @@ impl ShellState {
                     }
                     force_copy_sync = true;
                 }
+                if let Some(sk) = skills_catalog {
+                    let locale = self.catalog.active_locale_tag();
+                    let active_badges = sk.active_badges(&locale);
+                    if self.skills_panel.apply_catalog(next_dir.as_deref(), None, sk) {
+                        self.chat.set_active_skills(active_badges);
+                    }
+                }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
@@ -854,10 +883,16 @@ impl ShellState {
                 return;
             }
             BridgeEvent::PluginsLoaded {
+                project_dir,
                 catalog,
                 social_copy_catalog,
+                skills_catalog,
                 command_registry,
             } => {
+                let current_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
+                if project_dir.as_deref() != current_dir {
+                    return;
+                }
                 self.plugins_catalog = Some(catalog);
                 if let Some(sc) = social_copy_catalog {
                     self.social_copy_catalog = Some(sc);
@@ -865,7 +900,60 @@ impl ShellState {
                 if let Some(reg) = command_registry {
                     self.command_registry = Some(reg);
                 }
+                if let Some(sk) = skills_catalog {
+                    let count = sk.skills.len();
+                    let locale = self.catalog.active_locale_tag();
+                    let active_badges = sk.active_badges(&locale);
+                    if self
+                        .skills_panel
+                        .apply_catalog(project_dir.as_deref(), None, sk)
+                    {
+                        self.chat.set_active_skills(active_badges);
+                        let mut count_args = FluentArgs::new();
+                        count_args.set("count", count as i64);
+                        let notice = self
+                            .catalog
+                            .lookup_args("skills-reloaded-notice", &count_args);
+                        self.skills_panel.set_status_notice(Some(notice));
+                    }
+                }
                 self.error_banner = None;
+            }
+            BridgeEvent::SkillsLoaded {
+                project_dir,
+                catalog,
+                request_gen,
+            } => {
+                let locale = self.catalog.active_locale_tag();
+                let active_badges = catalog.active_badges(&locale);
+                if self.skills_panel.apply_catalog(
+                    project_dir.as_deref(),
+                    Some(request_gen),
+                    catalog,
+                ) {
+                    self.chat.set_active_skills(active_badges);
+                    self.error_banner = None;
+                }
+                return;
+            }
+            BridgeEvent::SkillToggled {
+                project_dir,
+                skill_id,
+                catalog,
+                request_gen,
+            } => {
+                let locale = self.catalog.active_locale_tag();
+                let active_badges = catalog.active_badges(&locale);
+                if self.skills_panel.apply_toggle_result(
+                    project_dir.as_deref(),
+                    request_gen,
+                    &skill_id,
+                    catalog,
+                ) {
+                    self.chat.set_active_skills(active_badges);
+                    self.error_banner = None;
+                }
+                return;
             }
             BridgeEvent::MirrorSynced {
                 mirror,
@@ -900,6 +988,12 @@ impl ShellState {
                     }
                     _ => {}
                 }
+                let prev_skills_ext = self
+                    .active_mirror
+                    .as_ref()
+                    .and_then(|m| m.project().ext.get("zonda.skills"))
+                    .cloned();
+                let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -907,6 +1001,15 @@ impl ShellState {
                 force_copy_sync = event_force_copy_sync;
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
+                }
+                if prev_skills_ext != next_skills_ext
+                    && self.is_daemon_connected()
+                    && !self.skills_panel.is_reload_in_flight()
+                    && !self.skills_panel.has_pending_toggles()
+                {
+                    let req_gen = self.skills_panel.generation();
+                    self.bridge
+                        .send_async(BridgeCommand::FetchSkills { request_gen: req_gen });
                 }
             }
             BridgeEvent::SnapshotsLoaded {
@@ -952,10 +1055,25 @@ impl ShellState {
                 command_registry,
                 snapshot_id,
             } => {
+                let prev_skills_ext = self
+                    .active_mirror
+                    .as_ref()
+                    .and_then(|m| m.project().ext.get("zonda.skills"))
+                    .cloned();
+                let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
+                if prev_skills_ext != next_skills_ext
+                    && self.is_daemon_connected()
+                    && !self.skills_panel.is_reload_in_flight()
+                    && !self.skills_panel.has_pending_toggles()
+                {
+                    let req_gen = self.skills_panel.generation();
+                    self.bridge
+                        .send_async(BridgeCommand::FetchSkills { request_gen: req_gen });
+                }
                 let label = self
                     .time_travel
                     .snapshots()
@@ -1231,7 +1349,14 @@ impl ShellState {
                         self.media_relink_input.text = pending;
                     }
                 }
-                let localized_reason = localize_client_error_reason(&self.catalog, &reason);
+                let localized_reason = if matches!(
+                    kind,
+                    BridgeActionErrorKind::FetchSkills | BridgeActionErrorKind::ToggleSkill
+                ) {
+                    localize_skill_error_reason(&self.catalog, &reason)
+                } else {
+                    localize_client_error_reason(&self.catalog, &reason)
+                };
                 let mut args = FluentArgs::new();
                 args.set("reason", localized_reason);
                 if kind == BridgeActionErrorKind::Chat {
@@ -1254,6 +1379,8 @@ impl ShellState {
                     BridgeActionErrorKind::Redo => "palette-redo-failed",
                     BridgeActionErrorKind::FetchCommands => "palette-commands-failed",
                     BridgeActionErrorKind::FetchPlugins => "plugins-fetch-failed",
+                    BridgeActionErrorKind::FetchSkills => "skills-fetch-failed",
+                    BridgeActionErrorKind::ToggleSkill => "skills-toggle-failed",
                     BridgeActionErrorKind::ApplyBrandKit => "brand-kit-apply-failed",
                     BridgeActionErrorKind::ApplyPlatformPreset => "platform-preset-apply-failed",
                     BridgeActionErrorKind::InstantiateCopyTemplate => "copy-doc-template-failed",
@@ -1278,6 +1405,15 @@ impl ShellState {
                 ) {
                     self.smart_media_panel.set_notice(None);
                     self.smart_media_panel.set_error(Some(msg.clone()));
+                }
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::FetchPlugins | BridgeActionErrorKind::FetchSkills
+                ) {
+                    self.skills_panel.fail_reload(msg.clone());
+                }
+                if kind == BridgeActionErrorKind::ToggleSkill {
+                    self.skills_panel.fail_pending_toggles(msg.clone());
                 }
                 if matches!(
                     kind,
@@ -2535,7 +2671,17 @@ impl ShellState {
             }
             self.refresh_live_metrics();
             self.refresh_video_live_hud();
-            if matches!(self.status, DaemonStatus::Connected { .. }) {
+            if !self.skills_panel.skills().is_empty() {
+                let active_tag = self.catalog.active_locale_tag();
+                let badges = self
+                    .skills_panel
+                    .skills()
+                    .iter()
+                    .filter(|sk| sk.enabled)
+                    .map(|sk| sk.to_active_badge(&active_tag))
+                    .collect();
+                self.chat.set_active_skills(badges);
+            } else if matches!(self.status, DaemonStatus::Connected { .. }) {
                 self.dispatch_bridge_command(BridgeCommand::RefreshActiveSkills {
                     locale: self.catalog.active_locale().to_string(),
                 });
@@ -2763,8 +2909,101 @@ impl ShellState {
         });
     }
 
-    fn trigger_reload_plugins(&mut self) {
-        self.dispatch_bridge_command(BridgeCommand::ReloadPlugins);
+    pub(crate) fn is_daemon_connected(&self) -> bool {
+        matches!(self.status, DaemonStatus::Connected { .. })
+    }
+
+    pub(crate) fn set_skills_toggle_scope(&mut self, scope: SkillToggleScope) {
+        self.skills_panel
+            .set_toggle_scope(scope, self.active_mirror.is_some());
+    }
+
+    pub(crate) fn trigger_reload_plugins(&mut self) {
+        if !self.is_daemon_connected() {
+            let reason = self.catalog.lookup("skills-err-disconnected");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("plugins-fetch-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.skills_panel.set_error_message(Some(msg));
+            return;
+        }
+        if self.skills_panel.begin_reload().is_none() {
+            return;
+        }
+        self.error_banner = None;
+        if self.headless {
+            if let Some(ev) = self
+                .bridge
+                .send_blocking(BridgeCommand::ReloadPlugins, HEADLESS_ACTION_TIMEOUT)
+            {
+                self.apply_bridge_event(ev);
+            } else {
+                let reason = self.catalog.lookup("skills-err-disconnected");
+                let mut args = FluentArgs::new();
+                args.set("reason", reason);
+                let msg = self.catalog.lookup_args("plugins-fetch-failed", &args);
+                self.skills_panel.fail_reload(msg);
+            }
+        } else {
+            self.bridge.send_async(BridgeCommand::ReloadPlugins);
+        }
+    }
+
+    pub(crate) fn trigger_toggle_skill(&mut self, skill_id: String) {
+        if !self.is_daemon_connected() {
+            let reason = self.catalog.lookup("skills-err-disconnected");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("skills-toggle-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.skills_panel.set_error_message(Some(msg));
+            return;
+        }
+        if let Err(err_key) = validate_skill_id(&skill_id) {
+            let reason = self.catalog.lookup(err_key);
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("skills-toggle-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.skills_panel.set_error_message(Some(msg));
+            return;
+        }
+        let Some(current_enabled) = self
+            .skills_panel
+            .skills()
+            .iter()
+            .find(|sk| sk.id == skill_id)
+            .map(|sk| sk.enabled)
+        else {
+            return;
+        };
+        let scope = self
+            .skills_panel
+            .effective_toggle_scope(&skill_id, self.active_mirror.is_some());
+        let Some(request_gen) = self.skills_panel.begin_toggle(&skill_id) else {
+            return;
+        };
+        self.error_banner = None;
+        let cmd = BridgeCommand::ToggleSkill {
+            skill_id,
+            enabled: !current_enabled,
+            scope,
+            request_gen,
+        };
+        if self.headless {
+            if let Some(ev) = self.bridge.send_blocking(cmd, HEADLESS_ACTION_TIMEOUT) {
+                self.apply_bridge_event(ev);
+            } else {
+                let reason = self.catalog.lookup("skills-err-disconnected");
+                let mut args = FluentArgs::new();
+                args.set("reason", reason);
+                let msg = self.catalog.lookup_args("skills-toggle-failed", &args);
+                self.skills_panel.fail_pending_toggles(msg);
+            }
+        } else {
+            self.bridge.send_async(cmd);
+        }
     }
 
     fn open_time_travel_drawer(&mut self, focus_input: bool, tx: Option<&mut Tx>) {
@@ -3190,6 +3429,9 @@ impl ShellState {
                 if let Some(composition_id) = self.active_composition_id() {
                     self.trigger_apply_platform_preset(composition_id, preset_id);
                 }
+            }
+            PaletteAction::ReloadPlugins => {
+                self.trigger_reload_plugins();
             }
             PaletteAction::ToggleSafeZones => {
                 if self.active_mirror.is_some() {
@@ -4316,6 +4558,10 @@ fn view_resource_sections(s: &ShellState) -> El {
                 },
                 |s: &mut ShellState| s.trigger_reload_plugins(),
             ));
+        }
+
+        if section == ResourceSection::Skills && is_selected {
+            sections = sections.child(view_skills_sidebar_panel(s));
         }
     }
 
@@ -7422,6 +7668,7 @@ mod tests {
             command_registry: None,
             plugins_catalog: None,
             social_copy_catalog: None,
+            skills_catalog: None,
             snapshots: None,
         });
         assert_eq!(state.chat.preferred_thread_id(), Some("thread-cli"));
@@ -7478,6 +7725,7 @@ mod tests {
             command_registry: None,
             plugins_catalog: None,
             social_copy_catalog: None,
+            skills_catalog: None,
             snapshots: None,
         });
         assert_eq!(state.chat_preview_cache.pixel_len(), 0);
@@ -7562,6 +7810,7 @@ mod tests {
             command_registry: None,
             plugins_catalog: None,
             social_copy_catalog: None,
+            skills_catalog: None,
             snapshots: None,
         });
         assert_eq!(state.chat_preview_cache.pixel_len(), 0);
@@ -7699,6 +7948,7 @@ mod tests {
             command_registry: None,
             plugins_catalog: None,
             social_copy_catalog: None,
+            skills_catalog: None,
             snapshots: None,
         });
         assert!(
@@ -8174,6 +8424,7 @@ mod tests {
             command_registry: None,
             plugins_catalog: None,
             social_copy_catalog: None,
+            skills_catalog: None,
             snapshots: None,
         });
         assert_eq!(
@@ -8222,5 +8473,144 @@ mod tests {
         assert!(!state.smart_media_panel.busy());
         assert_eq!(state.media_import_input.text, "/tmp/studio/hero.png");
         assert!(state.smart_media_panel.error().is_some());
+    }
+
+    #[test]
+    fn skills_panel_resets_across_project_switches_and_disconnect_and_guards_stale_or_duplicate_actions() {
+        use crate::skills::{SkillItem, SkillLocalizedMeta, SkillProvenance, SkillsCatalog};
+
+        let proj_a = PathBuf::from("/tmp/zonda-skills-proj-a");
+        let proj_b = PathBuf::from("/tmp/zonda-skills-proj-b");
+        let mirror_a = make_test_mirror(&proj_a, "Proj A");
+        let mirror_b = make_test_mirror(&proj_b, "Proj B");
+        let (mut state, mut rec) = build_test_shell("en", mirror_a.clone());
+
+        let mut localized = BTreeMap::new();
+        localized.insert(
+            "en".to_string(),
+            SkillLocalizedMeta {
+                name: "Hook Writer".to_string(),
+                description: None,
+            },
+        );
+        localized.insert(
+            "es".to_string(),
+            SkillLocalizedMeta {
+                name: "Redactor de Ganchos".to_string(),
+                description: None,
+            },
+        );
+        let cat_a = SkillsCatalog {
+            skills: vec![SkillItem {
+                id: "hook-writer".to_string(),
+                name: "Hook Writer".to_string(),
+                description: None,
+                source: SkillProvenance::Builtin,
+                enabled: true,
+                disabled_by_global: false,
+                disabled_by_project: None,
+                localized,
+            }],
+            warning_count: 0,
+        };
+
+        // Connected hydrates skills_panel and chat active skills strip.
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 77,
+            port: 9077,
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_a.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: Some(cat_a.clone()),
+            snapshots: None,
+        });
+        assert_eq!(state.skills_panel.skills().len(), 1);
+        assert_eq!(state.chat.active_skills().len(), 1);
+        assert_eq!(state.chat.active_skills()[0].name, "Hook Writer");
+
+        // Switching locale to `es` immediately localizes chat active skills strip without waiting on HTTP.
+        state.set_locale("es");
+        assert_eq!(state.chat.active_skills()[0].name, "Redactor de Ganchos");
+        let _ = rec.drain_commands();
+
+        // Double-click toggle guard emits only 1 BridgeCommand::ToggleSkill.
+        state.trigger_toggle_skill("hook-writer".to_string());
+        state.trigger_toggle_skill("hook-writer".to_string());
+        let toggle_cmds = rec.drain_commands();
+        assert_eq!(toggle_cmds.len(), 1);
+        let first_gen = match &toggle_cmds[0] {
+            BridgeCommand::ToggleSkill {
+                skill_id,
+                enabled,
+                request_gen,
+                ..
+            } => {
+                assert_eq!(skill_id, "hook-writer");
+                assert!(!*enabled);
+                *request_gen
+            }
+            other => panic!("expected ToggleSkill, got {other:?}"),
+        };
+
+        // Switching project via ProjectsUpdated resets skills_panel and invalidates stale toggle result.
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_b.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.skills_panel.skills().is_empty());
+        assert!(!state.skills_panel.is_toggle_pending("hook-writer"));
+
+        // Stale SkillToggled from proj_a is ignored on proj_b.
+        state.apply_bridge_event(BridgeEvent::SkillToggled {
+            project_dir: Some(proj_a.clone()),
+            skill_id: "hook-writer".to_string(),
+            catalog: cat_a.clone(),
+            request_gen: first_gen,
+        });
+        assert!(state.skills_panel.skills().is_empty());
+
+        // Stale PluginsLoaded from proj_a is ignored on proj_b.
+        state.apply_bridge_event(BridgeEvent::PluginsLoaded {
+            project_dir: Some(proj_a.clone()),
+            catalog: BrandPresetsCatalog::default(),
+            social_copy_catalog: None,
+            skills_catalog: Some(cat_a.clone()),
+            command_registry: None,
+        });
+        assert!(state.skills_panel.skills().is_empty());
+
+        // Double-click Reload guard emits only 1 BridgeCommand::ReloadPlugins.
+        let _ = rec.drain_commands();
+        state.trigger_reload_plugins();
+        state.trigger_reload_plugins();
+        let reload_cmds = rec.drain_commands();
+        assert_eq!(reload_cmds.len(), 1);
+        assert!(matches!(reload_cmds[0], BridgeCommand::ReloadPlugins));
+
+        // Disconnected clears pending reload and skills cleanly, and localized error works in Spanish.
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon exited".to_string(),
+        });
+        assert!(!state.skills_panel.is_reload_in_flight());
+        assert!(state.skills_panel.skills().is_empty());
+
+        state.trigger_toggle_skill("../escape".to_string());
+        let es_err = state
+            .skills_panel
+            .error_message()
+            .expect("Spanish localized error");
+        assert!(
+            es_err.contains("No se pudo actualizar la habilidad"),
+            "expected Spanish localized toggle error, got: {es_err}"
+        );
     }
 }
