@@ -1035,6 +1035,7 @@ impl ShellState {
                 self.transcript_cut_project_dir = None;
                 self.transcript_undo_pending = false;
                 if cut_was_pending {
+                    self.transcript_panel.clear_selection();
                     self.transcript_panel.set_error(None);
                     self.transcript_panel.set_notice(Some(
                         self.catalog.lookup("transcript-cut-applied-notice"),
@@ -9003,6 +9004,23 @@ mod tests {
         state.transcript_dispatch_cut();
         assert!(state.transcript_panel.is_cut_pending());
         assert_eq!(state.transcript_panel.error(), None);
+
+        // MirrorSynced completing the in-flight cut clears pending + selection and sets notice
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: ReadOnlyMirror::from_parts(PathBuf::from("/tmp/tr-proj-a"), 1, proj_a.clone()),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+        });
+        assert!(!state.transcript_panel.is_cut_pending());
+        assert_eq!(state.transcript_panel.selection(), None);
+        assert!(state.transcript_panel.notice().is_some());
+
+        // Re-populate state before switching to proj-b
+        state.transcript_panel.select_transcript("tr-a".to_string());
+        let _ = state.transcript_panel.select_word_span(1, 3);
+        state.transcript_panel.set_cut_pending(true);
+        state.transcript_cut_project_dir = Some(PathBuf::from("/tmp/tr-proj-a"));
 
         // BridgeEvent::Connected pointing to proj-b resets all transcript panel state
         state.apply_bridge_event(BridgeEvent::Connected {
