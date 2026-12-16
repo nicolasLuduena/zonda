@@ -906,7 +906,7 @@ impl ShellState {
                     let active_badges = sk.active_badges(&locale);
                     if self
                         .skills_panel
-                        .apply_catalog(project_dir.as_deref(), None, sk)
+                        .finish_reload_catalog(project_dir.as_deref(), Some(sk))
                     {
                         self.chat.set_active_skills(active_badges);
                         let mut count_args = FluentArgs::new();
@@ -916,6 +916,10 @@ impl ShellState {
                             .lookup_args("skills-reloaded-notice", &count_args);
                         self.skills_panel.set_status_notice(Some(notice));
                     }
+                } else {
+                    let _ = self
+                        .skills_panel
+                        .finish_reload_catalog(project_dir.as_deref(), None);
                 }
                 self.error_banner = None;
             }
@@ -1413,7 +1417,7 @@ impl ShellState {
                     self.skills_panel.fail_reload(msg.clone());
                 }
                 if kind == BridgeActionErrorKind::ToggleSkill {
-                    self.skills_panel.fail_pending_toggles(msg.clone());
+                    self.skills_panel.fail_oldest_pending_toggle(msg.clone());
                 }
                 if matches!(
                     kind,
@@ -8612,5 +8616,127 @@ mod tests {
             es_err.contains("No se pudo actualizar la habilidad"),
             "expected Spanish localized toggle error, got: {es_err}"
         );
+    }
+
+    #[test]
+    fn shell_skills_fifo_toggle_error_and_unsolicited_projects_updated_preserve_in_flight_state() {
+        use crate::skills::{SkillItem, SkillProvenance, SkillsCatalog};
+
+        let proj = PathBuf::from("/tmp/zonda-skills-fifo");
+        let mirror = make_test_mirror(&proj, "FIFO Proj");
+        let (mut state, mut rec) = build_test_shell("en", mirror.clone());
+
+        let initial_cat = SkillsCatalog {
+            skills: vec![
+                SkillItem {
+                    id: "campaña-q4".to_string(),
+                    name: "Campaña Q4".to_string(),
+                    description: None,
+                    source: SkillProvenance::Project,
+                    enabled: true,
+                    disabled_by_global: false,
+                    disabled_by_project: None,
+                    localized: BTreeMap::new(),
+                },
+                SkillItem {
+                    id: "team:qa".to_string(),
+                    name: "Team QA".to_string(),
+                    description: None,
+                    source: SkillProvenance::Global,
+                    enabled: true,
+                    disabled_by_global: false,
+                    disabled_by_project: None,
+                    localized: BTreeMap::new(),
+                },
+            ],
+            warning_count: 0,
+        };
+
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 88,
+            port: 9088,
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: Some(initial_cat.clone()),
+            snapshots: None,
+        });
+        let _ = rec.drain_commands();
+
+        // Trigger concurrent toggles on UTF-8 `campaña-q4` (oldest) and namespaced `team:qa` (newer).
+        state.trigger_toggle_skill("campaña-q4".to_string());
+        state.trigger_toggle_skill("team:qa".to_string());
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 2);
+        let gen_b = match &cmds[1] {
+            BridgeCommand::ToggleSkill {
+                skill_id,
+                request_gen,
+                ..
+            } => {
+                assert_eq!(skill_id, "team:qa");
+                *request_gen
+            }
+            other => panic!("expected second ToggleSkill for team:qa, got {other:?}"),
+        };
+
+        // First toggle fails -> only oldest (`campaña-q4`) is cleared; `team:qa` stays pending.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::ToggleSkill,
+            reason: "simulated daemon error".to_string(),
+        });
+        assert!(!state.skills_panel.is_toggle_pending("campaña-q4"));
+        assert!(state.skills_panel.is_toggle_pending("team:qa"));
+
+        // Second toggle succeeds -> applies cleanly and updates chat active skills strip.
+        let mut after_b = initial_cat.clone();
+        after_b.skills[1].enabled = false;
+        after_b.skills[1].disabled_by_global = true;
+        state.apply_bridge_event(BridgeEvent::SkillToggled {
+            project_dir: Some(proj.clone()),
+            skill_id: "team:qa".to_string(),
+            catalog: after_b,
+            request_gen: gen_b,
+        });
+        assert!(!state.skills_panel.is_toggle_pending("team:qa"));
+        assert!(!state.skills_panel.skills()[1].enabled);
+        assert_eq!(state.chat.active_skills().len(), 1);
+        assert_eq!(state.chat.active_skills()[0].id, "campaña-q4");
+
+        // Start a manual reload, then receive an unsolicited same-project `ProjectsUpdated`.
+        state.trigger_reload_plugins();
+        assert_eq!(rec.drain_commands().len(), 1);
+        assert!(state.skills_panel.is_reload_in_flight());
+
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: Some(initial_cat),
+            snapshots: None,
+        });
+        assert!(
+            state.skills_panel.is_reload_in_flight(),
+            "same-project unsolicited ProjectsUpdated must keep reload in flight"
+        );
+        // Duplicate reload click while still in flight must be ignored.
+        state.trigger_reload_plugins();
+        assert!(rec.drain_commands().is_empty());
+
+        // Matching PluginsLoaded with `skills_catalog: None` clears reload_gen cleanly.
+        state.apply_bridge_event(BridgeEvent::PluginsLoaded {
+            project_dir: Some(proj),
+            catalog: BrandPresetsCatalog::default(),
+            social_copy_catalog: None,
+            skills_catalog: None,
+            command_registry: None,
+        });
+        assert!(!state.skills_panel.is_reload_in_flight());
     }
 }

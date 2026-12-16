@@ -230,12 +230,10 @@ pub fn validate_skill_id(id: &str) -> Result<(), &'static str> {
     if id.contains('/') || id.contains('\\') {
         return Err("skills-err-id-traversal");
     }
-    if id.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || c == '\0'
-            || !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    }) {
+    if id
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
         return Err("skills-err-id-charset");
     }
     Ok(())
@@ -499,13 +497,34 @@ impl SkillsPanelState {
             if self.reload_gen == Some(req_gen) {
                 self.reload_gen = None;
             }
-        } else {
-            // Unsolicited push (e.g. Connect, ProjectsUpdated, ReloadPlugins) matching active project.
-            self.reload_gen = None;
         }
+        // Unsolicited pushes (`request_gen: None`, e.g. same-project `ProjectsUpdated`) update
+        // skills without clearing an in-flight `reload_gen`.
         self.skills = catalog.skills;
         self.warning_count = catalog.warning_count;
         self.error_message = None;
+        true
+    }
+
+    /// Completes an in-flight reload when `PluginsLoaded` arrives for the active Project,
+    /// clearing `reload_gen` even when `catalog` is `None` and applying the refreshed catalog
+    /// when present.
+    pub fn finish_reload_catalog(
+        &mut self,
+        project_dir: Option<&Path>,
+        catalog: Option<SkillsCatalog>,
+    ) -> bool {
+        if project_dir != self.active_project_dir.as_deref() {
+            return false;
+        }
+        if let Some(active_reload) = self.reload_gen.take() {
+            self.last_applied_generation = self.last_applied_generation.max(active_reload);
+        }
+        if let Some(cat) = catalog {
+            self.skills = cat.skills;
+            self.warning_count = cat.warning_count;
+            self.error_message = None;
+        }
         true
     }
 
@@ -542,7 +561,21 @@ impl SkillsPanelState {
         }
     }
 
-    /// Clears in-flight toggle guards and sets a localized error banner if any toggle was pending.
+    /// Clears only the oldest (lowest-generation) in-flight toggle guard on a FIFO daemon toggle
+    /// error so concurrent toggles for other Skills can still apply cleanly.
+    pub fn fail_oldest_pending_toggle(&mut self, error: String) {
+        let oldest_key = self
+            .pending_toggles
+            .iter()
+            .min_by_key(|(_, req_gen)| **req_gen)
+            .map(|(skill_id, _)| skill_id.clone());
+        if let Some(skill_id) = oldest_key {
+            self.pending_toggles.remove(&skill_id);
+            self.set_error_message(Some(error));
+        }
+    }
+
+    /// Clears all in-flight toggle guards and sets a localized error banner if any toggle was pending.
     pub fn fail_pending_toggles(&mut self, error: String) {
         if !self.pending_toggles.is_empty() {
             self.pending_toggles.clear();
@@ -752,5 +785,151 @@ mod tests {
 
         assert!(state.apply_toggle_result(Some(&proj), g2, "repurposer", empty));
         assert!(!state.is_toggle_pending("repurposer"));
+    }
+
+    #[test]
+    fn validate_skill_id_and_catalog_accept_utf8_and_namespaced_ids_and_reject_invalid() {
+        for valid in ["campaña-q4", "guión-reels", "team:qa", "org:brand.v2"] {
+            assert!(
+                validate_skill_id(valid).is_ok(),
+                "expected valid UTF-8/namespaced skill id `{valid}` to pass validation"
+            );
+        }
+
+        let over_limit = "a".repeat(MAX_SKILL_ID_LEN + 1);
+        for invalid in [
+            "",
+            over_limit.as_str(),
+            "../escape",
+            "bad..id",
+            ".hidden",
+            "trailing.",
+            "a/b",
+            "a\\b",
+            "bad id",
+            "bad\tid",
+            "bad\nid",
+            "bad\0id",
+        ] {
+            assert!(
+                validate_skill_id(invalid).is_err(),
+                "expected invalid skill id `{invalid:?}` to be rejected"
+            );
+        }
+
+        let payload = serde_json::json!({
+            "skills": [
+                {
+                    "skill": { "id": "campaña-q4", "name": "Campaña Q4" },
+                    "source": "project",
+                    "enabled": true
+                },
+                {
+                    "skill": { "id": "team:qa", "name": "Team QA" },
+                    "source": "global",
+                    "enabled": true
+                },
+                {
+                    "skill": { "id": "../escape", "name": "Invalid" },
+                    "source": "project",
+                    "enabled": true
+                }
+            ],
+            "warnings": []
+        });
+        let catalog = SkillsCatalog::from_skills_json(&payload).expect("parse UTF-8/namespaced catalog");
+        let ids: Vec<&str> = catalog.skills.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["campaña-q4", "team:qa"]);
+    }
+
+    #[test]
+    fn fail_oldest_pending_toggle_preserves_later_concurrent_toggle_result() {
+        let mut state = SkillsPanelState::new();
+        let proj = PathBuf::from("/tmp/zonda/proj");
+        state.reset_for_project_switch(Some(proj.clone()));
+
+        let g1 = state.begin_toggle("skill-a").expect("toggle A starts");
+        let g2 = state.begin_toggle("skill-b").expect("toggle B starts");
+        assert!(g2 > g1);
+
+        // FIFO error clears only oldest (skill-a), leaving skill-b pending.
+        state.fail_oldest_pending_toggle("toggle A failed".to_string());
+        assert!(!state.is_toggle_pending("skill-a"));
+        assert!(state.is_toggle_pending("skill-b"));
+        assert_eq!(state.error_message(), Some("toggle A failed"));
+
+        // Incoming result for skill-b (g2) must still apply and clear the error.
+        let updated = SkillsCatalog {
+            skills: vec![SkillItem {
+                id: "skill-b".to_string(),
+                name: "Skill B".to_string(),
+                description: None,
+                source: SkillProvenance::Builtin,
+                enabled: false,
+                disabled_by_global: true,
+                disabled_by_project: None,
+                localized: BTreeMap::new(),
+            }],
+            warning_count: 0,
+        };
+        assert!(state.apply_toggle_result(Some(&proj), g2, "skill-b", updated));
+        assert!(!state.is_toggle_pending("skill-b"));
+        assert_eq!(state.skills().len(), 1);
+        assert!(!state.skills()[0].enabled);
+        assert_eq!(state.error_message(), None);
+    }
+
+    #[test]
+    fn unsolicited_catalog_push_preserves_in_flight_reload_until_finish_or_error() {
+        let mut state = SkillsPanelState::new();
+        let proj = PathBuf::from("/tmp/zonda/proj");
+        let other = PathBuf::from("/tmp/zonda/other");
+        state.reset_for_project_switch(Some(proj.clone()));
+
+        let reload_gen = state.begin_reload().expect("reload starts");
+        assert!(state.is_reload_in_flight());
+
+        // Unsolicited same-project push (`request_gen: None`) updates skills but keeps reload in flight.
+        let unsolicited = SkillsCatalog {
+            skills: vec![SkillItem {
+                id: "hook-writer".to_string(),
+                name: "Hook Writer".to_string(),
+                description: None,
+                source: SkillProvenance::Builtin,
+                enabled: true,
+                disabled_by_global: false,
+                disabled_by_project: None,
+                localized: BTreeMap::new(),
+            }],
+            warning_count: 0,
+        };
+        assert!(state.apply_catalog(Some(&proj), None, unsolicited));
+        assert!(
+            state.is_reload_in_flight(),
+            "unsolicited catalog push must not clear active reload_gen"
+        );
+        assert!(
+            state.begin_reload().is_none(),
+            "duplicate reload must stay blocked while reload is still in flight"
+        );
+
+        // Cross-project finish_reload_catalog is ignored.
+        assert!(!state.finish_reload_catalog(Some(&other), None));
+        assert!(state.is_reload_in_flight());
+
+        // Matching PluginsLoaded with `skills_catalog: None` clears reload_gen cleanly.
+        assert!(state.finish_reload_catalog(Some(&proj), None));
+        assert!(!state.is_reload_in_flight());
+
+        // Subsequent reload completes via matching generation or fail_reload.
+        let reload_gen2 = state.begin_reload().expect("second reload starts");
+        assert!(reload_gen2 > reload_gen);
+        assert!(state.apply_catalog(Some(&proj), Some(reload_gen2), SkillsCatalog::default()));
+        assert!(!state.is_reload_in_flight());
+
+        let _ = state.begin_reload().expect("third reload starts");
+        state.fail_reload("reload failed".to_string());
+        assert!(!state.is_reload_in_flight());
+        assert_eq!(state.error_message(), Some("reload failed"));
     }
 }
