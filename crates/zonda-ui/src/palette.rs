@@ -283,9 +283,7 @@ pub fn build_palette_items_with_snapshots(
     if !snapshots.is_empty() {
         let history_category = catalog.lookup("cmd-category-history");
         let restore_desc = registry.and_then(|r| r.commands.iter().find(|c| c.id == "snapshot.restore"));
-        let restore_enabled = restore_desc
-            .map(|c| c.enabled)
-            .unwrap_or(active_project_dir.is_some());
+        let restore_enabled = restore_desc.is_some_and(|c| c.enabled);
         let restore_keywords = restore_desc
             .map(|c| c.keywords.clone())
             .unwrap_or_else(|| {
@@ -309,7 +307,7 @@ pub fn build_palette_items_with_snapshots(
                 TimeTravelSnapshotKind::Auto => catalog.lookup("time-travel-kind-auto"),
             };
             let mut rev_args = FluentArgs::new();
-            rev_args.set("rev", snap.revision as i64);
+            rev_args.set("rev", snap.revision.to_string());
             let rev_label = catalog.lookup_args("shell-revision-badge", &rev_args);
 
             let mut keywords = restore_keywords.clone();
@@ -800,5 +798,35 @@ mod tests {
         state.open(items);
         assert!(state.confirm_index(999).is_none());
         assert!(state.is_open());
+    }
+
+    #[test]
+    fn offline_palette_disables_snapshot_restore_items_even_with_active_project() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let snaps = vec![TimeTravelSnapshot {
+            snapshot_id: "snap-1".to_string(),
+            label: "Saved Cut".to_string(),
+            kind: TimeTravelSnapshotKind::Named,
+            created_at: "2026-12-15T12:00:00Z".to_string(),
+            revision: 1,
+            uncompressed_bytes: 512,
+            compressed_bytes: 256,
+            payload_sha256: "a".repeat(64),
+        }];
+        let items = build_palette_items_with_snapshots(
+            &catalog,
+            None,
+            &[],
+            Some(Path::new("/tmp/project")),
+            &snaps,
+        );
+        let restore_item = items
+            .iter()
+            .find(|i| matches!(i.action, PaletteAction::RestoreTimeTravelSnapshot { .. }))
+            .expect("restore snapshot item");
+        assert!(
+            !restore_item.enabled,
+            "snapshot restore items must be disabled when zondad registry is offline"
+        );
     }
 }

@@ -52,6 +52,7 @@ pub struct TimeTravelState {
     filter: SnapshotFilter,
     selected_snapshot_id: Option<String>,
     notice: Option<String>,
+    error: Option<String>,
 }
 
 impl TimeTravelState {
@@ -69,10 +70,14 @@ impl TimeTravelState {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.error = None;
     }
 
     pub fn toggle(&mut self) -> bool {
         self.open = !self.open;
+        if !self.open {
+            self.error = None;
+        }
         self.open
     }
 
@@ -126,6 +131,9 @@ impl TimeTravelState {
     }
 
     pub fn set_notice(&mut self, notice: Option<String>) {
+        if notice.is_some() {
+            self.error = None;
+        }
         self.notice = notice;
     }
 
@@ -133,26 +141,51 @@ impl TimeTravelState {
         self.notice.as_deref()
     }
 
+    pub fn set_error(&mut self, error: Option<String>) {
+        if error.is_some() {
+            self.notice = None;
+        }
+        self.error = error;
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn clear_for_project_switch(&mut self) {
         self.snapshots.clear();
         self.selected_snapshot_id = None;
         self.notice = None;
+        self.error = None;
     }
+}
+
+/// Returns the Fluent `.ftl` error key when `raw` is not a valid checkpoint label, or `None`
+/// when valid.
+pub fn checkpoint_label_error_key(raw: &str) -> Option<&'static str> {
+    if raw.chars().any(char::is_control) {
+        return Some("time-travel-err-label-control");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some("time-travel-err-label-empty");
+    }
+    if trimmed.len() > MAX_CHECKPOINT_LABEL_BYTES {
+        return Some("time-travel-err-label-too-long");
+    }
+    None
 }
 
 /// Validates and trims a user-supplied named checkpoint label before sending it to the daemon.
 pub fn validate_checkpoint_label(raw: &str) -> Result<String, &'static str> {
-    if raw.chars().any(char::is_control) {
-        return Err("checkpoint label cannot contain control characters");
+    if let Some(key) = checkpoint_label_error_key(raw) {
+        return Err(match key {
+            "time-travel-err-label-control" => "checkpoint label cannot contain control characters",
+            "time-travel-err-label-empty" => "checkpoint label cannot be empty",
+            _ => "checkpoint label exceeds 256 UTF-8 bytes",
+        });
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("checkpoint label cannot be empty");
-    }
-    if trimmed.len() > MAX_CHECKPOINT_LABEL_BYTES {
-        return Err("checkpoint label exceeds 256 UTF-8 bytes");
-    }
-    Ok(trimmed.to_string())
+    Ok(raw.trim().to_string())
 }
 
 /// Validates a snapshot identifier before sending a restore request to the daemon.
@@ -173,23 +206,44 @@ pub fn validate_snapshot_id(raw: &str) -> Result<&str, &'static str> {
     }
 }
 
-/// Formats an RFC 3339 UTC timestamp (e.g. `"2026-12-15T14:30:45Z"`) into a clean display string.
+/// Formats an RFC 3339 timestamp (e.g. `"2026-12-15T14:30:45Z"` or `"2026-12-15T14:30:45-03:00"`)
+/// into a clean display string, preserving non-UTC timezone offsets verbatim.
 pub fn format_snapshot_timestamp(raw_rfc3339: &str) -> String {
     let trimmed = raw_rfc3339.trim();
     if trimmed.is_empty() {
         return "--".to_string();
     }
-    if let Some((date_part, rest)) = trimmed.split_once('T') {
-        let time_core = rest
-            .trim_end_matches('Z')
-            .split(['.', '+', '-'])
-            .next()
-            .unwrap_or("");
-        if is_ascii_date(date_part) && is_ascii_hms(time_core) {
-            return format!("{date_part} {time_core} UTC");
-        }
+    let Some((date_part, rest)) = trimmed.split_once('T').or_else(|| trimmed.split_once('t'))
+    else {
+        return trimmed.to_string();
+    };
+    if !is_ascii_date(date_part) {
+        return trimmed.to_string();
     }
-    trimmed.to_string()
+    let Some(time_core) = rest.get(..8) else {
+        return trimmed.to_string();
+    };
+    if !is_ascii_hms(time_core) {
+        return trimmed.to_string();
+    }
+    let after_hms = rest.get(8..).unwrap_or("");
+    let tz_part = if let Some(after_dot) = after_hms.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return trimmed.to_string();
+        }
+        after_dot.get(frac_len..).unwrap_or("")
+    } else {
+        after_hms
+    };
+
+    if matches!(tz_part, "Z" | "z" | "+00:00" | "-00:00") {
+        format!("{date_part} {time_core} UTC")
+    } else if is_ascii_tz_offset(tz_part) {
+        format!("{date_part} {time_core} {tz_part}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Formats a snapshot timestamp for UI display, substituting a fixed token in headless mode so
@@ -230,7 +284,7 @@ pub fn build_snapshot_summary(
     let kind_badge = catalog.lookup(kind_key);
 
     let mut rev_args = FluentArgs::new();
-    rev_args.set("rev", snapshot.revision as i64);
+    rev_args.set("rev", snapshot.revision.to_string());
     let revision_badge = catalog.lookup_args("shell-revision-badge", &rev_args);
 
     let timestamp_exact = format_snapshot_timestamp(&snapshot.created_at);
@@ -275,6 +329,17 @@ fn is_ascii_hms(s: &str) -> bool {
         && b.get(5) == Some(&b':')
         && b.get(6).is_some_and(u8::is_ascii_digit)
         && b.get(7).is_some_and(u8::is_ascii_digit)
+}
+
+fn is_ascii_tz_offset(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 6
+        && matches!(b.first(), Some(b'+' | b'-'))
+        && b.get(1).is_some_and(u8::is_ascii_digit)
+        && b.get(2).is_some_and(u8::is_ascii_digit)
+        && b.get(3) == Some(&b':')
+        && b.get(4).is_some_and(u8::is_ascii_digit)
+        && b.get(5).is_some_and(u8::is_ascii_digit)
 }
 
 #[cfg(test)]
@@ -324,7 +389,48 @@ mod tests {
             format_snapshot_timestamp("2026-12-15T14:30:45.123Z"),
             "2026-12-15 14:30:45 UTC"
         );
+        assert_eq!(
+            format_snapshot_timestamp("2026-12-15T14:30:45+00:00"),
+            "2026-12-15 14:30:45 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp("2026-12-15T14:30:45-00:00"),
+            "2026-12-15 14:30:45 UTC"
+        );
+        assert_eq!(
+            format_snapshot_timestamp("2026-12-15T14:30:45+02:00"),
+            "2026-12-15 14:30:45 +02:00"
+        );
+        assert_eq!(
+            format_snapshot_timestamp("2026-12-15T14:30:45.5-03:00"),
+            "2026-12-15 14:30:45 -03:00"
+        );
+        assert_eq!(
+            format_snapshot_timestamp("2026-12-15T14:30:45.bad"),
+            "2026-12-15T14:30:45.bad"
+        );
+        assert_eq!(
+            format_snapshot_timestamp("2026-12-15T14:30:45"),
+            "2026-12-15T14:30:45"
+        );
         assert_eq!(format_snapshot_timestamp(""), "--");
         assert_eq!(format_snapshot_timestamp("raw-label"), "raw-label");
+    }
+
+    #[test]
+    fn large_u64_revision_formats_without_signed_wrap() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let snap = TimeTravelSnapshot {
+            snapshot_id: "snap-max".to_string(),
+            label: "Max Rev".to_string(),
+            kind: TimeTravelSnapshotKind::Named,
+            created_at: "2026-12-15T10:00:00Z".to_string(),
+            revision: u64::MAX,
+            uncompressed_bytes: 64,
+            compressed_bytes: 32,
+            payload_sha256: "a".repeat(64),
+        };
+        let row = build_snapshot_summary(&catalog, &snap, false);
+        assert_eq!(row.revision_badge, format!("Rev {}", u64::MAX));
     }
 }

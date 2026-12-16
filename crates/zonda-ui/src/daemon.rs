@@ -1147,25 +1147,36 @@ impl ReadOnlyMirror {
     /// Returns `true` when `tx` targets this project, is contiguous with `self.revision`, and
     /// applies cleanly to the local mirror.
     pub fn apply_tx_result(&mut self, tx: &TxResult) -> bool {
-        if Path::new(&tx.project_dir) != self.project_dir.as_path() {
+        self.try_apply_contiguous_diff(&tx.project_dir, tx.base_revision, tx.revision, &tx.diff)
+    }
+
+    fn try_apply_contiguous_diff(
+        &mut self,
+        project_dir: &str,
+        base_revision: u64,
+        revision: u64,
+        diff: &DocumentDiff,
+    ) -> bool {
+        if Path::new(project_dir) != self.project_dir.as_path() {
             return false;
         }
-        let contiguous = tx.base_revision == self.revision
-            && tx.diff.base_revision == tx.base_revision
-            && tx.diff.revision == tx.revision
-            && tx.revision == tx.base_revision.saturating_add(1)
-            && tx.diff.validate().is_ok();
+        let contiguous = base_revision == self.revision
+            && diff.base_revision == base_revision
+            && diff.revision == revision
+            && revision == base_revision.saturating_add(1)
+            && diff.validate().is_ok();
         if !contiguous {
             return false;
         }
         let mut staged = self.project.clone();
         let mut staged_copy_docs = self.copy_docs.clone();
-        if apply_diff_ops(&mut staged, &mut staged_copy_docs, &tx.diff.ops).is_ok()
+        if apply_diff_ops(&mut staged, &mut staged_copy_docs, &diff.ops).is_ok()
             && staged.validate().is_ok()
+            && copy_docs_consistent_with_project(&staged, &staged_copy_docs)
         {
             self.project = staged;
             self.copy_docs = staged_copy_docs;
-            self.revision = tx.revision;
+            self.revision = revision;
             true
         } else {
             false
@@ -1200,24 +1211,10 @@ impl ReadOnlyMirror {
                     return Ok(None);
                 }
                 let local_revision = self.revision;
-                let contiguous = *base_revision == local_revision
-                    && diff.base_revision == *base_revision
-                    && diff.revision == *revision
-                    && *revision == base_revision.saturating_add(1)
-                    && diff.validate().is_ok();
-                if contiguous {
-                    let mut staged = self.project.clone();
-                    let mut staged_copy_docs = self.copy_docs.clone();
-                    if apply_diff_ops(&mut staged, &mut staged_copy_docs, &diff.ops).is_ok()
-                        && staged.validate().is_ok()
-                    {
-                        self.project = staged;
-                        self.copy_docs = staged_copy_docs;
-                        self.revision = *revision;
-                        return Ok(Some(MirrorSyncOutcome::Applied {
-                            revision: *revision,
-                        }));
-                    }
+                if self.try_apply_contiguous_diff(project_dir, *base_revision, *revision, diff) {
+                    return Ok(Some(MirrorSyncOutcome::Applied {
+                        revision: *revision,
+                    }));
                 }
                 let snapshot = conn.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
@@ -1249,6 +1246,18 @@ impl ReadOnlyMirror {
             }
         }
     }
+}
+
+fn copy_docs_consistent_with_project(
+    project: &Project,
+    copy_docs: &BTreeMap<String, String>,
+) -> bool {
+    project.deliverables.values().all(|deliverable| {
+        deliverable
+            .copy_docs
+            .iter()
+            .all(|doc| copy_docs.contains_key(&doc.path))
+    })
 }
 
 fn find_static_pages_mut<'a>(
@@ -2338,6 +2347,12 @@ pub enum BridgeEvent {
         snapshot: TimeTravelSnapshot,
         snapshots: Vec<TimeTravelSnapshot>,
     },
+    SnapshotRestored {
+        mirror: ReadOnlyMirror,
+        ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
+        snapshot_id: String,
+    },
     ActionError {
         kind: BridgeActionErrorKind,
         reason: String,
@@ -3216,32 +3231,22 @@ async fn handle_bridge_command(
 
             match res {
                 Ok(tx) => {
-                    let fresh_mirror = match ReadOnlyMirror::baseline(c, &project_dir).await {
-                        Ok(m) => {
-                            *active_mirror = Some(m.clone());
-                            Some(m)
-                        }
-                        Err(baseline_err) => {
-                            if let Some(mirror) = active_mirror.as_mut()
-                                && mirror.apply_tx_result(&tx)
-                            {
-                                Some(mirror.clone())
-                            } else {
-                                let reason = baseline_err.to_string();
-                                let transport_lost =
-                                    if matches!(baseline_err, DaemonError::Transport { .. }) {
-                                        *conn = None;
-                                        *ws_stream = None;
-                                        Some(reason.clone())
-                                    } else {
-                                        None
-                                    };
-                                return (
-                                    BridgeEvent::ActionError {
-                                        kind: err_kind,
-                                        reason,
-                                    },
-                                    transport_lost,
+                    let fresh_mirror = if let Some(mirror) = active_mirror.as_mut()
+                        && mirror.apply_tx_result(&tx)
+                    {
+                        Some(mirror.clone())
+                    } else {
+                        match ReadOnlyMirror::baseline(c, &project_dir).await {
+                            Ok(m) => {
+                                *active_mirror = Some(m.clone());
+                                Some(m)
+                            }
+                            Err(baseline_err) => {
+                                return bridge_action_error(
+                                    conn,
+                                    ws_stream,
+                                    err_kind,
+                                    baseline_err,
                                 );
                             }
                         }
@@ -3257,11 +3262,6 @@ async fn handle_bridge_command(
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
-                    let snapshots = c
-                        .list_time_travel_snapshots(&project_dir)
-                        .await
-                        .ok()
-                        .map(|r| r.snapshots);
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
@@ -3269,28 +3269,12 @@ async fn handle_bridge_command(
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog: None,
-                            snapshots,
+                            snapshots: None,
                         },
                         None,
                     )
                 }
-                Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
-                    (
-                        BridgeEvent::ActionError {
-                            kind: err_kind,
-                            reason,
-                        },
-                        transport_lost,
-                    )
-                }
+                Err(err) => bridge_action_error(conn, ws_stream, err_kind, err),
             }
         }
         BridgeCommand::DispatchTx { transaction } => {
@@ -3336,21 +3320,7 @@ async fn handle_bridge_command(
                     None,
                 ),
                 Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
-                    (
-                        BridgeEvent::ActionError {
-                            kind: BridgeActionErrorKind::FetchSnapshots,
-                            reason,
-                        },
-                        transport_lost,
-                    )
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::FetchSnapshots, err)
                 }
             }
         }
@@ -3381,23 +3351,12 @@ async fn handle_bridge_command(
                         None,
                     )
                 }
-                Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
-                    (
-                        BridgeEvent::ActionError {
-                            kind: BridgeActionErrorKind::CreateSnapshot,
-                            reason,
-                        },
-                        transport_lost,
-                    )
-                }
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::CreateSnapshot,
+                    err,
+                ),
             }
         }
         BridgeCommand::RestoreSnapshot { snapshot_id } => {
@@ -3427,21 +3386,11 @@ async fn handle_bridge_command(
                                 fresh
                             }
                             Err(baseline_err) => {
-                                let reason = baseline_err.to_string();
-                                let transport_lost =
-                                    if matches!(baseline_err, DaemonError::Transport { .. }) {
-                                        *conn = None;
-                                        *ws_stream = None;
-                                        Some(reason.clone())
-                                    } else {
-                                        None
-                                    };
-                                return (
-                                    BridgeEvent::ActionError {
-                                        kind: BridgeActionErrorKind::RestoreSnapshot,
-                                        reason,
-                                    },
-                                    transport_lost,
+                                return bridge_action_error(
+                                    conn,
+                                    ws_stream,
+                                    BridgeActionErrorKind::RestoreSnapshot,
+                                    baseline_err,
                                 );
                             }
                         }
@@ -3452,38 +3401,22 @@ async fn handle_bridge_command(
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
-                    let snapshots = c
-                        .list_time_travel_snapshots(&project_dir)
-                        .await
-                        .ok()
-                        .map(|r| r.snapshots);
                     (
-                        BridgeEvent::MirrorSynced {
+                        BridgeEvent::SnapshotRestored {
                             mirror: synced_mirror,
                             ws_live: ws_stream.is_some(),
                             command_registry,
-                            snapshots,
+                            snapshot_id,
                         },
                         None,
                     )
                 }
-                Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
-                    (
-                        BridgeEvent::ActionError {
-                            kind: BridgeActionErrorKind::RestoreSnapshot,
-                            reason,
-                        },
-                        transport_lost,
-                    )
-                }
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::RestoreSnapshot,
+                    err,
+                ),
             }
         }
     }
@@ -3539,23 +3472,7 @@ async fn reconcile_local_tx_result(
                             None,
                         )
                     }
-                    Err(err) => {
-                        let reason = err.to_string();
-                        let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                            *conn = None;
-                            *ws_stream = None;
-                            Some(reason.clone())
-                        } else {
-                            None
-                        };
-                        (
-                            BridgeEvent::ActionError {
-                                kind: error_kind,
-                                reason,
-                            },
-                            transport_lost,
-                        )
-                    }
+                    Err(err) => bridge_action_error(conn, ws_stream, error_kind, err),
                 }
             } else {
                 (
@@ -3567,24 +3484,25 @@ async fn reconcile_local_tx_result(
                 )
             }
         }
-        Err(err) => {
-            let reason = err.to_string();
-            let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                *conn = None;
-                *ws_stream = None;
-                Some(reason.clone())
-            } else {
-                None
-            };
-            (
-                BridgeEvent::ActionError {
-                    kind: error_kind,
-                    reason,
-                },
-                transport_lost,
-            )
-        }
+        Err(err) => bridge_action_error(conn, ws_stream, error_kind, err),
     }
+}
+
+fn bridge_action_error(
+    conn: &mut Option<DaemonConnection>,
+    ws_stream: &mut Option<WsEventStream>,
+    kind: BridgeActionErrorKind,
+    err: DaemonError,
+) -> (BridgeEvent, Option<String>) {
+    let reason = err.to_string();
+    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+        *conn = None;
+        *ws_stream = None;
+        Some(reason.clone())
+    } else {
+        None
+    };
+    (BridgeEvent::ActionError { kind, reason }, transport_lost)
 }
 
 fn deliver_boot_event(

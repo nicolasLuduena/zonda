@@ -1157,6 +1157,7 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("time_travel::SnapshotRowView")
         impl.symbol("time_travel::TimeTravelState")
         impl.symbol("time_travel::build_snapshot_summary")
+        impl.symbol("time_travel::checkpoint_label_error_key")
         impl.symbol("time_travel::display_snapshot_timestamp")
         impl.symbol("time_travel::format_snapshot_size")
         impl.symbol("time_travel::format_snapshot_timestamp")
