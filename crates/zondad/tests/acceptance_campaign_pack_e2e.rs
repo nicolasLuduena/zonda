@@ -1772,10 +1772,12 @@ fn campaign_pack_architecture_firewall_zero_rune_outside_ui_and_zero_brand_kit_i
         );
         let mut rs_files = Vec::new();
         collect_rs_files(&crate_dir.join("src"), &mut rs_files);
+        let forbidden_use = format!("use {}", "rune");
+        let forbidden_path = format!("{}::", "rune");
         for file in rs_files {
             let content = fs::read_to_string(&file).expect("read rs file");
             assert!(
-                !content.contains("use rune") && !content.contains("rune::"),
+                !content.contains(&forbidden_use) && !content.contains(&forbidden_path),
                 "file `{}` must never import `rune`",
                 file.display()
             );
