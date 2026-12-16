@@ -1992,7 +1992,7 @@ impl ReadOnlyMirror {
         .is_ok()
             && staged.validate().is_ok()
             && copy_docs_consistent_with_project(&staged, &staged_copy_docs)
-            && transcript_docs_consistent_with_project(&staged, &staged_transcript_docs)
+            && transcript_docs_consistent_with_project(&staged, &staged_transcript_docs, &diff.ops)
         {
             self.project = staged;
             self.copy_docs = staged_copy_docs;
@@ -2084,15 +2084,64 @@ impl ReadOnlyMirror {
     }
 }
 
+/// Maximum number of transcript documents cached simultaneously inside a single [`ReadOnlyMirror`].
+pub(crate) const MAX_MIRROR_TRANSCRIPT_DOCS: usize = 64;
+
+/// Maximum cumulative JSON byte budget across all cached transcripts in a single [`ReadOnlyMirror`] (16 MiB).
+pub(crate) const MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 async fn fetch_transcript_docs_bounded(
     conn: &DaemonConnection,
     project_dir: &Path,
     project: &Project,
 ) -> Result<BTreeMap<String, TranscriptDocument>, DaemonError> {
+    fetch_transcript_docs_with(
+        project,
+        MAX_MIRROR_TRANSCRIPT_DOCS,
+        MAX_MIRROR_TRANSCRIPT_TOTAL_BYTES,
+        |id| async move { conn.transcript_doc(project_dir, &id).await },
+    )
+    .await
+}
+
+async fn fetch_transcript_docs_with<F, Fut>(
+    project: &Project,
+    max_docs: usize,
+    max_total_bytes: usize,
+    mut fetcher: F,
+) -> Result<BTreeMap<String, TranscriptDocument>, DaemonError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<TranscriptDocument>, DaemonError>>,
+{
     let mut docs = BTreeMap::new();
-    for id in project.transcripts.keys() {
-        if let Some(doc) = conn.transcript_doc(project_dir, id).await? {
-            docs.insert(id.clone(), doc);
+    let mut total_bytes: usize = 0;
+    for (id, asset) in &project.transcripts {
+        if docs.len() >= max_docs {
+            break;
+        }
+        let asset_bytes = usize::try_from(asset.size_bytes).unwrap_or(usize::MAX);
+        if total_bytes.saturating_add(asset_bytes) > max_total_bytes {
+            continue;
+        }
+        match fetcher(id.clone()).await {
+            Ok(Some(doc)) => {
+                let doc_bytes = doc
+                    .to_json_pretty()
+                    .map(|s| s.len())
+                    .unwrap_or(asset_bytes)
+                    .max(asset_bytes);
+                if total_bytes.saturating_add(doc_bytes) > max_total_bytes {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(doc_bytes);
+                docs.insert(id.clone(), doc);
+            }
+            Ok(None) => {}
+            Err(err @ DaemonError::Transport { .. }) => return Err(err),
+            Err(_) => {
+                // Skip a single corrupt/unreadable transcript instead of aborting baseline/resync.
+            }
         }
     }
     Ok(docs)
@@ -2101,14 +2150,25 @@ async fn fetch_transcript_docs_bounded(
 fn transcript_docs_consistent_with_project(
     project: &Project,
     transcript_docs: &BTreeMap<String, TranscriptDocument>,
+    ops: &[DiffOp],
 ) -> bool {
-    project.transcripts.iter().all(|(id, asset)| {
-        transcript_docs.get(id).is_some_and(|doc| {
+    let loaded_valid = transcript_docs.iter().all(|(id, doc)| {
+        project.transcripts.get(id).is_some_and(|asset| {
             doc.id == asset.id
                 && doc.language == asset.language
                 && doc.words.len() == asset.word_count as usize
                 && doc.duration() == asset.duration
         })
+    });
+    if !loaded_valid {
+        return false;
+    }
+    ops.iter().all(|op| match op {
+        DiffOp::TranscriptRegistered { transcript } => {
+            transcript_docs.contains_key(&transcript.id)
+                || transcript_docs.len() >= MAX_MIRROR_TRANSCRIPT_DOCS
+        }
+        _ => true,
     })
 }
 
@@ -3272,6 +3332,11 @@ pub enum BridgeCommand {
         project_dir: PathBuf,
         transaction: Transaction,
     },
+    DispatchTranscriptCutTracked {
+        project_dir: PathBuf,
+        transaction: Transaction,
+        request_id: u64,
+    },
     FetchSnapshots,
     CreateSnapshot {
         label: String,
@@ -3373,6 +3438,12 @@ pub enum BridgeEvent {
         command_registry: Option<CommandRegistryResponse>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
         force_copy_sync: bool,
+        transcript_cut_request_id: Option<u64>,
+    },
+    TranscriptCutFailed {
+        project_dir: PathBuf,
+        request_id: u64,
+        reason: String,
     },
     SnapshotsLoaded {
         project_dir: PathBuf,
@@ -3821,6 +3892,7 @@ impl DaemonBridge {
                                                             command_registry,
                                                             snapshots,
                                                             force_copy_sync: false,
+                                                            transcript_cut_request_id: None,
                                                         },
                                                     );
                                                 }
@@ -3981,6 +4053,7 @@ async fn handle_ws_disconnect(
                         command_registry,
                         snapshots,
                         force_copy_sync: false,
+                        transcript_cut_request_id: None,
                     },
                 );
             }
@@ -4005,6 +4078,7 @@ async fn handle_ws_disconnect(
                         command_registry: None,
                         snapshots: None,
                         force_copy_sync: false,
+                        transcript_cut_request_id: None,
                     },
                 );
             }
@@ -4565,6 +4639,7 @@ async fn handle_bridge_command(
                             command_registry,
                             snapshots: None,
                             force_copy_sync: true,
+                            transcript_cut_request_id: None,
                         },
                         None,
                     )
@@ -4602,34 +4677,32 @@ async fn handle_bridge_command(
             project_dir,
             transaction,
         } => {
-            let Some(active_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::TranscriptCut,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
-            if active_dir != project_dir {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::TranscriptCut,
-                        reason: "transcript-err-stale-project".to_string(),
-                    },
-                    None,
-                );
-            }
-            let tx_res = c.dispatch_tx(&active_dir, &transaction).await;
-            reconcile_local_tx_result(
+            dispatch_transcript_cut_cmd(
                 conn,
                 paths,
                 active_mirror,
                 ws_stream,
                 recent_local_tx_echoes,
-                BridgeActionErrorKind::TranscriptCut,
-                tx_res,
+                project_dir,
+                transaction,
+                None,
+            )
+            .await
+        }
+        BridgeCommand::DispatchTranscriptCutTracked {
+            project_dir,
+            transaction,
+            request_id,
+        } => {
+            dispatch_transcript_cut_cmd(
+                conn,
+                paths,
+                active_mirror,
+                ws_stream,
+                recent_local_tx_echoes,
+                project_dir,
+                transaction,
+                Some(request_id),
             )
             .await
         }
@@ -5374,6 +5447,88 @@ async fn handle_bridge_command(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn dispatch_transcript_cut_cmd(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+    recent_local_tx_echoes: &mut VecDeque<LocalTxEcho>,
+    project_dir: PathBuf,
+    transaction: Transaction,
+    tracked_id: Option<u64>,
+) -> (BridgeEvent, Option<String>) {
+    let make_cut_err = |reason: String| match tracked_id {
+        Some(request_id) => BridgeEvent::TranscriptCutFailed {
+            project_dir: project_dir.clone(),
+            request_id,
+            reason,
+        },
+        None => BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::TranscriptCut,
+            reason,
+        },
+    };
+    let Some(c) = conn.as_ref() else {
+        return (
+            BridgeEvent::Disconnected {
+                reason: "zondad is not connected".to_string(),
+            },
+            None,
+        );
+    };
+    let Some(active_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf()) else {
+        return (make_cut_err(NO_ACTIVE_PROJECT_ERR_KEY.to_string()), None);
+    };
+    if active_dir != project_dir {
+        return (
+            make_cut_err("transcript-err-stale-project".to_string()),
+            None,
+        );
+    }
+    let tx_res = c.dispatch_tx(&active_dir, &transaction).await;
+    let (ev, transport_lost) = reconcile_local_tx_result(
+        conn,
+        paths,
+        active_mirror,
+        ws_stream,
+        recent_local_tx_echoes,
+        BridgeActionErrorKind::TranscriptCut,
+        false,
+        tx_res,
+    )
+    .await;
+    let tagged_ev = match (ev, tracked_id) {
+        (
+            BridgeEvent::MirrorSynced {
+                mirror,
+                ws_live,
+                command_registry,
+                snapshots,
+                force_copy_sync,
+                transcript_cut_request_id: _,
+            },
+            req_id,
+        ) => BridgeEvent::MirrorSynced {
+            mirror,
+            ws_live,
+            command_registry,
+            snapshots,
+            force_copy_sync,
+            transcript_cut_request_id: req_id,
+        },
+        (BridgeEvent::ActionError { reason, .. }, Some(request_id)) => {
+            BridgeEvent::TranscriptCutFailed {
+                project_dir,
+                request_id,
+                reason,
+            }
+        }
+        (other, _) => other,
+    };
+    (tagged_ev, transport_lost)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_local_tx_result(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
@@ -5427,6 +5582,7 @@ async fn reconcile_local_tx_result(
                                 command_registry,
                                 snapshots: None,
                                 force_copy_sync,
+                                transcript_cut_request_id: None,
                             },
                             None,
                         )
@@ -6010,5 +6166,111 @@ mod tests {
         assert_eq!(fresh.missing_media()[0].media_id, "media-missing-1");
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_transcript_docs_with_enforces_count_byte_caps_and_skips_corrupt_entries() {
+        use zonda_doc::{TranscriptAsset, TranscriptWord};
+        use zonda_time::Ticks;
+
+        let make_doc = |id: &str| TranscriptDocument {
+            schema_version: 1,
+            id: id.to_string(),
+            source_media_id: None,
+            language: "en".to_string(),
+            words: vec![TranscriptWord {
+                index: 0,
+                text: format!("word-{id}"),
+                start: Ticks::ZERO,
+                end: Ticks::from_millis(200).expect("200ms"),
+                confidence_bps: None,
+            }],
+        };
+
+        let make_asset = |doc: &TranscriptDocument, size_override: Option<u64>| {
+            let rendered = doc.to_json_pretty().expect("json");
+            TranscriptAsset {
+                id: doc.id.clone(),
+                source_media_id: None,
+                language: doc.language.clone(),
+                asset_path: format!("assets/transcripts/{}.json", doc.id),
+                sha256: sha256_bytes(rendered.as_bytes()),
+                size_bytes: size_override.unwrap_or(rendered.len() as u64),
+                word_count: doc.words.len() as u32,
+                duration: doc.duration(),
+            }
+        };
+
+        let mut project = Project::new("BoundsDemo", "2026-12-16T00:00:00Z").expect("project");
+        let d1 = make_doc("tr-01-ok");
+        let d2 = make_doc("tr-02-corrupt");
+        let d3 = make_doc("tr-03-ok");
+        let d4 = make_doc("tr-04-over-count");
+        project
+            .transcripts
+            .insert(d1.id.clone(), make_asset(&d1, None));
+        project
+            .transcripts
+            .insert(d2.id.clone(), make_asset(&d2, None));
+        project
+            .transcripts
+            .insert(d3.id.clone(), make_asset(&d3, None));
+        project
+            .transcripts
+            .insert(d4.id.clone(), make_asset(&d4, None));
+
+        // 1. Corrupt single transcript is skipped while healthy siblings load; count cap = 2 stops before tr-04.
+        let loaded = fetch_transcript_docs_with(&project, 2, 1024 * 1024, |id| {
+            let d1 = d1.clone();
+            let d3 = d3.clone();
+            let d4 = d4.clone();
+            async move {
+                match id.as_str() {
+                    "tr-01-ok" => Ok(Some(d1)),
+                    "tr-02-corrupt" => Err(DaemonError::HttpStatus {
+                        status: 400,
+                        message: "corrupt transcript json".to_string(),
+                    }),
+                    "tr-03-ok" => Ok(Some(d3)),
+                    "tr-04-over-count" => Ok(Some(d4)),
+                    _ => Ok(None),
+                }
+            }
+        })
+        .await
+        .expect("corrupt single transcript must not abort baseline");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains_key("tr-01-ok"));
+        assert!(!loaded.contains_key("tr-02-corrupt"));
+        assert!(loaded.contains_key("tr-03-ok"));
+        assert!(!loaded.contains_key("tr-04-over-count"));
+
+        // 2. Cumulative byte cap skips transcripts whose size exceeds remaining budget.
+        let one_doc_bytes = d1.to_json_pretty().expect("json").len();
+        let byte_capped = fetch_transcript_docs_with(&project, 10, one_doc_bytes + 10, |id| {
+            let d1 = d1.clone();
+            let d3 = d3.clone();
+            async move {
+                match id.as_str() {
+                    "tr-01-ok" => Ok(Some(d1)),
+                    "tr-03-ok" => Ok(Some(d3)),
+                    _ => Ok(None),
+                }
+            }
+        })
+        .await
+        .expect("byte cap returns bounded set cleanly");
+        assert_eq!(byte_capped.len(), 1);
+        assert!(byte_capped.contains_key("tr-01-ok"));
+
+        // 3. Transport errors still propagate so disconnect handling triggers cleanly.
+        let transport_err = fetch_transcript_docs_with(&project, 10, 1024 * 1024, |_id| async {
+            Err(DaemonError::Transport {
+                reason: "daemon socket closed".to_string(),
+            })
+        })
+        .await
+        .expect_err("transport error must propagate");
+        assert!(matches!(transport_err, DaemonError::Transport { .. }));
     }
 }

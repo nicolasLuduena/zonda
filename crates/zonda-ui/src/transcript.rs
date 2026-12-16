@@ -145,6 +145,7 @@ pub enum TranscriptActionError {
     CannotDeleteAllWords {
         word_count: u32,
     },
+    NoRemovableRanges,
     SpanExceedsTimelineDuration,
     SharedAcrossCompositions {
         transcript_id: String,
@@ -319,6 +320,8 @@ impl TranscriptPanelState {
             self.span_extend_armed = false;
             self.last_seek_word_index = None;
             self.last_seek_tick = None;
+            self.panel_error = None;
+            self.panel_notice = None;
             return;
         }
         if word_count == 0
@@ -653,6 +656,17 @@ pub fn build_transcript_cut_transaction(
     if mode == TranscriptCutMode::DeleteSpans && span_duration >= timeline.duration {
         return Err(TranscriptActionError::SpanExceedsTimelineDuration);
     }
+    if mode == TranscriptCutMode::KeepSpans {
+        let span_timeline_start = timeline_offset
+            .checked_add(start_word.start)
+            .map_err(|_| TranscriptActionError::SpanExceedsTimelineDuration)?;
+        let span_timeline_end = timeline_offset
+            .checked_add(end_word.end)
+            .map_err(|_| TranscriptActionError::SpanExceedsTimelineDuration)?;
+        if span_timeline_start == Ticks::ZERO && span_timeline_end == timeline.duration {
+            return Err(TranscriptActionError::NoRemovableRanges);
+        }
+    }
 
     let offset_opt = (timeline_offset != Ticks::ZERO).then_some(timeline_offset);
     Transaction::single(
@@ -710,6 +724,9 @@ pub fn localize_transcript_action_error(
             let mut args = FluentArgs::new();
             args.set("count", i64::from(*word_count));
             catalog.lookup_args("transcript-err-cannot-delete-all", &args)
+        }
+        TranscriptActionError::NoRemovableRanges => {
+            catalog.lookup("transcript-err-no-removable-ranges")
         }
         TranscriptActionError::SpanExceedsTimelineDuration => {
             catalog.lookup("transcript-err-exceeds-duration")
@@ -885,5 +902,137 @@ mod tests {
             let k = transcript_selector_key(s);
             assert!(keys.insert(k.clone()), "collision on `{s}` -> `{k}`");
         }
+    }
+
+    #[test]
+    fn reconcile_clears_stale_notice_and_error_when_active_transcript_changes() {
+        let mut st = TranscriptPanelState::new();
+        st.select_transcript("tr-a".to_string());
+        st.set_notice(Some("Applied".to_string()));
+        st.set_error(Some("Err".to_string()));
+        let _ = st.select_word_span(0, 1);
+
+        // Switching to a different transcript clears banners and selection
+        st.reconcile_with_view(Some("tr-b"), 4);
+        assert_eq!(st.selected_transcript_id(), Some("tr-b"));
+        assert_eq!(st.notice(), None);
+        assert_eq!(st.error(), None);
+        assert_eq!(st.selection(), None);
+
+        // Switching to static/no transcript also clears banners
+        st.set_notice(Some("Applied B".to_string()));
+        st.set_error(Some("Err B".to_string()));
+        st.reconcile_with_view(None, 0);
+        assert_eq!(st.selected_transcript_id(), None);
+        assert_eq!(st.notice(), None);
+        assert_eq!(st.error(), None);
+    }
+
+    #[test]
+    fn keep_spans_rejects_full_timeline_coverage_and_localizes_in_en_and_es() {
+        use zonda_doc::{
+            ColorRgba, Composition, Timeline, TranscriptAsset, TranscriptWord, sha256_bytes,
+        };
+        use zonda_time::FrameRate;
+
+        let dur = Ticks::from_millis(1_000).expect("1s");
+        let doc = TranscriptDocument {
+            schema_version: 1,
+            id: "tr-full".to_string(),
+            source_media_id: None,
+            language: "en".to_string(),
+            words: vec![
+                TranscriptWord {
+                    index: 0,
+                    text: "Full".to_string(),
+                    start: Ticks::ZERO,
+                    end: Ticks::from_millis(500).expect("500ms"),
+                    confidence_bps: None,
+                },
+                TranscriptWord {
+                    index: 1,
+                    text: "Span".to_string(),
+                    start: Ticks::from_millis(500).expect("500ms"),
+                    end: dur,
+                    confidence_bps: None,
+                },
+            ],
+        };
+        let rendered = doc.to_json_pretty().expect("json");
+        let asset = TranscriptAsset {
+            id: doc.id.clone(),
+            source_media_id: None,
+            language: doc.language.clone(),
+            asset_path: "assets/transcripts/tr-full.json".to_string(),
+            sha256: sha256_bytes(rendered.as_bytes()),
+            size_bytes: rendered.len() as u64,
+            word_count: 2,
+            duration: dur,
+        };
+        let mut project = Project::new("FullKeep", "2026-12-16T00:00:00Z").expect("project");
+        project.transcripts.insert(asset.id.clone(), asset);
+        project.compositions.insert(
+            "comp-1".to_string(),
+            Composition {
+                id: "comp-1".to_string(),
+                name: "Main".to_string(),
+                body: CompositionKind::Timed {
+                    timeline: Timeline {
+                        width: 128,
+                        height: 96,
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        frame_rate: FrameRate::FPS_30,
+                        duration: dur,
+                        tracks: Vec::new(),
+                    },
+                },
+            },
+        );
+        let mut docs = BTreeMap::new();
+        docs.insert(doc.id.clone(), doc);
+
+        // Full [0..=1] covers [0, 1000ms) -> NoRemovableRanges
+        let err = build_transcript_cut_transaction(
+            &project,
+            &docs,
+            "comp-1",
+            "tr-full",
+            TranscriptCutMode::KeepSpans,
+            WordSpanSelection::range(0, 1),
+            Ticks::ZERO,
+            "Keep full".to_string(),
+        )
+        .expect_err("full-timeline KeepSpans must be rejected");
+        assert_eq!(err, TranscriptActionError::NoRemovableRanges);
+
+        // Partial [0..=0] keeps [0, 500ms) and removes [500ms, 1000ms) -> Ok
+        assert!(
+            build_transcript_cut_transaction(
+                &project,
+                &docs,
+                "comp-1",
+                "tr-full",
+                TranscriptCutMode::KeepSpans,
+                WordSpanSelection::single(0),
+                Ticks::ZERO,
+                "Keep first half".to_string(),
+            )
+            .is_ok()
+        );
+
+        let mut catalog = I18nCatalog::bundled().expect("catalog");
+        let en = localize_transcript_action_error(&catalog, &err);
+        assert!(!en.is_empty() && !en.starts_with("transcript-"));
+        catalog.set_locale("es").expect("es");
+        let es = localize_transcript_action_error(&catalog, &err);
+        assert!(!es.is_empty() && !es.starts_with("transcript-"));
+        assert_ne!(en, es);
+
+        // Raw daemon error string also maps to Spanish without English leakage
+        let mapped_es = crate::time_travel::localize_client_error_reason(
+            &catalog,
+            "transcript cut resolved to zero removable timeline ranges",
+        );
+        assert_eq!(mapped_es, es);
     }
 }

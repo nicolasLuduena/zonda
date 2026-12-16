@@ -710,6 +710,13 @@ fn view_word_list<S: TranscriptHost>(
         .min_w(0.0)
         .gap(4.0);
 
+    let ts_col_width = if view.timeline_duration >= Ticks::from_seconds(3_600).unwrap_or(Ticks::ZERO)
+    {
+        78.0
+    } else {
+        60.0
+    };
+
     for word in &view.words {
         let idx = word.index;
         let seek_tick = word.timeline_start;
@@ -759,7 +766,7 @@ fn view_word_list<S: TranscriptHost>(
             })
             .child(
                 text(ts_label)
-                    .w(60.0)
+                    .w(ts_col_width)
                     .truncate()
                     .font(DirectionCTheme::mono_tabular(10.0, 500.0))
                     .color(if is_selected {

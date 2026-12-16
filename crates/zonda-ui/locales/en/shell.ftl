@@ -613,6 +613,7 @@ transcript-err-doc-not-loaded = Transcript document { $id } is not loaded yet.
 transcript-err-no-selection = Select at least one word before cutting.
 transcript-err-word-out-of-range = Word #{ $index } is out of range ({ $count } words available).
 transcript-err-cannot-delete-all = Cannot delete all { $count } words; at least one word must remain.
+transcript-err-no-removable-ranges = Kept word span already covers the entire timeline; nothing to cut.
 transcript-err-exceeds-duration = Transcript span exceeds the composition timeline duration.
 transcript-err-shared-across-compositions = Transcript { $transcript } is also used by composition { $other }.
 transcript-err-protocol = Could not construct valid transcript cut transaction: { $reason }

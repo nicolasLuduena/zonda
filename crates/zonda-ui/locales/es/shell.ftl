@@ -613,6 +613,7 @@ transcript-err-doc-not-loaded = El documento de transcripción { $id } aún no e
 transcript-err-no-selection = Selecciona al menos una palabra antes de cortar.
 transcript-err-word-out-of-range = La palabra #{ $index } está fuera de rango ({ $count } palabras disponibles).
 transcript-err-cannot-delete-all = No se pueden eliminar las { $count } palabras; debe quedar al menos una.
+transcript-err-no-removable-ranges = El rango conservado ya cubre toda la línea de tiempo; no hay nada que cortar.
 transcript-err-exceeds-duration = El rango de transcripción supera la duración de la línea de tiempo.
 transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en la composición { $other }.
 transcript-err-protocol = No se pudo construir una transacción de corte válida: { $reason }

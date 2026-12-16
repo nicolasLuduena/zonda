@@ -656,9 +656,9 @@ impl VideoPlaybackController {
             }
         } else if cache_key_changed {
             // Same underlying source file (e.g., clip split or transcript cut): reuse the running
-            // decoder without reopening FFmpeg, and bump stream_generation so the compositor
-            // uploads the frame under the new clip's GPU texture cache key.
-            self.stream_generation = self.stream_generation.saturating_add(1);
+            // decoder and preserve stream_generation so the compositor keeps its monotonic
+            // uploaded_video_seq (rejecting stale pre-seek frames) and retains the previous GPU
+            // frame until the strictly newer post-seek frame lands under the new clip key.
             self.active_cache_key = Some(cache_key.clone());
             self.active_clip_id = Some(vid.clip_id.clone());
             self.last_requested_source_frame = None;
