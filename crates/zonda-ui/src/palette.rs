@@ -6,6 +6,7 @@ use crate::daemon::{
     TimeTravelSnapshotKind,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
 
 /// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
 /// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
@@ -24,7 +25,8 @@ pub enum PaletteAction {
     SwitchLocale { tag: String },
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { preset_id: String },
-    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`).
+    ToggleSafeZones,
+    /// Extensible hook for daemon commands registered by later slices (`U3e`).
     DaemonCommand { id: String },
 }
 
@@ -152,6 +154,7 @@ pub fn build_palette_items_with_snapshots(
                 "edit.redo" => PaletteAction::Redo,
                 "snapshot.open" => PaletteAction::OpenTimeTravel,
                 "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
+                PALETTE_CMD_TOGGLE_SAFE_ZONES_ID => PaletteAction::ToggleSafeZones,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
                 },
@@ -385,6 +388,39 @@ pub fn build_palette_items_with_snapshots(
             keywords,
             enabled: true,
             action: PaletteAction::SwitchLocale { tag },
+        });
+    }
+
+    // 4. Local UI viewport overlay action: Toggle Platform Preset Safe-Zone Guides (U4e).
+    if !items
+        .iter()
+        .any(|item| item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID)
+    {
+        items.push(PaletteItem {
+            id: PALETTE_CMD_TOGGLE_SAFE_ZONES_ID.to_string(),
+            title: catalog.lookup("cmd-view-toggle-safe-zones-title"),
+            category: catalog.lookup("cmd-category-view"),
+            subtitle: None,
+            shortcut: None,
+            keywords: vec![
+                "safe".to_string(),
+                "zone".to_string(),
+                "zones".to_string(),
+                "guides".to_string(),
+                "overlay".to_string(),
+                "action".to_string(),
+                "title".to_string(),
+                "preset".to_string(),
+                "viewport".to_string(),
+                "zona".to_string(),
+                "zonas".to_string(),
+                "segura".to_string(),
+                "seguras".to_string(),
+                "guias".to_string(),
+                "guías".to_string(),
+            ],
+            enabled: true,
+            action: PaletteAction::ToggleSafeZones,
         });
     }
 

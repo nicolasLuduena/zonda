@@ -9,8 +9,8 @@ use zonda_doc::{
 use zonda_media::{ColorRange, ColorSpace, VideoFrame};
 use zonda_proto::{Command, Transaction};
 use zonda_render::{
-    DeviceKey as RenderDeviceKey, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData,
-    YuvColorRange, YuvColorSpace, clamp_scissor,
+    DeviceKey as RenderDeviceKey, GuideOverlayConfig, SceneRenderer, ViewportDrawParams,
+    Yuv420pPlaneData, YuvColorRange, YuvColorSpace, clamp_scissor,
 };
 
 use crate::playback::{ActiveVideoViewportSnapshot, VideoStreamSource};
@@ -42,6 +42,14 @@ pub trait ViewportHost: 'static {
 
     fn active_video_viewport(&self) -> Option<ActiveVideoViewportSnapshot> {
         None
+    }
+
+    fn active_guide_overlay(&self) -> Option<GuideOverlayConfig> {
+        None
+    }
+
+    fn viewport_zoom(&self) -> f32 {
+        1.0
     }
 }
 
@@ -155,6 +163,56 @@ pub fn fit_canvas_rect_in_slot(
     Some([fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32])
 }
 
+/// Computes an integer-snapped, centered, aspect-ratio-preserving destination rectangle `[x, y, w, h]`
+/// in device pixels for a `canvas_width x canvas_height` canvas fitted inside `slot_rect` and scaled
+/// by `zoom` (`zoom == 1.0` matches [`fit_canvas_rect_in_slot`] identically).
+pub fn fit_canvas_rect_in_slot_with_zoom(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+) -> Option<[f32; 4]> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    if (zoom - 1.0).abs() <= f32::EPSILON {
+        return fit_canvas_rect_in_slot(slot_rect, canvas_width, canvas_height);
+    }
+    if canvas_width == 0 || canvas_height == 0 {
+        return None;
+    }
+    if !slot_rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [slot_x, slot_y, slot_w, slot_h] = slot_rect;
+    if slot_w <= 0.0 || slot_h <= 0.0 {
+        return None;
+    }
+
+    let cw = f64::from(canvas_width);
+    let ch = f64::from(canvas_height);
+    let sw = f64::from(slot_w);
+    let sh = f64::from(slot_h);
+    let base_scale = (sw / cw).min(sh / ch);
+    let zoomed_scale = base_scale * f64::from(zoom);
+    if !zoomed_scale.is_finite() || zoomed_scale <= 0.0 {
+        return None;
+    }
+
+    let fit_w = (cw * zoomed_scale).floor().max(1.0);
+    let fit_h = (ch * zoomed_scale).floor().max(1.0);
+    if !fit_w.is_finite() || !fit_h.is_finite() {
+        return None;
+    }
+    let fit_x = (f64::from(slot_x) + (sw - fit_w) * 0.5).floor();
+    let fit_y = (f64::from(slot_y) + (sh - fit_h) * 0.5).floor();
+    if !fit_x.is_finite() || !fit_y.is_finite() {
+        return None;
+    }
+
+    Some([fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32])
+}
+
 /// Converts Rune's `EffectSite` metrics into `zonda-render`'s plain, Rune-free [`ViewportDrawParams`].
 ///
 /// Preserves isolated layer `origin`, `size`, `format`, `scissor`, `srgb_blend`, and `opacity`,
@@ -171,6 +229,35 @@ pub fn build_viewport_draw_params(
     canvas_width: u32,
     canvas_height: u32,
 ) -> Option<ViewportDrawParams> {
+    build_viewport_draw_params_with_zoom(
+        slot_rect,
+        origin,
+        target_size,
+        scissor,
+        format,
+        srgb_blend,
+        opacity,
+        canvas_width,
+        canvas_height,
+        1.0,
+    )
+}
+
+/// Converts Rune's `EffectSite` metrics into `zonda-render`'s plain, Rune-free [`ViewportDrawParams`]
+/// using an explicit viewport `zoom` multiplier (`1.0` = fit-to-slot).
+#[allow(clippy::too_many_arguments)]
+pub fn build_viewport_draw_params_with_zoom(
+    slot_rect: [f32; 4],
+    origin: [f32; 2],
+    target_size: [u32; 2],
+    scissor: [u32; 4],
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
+    opacity: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+) -> Option<ViewportDrawParams> {
     if !origin[0].is_finite() || !origin[1].is_finite() || !opacity.is_finite() {
         return None;
     }
@@ -178,7 +265,7 @@ pub fn build_viewport_draw_params(
         return None;
     }
     let _clamped = clamp_scissor(scissor, target_size)?;
-    let fitted = fit_canvas_rect_in_slot(slot_rect, canvas_width, canvas_height)?;
+    let fitted = fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, zoom)?;
     Some(ViewportDrawParams {
         rect: fitted,
         origin,
@@ -467,6 +554,24 @@ impl ViewportCompositor {
         video: &ActiveVideoViewportSnapshot,
         params: &ViewportDrawParams,
     ) -> Result<bool, zonda_render::RenderError> {
+        self.render_video_into_pass_with_guides(
+            device_key, device, queue, pass, video, params, None,
+        )
+    }
+
+    /// Renders an active timed video viewport snapshot into an open `wgpu::RenderPass` with
+    /// optional safe-zone guide overlays drawn on top of all frame layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_video_into_pass_with_guides(
+        &mut self,
+        device_key: RenderDeviceKey,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        video: &ActiveVideoViewportSnapshot,
+        params: &ViewportDrawParams,
+        guides: Option<&GuideOverlayConfig>,
+    ) -> Result<bool, zonda_render::RenderError> {
         self.is_playing = video.is_playing || video.is_scrubbing;
         self.ensure_device(device_key, device);
         self.renderer.begin_frame();
@@ -494,8 +599,9 @@ impl ViewportCompositor {
             &video.frame
         };
 
-        self.renderer
-            .render_frame_into_pass(device, queue, pass, draw_frame, params)?;
+        self.renderer.render_frame_into_pass_with_guides(
+            device, queue, pass, draw_frame, params, guides,
+        )?;
         Ok(uploaded_now)
     }
 
@@ -509,12 +615,36 @@ impl ViewportCompositor {
         active: &ActiveStaticCanvas,
         params: &ViewportDrawParams,
     ) -> Result<(), zonda_render::RenderError> {
+        self.render_scene_into_pass_with_guides(
+            device_key, device, queue, pass, active, params, None,
+        )
+    }
+
+    /// Renders a prepared static scene into an open `wgpu::RenderPass` with optional safe-zone
+    /// guide overlays drawn on top of all scene layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_into_pass_with_guides(
+        &mut self,
+        device_key: RenderDeviceKey,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        active: &ActiveStaticCanvas,
+        params: &ViewportDrawParams,
+        guides: Option<&GuideOverlayConfig>,
+    ) -> Result<(), zonda_render::RenderError> {
         self.is_playing = false;
         self.ensure_device(device_key, device);
         self.renderer.begin_frame();
         self.prepare_if_changed(device, queue, active)?;
-        self.renderer
-            .render_into_pass(device, queue, pass, &active.scene, params)
+        self.renderer.render_into_pass_with_guides(
+            device,
+            queue,
+            pass,
+            &active.scene,
+            params,
+            guides,
+        )
     }
 
     fn prepare_if_changed(
@@ -545,6 +675,8 @@ impl ViewportCompositor {
 impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
     fn render(&mut self, f: &mut Frame<'_, S>) {
         let has_slot = f.effect_slot(CANVAS_VIEWPORT_SLOT).is_some();
+        let active_guides = f.rt.state.active_guide_overlay();
+        let zoom = f.rt.state.viewport_zoom();
 
         if has_slot && let Some(video) = f.rt.state.active_video_viewport() {
             self.is_playing = video.is_playing || video.is_scrubbing;
@@ -587,11 +719,12 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
             };
 
             let renderer = &mut self.renderer;
+            let guides_ref = active_guides.as_ref();
             f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
                 if site.mark != CANVAS_VIEWPORT_SLOT {
                     return;
                 }
-                let Some(params) = build_viewport_draw_params(
+                let Some(params) = build_viewport_draw_params_with_zoom(
                     site.instance.rect,
                     site.origin,
                     site.size,
@@ -601,10 +734,13 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                     site.opacity,
                     draw_frame.canvas_width,
                     draw_frame.canvas_height,
+                    zoom,
                 ) else {
                     return;
                 };
-                let _ = renderer.render_frame_into_pass(device, queue, pass, draw_frame, &params);
+                let _ = renderer.render_frame_into_pass_with_guides(
+                    device, queue, pass, draw_frame, &params, guides_ref,
+                );
             });
             return;
         }
@@ -639,11 +775,12 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
 
         let renderer = &mut self.renderer;
         let scene = &active.scene;
+        let guides_ref = active_guides.as_ref();
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if site.mark != CANVAS_VIEWPORT_SLOT {
                 return;
             }
-            let Some(params) = build_viewport_draw_params(
+            let Some(params) = build_viewport_draw_params_with_zoom(
                 site.instance.rect,
                 site.origin,
                 site.size,
@@ -653,10 +790,12 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 site.opacity,
                 scene.canvas_width,
                 scene.canvas_height,
+                zoom,
             ) else {
                 return;
             };
-            let _ = renderer.render_into_pass(device, queue, pass, scene, &params);
+            let _ = renderer
+                .render_into_pass_with_guides(device, queue, pass, scene, &params, guides_ref);
         });
     }
 

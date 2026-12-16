@@ -9,6 +9,7 @@ use rune::{
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
 use zonda_doc::{CompositionKind, Page};
+use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
 use crate::brand_presets::{
@@ -30,6 +31,10 @@ use crate::palette::{
 use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
+};
+use crate::safe_zones::{
+    ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
+    view_safe_zone_indicator, view_safe_zone_toggle_button,
 };
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::time_travel::{
@@ -262,6 +267,8 @@ pub(crate) struct ShellState {
     timeline_clip_keys: HashMap<String, TimelineCacheContentKey>,
     timeline_pixel_cache: HashMap<TimelineCacheContentKey, Pixels>,
     timeline_cache_in_flight: HashSet<TimelineCacheContentKey>,
+    safe_zones_enabled: bool,
+    viewport_zoom: f32,
 }
 
 impl ViewportHost for ShellState {
@@ -273,6 +280,15 @@ impl ViewportHost for ShellState {
         self.video_playback
             .as_ref()
             .map(VideoPlaybackController::viewport_snapshot)
+    }
+
+    fn active_guide_overlay(&self) -> Option<GuideOverlayConfig> {
+        let preset = self.active_safe_zone_preset();
+        build_guide_overlay_config(self.safe_zones_enabled, preset.as_ref())
+    }
+
+    fn viewport_zoom(&self) -> f32 {
+        self.viewport_zoom
     }
 }
 
@@ -382,6 +398,8 @@ impl ShellState {
             timeline_clip_keys: HashMap::new(),
             timeline_pixel_cache: HashMap::new(),
             timeline_cache_in_flight: HashSet::new(),
+            safe_zones_enabled: false,
+            viewport_zoom: 1.0,
         };
 
         if let Some(ev) = initial_event {
@@ -1153,6 +1171,30 @@ impl ShellState {
         self.layout.set_mode(mode);
     }
 
+    fn toggle_safe_zones(&mut self) {
+        self.safe_zones_enabled = !self.safe_zones_enabled;
+    }
+
+    fn active_safe_zone_preset(&self) -> Option<ResolvedSafeZonePreset> {
+        let project = self.active_mirror.as_ref()?.project();
+        if let Some(video) = &self.video_playback {
+            let meta = video.meta();
+            return resolve_composition_safe_zones(
+                project,
+                &meta.composition_id,
+                meta.canvas_width,
+                meta.canvas_height,
+            );
+        }
+        let active = self.active_static_canvas.as_ref()?;
+        resolve_composition_safe_zones(
+            project,
+            &active.composition_id,
+            active.scene.canvas_width,
+            active.scene.canvas_height,
+        )
+    }
+
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
         build_palette_items_with_snapshots(
@@ -1400,6 +1442,9 @@ impl ShellState {
                 if let Some(composition_id) = self.active_composition_id() {
                     self.trigger_apply_platform_preset(composition_id, preset_id);
                 }
+            }
+            PaletteAction::ToggleSafeZones => {
+                self.toggle_safe_zones();
             }
             PaletteAction::DaemonCommand { id: _ } => {
                 // Extensibility hook for commands registered by later slices.
@@ -2963,6 +3008,18 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     pos_args.set("total", active.page_count as i64);
     let page_pos_label = s.catalog.lookup_args("viewport-page-position", &pos_args);
 
+    let preset = s.active_safe_zone_preset();
+    let safe_zone_btn = view_safe_zone_toggle_button(
+        t,
+        &s.catalog,
+        preset.as_ref(),
+        s.safe_zones_enabled,
+        |s: &mut ShellState, tx: &mut Tx| {
+            s.toggle_safe_zones();
+            tx.instant();
+        },
+    );
+
     let info_bar = row()
         .key("canvas-viewport-bar")
         .w_full()
@@ -3010,6 +3067,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
                 .key("canvas-viewport-bar-right")
                 .items_center()
                 .gap(6.0)
+                .child(safe_zone_btn)
                 .child(
                     el().key("canvas-dimensions-pill")
                         .px(6.0)
@@ -3041,7 +3099,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     // Place `El::effect(CANVAS_VIEWPORT_SLOT)` inside `.clip_rounded(10.0)` with 12pt inset
     // padding so Rune exercises its isolated layer path (`origin`, `size`, `format`, `scissor`,
     // `srgb_blend`) while keeping the aspect-fitted artwork completely unobstructed.
-    let gpu_stage = col()
+    let mut gpu_stage = col()
         .key("slot-canvas-viewport-surface")
         .w_full()
         .grow(1.0)
@@ -3062,6 +3120,14 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
                 .min_w(0.0)
                 .min_h(116.0),
         );
+
+    if s.safe_zones_enabled {
+        gpu_stage = gpu_stage.child(
+            el().key("canvas-safe-zone-overlay")
+                .absolute(10.0, 10.0)
+                .child(view_safe_zone_indicator(t, &s.catalog, preset.as_ref())),
+        );
+    }
 
     col()
         .key("slot-canvas-viewport")
@@ -3414,6 +3480,18 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
     let tc_initial = format_timecode(video.playhead());
     let dur_label = format_timecode(meta.duration);
 
+    let preset = s.active_safe_zone_preset();
+    let safe_zone_btn = view_safe_zone_toggle_button(
+        t,
+        &s.catalog,
+        preset.as_ref(),
+        s.safe_zones_enabled,
+        |s: &mut ShellState, tx: &mut Tx| {
+            s.toggle_safe_zones();
+            tx.instant();
+        },
+    );
+
     let info_bar = row()
         .key("video-viewport-bar")
         .w_full()
@@ -3461,6 +3539,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .key("video-viewport-bar-right")
                 .items_center()
                 .gap(6.0)
+                .child(safe_zone_btn)
                 .child(
                     el().key("video-dimensions-pill")
                         .px(6.0)
@@ -3579,6 +3658,25 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .live_text(&s.live_video_telemetry),
         );
 
+    let hud_bottom_row = if s.safe_zones_enabled {
+        row()
+            .key("video-hud-bottom-row")
+            .w_full()
+            .min_w(0.0)
+            .items_end()
+            .justify_between()
+            .child(view_safe_zone_indicator(t, &s.catalog, preset.as_ref()))
+            .child(hud_bottom_pill)
+    } else {
+        row()
+            .key("video-hud-bottom-row")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_end()
+            .child(hud_bottom_pill)
+    };
+
     let hud_overlay = col()
         .key("video-hud-overlay")
         .absolute(0.0, 0.0)
@@ -3595,15 +3693,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .items_center()
                 .child(hud_top_pill),
         )
-        .child(
-            row()
-                .key("video-hud-bottom-row")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .justify_end()
-                .child(hud_bottom_pill),
-        );
+        .child(hud_bottom_row);
 
     // Reserve `El::effect(CANVAS_VIEWPORT_SLOT)` before the HUD overlay inside `.clip_rounded(10.0)`
     // so Rune renders HUD badges cleanly on top of the custom wgpu planar YUV420P video pass.

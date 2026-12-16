@@ -1192,9 +1192,23 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("timeline_cache::load_or_generate_video_filmstrip")
         impl.symbol("timeline_cache::load_or_generate_waveform_peaks")
         impl.symbol("timeline_cache::warm_timeline_media_cache")
+        impl.symbol("safe_zones::NormalizedSafeRect")
+        impl.symbol("safe_zones::ResolvedSafeZonePreset")
+        impl.symbol("safe_zones::SafeZoneError")
+        impl.symbol("safe_zones::SafeZoneRects")
+        impl.symbol("safe_zones::SafeZoneSource")
+        impl.symbol("safe_zones::ScaledSafeZoneOverlay")
+        impl.symbol("safe_zones::build_guide_overlay_config")
+        impl.symbol("safe_zones::compute_scaled_safe_zones")
+        impl.symbol("safe_zones::infer_preset_from_dimensions")
+        impl.symbol("safe_zones::parse_applied_preset_metadata")
+        impl.symbol("safe_zones::preset_ext_key")
+        impl.symbol("safe_zones::resolve_composition_safe_zones")
         impl.symbol("viewport::ViewportCompositor")
         impl.symbol("viewport::build_viewport_draw_params")
+        impl.symbol("viewport::build_viewport_draw_params_with_zoom")
         impl.symbol("viewport::fit_canvas_rect_in_slot")
+        impl.symbol("viewport::fit_canvas_rect_in_slot_with_zoom")
         impl.symbol("shell::run_shell")
     ]
 }
@@ -1216,6 +1230,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
     ]
 }
 
@@ -1256,6 +1271,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
     ]
 }
 
@@ -1411,6 +1427,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
         impl.file("crates/zondad/tests/acceptance_time_travel_command_registry.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
     ]
 }
 
@@ -1426,6 +1443,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
     ]
 }
 

@@ -14,6 +14,7 @@ pub mod i18n;
 pub mod layout;
 pub mod palette;
 pub mod playback;
+pub mod safe_zones;
 pub mod shell;
 pub mod theme;
 pub mod time_travel;
