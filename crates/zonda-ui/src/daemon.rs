@@ -2097,7 +2097,6 @@ pub enum BridgeCommand {
     SwitchProject { path: PathBuf },
     RefreshProjects,
     FetchCommands,
-    FetchPlugins,
     ReloadPlugins,
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { composition_id: String, preset_id: String },
@@ -2828,14 +2827,9 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::FetchPlugins | BridgeCommand::ReloadPlugins => {
+        BridgeCommand::ReloadPlugins => {
             let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
-            let res = if matches!(cmd, BridgeCommand::ReloadPlugins) {
-                c.reload_plugins(active_dir, Some(&paths.config_dir)).await
-            } else {
-                c.list_plugins(active_dir, Some(&paths.config_dir)).await
-            };
-            match res {
+            match c.reload_plugins(active_dir, Some(&paths.config_dir)).await {
                 Ok(catalog) => {
                     let command_registry = c
                         .list_commands(active_dir, Some(&paths.config_dir))

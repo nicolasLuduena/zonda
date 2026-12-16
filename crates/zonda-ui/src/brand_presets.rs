@@ -29,6 +29,7 @@ const MAX_PACK_ID_LEN: usize = 128;
 const MAX_VISIBLE_SWATCHES: usize = 6;
 const MAX_CATALOG_BRAND_KITS: usize = 128;
 const MAX_CATALOG_PLATFORM_PRESETS: usize = 128;
+const MAX_RAW_CATALOG_SCAN: usize = 256;
 const MAX_PALETTE_ENTRIES: usize = 64;
 const MAX_TYPOGRAPHY_ENTRIES: usize = 32;
 const MAX_PLATFORMS_PER_PRESET: usize = 32;
@@ -115,21 +116,28 @@ impl BrandPresetsCatalog {
             let kits_arr = kits_val
                 .as_array()
                 .ok_or_else(|| "brand_kits field must be a JSON array".to_string())?;
-            for entry in kits_arr {
+            brand_kits.reserve(kits_arr.len().min(MAX_CATALOG_BRAND_KITS));
+            for entry in kits_arr.iter().take(MAX_RAW_CATALOG_SCAN) {
+                if brand_kits.len() >= MAX_CATALOG_BRAND_KITS {
+                    break;
+                }
                 if let Some(item) = parse_brand_kit_entry(entry) {
                     brand_kits.push(item);
                 }
             }
         }
         brand_kits.sort_by(|a, b| a.id.cmp(&b.id));
-        brand_kits.truncate(MAX_CATALOG_BRAND_KITS);
 
         let mut platform_presets = Vec::new();
         if let Some(presets_val) = root.get("platform_presets") {
             let presets_arr = presets_val
                 .as_array()
                 .ok_or_else(|| "platform_presets field must be a JSON array".to_string())?;
-            for entry in presets_arr {
+            platform_presets.reserve(presets_arr.len().min(MAX_CATALOG_PLATFORM_PRESETS));
+            for entry in presets_arr.iter().take(MAX_RAW_CATALOG_SCAN) {
+                if platform_presets.len() >= MAX_CATALOG_PLATFORM_PRESETS {
+                    break;
+                }
                 if let Some(item) = parse_platform_preset_entry(entry) {
                     platform_presets.push(item);
                 }
@@ -140,7 +148,6 @@ impl BrandPresetsCatalog {
             let rank_b = canonical_preset_rank(&b.id);
             rank_a.cmp(&rank_b).then_with(|| a.id.cmp(&b.id))
         });
-        platform_presets.truncate(MAX_CATALOG_PLATFORM_PRESETS);
 
         Ok(Self {
             brand_kits,
@@ -165,16 +172,29 @@ fn parse_source(value: Option<&Value>) -> PluginPackSource {
     }
 }
 
-fn parse_color_value(value: &Value) -> Option<ColorRgba> {
-    if let Ok(rgba) = serde_json::from_value::<ColorRgba>(value.clone())
-        && rgba.r.is_finite()
-        && rgba.g.is_finite()
-        && rgba.b.is_finite()
-        && rgba.a.is_finite()
-    {
-        return Some(rgba);
+fn parse_color_channel(map: &serde_json::Map<String, Value>, key: &str) -> Option<f32> {
+    let val = map.get(key)?.as_f64()?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return None;
     }
-    value.as_str().and_then(parse_hex_rgba)
+    Some(val as f32)
+}
+
+fn parse_color_value(value: &Value) -> Option<ColorRgba> {
+    match value {
+        Value::Object(map) => {
+            if map.len() != 4 {
+                return None;
+            }
+            let r = parse_color_channel(map, "r")?;
+            let g = parse_color_channel(map, "g")?;
+            let b = parse_color_channel(map, "b")?;
+            let a = parse_color_channel(map, "a")?;
+            Some(ColorRgba { r, g, b, a })
+        }
+        Value::String(s) => parse_hex_rgba(s),
+        _ => None,
+    }
 }
 
 fn parse_hex_rgba(raw: &str) -> Option<ColorRgba> {
@@ -633,7 +653,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .role("button")
                 .label(kit.name.clone())
                 .help(tip)
-                .focusable(true)
+                .focusable(has_project)
                 .focus_selected(is_active)
                 .w_full()
                 .min_w(0.0)
@@ -757,7 +777,8 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .key(format!("platform-preset-ratio-{seg}"))
                 .w(36.0)
                 .h(20.0)
-                .radius(4.0)
+                .px(3.0)
+                .clip_rounded(4.0)
                 .fill(if is_active {
                     t.accent_amber_soft
                 } else {
@@ -774,6 +795,8 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .center()
                 .child(
                     text(preset.aspect_ratio.clone())
+                        .max_w(30.0)
+                        .truncate()
                         .font(DirectionCTheme::mono_tabular(9.5, 700.0))
                         .color(if is_active {
                             t.accent_amber
@@ -818,7 +841,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .role("button")
                 .label(preset.name.clone())
                 .help(tip)
-                .focusable(true)
+                .focusable(can_apply_preset)
                 .focus_selected(is_active)
                 .w_full()
                 .min_w(0.0)
@@ -1054,5 +1077,54 @@ mod tests {
         let mut seen = HashSet::new();
         assert_eq!(allocate_unique_key_segment(&mut seen, "9:16"), "9-16");
         assert_eq!(allocate_unique_key_segment(&mut seen, "9-16"), "9-16-2");
+    }
+
+    #[test]
+    fn from_plugins_json_caps_oversized_arrays_and_rejects_malformed_color_objects() {
+        let kits: Vec<Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({
+                    "brand_kit": {
+                        "id": format!("kit.{i:04}"),
+                        "name": format!("Kit {i}"),
+                        "palette": {
+                            "valid": { "r": 0.25, "g": 0.5, "b": 0.75, "a": 1.0 },
+                            "extra_field": { "r": 0.1, "g": 0.2, "b": 0.3, "a": 1.0, "evil": [1, 2, 3] },
+                            "out_of_range": { "r": 1.5, "g": 0.0, "b": 0.0, "a": 1.0 },
+                            "nested": { "r": { "deep": true }, "g": 0.0, "b": 0.0, "a": 1.0 }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let presets: Vec<Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({
+                    "preset": {
+                        "id": format!("preset-{i:04}"),
+                        "name": format!("Preset {i}"),
+                        "aspect_ratio": "1.91:1",
+                        "width": 1200,
+                        "height": 628
+                    }
+                })
+            })
+            .collect();
+
+        let cat = BrandPresetsCatalog::from_plugins_json(&serde_json::json!({
+            "brand_kits": kits,
+            "platform_presets": presets
+        }))
+        .expect("parse bounded catalog");
+
+        assert_eq!(cat.brand_kits.len(), MAX_CATALOG_BRAND_KITS);
+        assert_eq!(cat.platform_presets.len(), MAX_CATALOG_PLATFORM_PRESETS);
+
+        let pal = &cat.brand_kits[0].palette;
+        assert!(pal.contains_key("valid"));
+        assert!(!pal.contains_key("extra_field"));
+        assert!(!pal.contains_key("out_of_range"));
+        assert!(!pal.contains_key("nested"));
     }
 }

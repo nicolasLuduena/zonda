@@ -9,6 +9,11 @@ use crate::error::DaemonError;
 pub const COMMAND_REGISTRY_SCHEMA_VERSION: u32 = 1;
 
 const MAX_COMMAND_KEY_LEN: usize = 128;
+const MAX_COMMAND_KEYWORDS: usize = 32;
+const MAX_COMMAND_KEYWORD_BYTES: usize = 128;
+const MAX_COMMAND_ARG_DEFAULT_BYTES: usize = 512;
+const MAX_PACK_ID_BYTES: usize = 128;
+const MAX_PACK_NAME_BYTES: usize = 256;
 const MAX_DYNAMIC_PACK_COMMANDS_PER_KIND: usize = 128;
 const CANONICAL_PRESET_ORDER: [&str; 4] = ["9:16", "4:5", "1:1", "16:9"];
 
@@ -45,6 +50,14 @@ impl CommandArgSpec {
             return Err(DaemonError::InvalidCommandDescriptor {
                 field: "args.label_key",
                 reason: "argument label_key must be non-empty and within length bounds",
+            });
+        }
+        if let Some(val) = &self.default_value
+            && (val.len() > MAX_COMMAND_ARG_DEFAULT_BYTES || val.contains('\0'))
+        {
+            return Err(DaemonError::InvalidCommandDescriptor {
+                field: "args.default_value",
+                reason: "argument default_value exceeds byte bounds or contains NUL",
             });
         }
         Ok(())
@@ -100,10 +113,19 @@ impl CommandDescriptor {
                 reason: "category_key must be non-empty and within length bounds",
             });
         }
-        if keywords.iter().any(|k| k.trim().is_empty()) {
+        if keywords.len() > MAX_COMMAND_KEYWORDS {
             return Err(DaemonError::InvalidCommandDescriptor {
                 field: "keywords",
-                reason: "keywords cannot contain empty strings",
+                reason: "keywords exceed maximum allowed count",
+            });
+        }
+        if keywords
+            .iter()
+            .any(|k| k.trim().is_empty() || k.len() > MAX_COMMAND_KEYWORD_BYTES || k.contains('\0'))
+        {
+            return Err(DaemonError::InvalidCommandDescriptor {
+                field: "keywords",
+                reason: "keywords must be non-empty, NUL-free, and within byte bounds",
             });
         }
         if let Some(sc) = shortcut
@@ -380,17 +402,24 @@ impl CommandRegistry {
         }
 
         if let Some(plugins) = plugin_registry {
-            for kit in plugins
-                .brand_kits()
-                .into_iter()
-                .take(MAX_DYNAMIC_PACK_COMMANDS_PER_KIND)
-            {
+            let mut added_kits = 0usize;
+            for kit in plugins.brand_kits() {
+                if added_kits >= MAX_DYNAMIC_PACK_COMMANDS_PER_KIND {
+                    break;
+                }
                 let raw_id = &kit.brand_kit.id;
+                if !is_valid_pack_id(raw_id) {
+                    continue;
+                }
                 let Some(cmd_id) =
                     allocate_unique_command_id(&merged, "brand_kit.apply.", raw_id)
                 else {
                     continue;
                 };
+                let bounded_name = truncate_utf8_bytes(&kit.brand_kit.name, MAX_PACK_NAME_BYTES);
+                if bounded_name.trim().is_empty() || bounded_name.contains('\0') {
+                    continue;
+                }
                 let keywords = dedup_non_empty_keywords([
                     "brand",
                     "kit",
@@ -401,7 +430,7 @@ impl CommandRegistry {
                     "aplicar",
                     "paleta",
                     raw_id.as_str(),
-                    kit.brand_kit.name.as_str(),
+                    bounded_name,
                 ]);
                 let desc = CommandDescriptor {
                     id: cmd_id.clone(),
@@ -424,12 +453,13 @@ impl CommandRegistry {
                             label_key: "cmd-arg-brand-kit-name".to_string(),
                             kind: CommandArgKind::String,
                             required: false,
-                            default_value: Some(kit.brand_kit.name.clone()),
+                            default_value: Some(bounded_name.to_string()),
                         },
                     ],
                 };
                 if desc.validate().is_ok() {
                     merged.insert(cmd_id, desc);
+                    added_kits += 1;
                 }
             }
 
@@ -446,16 +476,25 @@ impl CommandRegistry {
                 rank_a.cmp(&rank_b).then_with(|| a.preset.id.cmp(&b.preset.id))
             });
 
-            for resolved in sorted_presets
-                .into_iter()
-                .take(MAX_DYNAMIC_PACK_COMMANDS_PER_KIND)
-            {
+            let mut added_presets = 0usize;
+            for resolved in sorted_presets {
+                if added_presets >= MAX_DYNAMIC_PACK_COMMANDS_PER_KIND {
+                    break;
+                }
                 let preset = &resolved.preset;
+                if !is_valid_pack_id(&preset.id) {
+                    continue;
+                }
                 let Some(cmd_id) =
                     allocate_unique_command_id(&merged, "platform_preset.apply.", &preset.id)
                 else {
                     continue;
                 };
+                let bounded_name = truncate_utf8_bytes(&preset.name, MAX_PACK_NAME_BYTES);
+                if bounded_name.trim().is_empty() || bounded_name.contains('\0') {
+                    continue;
+                }
+                let bounded_ratio = truncate_utf8_bytes(&preset.aspect_ratio, MAX_PACK_ID_BYTES);
                 let dims = format!("{}x{}", preset.width, preset.height);
                 let mut kw_owned: Vec<String> = vec![
                     "platform".to_string(),
@@ -468,11 +507,17 @@ impl CommandRegistry {
                     "plataforma".to_string(),
                     "aplicar".to_string(),
                     preset.id.clone(),
-                    preset.aspect_ratio.clone(),
-                    preset.name.clone(),
+                    bounded_ratio.to_string(),
+                    bounded_name.to_string(),
                     dims.clone(),
                 ];
-                kw_owned.extend(preset.platforms.iter().cloned());
+                kw_owned.extend(
+                    preset
+                        .platforms
+                        .iter()
+                        .take(MAX_COMMAND_KEYWORDS)
+                        .map(|p| truncate_utf8_bytes(p, MAX_COMMAND_KEYWORD_BYTES).to_string()),
+                );
                 let keywords = dedup_non_empty_keywords(kw_owned.iter().map(String::as_str));
 
                 let desc = CommandDescriptor {
@@ -496,7 +541,7 @@ impl CommandRegistry {
                             label_key: "cmd-arg-preset-name".to_string(),
                             kind: CommandArgKind::String,
                             required: false,
-                            default_value: Some(preset.name.clone()),
+                            default_value: Some(bounded_name.to_string()),
                         },
                         CommandArgSpec {
                             name: "dimensions".to_string(),
@@ -509,6 +554,7 @@ impl CommandRegistry {
                 };
                 if desc.validate().is_ok() {
                     merged.insert(cmd_id, desc);
+                    added_presets += 1;
                 }
             }
         }
@@ -572,12 +618,41 @@ fn allocate_unique_command_id(
     None
 }
 
+fn is_valid_pack_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_PACK_ID_BYTES {
+        return false;
+    }
+    if id.contains("..") || id.starts_with('.') || id.ends_with('.') {
+        return false;
+    }
+    if id.contains('/') || id.contains('\\') {
+        return false;
+    }
+    !id
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw.get(..end).unwrap_or("")
+}
+
 fn dedup_non_empty_keywords<'a>(iter: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for raw in iter {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if out.len() >= MAX_COMMAND_KEYWORDS {
+            break;
+        }
+        let trimmed = truncate_utf8_bytes(raw.trim(), MAX_COMMAND_KEYWORD_BYTES).trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
             continue;
         }
         let lower = trimmed.to_lowercase();
@@ -699,6 +774,158 @@ mod tests {
         assert_eq!(
             allocate_unique_command_id(&map, "platform_preset.apply.", "9/16"),
             None
+        );
+    }
+
+    #[test]
+    fn command_validation_and_plugin_snapshot_enforce_string_and_pack_id_bounds() {
+        // Oversized keyword, too many keywords, and oversized arg default_value are rejected.
+        let oversized_kw = CommandDescriptor {
+            id: "test.oversized".to_string(),
+            title_key: "cmd-title".to_string(),
+            category_key: "cmd-cat".to_string(),
+            keywords: vec!["k".repeat(MAX_COMMAND_KEYWORD_BYTES + 1)],
+            shortcut: None,
+            enabled: true,
+            requires_project: false,
+            args: vec![],
+        };
+        assert!(oversized_kw.validate().is_err());
+
+        let too_many_kws = CommandDescriptor {
+            id: "test.many".to_string(),
+            title_key: "cmd-title".to_string(),
+            category_key: "cmd-cat".to_string(),
+            keywords: (0..=MAX_COMMAND_KEYWORDS)
+                .map(|i| format!("kw-{i}"))
+                .collect(),
+            shortcut: None,
+            enabled: true,
+            requires_project: false,
+            args: vec![],
+        };
+        assert!(too_many_kws.validate().is_err());
+
+        let oversized_arg = CommandDescriptor {
+            id: "test.arg".to_string(),
+            title_key: "cmd-title".to_string(),
+            category_key: "cmd-cat".to_string(),
+            keywords: vec![],
+            shortcut: None,
+            enabled: true,
+            requires_project: false,
+            args: vec![CommandArgSpec {
+                name: "brand_kit_name".to_string(),
+                label_key: "cmd-arg-brand-kit-name".to_string(),
+                kind: CommandArgKind::String,
+                required: false,
+                default_value: Some("x".repeat(MAX_COMMAND_ARG_DEFAULT_BYTES + 1)),
+            }],
+        };
+        assert!(oversized_arg.validate().is_err());
+
+        // Leading-dot and >128-byte pack IDs are rejected by is_valid_pack_id.
+        assert!(!is_valid_pack_id(".brand.kit"));
+        assert!(!is_valid_pack_id("brand.kit."));
+        assert!(!is_valid_pack_id(&"a".repeat(MAX_PACK_ID_BYTES + 1)));
+        assert!(is_valid_pack_id("zonda.brand.studio-ember"));
+        assert!(is_valid_pack_id("9:16"));
+
+        // snapshot_with_plugins bounds huge names and skips unsafe/oversized pack IDs.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let plugins_dir = tmp.path().join("plugins");
+
+        let leading_dot_dir = plugins_dir.join("leading-dot");
+        std::fs::create_dir_all(&leading_dot_dir).expect("mkdir leading-dot");
+        std::fs::write(
+            leading_dot_dir.join("brand-kit.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "id": ".leading.dot",
+                "name": "Leading Dot Kit",
+                "version": "1.0.0",
+                "palette": { "primary": "#112233" }
+            })
+            .to_string(),
+        )
+        .expect("write leading-dot");
+
+        let huge_id_dir = plugins_dir.join("huge-id");
+        std::fs::create_dir_all(&huge_id_dir).expect("mkdir huge-id");
+        std::fs::write(
+            huge_id_dir.join("brand-kit.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "id": "b".repeat(MAX_PACK_ID_BYTES + 10),
+                "name": "Oversized ID Kit",
+                "version": "1.0.0",
+                "palette": { "primary": "#112233" }
+            })
+            .to_string(),
+        )
+        .expect("write huge-id");
+
+        let huge_name_dir = plugins_dir.join("huge-name");
+        std::fs::create_dir_all(&huge_name_dir).expect("mkdir huge-name");
+        std::fs::write(
+            huge_name_dir.join("brand-kit.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "id": "valid.huge.name",
+                "name": "É".repeat(4000),
+                "version": "1.0.0",
+                "palette": { "primary": "#112233" }
+            })
+            .to_string(),
+        )
+        .expect("write huge-name");
+
+        let plugin_reg =
+            PluginRegistry::discover(Some(tmp.path()), None).expect("discover plugins");
+        let cmd_reg = CommandRegistry::with_builtin_commands();
+        let snap = cmd_reg.snapshot_with_plugins(
+            Some("/tmp/proj".to_string()),
+            true,
+            false,
+            false,
+            vec![],
+            Some(&plugin_reg),
+        );
+
+        assert!(
+            !snap
+                .commands
+                .iter()
+                .any(|c| c.args.iter().any(|a| a.default_value.as_deref() == Some(".leading.dot"))),
+            "leading-dot pack ID must not appear in GET /v1/commands"
+        );
+        assert!(
+            !snap
+                .commands
+                .iter()
+                .any(|c| c.id.contains(&"b".repeat(50))),
+            "oversized >128-byte pack ID must not appear in GET /v1/commands"
+        );
+
+        let bounded_cmd = snap
+            .commands
+            .iter()
+            .find(|c| c.id == "brand_kit.apply.valid.huge.name")
+            .expect("valid pack with huge name should be bounded, not dropped");
+        assert!(bounded_cmd.validate().is_ok());
+        let name_default = bounded_cmd
+            .args
+            .iter()
+            .find(|a| a.name == "brand_kit_name")
+            .and_then(|a| a.default_value.as_deref())
+            .expect("brand_kit_name");
+        assert!(name_default.len() <= MAX_PACK_NAME_BYTES);
+        assert!(bounded_cmd.keywords.len() <= MAX_COMMAND_KEYWORDS);
+        assert!(
+            bounded_cmd
+                .keywords
+                .iter()
+                .all(|k| k.len() <= MAX_COMMAND_KEYWORD_BYTES)
         );
     }
 }
