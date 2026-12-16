@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -386,6 +387,44 @@ pub struct CommandRegistryResponse {
     pub projects: Vec<SearchableProject>,
 }
 
+/// Origin classification of a Time Travel Snapshot in `.zonda/history.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeTravelSnapshotKind {
+    Named,
+    Auto,
+}
+
+/// Metadata describing one persisted Time Travel Snapshot returned by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeTravelSnapshot {
+    pub snapshot_id: String,
+    pub label: String,
+    pub kind: TimeTravelSnapshotKind,
+    pub created_at: String,
+    pub revision: u64,
+    pub uncompressed_bytes: u64,
+    pub compressed_bytes: u64,
+    pub payload_sha256: String,
+}
+
+/// Response returned by `POST /v1/projects/snapshots/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotListResponse {
+    pub project_dir: String,
+    pub snapshots: Vec<TimeTravelSnapshot>,
+}
+
+/// Response returned by `POST /v1/projects/snapshots/create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreateResponse {
+    pub project_dir: String,
+    pub snapshot: TimeTravelSnapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WsEvent {
@@ -469,6 +508,18 @@ struct ApplyPlatformPresetBody {
     composition_id: String,
     preset_id: String,
     config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SnapshotCreateBody {
+    project_dir: String,
+    label: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SnapshotRestoreBody {
+    project_dir: String,
+    snapshot_id: String,
 }
 
 /// Authenticated WebSocket stream receiving [`WsEvent`] frames from `zondad`.
@@ -713,6 +764,62 @@ impl DaemonConnection {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/redo", &body)
+            .await
+    }
+
+    /// Lists all persisted `.zonda/history.db` Time Travel Snapshots for `project_dir` (newest first).
+    pub async fn list_time_travel_snapshots(
+        &self,
+        project_dir: &Path,
+    ) -> Result<SnapshotListResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshots/list", &body)
+            .await
+    }
+
+    /// Captures a named Time Travel Snapshot checkpoint in `.zonda/history.db` via `zondad`.
+    pub async fn create_time_travel_snapshot(
+        &self,
+        project_dir: &Path,
+        label: &str,
+    ) -> Result<SnapshotCreateResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let validated_label =
+            crate::time_travel::validate_checkpoint_label(label).map_err(|reason| {
+                DaemonError::MirrorApply {
+                    reason: reason.to_string(),
+                }
+            })?;
+        let body = SnapshotCreateBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            label: validated_label,
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshots/create", &body)
+            .await
+    }
+
+    /// Restores a `.zonda/history.db` Time Travel Snapshot atomically via `zondad`, reverting
+    /// both `zonda.json` and attached `docs/*.md` Copy Docs.
+    pub async fn restore_time_travel_snapshot(
+        &self,
+        project_dir: &Path,
+        snapshot_id: &str,
+    ) -> Result<TxResult, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let validated_id =
+            crate::time_travel::validate_snapshot_id(snapshot_id).map_err(|reason| {
+                DaemonError::MirrorApply {
+                    reason: reason.to_string(),
+                }
+            })?;
+        let body = SnapshotRestoreBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            snapshot_id: validated_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/projects/snapshots/restore", &body)
             .await
     }
 
@@ -979,6 +1086,7 @@ pub struct ReadOnlyMirror {
     project_dir: PathBuf,
     revision: u64,
     project: Project,
+    copy_docs: BTreeMap<String, String>,
 }
 
 impl ReadOnlyMirror {
@@ -991,6 +1099,7 @@ impl ReadOnlyMirror {
             project_dir: PathBuf::from(snapshot.project_dir),
             revision: snapshot.revision,
             project: snapshot.project,
+            copy_docs: snapshot.copy_docs,
         })
     }
 
@@ -999,6 +1108,21 @@ impl ReadOnlyMirror {
             project_dir,
             revision,
             project,
+            copy_docs: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_parts_with_copy_docs(
+        project_dir: PathBuf,
+        revision: u64,
+        project: Project,
+        copy_docs: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            project_dir,
+            revision,
+            project,
+            copy_docs,
         }
     }
 
@@ -1012,6 +1136,10 @@ impl ReadOnlyMirror {
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    pub fn copy_docs(&self) -> &BTreeMap<String, String> {
+        &self.copy_docs
     }
 
     /// Attempts to reconcile a committed [`TxResult`] directly in memory without an HTTP round-trip.
@@ -1031,8 +1159,12 @@ impl ReadOnlyMirror {
             return false;
         }
         let mut staged = self.project.clone();
-        if apply_diff_ops(&mut staged, &tx.diff.ops).is_ok() {
+        let mut staged_copy_docs = self.copy_docs.clone();
+        if apply_diff_ops(&mut staged, &mut staged_copy_docs, &tx.diff.ops).is_ok()
+            && staged.validate().is_ok()
+        {
             self.project = staged;
+            self.copy_docs = staged_copy_docs;
             self.revision = tx.revision;
             true
         } else {
@@ -1075,8 +1207,12 @@ impl ReadOnlyMirror {
                     && diff.validate().is_ok();
                 if contiguous {
                     let mut staged = self.project.clone();
-                    if apply_diff_ops(&mut staged, &diff.ops).is_ok() && staged.validate().is_ok() {
+                    let mut staged_copy_docs = self.copy_docs.clone();
+                    if apply_diff_ops(&mut staged, &mut staged_copy_docs, &diff.ops).is_ok()
+                        && staged.validate().is_ok()
+                    {
                         self.project = staged;
+                        self.copy_docs = staged_copy_docs;
                         self.revision = *revision;
                         return Ok(Some(MirrorSyncOutcome::Applied {
                             revision: *revision,
@@ -1085,6 +1221,7 @@ impl ReadOnlyMirror {
                 }
                 let snapshot = conn.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
+                self.copy_docs = snapshot.copy_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -1102,6 +1239,7 @@ impl ReadOnlyMirror {
                 let local_revision = self.revision;
                 let snapshot = conn.snapshot(&self.project_dir).await?;
                 self.project = snapshot.project;
+                self.copy_docs = snapshot.copy_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -1165,7 +1303,11 @@ fn find_timeline_mut<'a>(
     }
 }
 
-fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonError> {
+fn apply_diff_ops(
+    project: &mut Project,
+    copy_docs: &mut BTreeMap<String, String>,
+    ops: &[DiffOp],
+) -> Result<(), DaemonError> {
     for op in ops {
         match op {
             DiffOp::DeliverableCreated { deliverable } => {
@@ -1378,22 +1520,48 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
             DiffOp::DocumentReplaced {
                 previous: _,
                 next,
-                previous_copy_docs: _,
-                next_copy_docs: _,
+                previous_copy_docs,
+                next_copy_docs,
             } => {
+                for (path, expected_old) in previous_copy_docs {
+                    if copy_docs.get(path) != Some(expected_old) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "copy doc `{path}` diverged before DocumentReplaced"
+                            ),
+                        });
+                    }
+                }
+                for path in next_copy_docs.keys() {
+                    if !previous_copy_docs.contains_key(path) && copy_docs.contains_key(path) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "copy doc `{path}` unexpectedly exists before DocumentReplaced"
+                            ),
+                        });
+                    }
+                }
+                for path in previous_copy_docs.keys() {
+                    if !next_copy_docs.contains_key(path) {
+                        let _ = copy_docs.remove(path);
+                    }
+                }
+                for (path, new_content) in next_copy_docs {
+                    copy_docs.insert(path.clone(), new_content.clone());
+                }
                 *project = (**next).clone();
             }
             DiffOp::CopyDocCreated {
                 deliverable_id,
                 copy_doc,
-                content: _,
+                content,
             } => {
                 let path_in_use = project.deliverables.values().any(|d| {
                     d.copy_docs
                         .iter()
                         .any(|existing| existing.path == copy_doc.path)
                 });
-                if path_in_use {
+                if path_in_use || copy_docs.contains_key(&copy_doc.path) {
                     return Err(DaemonError::MirrorApply {
                         reason: format!("copy doc path `{}` already exists", copy_doc.path),
                     });
@@ -1414,6 +1582,7 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                     });
                 }
                 deliv.copy_docs.push(copy_doc.clone());
+                copy_docs.insert(copy_doc.path.clone(), content.clone());
             }
             DiffOp::CopyDocRemoved {
                 deliverable_id,
@@ -1445,6 +1614,7 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                     });
                 }
                 let _ = deliv.copy_docs.remove(pos);
+                let _ = copy_docs.remove(path);
             }
             DiffOp::CompositionResized {
                 composition_id,
@@ -1573,10 +1743,24 @@ fn apply_diff_ops(project: &mut Project, ops: &[DiffOp]) -> Result<(), DaemonErr
                 );
             }
             DiffOp::CopyDocUpdated {
-                path: _,
-                old_content: _,
-                new_content: _,
-            } => {}
+                path,
+                old_content,
+                new_content,
+            } => {
+                if copy_docs.get(path) != old_content.as_ref() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("copy doc `{path}` content diverged from mirror"),
+                    });
+                }
+                match new_content {
+                    Some(content) => {
+                        copy_docs.insert(path.clone(), content.clone());
+                    }
+                    None => {
+                        let _ = copy_docs.remove(path);
+                    }
+                }
+            }
             DiffOp::TranscriptRegistered { transcript } => {
                 project
                     .transcripts
@@ -2103,6 +2287,9 @@ pub enum BridgeCommand {
     Undo,
     Redo,
     DispatchTx { transaction: Transaction },
+    FetchSnapshots,
+    CreateSnapshot { label: String },
+    RestoreSnapshot { snapshot_id: String },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -2116,6 +2303,7 @@ pub enum BridgeEvent {
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
         plugins_catalog: Option<BrandPresetsCatalog>,
+        snapshots: Option<Vec<TimeTravelSnapshot>>,
     },
     Disconnected {
         reason: String,
@@ -2126,6 +2314,7 @@ pub enum BridgeEvent {
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
         plugins_catalog: Option<BrandPresetsCatalog>,
+        snapshots: Option<Vec<TimeTravelSnapshot>>,
     },
     CommandsLoaded {
         registry: CommandRegistryResponse,
@@ -2138,6 +2327,16 @@ pub enum BridgeEvent {
         mirror: ReadOnlyMirror,
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
+        snapshots: Option<Vec<TimeTravelSnapshot>>,
+    },
+    SnapshotsLoaded {
+        project_dir: PathBuf,
+        snapshots: Vec<TimeTravelSnapshot>,
+    },
+    SnapshotCreated {
+        project_dir: PathBuf,
+        snapshot: TimeTravelSnapshot,
+        snapshots: Vec<TimeTravelSnapshot>,
     },
     ActionError {
         kind: BridgeActionErrorKind,
@@ -2156,6 +2355,9 @@ pub enum BridgeActionErrorKind {
     ApplyBrandKit,
     ApplyPlatformPreset,
     Transaction,
+    FetchSnapshots,
+    CreateSnapshot,
+    RestoreSnapshot,
 }
 
 struct BridgeRequest {
@@ -2260,26 +2462,31 @@ impl DaemonBridge {
                         if let Some(proj_path) = target_project
                             && let Ok(info) = c.open_project(&proj_path, Some(&paths.config_dir)).await
                         {
-                            active_mirror = Some(ReadOnlyMirror::from_parts(
-                                PathBuf::from(&info.project_dir),
-                                info.revision,
-                                info.project,
-                            ));
+                            let canonical_dir = PathBuf::from(&info.project_dir);
+                            active_mirror = Some(
+                                ReadOnlyMirror::baseline(c, &canonical_dir)
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        ReadOnlyMirror::from_parts(
+                                            canonical_dir.clone(),
+                                            info.revision,
+                                            info.project,
+                                        )
+                                    }),
+                            );
                             if let Ok(reg) = c.list_projects(Some(&paths.config_dir)).await {
                                 recent_projects = reg.projects;
                             }
-                            if let Ok(ws) = c.connect_ws(Some(Path::new(&info.project_dir))).await {
+                            if let Ok(ws) = c.connect_ws(Some(canonical_dir.as_path())).await {
                                 ws_stream = Some(ws);
                             }
                         } else if let Ok(ws) = c.connect_ws(None).await {
                             ws_stream = Some(ws);
                         }
 
+                        let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
                         let command_registry = c
-                            .list_commands(
-                                active_mirror.as_ref().map(|m| m.project_dir()),
-                                Some(&paths.config_dir),
-                            )
+                            .list_commands(active_dir, Some(&paths.config_dir))
                             .await
                             .ok();
                         let plugins_catalog = c
@@ -2289,6 +2496,14 @@ impl DaemonBridge {
                             )
                             .await
                             .ok();
+                        let snapshots = match active_dir {
+                            Some(dir) => c
+                                .list_time_travel_snapshots(dir)
+                                .await
+                                .ok()
+                                .map(|r| r.snapshots),
+                            None => None,
+                        };
 
                         let disc = c.discovery();
                         let boot_ev = BridgeEvent::Connected {
@@ -2299,6 +2514,7 @@ impl DaemonBridge {
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog,
+                            snapshots,
                         };
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
@@ -2328,6 +2544,14 @@ impl DaemonBridge {
                                         .list_plugins(ws_target, Some(&paths.config_dir))
                                         .await
                                         .ok();
+                                    let snapshots = match ws_target {
+                                        Some(dir) => reconnected
+                                            .list_time_travel_snapshots(dir)
+                                            .await
+                                            .ok()
+                                            .map(|r| r.snapshots),
+                                        None => None,
+                                    };
                                     let disc = reconnected.discovery();
                                     push_event(
                                         &inbox_bg,
@@ -2340,6 +2564,7 @@ impl DaemonBridge {
                                             ws_live: ws_stream.is_some(),
                                             command_registry,
                                             plugins_catalog,
+                                            snapshots,
                                         },
                                     );
                                     conn = Some(reconnected);
@@ -2407,6 +2632,13 @@ impl DaemonBridge {
                                                         )
                                                         .await
                                                         .ok();
+                                                    let snapshots = c
+                                                        .list_time_travel_snapshots(
+                                                            mirror.project_dir(),
+                                                        )
+                                                        .await
+                                                        .ok()
+                                                        .map(|r| r.snapshots);
                                                     push_event(
                                                         &inbox_bg,
                                                         &waker_bg,
@@ -2414,6 +2646,7 @@ impl DaemonBridge {
                                                             mirror: mirror.clone(),
                                                             ws_live: true,
                                                             command_registry,
+                                                            snapshots,
                                                         },
                                                     );
                                                 }
@@ -2563,6 +2796,11 @@ async fn handle_ws_disconnect(
                     .list_commands(Some(fresh.project_dir()), Some(&paths.config_dir))
                     .await
                     .ok();
+                let snapshots = c
+                    .list_time_travel_snapshots(fresh.project_dir())
+                    .await
+                    .ok()
+                    .map(|r| r.snapshots);
                 *active_mirror = Some(fresh.clone());
                 push_event(
                     inbox,
@@ -2571,6 +2809,7 @@ async fn handle_ws_disconnect(
                         mirror: fresh,
                         ws_live,
                         command_registry,
+                        snapshots,
                     },
                 );
             }
@@ -2593,6 +2832,7 @@ async fn handle_ws_disconnect(
                         mirror: mirror.clone(),
                         ws_live,
                         command_registry: None,
+                        snapshots: None,
                     },
                 );
             }
@@ -2620,6 +2860,7 @@ async fn handle_ws_disconnect(
                 ws_live,
                 command_registry,
                 plugins_catalog,
+                snapshots: None,
             },
         );
     }
@@ -2649,11 +2890,16 @@ async fn handle_bridge_command(
                 .await
             {
                 Ok(info) => {
-                    let mirror = ReadOnlyMirror::from_parts(
-                        PathBuf::from(&info.project_dir),
-                        info.revision,
-                        info.project,
-                    );
+                    let canonical_dir = PathBuf::from(&info.project_dir);
+                    let mirror = ReadOnlyMirror::baseline(c, &canonical_dir)
+                        .await
+                        .unwrap_or_else(|_| {
+                            ReadOnlyMirror::from_parts(
+                                canonical_dir.clone(),
+                                info.revision,
+                                info.project,
+                            )
+                        });
                     *active_mirror = Some(mirror.clone());
                     *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
                     let recent_projects = c
@@ -2675,6 +2921,11 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
+                    let snapshots = c
+                        .list_time_travel_snapshots(mirror.project_dir())
+                        .await
+                        .ok()
+                        .map(|r| r.snapshots);
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
@@ -2682,6 +2933,7 @@ async fn handle_bridge_command(
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog,
+                            snapshots,
                         },
                         None,
                     )
@@ -2708,11 +2960,16 @@ async fn handle_bridge_command(
         BridgeCommand::OpenFolder { path } | BridgeCommand::SwitchProject { path } => {
             match c.open_project(&path, Some(&paths.config_dir)).await {
                 Ok(info) => {
-                    let mirror = ReadOnlyMirror::from_parts(
-                        PathBuf::from(&info.project_dir),
-                        info.revision,
-                        info.project,
-                    );
+                    let canonical_dir = PathBuf::from(&info.project_dir);
+                    let mirror = ReadOnlyMirror::baseline(c, &canonical_dir)
+                        .await
+                        .unwrap_or_else(|_| {
+                            ReadOnlyMirror::from_parts(
+                                canonical_dir.clone(),
+                                info.revision,
+                                info.project,
+                            )
+                        });
                     *active_mirror = Some(mirror.clone());
                     *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
                     let recent_projects = c
@@ -2734,6 +2991,11 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
+                    let snapshots = c
+                        .list_time_travel_snapshots(mirror.project_dir())
+                        .await
+                        .ok()
+                        .map(|r| r.snapshots);
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
@@ -2741,6 +3003,7 @@ async fn handle_bridge_command(
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog,
+                            snapshots,
                         },
                         None,
                     )
@@ -2766,11 +3029,9 @@ async fn handle_bridge_command(
         }
         BridgeCommand::RefreshProjects => match c.list_projects(Some(&paths.config_dir)).await {
             Ok(reg) => {
+                let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
                 let command_registry = c
-                    .list_commands(
-                        active_mirror.as_ref().map(|m| m.project_dir()),
-                        Some(&paths.config_dir),
-                    )
+                    .list_commands(active_dir, Some(&paths.config_dir))
                     .await
                     .ok();
                 let plugins_catalog = c
@@ -2780,6 +3041,14 @@ async fn handle_bridge_command(
                     )
                     .await
                     .ok();
+                let snapshots = match active_dir {
+                    Some(dir) => c
+                        .list_time_travel_snapshots(dir)
+                        .await
+                        .ok()
+                        .map(|r| r.snapshots),
+                    None => None,
+                };
                 (
                     BridgeEvent::ProjectsUpdated {
                         recent_projects: reg.projects,
@@ -2787,6 +3056,7 @@ async fn handle_bridge_command(
                         ws_live: ws_stream.is_some(),
                         command_registry,
                         plugins_catalog,
+                        snapshots,
                     },
                     None,
                 )
@@ -2976,6 +3246,8 @@ async fn handle_bridge_command(
                             }
                         }
                     };
+                    *last_local_tx_echo =
+                        Some((project_dir.clone(), tx.base_revision, tx.revision));
                     let recent_projects = c
                         .list_projects(Some(&paths.config_dir))
                         .await
@@ -2985,6 +3257,11 @@ async fn handle_bridge_command(
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
+                    let snapshots = c
+                        .list_time_travel_snapshots(&project_dir)
+                        .await
+                        .ok()
+                        .map(|r| r.snapshots);
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
@@ -2992,6 +3269,7 @@ async fn handle_bridge_command(
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog: None,
+                            snapshots,
                         },
                         None,
                     )
@@ -3037,6 +3315,176 @@ async fn handle_bridge_command(
                 tx_res,
             )
             .await
+        }
+        BridgeCommand::FetchSnapshots => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::FetchSnapshots,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.list_time_travel_snapshots(&project_dir).await {
+                Ok(resp) => (
+                    BridgeEvent::SnapshotsLoaded {
+                        project_dir: PathBuf::from(resp.project_dir),
+                        snapshots: resp.snapshots,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::FetchSnapshots,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::CreateSnapshot { label } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::CreateSnapshot,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.create_time_travel_snapshot(&project_dir, &label).await {
+                Ok(resp) => {
+                    let snapshots = c
+                        .list_time_travel_snapshots(&project_dir)
+                        .await
+                        .map(|list| list.snapshots)
+                        .unwrap_or_else(|_| vec![resp.snapshot.clone()]);
+                    (
+                        BridgeEvent::SnapshotCreated {
+                            project_dir: PathBuf::from(resp.project_dir),
+                            snapshot: resp.snapshot,
+                            snapshots,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::CreateSnapshot,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::RestoreSnapshot { snapshot_id } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::RestoreSnapshot,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .restore_time_travel_snapshot(&project_dir, &snapshot_id)
+                .await
+            {
+                Ok(tx) => {
+                    let synced_mirror = if let Some(mirror) = active_mirror.as_mut()
+                        && mirror.apply_tx_result(&tx)
+                    {
+                        mirror.clone()
+                    } else {
+                        match ReadOnlyMirror::baseline(c, &project_dir).await {
+                            Ok(fresh) => {
+                                *active_mirror = Some(fresh.clone());
+                                fresh
+                            }
+                            Err(baseline_err) => {
+                                let reason = baseline_err.to_string();
+                                let transport_lost =
+                                    if matches!(baseline_err, DaemonError::Transport { .. }) {
+                                        *conn = None;
+                                        *ws_stream = None;
+                                        Some(reason.clone())
+                                    } else {
+                                        None
+                                    };
+                                return (
+                                    BridgeEvent::ActionError {
+                                        kind: BridgeActionErrorKind::RestoreSnapshot,
+                                        reason,
+                                    },
+                                    transport_lost,
+                                );
+                            }
+                        }
+                    };
+                    *last_local_tx_echo =
+                        Some((project_dir.clone(), tx.base_revision, tx.revision));
+                    let command_registry = c
+                        .list_commands(Some(&project_dir), Some(&paths.config_dir))
+                        .await
+                        .ok();
+                    let snapshots = c
+                        .list_time_travel_snapshots(&project_dir)
+                        .await
+                        .ok()
+                        .map(|r| r.snapshots);
+                    (
+                        BridgeEvent::MirrorSynced {
+                            mirror: synced_mirror,
+                            ws_live: ws_stream.is_some(),
+                            command_registry,
+                            snapshots,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::RestoreSnapshot,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
         }
     }
 }
@@ -3086,6 +3534,7 @@ async fn reconcile_local_tx_result(
                                 mirror: mirror.clone(),
                                 ws_live: ws_stream.is_some(),
                                 command_registry,
+                                snapshots: None,
                             },
                             None,
                         )

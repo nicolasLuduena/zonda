@@ -518,6 +518,7 @@ async fn daemon_bridge_ws_mirror_sync_refreshes_command_registry_undo_redo_flags
                 mirror,
                 ws_live: true,
                 command_registry,
+                ..
             } = ev
                 && mirror.revision() == 1
             {
@@ -552,6 +553,7 @@ async fn daemon_bridge_ws_mirror_sync_refreshes_command_registry_undo_redo_flags
                 mirror,
                 ws_live: true,
                 command_registry,
+                ..
             } = ev
                 && mirror.revision() == 2
             {
@@ -593,6 +595,7 @@ async fn daemon_bridge_ws_mirror_sync_refreshes_command_registry_undo_redo_flags
                 mirror,
                 ws_live: true,
                 command_registry,
+                ..
             } = ev
                 && mirror.revision() == 3
             {

@@ -1151,7 +1151,17 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("daemon::ReadOnlyMirror")
         impl.symbol("palette::PaletteState")
         impl.symbol("palette::build_palette_items")
+        impl.symbol("palette::build_palette_items_with_snapshots")
         impl.symbol("palette::filter_palette_items")
+        impl.symbol("time_travel::SnapshotFilter")
+        impl.symbol("time_travel::SnapshotRowView")
+        impl.symbol("time_travel::TimeTravelState")
+        impl.symbol("time_travel::build_snapshot_summary")
+        impl.symbol("time_travel::display_snapshot_timestamp")
+        impl.symbol("time_travel::format_snapshot_size")
+        impl.symbol("time_travel::format_snapshot_timestamp")
+        impl.symbol("time_travel::validate_checkpoint_label")
+        impl.symbol("time_travel::validate_snapshot_id")
         impl.symbol("playback::VideoPlaybackController")
         impl.symbol("playback::VideoUploadTelemetry")
         impl.symbol("playback::ViewRebuildCounter")
@@ -1204,6 +1214,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
     ]
 }
 
@@ -1397,6 +1408,8 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
+        impl.file("crates/zondad/tests/acceptance_time_travel_command_registry.rs")
     ]
 }
 
@@ -1411,6 +1424,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
     ]
 }
 
@@ -1421,5 +1435,6 @@ impl.Bind(ref.invariant("sqlite_time_travel_snapshots")) {
         impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
     ]
 }

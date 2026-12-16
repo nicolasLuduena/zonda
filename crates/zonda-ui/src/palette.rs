@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use crate::daemon::{
-    CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject,
+    CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject, TimeTravelSnapshot,
+    TimeTravelSnapshotKind,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 
@@ -13,6 +14,9 @@ pub enum PaletteAction {
     SwitchProject { path: PathBuf, title: String },
     Undo,
     Redo,
+    OpenTimeTravel,
+    CreateTimeTravelSnapshot,
+    RestoreTimeTravelSnapshot { snapshot_id: String, label: String },
     SwitchLocale { tag: String },
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { preset_id: String },
@@ -48,6 +52,18 @@ pub fn build_palette_items(
     recent_projects: &[RegistryEntry],
     active_project_dir: Option<&Path>,
 ) -> Vec<PaletteItem> {
+    build_palette_items_with_snapshots(catalog, registry, recent_projects, active_project_dir, &[])
+}
+
+/// Merges `zondad`'s advertised command registry, searchable Projects, Time Travel Snapshots, and
+/// local BCP-47 UI actions into localized Command Palette entries.
+pub fn build_palette_items_with_snapshots(
+    catalog: &I18nCatalog,
+    registry: Option<&CommandRegistryResponse>,
+    recent_projects: &[RegistryEntry],
+    active_project_dir: Option<&Path>,
+    snapshots: &[TimeTravelSnapshot],
+) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let active_dir_str = active_project_dir.map(|p| p.to_string_lossy().into_owned());
 
@@ -58,9 +74,12 @@ pub fn build_palette_items(
         for desc in &reg.commands {
             if matches!(
                 desc.id.as_str(),
-                "project.switch" | "brand_kit.apply" | "platform_preset.apply"
+                "project.switch"
+                    | "brand_kit.apply"
+                    | "platform_preset.apply"
+                    | "snapshot.restore"
             ) {
-                // Expanded below into concrete searchable project or per-pack rows.
+                // Expanded below into concrete searchable project, pack, or snapshot rows.
                 continue;
             }
 
@@ -127,6 +146,8 @@ pub fn build_palette_items(
                 },
                 "edit.undo" => PaletteAction::Undo,
                 "edit.redo" => PaletteAction::Redo,
+                "snapshot.open" => PaletteAction::OpenTimeTravel,
+                "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
                 },
@@ -179,6 +200,30 @@ pub fn build_palette_items(
             keywords: vec!["redo".to_string()],
             enabled: false,
             action: PaletteAction::Redo,
+        });
+        items.push(PaletteItem {
+            id: "snapshot.open".to_string(),
+            title: catalog.lookup("cmd-snapshot-open-title"),
+            category: catalog.lookup("cmd-category-history"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Shift+H")),
+            keywords: vec![
+                "snapshot".to_string(),
+                "history".to_string(),
+                "time".to_string(),
+            ],
+            enabled: false,
+            action: PaletteAction::OpenTimeTravel,
+        });
+        items.push(PaletteItem {
+            id: "snapshot.create".to_string(),
+            title: catalog.lookup("cmd-snapshot-create-title"),
+            category: catalog.lookup("cmd-category-history"),
+            subtitle: None,
+            shortcut: None,
+            keywords: vec!["snapshot".to_string(), "checkpoint".to_string()],
+            enabled: false,
+            action: PaletteAction::CreateTimeTravelSnapshot,
         });
     }
 
@@ -234,7 +279,61 @@ pub fn build_palette_items(
         });
     }
 
-    // 3. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
+    // 3. Searchable Time Travel Snapshots for jumping/restoring directly from Ctrl+Shift+P.
+    if !snapshots.is_empty() {
+        let history_category = catalog.lookup("cmd-category-history");
+        let restore_desc = registry.and_then(|r| r.commands.iter().find(|c| c.id == "snapshot.restore"));
+        let restore_enabled = restore_desc
+            .map(|c| c.enabled)
+            .unwrap_or(active_project_dir.is_some());
+        let restore_keywords = restore_desc
+            .map(|c| c.keywords.clone())
+            .unwrap_or_else(|| {
+                vec![
+                    "snapshot".to_string(),
+                    "restore".to_string(),
+                    "revert".to_string(),
+                    "checkpoint".to_string(),
+                    "restaurar".to_string(),
+                    "instantanea".to_string(),
+                ]
+            });
+
+        for snap in snapshots {
+            let mut title_args = FluentArgs::new();
+            title_args.set("label", snap.label.clone());
+            let title = catalog.lookup_args("cmd-snapshot-restore-item", &title_args);
+
+            let kind_label = match snap.kind {
+                TimeTravelSnapshotKind::Named => catalog.lookup("time-travel-kind-named"),
+                TimeTravelSnapshotKind::Auto => catalog.lookup("time-travel-kind-auto"),
+            };
+            let mut rev_args = FluentArgs::new();
+            rev_args.set("rev", snap.revision as i64);
+            let rev_label = catalog.lookup_args("shell-revision-badge", &rev_args);
+
+            let mut keywords = restore_keywords.clone();
+            keywords.push(snap.label.clone());
+            keywords.push(snap.snapshot_id.clone());
+            keywords.push(kind_label.clone());
+
+            items.push(PaletteItem {
+                id: format!("snapshot.restore:{}", snap.snapshot_id),
+                title,
+                category: history_category.clone(),
+                subtitle: Some(format!("{rev_label} · {kind_label}")),
+                shortcut: None,
+                keywords,
+                enabled: restore_enabled,
+                action: PaletteAction::RestoreTimeTravelSnapshot {
+                    snapshot_id: snap.snapshot_id.clone(),
+                    label: snap.label.clone(),
+                },
+            });
+        }
+    }
+
+    // 4. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
     let locale_category = catalog.lookup("cmd-category-locale");
     for tag in catalog.available_locales() {
         let display_name = catalog

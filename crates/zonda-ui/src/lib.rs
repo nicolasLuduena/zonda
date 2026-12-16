@@ -16,6 +16,8 @@ pub mod palette;
 pub mod playback;
 pub mod shell;
 pub mod theme;
+pub mod time_travel;
+pub(crate) mod time_travel_view;
 pub mod timeline;
 pub mod timeline_cache;
 pub mod viewport;
