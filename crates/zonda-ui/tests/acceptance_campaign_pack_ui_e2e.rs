@@ -300,11 +300,16 @@ fn crop_live_viewport_from_snapshot(
     canvas_h: u32,
 ) -> (RgbaImageBuffer, u32, u32) {
     let logical_rect = element_rect(tree, "canvas-gpu-viewport");
+    let s = f64::from(scale);
+    let dev_x0 = (logical_rect[0] * s).round() as f32;
+    let dev_y0 = (logical_rect[1] * s).round() as f32;
+    let dev_x1 = ((logical_rect[0] + logical_rect[2]) * s).round() as f32;
+    let dev_y1 = ((logical_rect[1] + logical_rect[3]) * s).round() as f32;
     let dev_slot_rect = [
-        (logical_rect[0] as f32) * scale,
-        (logical_rect[1] as f32) * scale,
-        (logical_rect[2] as f32) * scale,
-        (logical_rect[3] as f32) * scale,
+        dev_x0,
+        dev_y0,
+        (dev_x1 - dev_x0).max(0.0),
+        (dev_y1 - dev_y0).max(0.0),
     ];
     let fitted = fit_canvas_rect_in_slot(dev_slot_rect, canvas_w, canvas_h)
         .expect("fit canvas rect in viewport slot");
@@ -723,14 +728,14 @@ fn build_campaign_pack_ui_agent_tx(
                 page_id: "slide-1".to_string(),
                 layer_id: "layer-slide1-headline".to_string(),
                 property: LayerProperty::TextColor,
-                variable_id: Some(VariableId::new("brand.color.primary").expect("var id")),
+                variable_id: Some(VariableId::new("color.primary").expect("var id")),
             },
             ProtoCommand::BindLayerVariable {
                 composition_id: "comp-carousel".to_string(),
                 page_id: "slide-2".to_string(),
                 layer_id: "layer-slide2-headline".to_string(),
                 property: LayerProperty::TextColor,
-                variable_id: Some(VariableId::new("brand.color.accent").expect("var id")),
+                variable_id: Some(VariableId::new("color.accent").expect("var id")),
             },
             ProtoCommand::CreateCopyDoc {
                 deliverable_id: "deliv-reel".to_string(),
@@ -848,7 +853,7 @@ fn seed_campaign_pack_via_daemon(
         let whisper_dir = proj_dir.join("plugins").join("whisper-mock");
         fs::create_dir_all(&whisper_dir).expect("mkdir whisper-mock");
         fs::write(
-            whisper_dir.join("media-tool.json"),
+            whisper_dir.join("tool.json"),
             serde_json::to_string_pretty(&json!({
                 "schema_version": 1,
                 "id": "zonda.tool.whisper",
@@ -1131,7 +1136,7 @@ fn seed_campaign_pack_via_daemon(
                 && ev_thread == thread_id
                 && ev_turn == turn_id
             {
-                match event.get("type").and_then(Value::as_str) {
+                match event.get("event").and_then(Value::as_str) {
                     Some("turn_completed") => break,
                     Some("turn_failed") => {
                         panic!("scripted ACP turn failed: {event}");
@@ -1196,7 +1201,7 @@ fn verify_headless_ui_campaign_for_locale(
     .expect("write reel flow script");
 
     let reel_snap_path = scratch.join(format!("i1_ui_campaign_reel_{locale}.png"));
-    let reel_tree_base = scratch.join(format!("i1_reel_flow_{locale}.json.tree"));
+    let reel_tree_base = scratch.join(format!("i1_reel_tree_{locale}.json"));
     let reel_out = Command::new(ui_bin)
         .env("ZONDA_DAEMON_BIN", zondad_bin)
         .args([
@@ -1240,19 +1245,19 @@ fn verify_headless_ui_campaign_for_locale(
         reel_stderr
     );
 
-    let t0_chat_first = read_tree(&scratch.join(format!("i1_reel_flow_{locale}.json.0.tree")));
-    let t1_editor_first = read_tree(&scratch.join(format!("i1_reel_flow_{locale}.json.1.tree")));
-    let t2_after_palette = read_tree(&scratch.join(format!("i1_reel_flow_{locale}.json.2.tree")));
-    let t3_playing_early = read_tree(&scratch.join(format!("i1_reel_flow_{locale}.json.3.tree")));
-    let t4_playing_mid = read_tree(&scratch.join(format!("i1_reel_flow_{locale}.json.4.tree")));
-    let t5_playing_late = read_tree(&scratch.join(format!("i1_reel_flow_{locale}.json.5.tree")));
+    let t0_chat_first = read_tree(&scratch.join(format!("i1_reel_tree_{locale}.0.json")));
+    let t1_editor_first = read_tree(&scratch.join(format!("i1_reel_tree_{locale}.1.json")));
+    let t2_after_palette = read_tree(&scratch.join(format!("i1_reel_tree_{locale}.2.json")));
+    let t3_playing_early = read_tree(&scratch.join(format!("i1_reel_tree_{locale}.3.json")));
+    let t4_playing_mid = read_tree(&scratch.join(format!("i1_reel_tree_{locale}.4.json")));
+    let t5_playing_late = read_tree(&scratch.join(format!("i1_reel_tree_{locale}.5.json")));
     let t6_settled_paused = read_tree(&reel_tree_base);
 
     // 1a. Verify Chat-First -> Editor-First toggle.
     assert_eq!(
-        pane_order(&t0_chat_first)[0],
-        "pane-slot-chat",
-        "initial Chat-First layout must put pane-slot-chat first ({locale})"
+        pane_order(&t0_chat_first),
+        vec!["pane-slot-resources", "pane-slot-chat", "pane-slot-canvas"],
+        "initial Chat-First layout must place Chat as center primary pane ({locale})"
     );
     assert_eq!(
         pane_order(&t1_editor_first),
@@ -1527,7 +1532,7 @@ fn verify_headless_ui_campaign_for_locale(
         ]"#,
     )
     .expect("write tt restore script");
-    let restore_tree_path = scratch.join(format!("i1_tt_restore_{locale}.json.tree"));
+    let restore_tree_path = scratch.join(format!("i1_tt_restore_tree_{locale}.json"));
     let restore_out = Command::new(ui_bin)
         .env("ZONDA_DAEMON_BIN", zondad_bin)
         .args([
@@ -1565,7 +1570,7 @@ fn verify_headless_ui_campaign_for_locale(
         restore_stderr
     );
 
-    let drawer_before_restore = read_tree(&scratch.join(format!("i1_tt_restore_{locale}.json.0.tree")));
+    let drawer_before_restore = read_tree(&scratch.join(format!("i1_tt_restore_tree_{locale}.0.json")));
     let _drawer_after_restore = read_tree(&restore_tree_path);
     assert!(
         element_text(&drawer_before_restore, "time-travel-label-0").contains("post-turn"),
@@ -1609,7 +1614,7 @@ fn verify_headless_ui_campaign_for_locale(
         ]"#,
     )
     .expect("write tt reapply script");
-    let reapply_tree_path = scratch.join(format!("i1_tt_reapply_{locale}.json.tree"));
+    let reapply_tree_path = scratch.join(format!("i1_tt_reapply_tree_{locale}.json"));
     let reapply_out = Command::new(ui_bin)
         .env("ZONDA_DAEMON_BIN", zondad_bin)
         .args([
