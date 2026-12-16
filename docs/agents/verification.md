@@ -81,6 +81,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs`
 - `crates/zondad/tests/acceptance_export_jobs_ws.rs`
 - `crates/zonda-ui/tests/acceptance_export_drawer.rs`
+- `crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs`
 
 ## Threat model and adversarial checks
 
