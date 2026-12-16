@@ -2,9 +2,8 @@ use rune::{El, Spring, Tx, col, el, row, text, text_input};
 
 use crate::i18n::FluentArgs;
 use crate::media::{
-    MediaStorageBadge, count_linked_media, display_media_path, format_media_size,
-    list_project_smart_media, media_item_element_key, media_kind_label_key,
-    media_missing_badge_key, media_storage_badge_key, missing_media_reason_key,
+    MediaStorageBadge, allocate_media_row_keys, count_linked_media, display_media_path,
+    format_media_size, list_project_smart_media, media_kind_label_key, missing_media_reason_key,
 };
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
@@ -371,10 +370,8 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
         );
     } else {
         let missing_item_badge = s.catalog.lookup("media-missing-item-badge");
-        for item in items {
-            let item_key = media_item_element_key(&item.id);
-            let badge_key = media_storage_badge_key(&item.id);
-            let missing_key = media_missing_badge_key(&item.id);
+        let row_keys = allocate_media_row_keys(&items);
+        for (item, keys) in items.into_iter().zip(row_keys) {
             let storage_label = s.catalog.lookup(item.storage_badge.label_key());
             let kind_label = s.catalog.lookup(media_kind_label_key(item.kind));
             let size_label = format_media_size(item.size_bytes);
@@ -399,7 +396,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
             };
 
             let mut meta_row = row()
-                .key(format!("media-row-meta-{}", item.id))
+                .key(keys.row_meta)
                 .w_full()
                 .min_w(0.0)
                 .items_center()
@@ -417,7 +414,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
             if let Some(reason) = item.missing_reason {
                 let reason_tip = s.catalog.lookup(missing_media_reason_key(reason));
                 meta_row = meta_row.child(
-                    el().key(missing_key)
+                    el().key(keys.missing_badge)
                         .help(reason_tip)
                         .px(4.5)
                         .py(1.0)
@@ -433,7 +430,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
             }
 
             let card = col()
-                .key(item_key.clone())
+                .key(keys.item)
                 .w_full()
                 .min_w(0.0)
                 .px(7.0)
@@ -444,7 +441,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
                 .gap(3.0)
                 .child(
                     row()
-                        .key(format!("media-row-top-{}", item.id))
+                        .key(keys.row_top)
                         .w_full()
                         .min_w(0.0)
                         .items_center()
@@ -452,7 +449,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
                         .gap(5.0)
                         .child(
                             text(item.display_name)
-                                .key(format!("media-name-{}", item.id))
+                                .key(keys.name)
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .truncate()
@@ -460,7 +457,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
                                 .color(t.text_primary),
                         )
                         .child(
-                            el().key(badge_key)
+                            el().key(keys.storage_badge)
                                 .px(5.0)
                                 .py(1.5)
                                 .radius(4.0)
@@ -475,7 +472,7 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
                 .child(meta_row)
                 .child(
                     text(path_display)
-                        .key(format!("media-path-{}", item.id))
+                        .key(keys.path)
                         .w_full()
                         .min_w(0.0)
                         .truncate()

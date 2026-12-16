@@ -3012,7 +3012,6 @@ pub enum BridgeCommand {
     },
     CancelChatTurn { thread_id: String },
     RefreshActiveSkills { locale: String },
-    RefreshMediaStatus,
     ImportMedia {
         source_path: PathBuf,
     },
@@ -3119,10 +3118,6 @@ pub enum BridgeEvent {
     ActiveSkillsLoaded {
         active_skills: Vec<ActiveSkillBadge>,
     },
-    MediaStatusLoaded {
-        project_dir: PathBuf,
-        missing_media: Vec<MissingMedia>,
-    },
     MediaImported {
         mirror: ReadOnlyMirror,
         ws_live: bool,
@@ -3169,7 +3164,6 @@ pub enum BridgeActionErrorKind {
     ImportMedia,
     RelinkMedia,
     ConsolidateMedia,
-    MediaStatus,
 }
 
 struct BridgeRequest {
@@ -3363,6 +3357,13 @@ impl DaemonBridge {
                                         .await
                                         .map(|r| r.projects)
                                         .unwrap_or_default();
+                                    if let Some(existing_dir) =
+                                        active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+                                        && let Ok(fresh) =
+                                            ReadOnlyMirror::baseline(&reconnected, &existing_dir).await
+                                    {
+                                        active_mirror = Some(fresh);
+                                    }
                                     let ws_target =
                                         active_mirror.as_ref().map(|m| m.project_dir());
                                     ws_stream = reconnected.connect_ws(ws_target).await.ok();
@@ -4303,7 +4304,7 @@ async fn handle_bridge_command(
                 .await
             {
                 Ok(tx) => {
-                    let synced_mirror =
+                    let mut synced_mirror =
                         match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
                             Ok(fresh) => fresh,
                             Err(baseline_err) => {
@@ -4315,6 +4316,14 @@ async fn handle_bridge_command(
                                 );
                             }
                         };
+                    if diff_touches_media(&tx.diff.ops)
+                        && let Ok(status) = c.media_status(&project_dir).await
+                    {
+                        synced_mirror.set_missing_media(status.missing_media.clone());
+                        if let Some(m) = active_mirror.as_mut() {
+                            m.set_missing_media(status.missing_media);
+                        }
+                    }
                     record_local_tx_echo(
                         recent_local_tx_echoes,
                         (project_dir.clone(), tx.base_revision, tx.revision),
@@ -4702,35 +4711,6 @@ async fn handle_bridge_command(
                 .unwrap_or_default();
             (BridgeEvent::ActiveSkillsLoaded { active_skills }, None)
         }
-        BridgeCommand::RefreshMediaStatus => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaStatus,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
-            match c.media_status(&project_dir).await {
-                Ok(resp) => {
-                    if let Some(m) = active_mirror.as_mut() {
-                        m.set_missing_media(resp.missing_media.clone());
-                    }
-                    (
-                        BridgeEvent::MediaStatusLoaded {
-                            project_dir: PathBuf::from(resp.project_dir),
-                            missing_media: resp.missing_media,
-                        },
-                        None,
-                    )
-                }
-                Err(err) => {
-                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaStatus, err)
-                }
-            }
-        }
         BridgeCommand::ImportMedia { source_path } => {
             let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
             else {
@@ -5024,6 +5004,11 @@ async fn reconcile_local_tx_result(
             if let Some(mirror) = active_mirror.as_mut() {
                 match mirror.reconcile_ws_event(c, &ws_ev).await {
                     Ok(_) => {
+                        if ws_event_touches_media(&ws_ev)
+                            && let Ok(status) = c.media_status(mirror.project_dir()).await
+                        {
+                            mirror.set_missing_media(status.missing_media);
+                        }
                         record_local_tx_echo(
                             recent_local_tx_echoes,
                             (
@@ -5405,5 +5390,226 @@ mod tests {
         assert!(!mirror.apply_tx_result(&gap_tx));
         assert_eq!(mirror.revision(), 2);
         assert_eq!(mirror.project().title, "Reverted Cut");
+    }
+
+    #[tokio::test]
+    async fn missing_media_refreshes_after_dispatch_tx_restore_snapshot_and_reconnect_baseline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use zonda_doc::{MediaKind, MediaStorage, MissingMediaReason};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let proj_dir = PathBuf::from("/tmp/zonda-test-missing-refresh");
+        let proj_dir_str = proj_dir.to_string_lossy().into_owned();
+
+        let base_project =
+            Project::new("Refresh Media", "2026-12-16T08:00:00Z").expect("base project");
+        let missing_media_record = SmartMedia {
+            id: "media-missing-1".to_string(),
+            kind: MediaKind::Video,
+            storage: MediaStorage::PathReference,
+            asset_path: "/tmp/vanished/clip.mp4".to_string(),
+            sha256: "b".repeat(64),
+            size_bytes: 30 * 1024 * 1024,
+            width: 128,
+            height: 96,
+            duration: None,
+        };
+        let mut with_missing_project = base_project.clone();
+        with_missing_project
+            .media
+            .insert(missing_media_record.id.clone(), missing_media_record.clone());
+
+        let missing_diag = MissingMedia {
+            media_id: missing_media_record.id.clone(),
+            kind: MediaKind::Video,
+            storage: MediaStorage::PathReference,
+            expected_path: missing_media_record.asset_path.clone(),
+            last_known_sha256: missing_media_record.sha256.clone(),
+            last_known_size_bytes: missing_media_record.size_bytes,
+            reason: MissingMediaReason::NotFound,
+        };
+
+        let server_missing = Arc::new(Mutex::new(vec![missing_diag.clone()]));
+        let server_missing_bg = Arc::clone(&server_missing);
+        let server_proj_str = proj_dir_str.clone();
+        let server_base_proj = base_project.clone();
+        let server_with_missing_proj = with_missing_project.clone();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                let current_missing = server_missing_bg
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+
+                let body_json = if path.starts_with("/v1/projects/media/status") {
+                    serde_json::to_string(&MediaStatusResponse {
+                        project_dir: server_proj_str.clone(),
+                        total_media: usize::from(!current_missing.is_empty()),
+                        missing_media: current_missing,
+                    })
+                    .expect("serialize status")
+                } else if path.starts_with("/v1/projects/snapshots/restore") {
+                    if let Ok(mut g) = server_missing_bg.lock() {
+                        g.clear();
+                    }
+                    serde_json::to_string(&TxResult {
+                        project_dir: server_proj_str.clone(),
+                        base_revision: 1,
+                        revision: 2,
+                        diff: DocumentDiff {
+                            kind: DiffKind::Commit,
+                            label: "restore".to_string(),
+                            base_revision: 1,
+                            revision: 2,
+                            ops: vec![DiffOp::DocumentReplaced {
+                                previous: Box::new(server_with_missing_proj.clone()),
+                                next: Box::new(server_base_proj.clone()),
+                                previous_copy_docs: BTreeMap::new(),
+                                next_copy_docs: BTreeMap::new(),
+                            }],
+                        },
+                    })
+                    .expect("serialize restore")
+                } else if path.starts_with("/v1/projects/snapshot") {
+                    serde_json::to_string(&ProjectSnapshot {
+                        project_dir: server_proj_str.clone(),
+                        revision: 3,
+                        can_undo: false,
+                        can_redo: false,
+                        project: server_with_missing_proj.clone(),
+                        copy_docs: BTreeMap::new(),
+                        missing_media: current_missing,
+                    })
+                    .expect("serialize snapshot")
+                } else if path.starts_with("/v1/commands") {
+                    serde_json::to_string(&CommandRegistryResponse {
+                        schema_version: 1,
+                        active_project: Some(server_proj_str.clone()),
+                        commands: Vec::new(),
+                        projects: Vec::new(),
+                    })
+                    .expect("serialize commands")
+                } else {
+                    "{}".to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_json.len(),
+                    body_json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let disc = DiscoveryRecord {
+            pid: 1234,
+            port,
+            token: "a".repeat(64),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+        };
+        let mut conn = Some(DaemonConnection::from_discovery(disc));
+        let paths = DaemonPaths {
+            runtime_dir: PathBuf::from("/tmp/rt"),
+            config_dir: PathBuf::from("/tmp/cfg"),
+            projects_dir: PathBuf::from("/tmp/projs"),
+            daemon_bin_override: None,
+        };
+        let mut active_mirror = Some(ReadOnlyMirror::from_parts(
+            proj_dir.clone(),
+            0,
+            base_project,
+        ));
+        let mut ws_stream: Option<WsEventStream> = None;
+        let mut echoes: VecDeque<LocalTxEcho> = VecDeque::new();
+
+        // 1. DispatchTx (via reconcile_local_tx_result) adding a missing PathReference refreshes missing_media.
+        let tx_resp = TxResponse {
+            project_dir: proj_dir_str.clone(),
+            base_revision: 0,
+            revision: 1,
+            diff: DocumentDiff {
+                kind: DiffKind::Commit,
+                label: "add missing media".to_string(),
+                base_revision: 0,
+                revision: 1,
+                ops: vec![DiffOp::SmartMediaAdded {
+                    media: missing_media_record,
+                }],
+            },
+        };
+        let (ev1, _) = reconcile_local_tx_result(
+            &mut conn,
+            &paths,
+            &mut active_mirror,
+            &mut ws_stream,
+            &mut echoes,
+            BridgeActionErrorKind::Transaction,
+            false,
+            Ok(tx_resp),
+        )
+        .await;
+        match ev1 {
+            BridgeEvent::MirrorSynced { mirror, .. } => {
+                assert_eq!(mirror.revision(), 1);
+                assert_eq!(mirror.missing_media().len(), 1);
+                assert_eq!(mirror.missing_media()[0].media_id, "media-missing-1");
+            }
+            other => panic!("expected MirrorSynced with refreshed missing_media, got {other:?}"),
+        }
+
+        // 2. RestoreSnapshot refreshes missing_media cleanly (clears missing_media).
+        let (ev2, _) = handle_bridge_command(
+            &mut conn,
+            &paths,
+            BridgeCommand::RestoreSnapshot {
+                snapshot_id: "snap-clean".to_string(),
+            },
+            &mut active_mirror,
+            &mut ws_stream,
+            &mut echoes,
+        )
+        .await;
+        match ev2 {
+            BridgeEvent::SnapshotRestored { mirror, .. } => {
+                assert_eq!(mirror.revision(), 2);
+                assert!(
+                    mirror.missing_media().is_empty(),
+                    "RestoreSnapshot must refresh and clear missing_media"
+                );
+            }
+            other => panic!("expected SnapshotRestored with cleared missing_media, got {other:?}"),
+        }
+
+        // 3. Re-baselining on reconnect refreshes missing_media from snapshot.
+        if let Ok(mut g) = server_missing.lock() {
+            *g = vec![missing_diag];
+        }
+        let reconnected = conn.as_ref().expect("conn");
+        let fresh = ReadOnlyMirror::baseline(reconnected, &proj_dir)
+            .await
+            .expect("re-baseline on reconnect");
+        assert_eq!(fresh.revision(), 3);
+        assert_eq!(fresh.missing_media().len(), 1);
+        assert_eq!(fresh.missing_media()[0].media_id, "media-missing-1");
+
+        server_task.abort();
     }
 }

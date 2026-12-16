@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
@@ -180,6 +180,53 @@ pub fn media_missing_badge_key(media_id: &str) -> String {
     format!("media-missing-badge-{}", sanitize_media_key_segment(media_id))
 }
 
+/// Deduplicated, sanitized UI element keys allocated for a single Smart Media row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MediaRowKeys {
+    pub(crate) item: String,
+    pub(crate) row_top: String,
+    pub(crate) row_meta: String,
+    pub(crate) name: String,
+    pub(crate) storage_badge: String,
+    pub(crate) missing_badge: String,
+    pub(crate) path: String,
+}
+
+/// Allocates deterministic, collision-free UI element keys across all rendered Smart Media items.
+///
+/// Distinct `SmartMedia.id` values that sanitize to the same base segment (for example `"cam-1"`
+/// and `"cam:1"`) receive a unique `-{n}` suffix applied consistently across the card, badges,
+/// and inner rows.
+pub(crate) fn allocate_media_row_keys(items: &[SmartMediaListItem]) -> Vec<MediaRowKeys> {
+    let mut used = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let base = sanitize_media_key_segment(&item.id);
+        let seg = if used.insert(base.clone()) {
+            base
+        } else {
+            let mut suffix: u32 = 2;
+            loop {
+                let candidate = format!("{base}-{suffix}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix = suffix.saturating_add(1);
+            }
+        };
+        out.push(MediaRowKeys {
+            item: format!("media-item-{seg}"),
+            row_top: format!("media-row-top-{seg}"),
+            row_meta: format!("media-row-meta-{seg}"),
+            name: format!("media-name-{seg}"),
+            storage_badge: format!("media-storage-badge-{seg}"),
+            missing_badge: format!("media-missing-badge-{seg}"),
+            path: format!("media-path-{seg}"),
+        });
+    }
+    out
+}
+
 /// Client-side validation error for Smart Media import and relink path inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum MediaInputError {
@@ -302,5 +349,65 @@ mod tests {
             validate_media_input_path("/var/studio/clip.mp4"),
             Ok(PathBuf::from("/var/studio/clip.mp4"))
         );
+    }
+
+    #[test]
+    fn allocate_media_row_keys_deduplicates_colliding_sanitized_ids() {
+        let make_item = |id: &str| SmartMediaListItem {
+            id: id.to_string(),
+            display_name: format!("{id}.mp4"),
+            kind: MediaKind::Video,
+            storage: MediaStorage::PathReference,
+            storage_badge: MediaStorageBadge::Linked,
+            asset_path: format!("/tmp/{id}.mp4"),
+            size_bytes: 1024,
+            width: 128,
+            height: 96,
+            missing_reason: Some(MissingMediaReason::NotFound),
+        };
+
+        let items = vec![
+            make_item("cam-1"),
+            make_item("cam:1"),
+            make_item("cam/1"),
+        ];
+        let keys = allocate_media_row_keys(&items);
+        assert_eq!(keys.len(), 3);
+
+        assert_eq!(keys[0].item, "media-item-cam-1");
+        assert_eq!(keys[0].storage_badge, "media-storage-badge-cam-1");
+        assert_eq!(keys[0].missing_badge, "media-missing-badge-cam-1");
+        assert_eq!(keys[0].row_top, "media-row-top-cam-1");
+        assert_eq!(keys[0].row_meta, "media-row-meta-cam-1");
+        assert_eq!(keys[0].name, "media-name-cam-1");
+        assert_eq!(keys[0].path, "media-path-cam-1");
+
+        assert_eq!(keys[1].item, "media-item-cam-1-2");
+        assert_eq!(keys[1].storage_badge, "media-storage-badge-cam-1-2");
+        assert_eq!(keys[1].missing_badge, "media-missing-badge-cam-1-2");
+        assert_eq!(keys[1].row_top, "media-row-top-cam-1-2");
+        assert_eq!(keys[1].row_meta, "media-row-meta-cam-1-2");
+        assert_eq!(keys[1].name, "media-name-cam-1-2");
+        assert_eq!(keys[1].path, "media-path-cam-1-2");
+
+        assert_eq!(keys[2].item, "media-item-cam-1-3");
+        assert_eq!(keys[2].storage_badge, "media-storage-badge-cam-1-3");
+        assert_eq!(keys[2].missing_badge, "media-missing-badge-cam-1-3");
+
+        let all_keys: HashSet<&str> = keys
+            .iter()
+            .flat_map(|k| {
+                [
+                    k.item.as_str(),
+                    k.row_top.as_str(),
+                    k.row_meta.as_str(),
+                    k.name.as_str(),
+                    k.storage_badge.as_str(),
+                    k.missing_badge.as_str(),
+                    k.path.as_str(),
+                ]
+            })
+            .collect();
+        assert_eq!(all_keys.len(), 21);
     }
 }

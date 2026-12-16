@@ -336,6 +336,9 @@ pub(crate) struct ShellState {
     pub(crate) smart_media_panel: SmartMediaPanelState,
     pub(crate) media_import_input: TextEdit,
     pub(crate) media_relink_input: TextEdit,
+    media_requests_in_flight: usize,
+    media_pending_import_path: Option<String>,
+    media_pending_relink_path: Option<String>,
     default_media_import_path: Option<PathBuf>,
     default_media_relink_path: Option<PathBuf>,
     palette: PaletteState,
@@ -526,6 +529,9 @@ impl ShellState {
             smart_media_panel: SmartMediaPanelState::new(),
             media_import_input: TextEdit::default(),
             media_relink_input: TextEdit::default(),
+            media_requests_in_flight: 0,
+            media_pending_import_path: None,
+            media_pending_relink_path: None,
             default_media_import_path: config.media_import_path,
             default_media_relink_path: config.media_relink_path,
             palette: PaletteState::new(),
@@ -700,6 +706,7 @@ impl ShellState {
                     .as_ref()
                     .map(|m| m.project_dir().to_path_buf());
                 if prev_dir != new_dir {
+                    self.reset_media_panel_state();
                     self.time_travel.clear_for_project_switch();
                     self.copy_doc_editor.clear_for_project_switch();
                     self.copy_doc_edit = TextEdit::default();
@@ -750,6 +757,9 @@ impl ShellState {
                 self.social_copy_catalog = None;
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                self.media_requests_in_flight = 0;
+                self.media_pending_import_path = None;
+                self.media_pending_relink_path = None;
                 self.smart_media_panel.reset();
                 let _ = self.canvas_manipulation.cancel_drag();
                 self.pending_layer_preview = None;
@@ -779,9 +789,7 @@ impl ShellState {
                     self.deliverables_create_input = TextEdit::default();
                     self.deliverables_rename_input = TextEdit::default();
                     self.layers_panel.reset();
-                    self.smart_media_panel.reset();
-                    self.media_import_input = TextEdit::default();
-                    self.media_relink_input = TextEdit::default();
+                    self.reset_media_panel_state();
                     self.layout.selection_mut().selected_deliverable_id = None;
                     self.selected_composition_id = None;
                     self.selected_page_id = None;
@@ -1098,30 +1106,26 @@ impl ShellState {
                 self.chat.set_active_skills(active_skills);
                 return;
             }
-            BridgeEvent::MediaStatusLoaded {
-                project_dir,
-                missing_media,
-            } => {
-                self.smart_media_panel.set_busy(false);
-                if let Some(mirror) = self.active_mirror.as_mut()
-                    && mirror.project_dir() == project_dir.as_path()
-                {
-                    mirror.set_missing_media(missing_media);
-                }
-                return;
-            }
             BridgeEvent::MediaImported {
                 mirror,
                 ws_live,
                 command_registry,
                 media,
             } => {
+                self.media_requests_in_flight = self.media_requests_in_flight.saturating_sub(1);
+                self.media_pending_import_path = None;
+                self.sync_media_busy();
+                let is_stale = self
+                    .active_mirror
+                    .as_ref()
+                    .is_none_or(|m| m.project_dir() != mirror.project_dir());
+                if is_stale {
+                    return;
+                }
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
-                self.media_import_input = TextEdit::default();
-                self.smart_media_panel.set_busy(false);
                 self.smart_media_panel.set_error(None);
                 let display_name = Path::new(&media.asset_path)
                     .file_name()
@@ -1143,12 +1147,20 @@ impl ShellState {
                 relinked_count,
                 remaining_missing_count: _,
             } => {
+                self.media_requests_in_flight = self.media_requests_in_flight.saturating_sub(1);
+                self.media_pending_relink_path = None;
+                self.sync_media_busy();
+                let is_stale = self
+                    .active_mirror
+                    .as_ref()
+                    .is_none_or(|m| m.project_dir() != mirror.project_dir());
+                if is_stale {
+                    return;
+                }
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
-                self.media_relink_input = TextEdit::default();
-                self.smart_media_panel.set_busy(false);
                 self.smart_media_panel.set_error(None);
                 let notice = if relinked_count > 0 {
                     let mut args = FluentArgs::new();
@@ -1167,11 +1179,19 @@ impl ShellState {
                 consolidated_count,
                 already_local_count: _,
             } => {
+                self.media_requests_in_flight = self.media_requests_in_flight.saturating_sub(1);
+                self.sync_media_busy();
+                let is_stale = self
+                    .active_mirror
+                    .as_ref()
+                    .is_none_or(|m| m.project_dir() != mirror.project_dir());
+                if is_stale {
+                    return;
+                }
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
-                self.smart_media_panel.set_busy(false);
                 self.smart_media_panel.set_error(None);
                 let notice = if consolidated_count > 0 {
                     let mut args = FluentArgs::new();
@@ -1193,9 +1213,23 @@ impl ShellState {
                     BridgeActionErrorKind::ImportMedia
                         | BridgeActionErrorKind::RelinkMedia
                         | BridgeActionErrorKind::ConsolidateMedia
-                        | BridgeActionErrorKind::MediaStatus
                 ) {
-                    self.smart_media_panel.set_busy(false);
+                    self.media_requests_in_flight = self.media_requests_in_flight.saturating_sub(1);
+                    self.sync_media_busy();
+                    if kind == BridgeActionErrorKind::ImportMedia
+                        && let Some(pending) = self.media_pending_import_path.take()
+                        && self.media_import_input.text.is_empty()
+                    {
+                        self.media_import_input = TextEdit::default();
+                        self.media_import_input.text = pending;
+                    }
+                    if kind == BridgeActionErrorKind::RelinkMedia
+                        && let Some(pending) = self.media_pending_relink_path.take()
+                        && self.media_relink_input.text.is_empty()
+                    {
+                        self.media_relink_input = TextEdit::default();
+                        self.media_relink_input.text = pending;
+                    }
                 }
                 let localized_reason = localize_client_error_reason(&self.catalog, &reason);
                 let mut args = FluentArgs::new();
@@ -1232,7 +1266,6 @@ impl ShellState {
                     BridgeActionErrorKind::ImportMedia => "media-import-failed",
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
-                    BridgeActionErrorKind::MediaStatus => "media-status-failed",
                 };
                 let msg = self.catalog.lookup_args(key, &args);
                 self.error_banner = Some(msg.clone());
@@ -1242,7 +1275,6 @@ impl ShellState {
                     BridgeActionErrorKind::ImportMedia
                         | BridgeActionErrorKind::RelinkMedia
                         | BridgeActionErrorKind::ConsolidateMedia
-                        | BridgeActionErrorKind::MediaStatus
                 ) {
                     self.smart_media_panel.set_notice(None);
                     self.smart_media_panel.set_error(Some(msg.clone()));
@@ -2385,28 +2417,47 @@ impl ShellState {
         }
     }
 
+    fn reset_media_panel_state(&mut self) {
+        self.smart_media_panel.reset();
+        self.media_import_input = TextEdit::default();
+        self.media_relink_input = TextEdit::default();
+        self.media_requests_in_flight = 0;
+        self.media_pending_import_path = None;
+        self.media_pending_relink_path = None;
+    }
+
+    fn sync_media_busy(&mut self) {
+        self.smart_media_panel
+            .set_busy(self.media_requests_in_flight > 0);
+    }
+
     fn dispatch_media_bridge_command(&mut self, cmd: BridgeCommand) {
         self.error_banner = None;
         self.smart_media_panel.set_error(None);
         self.smart_media_panel.set_notice(None);
+        self.media_requests_in_flight = self.media_requests_in_flight.saturating_add(1);
+        self.sync_media_busy();
         if cfg!(debug_assertions) && self.headless {
             if let Some(ev) = self.bridge.send_blocking(cmd, Duration::from_secs(5)) {
                 self.apply_bridge_event(ev);
+            } else {
+                self.media_requests_in_flight = self.media_requests_in_flight.saturating_sub(1);
+                self.sync_media_busy();
             }
         } else {
-            self.smart_media_panel.set_busy(true);
             // Keep release 120Hz UI frames strictly non-blocking during media I/O.
             self.bridge.send_async(cmd);
         }
     }
 
     pub(crate) fn trigger_import_media(&mut self) {
-        if self.active_mirror.is_none() {
+        if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
             return;
         }
-        let raw_input = self.media_import_input.text.trim();
-        let candidate_raw = if !raw_input.is_empty() {
-            raw_input.to_string()
+        let raw_input = self.media_import_input.text.trim().to_string();
+        let used_typed = !raw_input.is_empty();
+        let candidate_raw = if used_typed {
+            raw_input.clone()
         } else if let Some(default_path) = &self.default_media_import_path {
             default_path.to_string_lossy().into_owned()
         } else {
@@ -2414,6 +2465,12 @@ impl ShellState {
         };
         match validate_media_input_path(&candidate_raw) {
             Ok(source_path) => {
+                if used_typed {
+                    self.media_pending_import_path = Some(raw_input);
+                    self.media_import_input = TextEdit::default();
+                } else {
+                    self.media_pending_import_path = None;
+                }
                 self.dispatch_media_bridge_command(BridgeCommand::ImportMedia { source_path });
             }
             Err(err) => {
@@ -2425,12 +2482,13 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_relink_missing_media(&mut self) {
-        if self.active_mirror.is_none() {
+        if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
             return;
         }
-        let raw_input = self.media_relink_input.text.trim();
-        let candidate_raw = if !raw_input.is_empty() {
-            raw_input.to_string()
+        let raw_input = self.media_relink_input.text.trim().to_string();
+        let used_typed = !raw_input.is_empty();
+        let candidate_raw = if used_typed {
+            raw_input.clone()
         } else if let Some(default_path) = &self.default_media_relink_path {
             default_path.to_string_lossy().into_owned()
         } else {
@@ -2438,6 +2496,12 @@ impl ShellState {
         };
         match validate_media_input_path(&candidate_raw) {
             Ok(search_dir) => {
+                if used_typed {
+                    self.media_pending_relink_path = Some(raw_input);
+                    self.media_relink_input = TextEdit::default();
+                } else {
+                    self.media_pending_relink_path = None;
+                }
                 self.dispatch_media_bridge_command(BridgeCommand::RelinkMissingMedia {
                     search_dir,
                     require_checksum_match: false,
@@ -2452,7 +2516,7 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_consolidate_media(&mut self) {
-        if self.active_mirror.is_none() {
+        if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
             return;
         }
         self.dispatch_media_bridge_command(BridgeCommand::ConsolidateMedia {
@@ -8022,5 +8086,141 @@ mod tests {
         state.select_deliverable("deliv-zz-other".to_string());
         assert_eq!(state.pending_select_copy_doc_id, None);
         assert_eq!(state.copy_doc_editor.active_copy_doc_id(), Some("copy-other"));
+    }
+
+    #[test]
+    fn stale_media_bridge_events_do_not_clobber_active_project_and_connected_resets_media_panel() {
+        let mut state = make_disconnected_shell(None);
+        let proj_a = PathBuf::from("/tmp/zonda-test-media-a");
+        let proj_b = PathBuf::from("/tmp/zonda-test-media-b");
+        state.active_mirror = Some(make_test_mirror(&proj_a, "Media A"));
+        state.media_requests_in_flight = 3;
+        state.sync_media_busy();
+
+        let dummy_media = zonda_doc::SmartMedia {
+            id: "media-stale".to_string(),
+            kind: zonda_doc::MediaKind::Image,
+            storage: zonda_doc::MediaStorage::CopiedAsset,
+            asset_path: "assets/stale.png".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 120,
+            width: 32,
+            height: 32,
+            duration: None,
+        };
+
+        // Stale MediaImported, MediaRelinked, and MediaConsolidated from proj_b must NOT overwrite
+        // active proj_a mirror or set notices, while still decrementing in-flight counts.
+        state.apply_bridge_event(BridgeEvent::MediaImported {
+            mirror: make_test_mirror(&proj_b, "Media B"),
+            ws_live: true,
+            command_registry: None,
+            media: dummy_media,
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+            Some(proj_a.as_path())
+        );
+        assert_eq!(state.smart_media_panel.notice(), None);
+        assert_eq!(state.media_requests_in_flight, 2);
+        assert!(state.smart_media_panel.busy());
+
+        state.apply_bridge_event(BridgeEvent::MediaRelinked {
+            mirror: make_test_mirror(&proj_b, "Media B"),
+            ws_live: true,
+            command_registry: None,
+            relinked_count: 1,
+            remaining_missing_count: 0,
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+            Some(proj_a.as_path())
+        );
+        assert_eq!(state.smart_media_panel.notice(), None);
+        assert_eq!(state.media_requests_in_flight, 1);
+        assert!(state.smart_media_panel.busy());
+
+        state.apply_bridge_event(BridgeEvent::MediaConsolidated {
+            mirror: make_test_mirror(&proj_b, "Media B"),
+            ws_live: true,
+            command_registry: None,
+            consolidated_count: 1,
+            already_local_count: 0,
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+            Some(proj_a.as_path())
+        );
+        assert_eq!(state.smart_media_panel.notice(), None);
+        assert_eq!(state.media_requests_in_flight, 0);
+        assert!(!state.smart_media_panel.busy());
+
+        // Populate media panel inputs/notice on proj_a, then reconnect onto proj_b via Connected.
+        state.media_import_input.text = "/tmp/old_import.png".to_string();
+        state.media_relink_input.text = "/tmp/old_relink".to_string();
+        state
+            .smart_media_panel
+            .set_notice(Some("Imported old".to_string()));
+        state.smart_media_panel.set_error(Some("Old error".to_string()));
+        state.media_requests_in_flight = 1;
+        state.sync_media_busy();
+
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 99,
+            port: 9100,
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&proj_b, "Media B")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+            Some(proj_b.as_path())
+        );
+        assert!(state.media_import_input.text.is_empty());
+        assert!(state.media_relink_input.text.is_empty());
+        assert_eq!(state.smart_media_panel.notice(), None);
+        assert_eq!(state.smart_media_panel.error(), None);
+        assert!(!state.smart_media_panel.busy());
+        assert_eq!(state.media_requests_in_flight, 0);
+    }
+
+    #[test]
+    fn media_in_flight_guard_blocks_duplicate_submits_and_restores_input_on_error() {
+        let mut state = make_disconnected_shell(None);
+        let proj = PathBuf::from("/tmp/zonda-test-media-inflight");
+        state.active_mirror = Some(make_test_mirror(&proj, "Inflight Proj"));
+        state.media_import_input.text = "/tmp/studio/hero.png".to_string();
+
+        // First trigger clears input immediately, increments in-flight counter, and marks busy.
+        state.trigger_import_media();
+        assert_eq!(state.media_requests_in_flight, 1);
+        assert!(state.smart_media_panel.busy());
+        assert!(state.media_import_input.text.is_empty());
+
+        // Second concurrent trigger while busy is ignored (input left untouched, counter stays 1).
+        state.media_import_input.text = "/tmp/studio/second.png".to_string();
+        state.trigger_import_media();
+        assert_eq!(state.media_requests_in_flight, 1);
+        assert_eq!(state.media_import_input.text, "/tmp/studio/second.png");
+
+        // Concurrent consolidate/relink also ignored while busy.
+        state.trigger_consolidate_media();
+        state.trigger_relink_missing_media();
+        assert_eq!(state.media_requests_in_flight, 1);
+
+        // If input is empty when ImportMedia error returns, original submitted path is restored.
+        state.media_import_input = TextEdit::default();
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::ImportMedia,
+            reason: "file not found".to_string(),
+        });
+        assert_eq!(state.media_requests_in_flight, 0);
+        assert!(!state.smart_media_panel.busy());
+        assert_eq!(state.media_import_input.text, "/tmp/studio/hero.png");
+        assert!(state.smart_media_panel.error().is_some());
     }
 }
