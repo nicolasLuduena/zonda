@@ -1224,6 +1224,20 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("layers::localize_layer_tree_action_error")
         impl.symbol("layout::WorkspaceLayout")
         impl.symbol("layout::WorkspaceMode")
+        impl.symbol("media::MediaInputError")
+        impl.symbol("media::MediaStorageBadge")
+        impl.symbol("media::SmartMediaListItem")
+        impl.symbol("media::SmartMediaPanelState")
+        impl.symbol("media::count_linked_media")
+        impl.symbol("media::display_media_path")
+        impl.symbol("media::format_media_size")
+        impl.symbol("media::list_project_smart_media")
+        impl.symbol("media::media_item_element_key")
+        impl.symbol("media::media_kind_label_key")
+        impl.symbol("media::media_missing_badge_key")
+        impl.symbol("media::media_storage_badge_key")
+        impl.symbol("media::missing_media_reason_key")
+        impl.symbol("media::validate_media_input_path")
         impl.symbol("theme::DirectionCTheme")
         impl.symbol("daemon::DaemonConnection")
         impl.symbol("daemon::ReadOnlyMirror")
@@ -1333,6 +1347,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
     ]
 }
 
@@ -1378,6 +1393,8 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
+        impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
     ]
 }
 
@@ -1439,6 +1456,8 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
+        impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
     ]
 }
 
@@ -1483,6 +1502,8 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
         impl.file("crates/zonda-media/tests/acceptance_relink_and_consolidate.rs")
         impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
         impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
+        impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
     ]
 }
 
@@ -1512,6 +1533,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
+        impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
     ]
 }
 
@@ -1548,6 +1570,8 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
+        impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
     ]
 }
 
@@ -1570,6 +1594,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
     ]
 }
 

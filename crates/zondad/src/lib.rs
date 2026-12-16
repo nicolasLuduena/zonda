@@ -53,7 +53,7 @@ pub use protocol::{
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRecord, ExportJobRefRequest, ExportJobResponse,
-    ExportStartRequest, HealthResponse,
+    ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
     InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,

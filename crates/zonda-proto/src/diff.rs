@@ -550,6 +550,12 @@ pub enum DiffOp {
         #[serde(default)]
         reverted: bool,
     },
+    SmartMediaAdded {
+        media: SmartMedia,
+    },
+    SmartMediaRemoved {
+        media_id: String,
+    },
     SmartMediaUpdated {
         old_media: SmartMedia,
         new_media: SmartMedia,
@@ -1231,6 +1237,14 @@ impl DiffOp {
                         reason: "removed_words count must equal transcript word_count difference",
                     });
                 }
+                Ok(())
+            }
+            Self::SmartMediaAdded { media } => {
+                media.validate()?;
+                Ok(())
+            }
+            Self::SmartMediaRemoved { media_id } => {
+                validate_identifier(media_id, "diff.media_id")?;
                 Ok(())
             }
             Self::SmartMediaUpdated {

@@ -21,6 +21,8 @@ pub mod i18n;
 pub mod layers;
 mod layers_view;
 pub mod layout;
+pub mod media;
+mod media_view;
 pub mod palette;
 pub mod playback;
 pub mod safe_zones;

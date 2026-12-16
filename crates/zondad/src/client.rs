@@ -30,7 +30,7 @@ use crate::protocol::{
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse,
+    HealthResponse, ImportMediaRequest, ImportMediaResponse,
     InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
@@ -291,6 +291,14 @@ impl DaemonClient {
             project_dir: project_dir.to_string_lossy().into_owned(),
         };
         self.request_json(Method::POST, "/v1/projects/redo", &req)
+            .await
+    }
+
+    pub async fn import_media(
+        &self,
+        req: &ImportMediaRequest,
+    ) -> Result<ImportMediaResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/projects/media/import", req)
             .await
     }
 

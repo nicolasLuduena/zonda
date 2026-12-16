@@ -260,12 +260,14 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             removed_words: _,
             reverted: _,
         }
+        | DiffOp::SmartMediaAdded { media: _ }
         | DiffOp::SmartMediaUpdated {
             old_media: _,
             new_media: _,
         } => true,
         DiffOp::CompositionRemoved { composition_id: _ }
         | DiffOp::DeliverableRemoved { deliverable_id: _ }
+        | DiffOp::SmartMediaRemoved { media_id: _ }
         | DiffOp::PageRemoved {
             composition_id: _,
             index: _,
@@ -654,6 +656,10 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             removed_words: removed_words.clone(),
             reverted: !*reverted,
         }),
+        DiffOp::SmartMediaAdded { media } => Some(DiffOp::SmartMediaRemoved {
+            media_id: media.id.clone(),
+        }),
+        DiffOp::SmartMediaRemoved { media_id: _ } => None,
         DiffOp::SmartMediaUpdated {
             old_media,
             new_media,

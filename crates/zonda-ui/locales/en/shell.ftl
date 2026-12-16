@@ -486,3 +486,51 @@ copy-template-name-reels-caption = Instagram Reels Caption
 copy-template-name-shorts-post = YouTube Shorts Copy
 copy-template-name-linkedin-post = LinkedIn Post
 copy-template-name-carousel-slides = Carousel Slide Copy
+
+# Left Sidebar Smart Media assets, Missing Media banner, Relink & Consolidate (U3c)
+media-storage-copied = Copied
+media-storage-reflinked = Reflinked
+media-storage-linked = Linked
+media-kind-image = Image
+media-kind-video = Video
+media-kind-audio = Audio
+media-missing-reason-not-found = Source file not found
+media-missing-reason-unsafe-path = Unsafe source path
+media-missing-reason-not-a-file = Target is not a file
+media-missing-reason-unreadable = Source file unreadable
+media-import-path-placeholder = Local media file path…
+media-import-button = + Import Media
+media-import-tooltip = Import a local image, audio, or video non-destructively via zondad
+media-empty-hint = No Smart Media imported yet. Import a local image, audio, or video above.
+media-missing-banner-title = Missing Media
+media-missing-banner-count = { $count ->
+    [one] 1 missing
+   *[other] { $count } missing
+}
+media-missing-banner-subtitle = Linked source files moved or vanished. Relink from a folder or consolidate into the project.
+media-missing-pill-badge = ! { $count } missing
+media-missing-item-badge = Missing
+media-relink-path-placeholder = Relink folder or file path…
+media-relink-button = Relink Missing Media
+media-relink-tooltip = Scan a folder or file to relink missing media without mutating source files
+media-consolidate-button = Consolidate Into Project
+media-consolidate-tooltip = Copy or reflink external linked media into project assets/
+media-import-success-notice = Imported { $name }
+media-relink-success-notice = { $count ->
+    [one] Relinked 1 media asset
+   *[other] Relinked { $count } media assets
+}
+media-relink-none-notice = No matching missing media found in that location.
+media-consolidate-success-notice = { $count ->
+    [one] Consolidated 1 media asset into assets/
+   *[other] Consolidated { $count } media assets into assets/
+}
+media-consolidate-already-local-notice = All project media assets are already stored in assets/.
+media-import-failed = Could not import media: { $reason }
+media-relink-failed = Could not relink missing media: { $reason }
+media-consolidate-failed = Could not consolidate media: { $reason }
+media-status-failed = Could not check media status: { $reason }
+media-err-empty-path = Enter an absolute local file or folder path first.
+media-err-nul-byte = Media path cannot contain NUL characters.
+media-err-not-absolute = Media path must be an absolute local path.
+media-err-path-traversal = Media path cannot contain parent traversal segments.

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
 use zonda_doc::{
-    ExportFormat, MissingMedia, Project, ShaderParamValue, TranscriptAsset, TranscriptDocument,
+    ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
+    TranscriptDocument,
 };
 use zonda_engine::SnapshotMetadata;
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
@@ -591,6 +592,32 @@ pub struct SnapshotListResponse {
 pub struct SnapshotCreateResponse {
     pub project_dir: String,
     pub snapshot: SnapshotMetadata,
+}
+
+/// Request payload for `POST /v1/projects/media/import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMediaRequest {
+    pub project_dir: String,
+    pub source_path: String,
+    #[serde(default)]
+    pub media_id: Option<String>,
+    #[serde(default)]
+    pub asset_file_name: Option<String>,
+    #[serde(default)]
+    pub is_ai_generated: bool,
+}
+
+/// Response returned by `POST /v1/projects/media/import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMediaResponse {
+    pub project_dir: String,
+    pub media: SmartMedia,
+    pub missing_media: Vec<MissingMedia>,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }
 
 /// Response returned by `POST /v1/projects/media/status`.

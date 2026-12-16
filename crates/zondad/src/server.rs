@@ -19,17 +19,18 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_acp::{RenderedSessionContext, SessionContextLimits};
 use zonda_doc::{
-    CompositionKind, DocError, INTERNALS_DIR_NAME, PROJECT_FILE_NAME, ParseLimits,
-    init_project_in_dir, init_project_in_root, inspect_missing_media, load_project_dir_with_limits,
-    read_bounded_file,
+    ASSETS_DIR_NAME, CompositionKind, DocError, INTERNALS_DIR_NAME, MediaStorage,
+    PROJECT_FILE_NAME, ParseLimits, SmartMedia, init_project_in_dir, init_project_in_root,
+    inspect_missing_media, load_project_dir, load_project_dir_with_limits, read_bounded_file,
     read_copy_docs, resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
-    sha256_bytes, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
-    validate_identifier, validate_label, validate_no_traversal, verify_existing_child_within_root,
+    sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_copy_doc_content,
+    validate_copy_doc_path, validate_identifier, validate_label, validate_no_traversal,
+    verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
-    MediaError, RelinkOptions, consolidate_project_media, extract_audio_to_wav,
-    relink_missing_media_from_dir, relink_smart_media,
+    ImportOptions, MediaError, RelinkOptions, consolidate_project_media, extract_audio_to_wav,
+    relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
     ApplyCaptionStyleOptions, ApplyClipTransitionOptions, ApplyShaderFilterOptions,
@@ -63,7 +64,8 @@ use crate::protocol::{
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse, InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest,
+    HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
+    MediaStatusResponse, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
@@ -726,6 +728,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
                     .route("/v1/projects/undo", post(handle_undo))
                     .route("/v1/projects/redo", post(handle_redo))
+                    .route("/v1/projects/media/import", post(handle_media_import))
                     .route("/v1/projects/media/status", post(handle_media_status))
                     .route("/v1/projects/media/relink", post(handle_media_relink))
                     .route(
@@ -1320,6 +1323,252 @@ async fn handle_transcript_cut(
         transcript,
         removed_ranges,
         remaining_word_count,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+fn derive_media_id(source: &Path, existing: &BTreeMap<String, SmartMedia>) -> String {
+    let raw_stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset");
+    let sanitized: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    let slug: String = trimmed.chars().take(40).collect();
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() {
+        "media-asset".to_string()
+    } else {
+        format!("media-{slug}")
+    };
+
+    if !existing.contains_key(&base) {
+        return base;
+    }
+    let mut suffix: u32 = 2;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing.contains_key(&candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn snapshot_existing_asset_files(canonical_project: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut existing = std::collections::BTreeSet::new();
+    let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
+    if let Ok(entries) = fs::read_dir(&assets_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            existing.insert(path.clone());
+            if let Ok(canon) = fs::canonicalize(&path) {
+                existing.insert(canon);
+            }
+        }
+    }
+    existing
+}
+
+fn rollback_imported_asset_file(canonical_project: &Path, created_file: &Path) {
+    let Ok((canon_proj, persisted)) = load_project_dir(canonical_project) else {
+        return;
+    };
+    let Ok(canon_assets) = fs::canonicalize(canon_proj.join(ASSETS_DIR_NAME)) else {
+        return;
+    };
+    let Ok(canon_created) = fs::canonicalize(created_file) else {
+        return;
+    };
+    if !canon_created.starts_with(&canon_assets) {
+        return;
+    }
+    let mut referenced = std::collections::BTreeSet::new();
+    for media in persisted.media.values() {
+        if matches!(
+            media.storage,
+            MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset
+        ) {
+            let candidate = canon_proj.join(&media.asset_path);
+            referenced.insert(candidate.clone());
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                referenced.insert(canon);
+            }
+        }
+    }
+    let is_referenced = referenced.contains(created_file) || referenced.contains(&canon_created);
+    if !is_referenced {
+        let _ = fs::remove_file(&canon_created);
+    }
+}
+
+fn commit_imported_smart_media(
+    canonical_project: &Path,
+    engine: &mut ProjectEngine,
+    imported: &SmartMedia,
+    newly_created_asset: Option<&Path>,
+    timestamp: String,
+) -> Result<zonda_proto::DocumentDiff, DaemonError> {
+    let tx = match Transaction::single(
+        format!("Import smart media `{}`", imported.id),
+        Command::AddSmartMedia {
+            media: imported.clone(),
+        },
+    ) {
+        Ok(tx) => tx,
+        Err(err) => {
+            if let Some(created) = newly_created_asset {
+                rollback_imported_asset_file(canonical_project, created);
+            }
+            return Err(DaemonError::Proto(err));
+        }
+    };
+    match engine.commit(tx, timestamp) {
+        Ok(diff) => Ok(diff),
+        Err(err) => {
+            if let Some(created) = newly_created_asset {
+                rollback_imported_asset_file(canonical_project, created);
+            }
+            Err(DaemonError::Engine(err))
+        }
+    }
+}
+
+async fn handle_media_import(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ImportMediaResponse>, ApiError> {
+    let req: ImportMediaRequest = read_bounded_body_json(body).await?;
+    if req.source_path.trim().is_empty() || req.source_path.contains('\0') {
+        return Err(ApiError(DaemonError::InvalidMediaRequest {
+            reason: "source_path must be a non-empty valid path",
+        }));
+    }
+    let source_path = PathBuf::from(&req.source_path);
+    validate_no_traversal(&source_path)?;
+    if !source_path.is_absolute() {
+        return Err(ApiError(DaemonError::InvalidMediaRequest {
+            reason: "source_path must be an absolute path",
+        }));
+    }
+    if let Some(ref media_id) = req.media_id {
+        validate_identifier(media_id, "media_id")?;
+    }
+    if let Some(ref asset_name) = req.asset_file_name {
+        let _ = validate_asset_file_name(asset_name)?;
+    }
+
+    // Reject symlinks explicitly before reading or importing any image/video/audio source.
+    let lstat = fs::symlink_metadata(&source_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ApiError(DaemonError::Media(MediaError::Io {
+                path: source_path.clone(),
+                source: err,
+            }))
+        } else {
+            ApiError(DaemonError::Io {
+                path: source_path.clone(),
+                source: err,
+            })
+        }
+    })?;
+    if lstat.file_type().is_symlink() {
+        return Err(ApiError(DaemonError::Doc(DocError::PathTraversal {
+            path: source_path,
+        })));
+    }
+    if !lstat.is_file() {
+        return Err(ApiError(DaemonError::InvalidMediaRequest {
+            reason: "source_path must refer to a regular file",
+        }));
+    }
+
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let media_id = match req.media_id {
+        Some(id) => {
+            if session.engine.project().media.contains_key(&id) {
+                return Err(ApiError(DaemonError::Engine(EngineError::DuplicateId {
+                    kind: "smart_media",
+                    id,
+                })));
+            }
+            id
+        }
+        None => derive_media_id(&source_path, &session.engine.project().media),
+    };
+
+    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
+    let dir_for_import = canonical_dir.clone();
+    let src_for_import = source_path.clone();
+    let id_for_import = media_id.clone();
+    let options = ImportOptions {
+        asset_file_name: req.asset_file_name,
+        is_ai_generated: req.is_ai_generated,
+    };
+    let imported = tokio::task::spawn_blocking(move || {
+        smart_media_import(&dir_for_import, &src_for_import, &id_for_import, options)
+    })
+    .await
+    .map_err(|err| {
+        ApiError(DaemonError::Transport {
+            reason: format!("media import task failed: {err}"),
+        })
+    })?
+    .map_err(|err| ApiError(DaemonError::Media(err)))?;
+
+    let newly_created_asset = match imported.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            let candidate = canonical_dir.join(&imported.asset_path);
+            let existed = existing_assets_before.contains(&candidate)
+                || fs::canonicalize(&candidate)
+                    .ok()
+                    .is_some_and(|canon| existing_assets_before.contains(&canon));
+            if existed { None } else { Some(candidate) }
+        }
+        MediaStorage::PathReference => None,
+    };
+
+    let diff = commit_imported_smart_media(
+        &canonical_dir,
+        &mut session.engine,
+        &imported,
+        newly_created_asset.as_deref(),
+        now_rfc3339(),
+    )
+    .map_err(ApiError)?;
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+    let _ = session.refresh_hashes();
+    let missing_media =
+        inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(ImportMediaResponse {
+        project_dir: project_dir_str,
+        media: imported,
+        missing_media,
         base_revision,
         revision,
         diff,
@@ -3048,5 +3297,84 @@ impl IntoResponse for ApiError {
         resp.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zonda_doc::{MediaKind, sha256_file};
+
+    #[test]
+    fn commit_imported_smart_media_rolls_back_orphan_asset_on_failure_and_preserves_referenced() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (canonical_dir, mut project) = init_project_in_dir(
+            &tmp.path().join("rollback-import-proj"),
+            "Import Rollback",
+            "2026-12-16T08:00:00Z",
+        )
+        .expect("init project");
+
+        let assets_dir = canonical_dir.join(ASSETS_DIR_NAME);
+        fs::create_dir_all(&assets_dir).expect("mkdir assets");
+
+        let existing_file = assets_dir.join("existing.png");
+        fs::write(&existing_file, b"existing-asset-bytes").expect("write existing");
+        let existing_media = SmartMedia {
+            id: "media-dup".to_string(),
+            kind: MediaKind::Image,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: format!("{ASSETS_DIR_NAME}/existing.png"),
+            sha256: sha256_file(&existing_file).expect("existing sha"),
+            size_bytes: 20,
+            width: 32,
+            height: 32,
+            duration: None,
+        };
+        project
+            .media
+            .insert(existing_media.id.clone(), existing_media.clone());
+        zonda_doc::save_project_dir(&canonical_dir, &project).expect("save project");
+
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+
+        // 1. Newly created orphan file in assets/ must be removed when commit fails (DuplicateId).
+        let orphan_file = assets_dir.join("orphan.png");
+        fs::write(&orphan_file, b"orphan-asset-bytes").expect("write orphan");
+        let conflicting_media = SmartMedia {
+            id: "media-dup".to_string(),
+            kind: MediaKind::Image,
+            storage: MediaStorage::CopiedAsset,
+            asset_path: format!("{ASSETS_DIR_NAME}/orphan.png"),
+            sha256: sha256_file(&orphan_file).expect("orphan sha"),
+            size_bytes: 18,
+            width: 32,
+            height: 32,
+            duration: None,
+        };
+        let err = commit_imported_smart_media(
+            &canonical_dir,
+            &mut engine,
+            &conflicting_media,
+            Some(&orphan_file),
+            "2026-12-16T08:01:00Z".to_string(),
+        )
+        .expect_err("duplicate media_id commit must fail");
+        assert!(matches!(err, DaemonError::Engine(EngineError::DuplicateId { .. })));
+        assert!(
+            !orphan_file.exists(),
+            "newly created orphan asset must be removed on failed commit"
+        );
+        assert!(
+            existing_file.exists(),
+            "pre-existing referenced asset must never be deleted on failed commit"
+        );
+
+        // 2. Rollback helper must never delete a file that is referenced in persisted zonda.json.
+        rollback_imported_asset_file(&canonical_dir, &existing_file);
+        assert!(
+            existing_file.exists(),
+            "referenced asset in persisted zonda.json must stay intact"
+        );
     }
 }
