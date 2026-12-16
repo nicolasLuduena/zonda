@@ -352,6 +352,66 @@ fn document_replaced_rejects_missing_attached_copy_doc_so_resync_triggers() {
 }
 
 #[test]
+fn copy_doc_removed_rejects_missing_local_copy_doc_so_resync_triggers() {
+    let mut project = Project::new("Remove Check", "2026-12-15T00:00:00Z").expect("project");
+    let comp = Composition {
+        id: "comp-1".to_string(),
+        name: "Static".to_string(),
+        body: CompositionKind::Static {
+            pages: vec![zonda_doc::Page {
+                id: "page-1".to_string(),
+                name: "Slide 1".to_string(),
+                width: 100,
+                height: 100,
+                background: zonda_doc::ColorRgba::from_u8(0, 0, 0, 255),
+                layers: Vec::new(),
+            }],
+        },
+    };
+    project.compositions.insert(comp.id.clone(), comp);
+    project.deliverables.insert(
+        "deliv-1".to_string(),
+        Deliverable {
+            id: "deliv-1".to_string(),
+            name: "Card".to_string(),
+            composition_id: "comp-1".to_string(),
+            format: ExportFormat::Png,
+            width: 100,
+            height: 100,
+            copy_docs: vec![CopyDoc {
+                id: "doc-1".to_string(),
+                title: "Caption".to_string(),
+                path: "docs/caption.md".to_string(),
+                language: None,
+            }],
+        },
+    );
+
+    // Mirror initialized without `docs/caption.md` in local copy_docs map
+    let mut mirror = ReadOnlyMirror::from_parts(PathBuf::from("/tmp/p"), 0, project);
+    let tx = zonda_ui::daemon::TxResult {
+        project_dir: "/tmp/p".to_string(),
+        base_revision: 0,
+        revision: 1,
+        diff: DocumentDiff {
+            kind: DiffKind::Undo,
+            label: "remove copy doc".to_string(),
+            base_revision: 0,
+            revision: 1,
+            ops: vec![DiffOp::CopyDocRemoved {
+                deliverable_id: "deliv-1".to_string(),
+                copy_doc_id: "doc-1".to_string(),
+                path: "docs/caption.md".to_string(),
+            }],
+        },
+    };
+    assert!(
+        !mirror.apply_tx_result(&tx),
+        "CopyDocRemoved must fail incremental apply when local copy_docs lacks the removed path"
+    );
+}
+
+#[test]
 fn checkpoint_validation_errors_localize_cleanly_in_spanish_without_english_leakage() {
     let mut catalog = I18nCatalog::bundled().expect("bundled");
     catalog.set_locale("es").expect("set es");

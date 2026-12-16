@@ -105,7 +105,8 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         let restore_btn_label = s.catalog.lookup("time-travel-restore-btn");
         let restore_tooltip = s.catalog.lookup("time-travel-restore-tooltip");
         let selected_id = s.time_travel.selected_snapshot_id();
-        for (idx, snap) in visible.iter().enumerate() {
+        let visible_limit = s.time_travel.visible_limit();
+        for (idx, snap) in visible.iter().take(visible_limit).enumerate() {
             list_col = list_col.child(view_snapshot_card(
                 s,
                 idx,
@@ -114,6 +115,37 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
                 &restore_btn_label,
                 &restore_tooltip,
             ));
+        }
+        let remaining = visible.len().saturating_sub(visible_limit);
+        if remaining > 0 {
+            let mut more_args = FluentArgs::new();
+            more_args.set("count", remaining as i64);
+            let show_more_label = s.catalog.lookup_args("time-travel-show-more", &more_args);
+            list_col = list_col.child(
+                el().key("time-travel-show-more-btn")
+                    .role("button")
+                    .label(show_more_label.clone())
+                    .focusable(true)
+                    .w_full()
+                    .h(30.0)
+                    .px(12.0)
+                    .radius(6.0)
+                    .fill(t.bg_surface_raised)
+                    .hover_fill(t.bg_surface_hover)
+                    .border(1.0, t.border_strong)
+                    .center()
+                    .motion(motion::SNAPPY)
+                    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.time_travel.show_more();
+                    })
+                    .child(
+                        text(show_more_label)
+                            .truncate()
+                            .font(DirectionCTheme::sans(11.5, 600.0))
+                            .color(t.text_primary),
+                    ),
+            );
         }
     }
 

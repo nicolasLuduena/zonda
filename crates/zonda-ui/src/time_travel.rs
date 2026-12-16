@@ -5,6 +5,9 @@ pub use crate::daemon::{TimeTravelSnapshot, TimeTravelSnapshotKind};
 /// Maximum UTF-8 byte length accepted for a user-named Time Travel Snapshot label.
 pub const MAX_CHECKPOINT_LABEL_BYTES: usize = 256;
 
+/// Initial number of snapshot rows rendered in the Time Travel drawer before progressive expansion.
+pub const INITIAL_DRAWER_VISIBLE_SNAPSHOTS: usize = 50;
+
 /// Stable UI element key for the named checkpoint input field inside the Time Travel drawer.
 pub const TIME_TRAVEL_LABEL_INPUT_KEY: &str = "time-travel-label-input";
 
@@ -45,14 +48,29 @@ pub struct SnapshotRowView {
 }
 
 /// Pure, deterministic state machine for the Studio Time Travel Snapshot drawer.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeTravelState {
     open: bool,
     snapshots: Vec<TimeTravelSnapshot>,
     filter: SnapshotFilter,
+    visible_limit: usize,
     selected_snapshot_id: Option<String>,
     notice: Option<String>,
     error: Option<String>,
+}
+
+impl Default for TimeTravelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            snapshots: Vec::new(),
+            filter: SnapshotFilter::default(),
+            visible_limit: INITIAL_DRAWER_VISIBLE_SNAPSHOTS,
+            selected_snapshot_id: None,
+            notice: None,
+            error: None,
+        }
+    }
 }
 
 impl TimeTravelState {
@@ -70,12 +88,14 @@ impl TimeTravelState {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS;
         self.error = None;
     }
 
     pub fn toggle(&mut self) -> bool {
         self.open = !self.open;
         if !self.open {
+            self.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS;
             self.error = None;
         }
         self.open
@@ -107,6 +127,28 @@ impl TimeTravelState {
             .collect()
     }
 
+    /// Maximum number of matching snapshot cards rendered before the "Show more" control.
+    pub fn visible_limit(&self) -> usize {
+        self.visible_limit
+    }
+
+    /// Expands the rendered drawer window by [`INITIAL_DRAWER_VISIBLE_SNAPSHOTS`] rows.
+    pub fn show_more(&mut self) {
+        self.visible_limit = self
+            .visible_limit
+            .saturating_add(INITIAL_DRAWER_VISIBLE_SNAPSHOTS);
+    }
+
+    /// Returns how many snapshots match the current filter beyond [`Self::visible_limit`].
+    pub fn remaining_hidden_count(&self) -> usize {
+        let matching = self
+            .snapshots
+            .iter()
+            .filter(|s| self.filter.matches(s.kind))
+            .count();
+        matching.saturating_sub(self.visible_limit)
+    }
+
     /// Returns `(total, named, auto)` snapshot counts across all loaded entries.
     pub fn counts(&self) -> (usize, usize, usize) {
         let mut named = 0usize;
@@ -126,6 +168,7 @@ impl TimeTravelState {
 
     pub fn set_filter(&mut self, filter: SnapshotFilter) {
         self.filter = filter;
+        self.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS;
     }
 
     pub fn selected_snapshot_id(&self) -> Option<&str> {
@@ -160,6 +203,7 @@ impl TimeTravelState {
 
     pub fn clear_for_project_switch(&mut self) {
         self.snapshots.clear();
+        self.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS;
         self.selected_snapshot_id = None;
         self.notice = None;
         self.error = None;
@@ -194,21 +238,70 @@ pub fn validate_checkpoint_label(raw: &str) -> Result<String, &'static str> {
     Ok(raw.trim().to_string())
 }
 
-/// Validates a snapshot identifier before sending a restore request to the daemon.
-pub fn validate_snapshot_id(raw: &str) -> Result<&str, &'static str> {
+/// Returns the Fluent `.ftl` error key when `raw` is not a valid snapshot identifier, or `None`
+/// when valid.
+pub fn snapshot_id_error_key(raw: &str) -> Option<&'static str> {
     if raw.is_empty() || raw.len() > MAX_SNAPSHOT_ID_BYTES {
-        return Err("snapshot_id must be non-empty and within length bounds");
+        return Some("time-travel-err-id-bounds");
     }
     if raw.contains("..") || raw.starts_with('.') {
-        return Err("snapshot_id cannot contain path traversal segments");
+        return Some("time-travel-err-id-traversal");
     }
     if raw
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        Ok(raw)
+        None
     } else {
-        Err("snapshot_id must contain only ASCII letters, digits, '-', '_', or '.'")
+        Some("time-travel-err-id-charset")
+    }
+}
+
+/// Validates a snapshot identifier before sending a restore request to the daemon.
+pub fn validate_snapshot_id(raw: &str) -> Result<&str, &'static str> {
+    if let Some(key) = snapshot_id_error_key(raw) {
+        return Err(match key {
+            "time-travel-err-id-bounds" => "snapshot_id must be non-empty and within length bounds",
+            "time-travel-err-id-traversal" => "snapshot_id cannot contain path traversal segments",
+            _ => "snapshot_id must contain only ASCII letters, digits, '-', '_', or '.'",
+        });
+    }
+    Ok(raw)
+}
+
+/// Maps known internal client-side error sentinels into localized Fluent messages so English
+/// client validation/precondition text never leaks into non-English UI banners.
+pub fn localize_client_error_reason(catalog: &I18nCatalog, reason: &str) -> String {
+    let trimmed = reason.trim();
+    let stripped = trimmed
+        .strip_prefix("mirror diff apply failed:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let key = match stripped {
+        "no active project" | "no active project mirror" | "time-travel-err-no-active-project" => {
+            Some("time-travel-err-no-active-project")
+        }
+        "checkpoint label cannot contain control characters" | "time-travel-err-label-control" => {
+            Some("time-travel-err-label-control")
+        }
+        "checkpoint label cannot be empty" | "time-travel-err-label-empty" => {
+            Some("time-travel-err-label-empty")
+        }
+        "checkpoint label exceeds 256 UTF-8 bytes" | "time-travel-err-label-too-long" => {
+            Some("time-travel-err-label-too-long")
+        }
+        "snapshot_id must be non-empty and within length bounds" | "time-travel-err-id-bounds" => {
+            Some("time-travel-err-id-bounds")
+        }
+        "snapshot_id cannot contain path traversal segments"
+        | "time-travel-err-id-traversal" => Some("time-travel-err-id-traversal"),
+        "snapshot_id must contain only ASCII letters, digits, '-', '_', or '.'"
+        | "time-travel-err-id-charset" => Some("time-travel-err-id-charset"),
+        _ => None,
+    };
+    match key {
+        Some(ftl_key) => catalog.lookup(ftl_key),
+        None => reason.to_string(),
     }
 }
 
@@ -438,5 +531,80 @@ mod tests {
         };
         let row = build_snapshot_summary(&catalog, &snap, false);
         assert_eq!(row.revision_badge, format!("Rev {}", u64::MAX));
+    }
+
+    #[test]
+    fn drawer_visible_limit_bounds_large_snapshot_lists_and_resets_on_filter_or_close() {
+        let mut state = TimeTravelState::new();
+        let snaps: Vec<TimeTravelSnapshot> = (0..120u64)
+            .map(|i| TimeTravelSnapshot {
+                snapshot_id: format!("snap-{i:04}"),
+                label: format!("Checkpoint {i}"),
+                kind: if i % 2 == 0 {
+                    TimeTravelSnapshotKind::Named
+                } else {
+                    TimeTravelSnapshotKind::Auto
+                },
+                created_at: "2026-12-15T10:00:00Z".to_string(),
+                revision: i,
+                uncompressed_bytes: 256,
+                compressed_bytes: 128,
+                payload_sha256: "a".repeat(64),
+            })
+            .collect();
+        state.open();
+        state.set_snapshots(snaps);
+
+        assert_eq!(state.visible_limit(), INITIAL_DRAWER_VISIBLE_SNAPSHOTS);
+        assert_eq!(
+            state.remaining_hidden_count(),
+            120 - INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+        );
+
+        state.show_more();
+        assert_eq!(state.visible_limit(), INITIAL_DRAWER_VISIBLE_SNAPSHOTS * 2);
+        assert_eq!(
+            state.remaining_hidden_count(),
+            120 - INITIAL_DRAWER_VISIBLE_SNAPSHOTS * 2
+        );
+
+        // Changing filter or closing resets the window back to the initial page size.
+        state.set_filter(SnapshotFilter::Named);
+        assert_eq!(state.visible_limit(), INITIAL_DRAWER_VISIBLE_SNAPSHOTS);
+        assert_eq!(
+            state.remaining_hidden_count(),
+            60 - INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+        );
+
+        state.show_more();
+        assert_eq!(state.remaining_hidden_count(), 0);
+        state.close();
+        assert_eq!(state.visible_limit(), INITIAL_DRAWER_VISIBLE_SNAPSHOTS);
+    }
+
+    #[test]
+    fn snapshot_id_and_client_error_reasons_localize_in_spanish() {
+        let mut catalog = I18nCatalog::bundled().expect("bundled");
+        catalog.set_locale("es").expect("set es");
+
+        for bad_id in ["", "../escape", "bad/id", &"a".repeat(200)] {
+            let key = snapshot_id_error_key(bad_id).expect("invalid snapshot_id must yield key");
+            let localized = catalog.lookup(key);
+            assert_ne!(localized, key, "Spanish catalog missing `{key}`");
+            assert!(
+                !localized.contains("snapshot_id"),
+                "Spanish snapshot_id error must not leak English, got: `{localized}`"
+            );
+        }
+
+        let no_proj = localize_client_error_reason(&catalog, "no active project");
+        assert_eq!(no_proj, catalog.lookup("time-travel-err-no-active-project"));
+        assert!(!no_proj.contains("no active project"));
+
+        let wrapped = localize_client_error_reason(
+            &catalog,
+            "mirror diff apply failed: time-travel-err-id-traversal",
+        );
+        assert_eq!(wrapped, catalog.lookup("time-travel-err-id-traversal"));
     }
 }

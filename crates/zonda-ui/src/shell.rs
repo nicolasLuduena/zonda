@@ -34,6 +34,7 @@ use crate::playback::{
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::time_travel::{
     TIME_TRAVEL_LABEL_INPUT_KEY, TimeTravelState, checkpoint_label_error_key,
+    localize_client_error_reason, snapshot_id_error_key,
 };
 use crate::time_travel_view::{
     is_time_travel_shortcut, view_copy_docs_panel, view_time_travel_drawer,
@@ -456,6 +457,7 @@ impl ShellState {
                     self.plugins_catalog = plugins_catalog;
                 }
                 self.error_banner = None;
+                self.time_travel.set_error(None);
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -489,6 +491,7 @@ impl ShellState {
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
+                self.time_travel.set_error(None);
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
@@ -549,8 +552,9 @@ impl ShellState {
                 self.time_travel.set_notice(Some(notice));
             }
             BridgeEvent::ActionError { kind, reason } => {
+                let localized_reason = localize_client_error_reason(&self.catalog, &reason);
                 let mut args = FluentArgs::new();
-                args.set("reason", reason);
+                args.set("reason", localized_reason);
                 let key = match kind {
                     BridgeActionErrorKind::CreateProject => "switcher-create-failed",
                     BridgeActionErrorKind::OpenProject => "switcher-open-failed",
@@ -1295,6 +1299,24 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_restore_time_travel_snapshot(&mut self, snapshot_id: String) {
+        if self.active_mirror.is_none() {
+            let reason = self.catalog.lookup("time-travel-err-no-active-project");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("time-travel-restore-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        }
+        if let Some(err_key) = snapshot_id_error_key(&snapshot_id) {
+            let reason = self.catalog.lookup(err_key);
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("time-travel-restore-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        }
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
@@ -1302,10 +1324,16 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_undo_action(&mut self) {
+        self.error_banner = None;
+        self.time_travel.set_error(None);
+        self.time_travel.set_notice(None);
         self.dispatch_bridge_command(BridgeCommand::Undo);
     }
 
     pub(crate) fn trigger_redo_action(&mut self) {
+        self.error_banner = None;
+        self.time_travel.set_error(None);
+        self.time_travel.set_notice(None);
         self.dispatch_bridge_command(BridgeCommand::Redo);
     }
 
@@ -1345,10 +1373,10 @@ impl ShellState {
                 self.trigger_switch_project(path);
             }
             PaletteAction::Undo => {
-                self.dispatch_bridge_command(BridgeCommand::Undo);
+                self.trigger_undo_action();
             }
             PaletteAction::Redo => {
-                self.dispatch_bridge_command(BridgeCommand::Redo);
+                self.trigger_redo_action();
             }
             PaletteAction::OpenTimeTravel => {
                 self.open_time_travel_drawer(false, tx);
@@ -1496,11 +1524,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         };
         if s.is_daemon_command_enabled(command_id) {
             tx.instant();
-            s.dispatch_bridge_command(cmd);
+            match cmd {
+                BridgeCommand::Undo => s.trigger_undo_action(),
+                BridgeCommand::Redo => s.trigger_redo_action(),
+                other => s.dispatch_bridge_command(other),
+            }
             return true;
         }
     }
     if !s.palette.is_open()
+        && !s.time_travel.is_open()
         && s.video_playback.is_some()
         && !ev.mods.cmd
         && !ev.mods.ctrl

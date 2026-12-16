@@ -166,9 +166,9 @@ pub struct CommandRegistryResponse {
 /// Extensible daemon command registry holding validated [`CommandDescriptor`] entries.
 ///
 /// Ships only actions that exist on `main` today (`project.create`, `project.switch`, `edit.undo`,
-/// `edit.redo`, `brand_kit.apply`, `platform_preset.apply`); later slices (`U3e`, `U4e`, `U5d`)
-/// register additional descriptors via [`CommandRegistry::register`] without stubbing unbuilt
-/// features.
+/// `edit.redo`, `brand_kit.apply`, `platform_preset.apply`, `snapshot.open`, `snapshot.create`,
+/// `snapshot.restore`); later slices (`U3e`, `U4e`) register additional descriptors via
+/// [`CommandRegistry::register`] without stubbing unbuilt features.
 #[derive(Debug, Clone, Default)]
 pub struct CommandRegistry {
     commands: BTreeMap<String, CommandDescriptor>,

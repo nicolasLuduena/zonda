@@ -7,6 +7,10 @@ use crate::daemon::{
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 
+/// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
+/// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
+pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -20,7 +24,7 @@ pub enum PaletteAction {
     SwitchLocale { tag: String },
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { preset_id: String },
-    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`, `U5d`).
+    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`).
     DaemonCommand { id: String },
 }
 
@@ -209,8 +213,17 @@ pub fn build_palette_items_with_snapshots(
             shortcut: Some(format_shortcut_display("Mod+Shift+H")),
             keywords: vec![
                 "snapshot".to_string(),
-                "history".to_string(),
                 "time".to_string(),
+                "travel".to_string(),
+                "history".to_string(),
+                "checkpoint".to_string(),
+                "restore".to_string(),
+                "jump".to_string(),
+                "instantanea".to_string(),
+                "historial".to_string(),
+                "viaje".to_string(),
+                "tiempo".to_string(),
+                "restaurar".to_string(),
             ],
             enabled: false,
             action: PaletteAction::OpenTimeTravel,
@@ -221,7 +234,19 @@ pub fn build_palette_items_with_snapshots(
             category: catalog.lookup("cmd-category-history"),
             subtitle: None,
             shortcut: None,
-            keywords: vec!["snapshot".to_string(), "checkpoint".to_string()],
+            keywords: vec![
+                "snapshot".to_string(),
+                "checkpoint".to_string(),
+                "save".to_string(),
+                "backup".to_string(),
+                "create".to_string(),
+                "time".to_string(),
+                "travel".to_string(),
+                "instantanea".to_string(),
+                "crear".to_string(),
+                "punto".to_string(),
+                "guardar".to_string(),
+            ],
             enabled: false,
             action: PaletteAction::CreateTimeTravelSnapshot,
         });
@@ -297,7 +322,7 @@ pub fn build_palette_items_with_snapshots(
                 ]
             });
 
-        for snap in snapshots {
+        for snap in snapshots.iter().take(MAX_PALETTE_SNAPSHOT_ITEMS) {
             let mut title_args = FluentArgs::new();
             title_args.set("label", snap.label.clone());
             let title = catalog.lookup_args("cmd-snapshot-restore-item", &title_args);
@@ -827,6 +852,56 @@ mod tests {
         assert!(
             !restore_item.enabled,
             "snapshot restore items must be disabled when zondad registry is offline"
+        );
+    }
+
+    #[test]
+    fn offline_palette_matches_spanish_snapshot_keywords_and_caps_snapshot_expansion() {
+        let mut catalog = I18nCatalog::bundled().expect("bundled");
+        catalog.set_locale("es").expect("set es");
+
+        let snaps: Vec<TimeTravelSnapshot> = (0..200u64)
+            .map(|i| TimeTravelSnapshot {
+                snapshot_id: format!("snap-{i:04}"),
+                label: format!("Punto {i}"),
+                kind: TimeTravelSnapshotKind::Named,
+                created_at: "2026-12-15T12:00:00Z".to_string(),
+                revision: i,
+                uncompressed_bytes: 512,
+                compressed_bytes: 256,
+                payload_sha256: "a".repeat(64),
+            })
+            .collect();
+
+        let items = build_palette_items_with_snapshots(&catalog, None, &[], None, &snaps);
+        let restore_count = items
+            .iter()
+            .filter(|i| matches!(i.action, PaletteAction::RestoreTimeTravelSnapshot { .. }))
+            .count();
+        assert_eq!(
+            restore_count, MAX_PALETTE_SNAPSHOT_ITEMS,
+            "palette must cap expanded snapshot restore entries to preserve 120Hz filtering"
+        );
+
+        let by_instantanea = filter_palette_items(&items, "instantanea");
+        assert!(
+            by_instantanea
+                .iter()
+                .any(|m| m.item.id == "snapshot.open" && m.item.action == PaletteAction::OpenTimeTravel),
+            "offline Spanish query `instantanea` must find snapshot.open"
+        );
+        assert!(
+            by_instantanea.iter().any(|m| {
+                m.item.id == "snapshot.create"
+                    && m.item.action == PaletteAction::CreateTimeTravelSnapshot
+            }),
+            "offline Spanish query `instantanea` must find snapshot.create"
+        );
+
+        let by_historial = filter_palette_items(&items, "historial");
+        assert!(
+            by_historial.iter().any(|m| m.item.id == "snapshot.open"),
+            "offline Spanish query `historial` must find snapshot.open"
         );
     }
 }
