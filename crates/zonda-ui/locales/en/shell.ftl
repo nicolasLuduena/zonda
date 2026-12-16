@@ -386,3 +386,43 @@ chat-send-tooltip = Send prompt to active ACP agent
 chat-cancel = Cancel
 chat-cancel-tooltip = Cancel the in-flight ACP turn
 chat-action-failed = Chat request failed: { $reason }
+
+# Left Sidebar Hierarchical Layer Tree (U3b)
+layers-kind-image = Image
+layers-kind-text = Text
+layers-kind-image-label = Image layer
+layers-kind-text-label = Text layer
+layers-empty-no-composition = Add a composition to inspect and arrange its layers.
+layers-empty-page = No layers on this page yet.
+layers-empty-timed = No tracks in this timed composition yet.
+layers-timed-readonly-hint = Timed composition tracks (edit clips in Timeline).
+layers-page-count = { $count ->
+    [one] 1 layer
+   *[other] { $count } layers
+}
+layers-page-collapse-tooltip = Collapse { $name }
+layers-page-expand-tooltip = Expand { $name }
+layers-visibility-show = Show
+layers-visibility-hide = Hide
+layers-visibility-show-tooltip = Show layer { $name }
+layers-visibility-hide-tooltip = Hide layer { $name }
+layers-hidden-badge = Hidden
+layers-lock-lock = Lock
+layers-lock-unlock = Unlock
+layers-lock-lock-tooltip = Lock layer { $name }
+layers-lock-unlock-tooltip = Unlock layer { $name }
+layers-locked-badge = Locked
+layers-move-up-label = Move layer up
+layers-move-up-tooltip = Move { $name } forward in stacking order
+layers-move-down-label = Move layer down
+layers-move-down-tooltip = Move { $name } backward in stacking order
+layers-tx-toggle-visibility = Toggle layer visibility
+layers-tx-toggle-lock = Toggle layer lock
+layers-tx-reorder = Reorder layer
+layers-err-composition-not-found = Composition { $id } was not found in the project.
+layers-err-composition-not-static = Composition { $id } does not contain static pages.
+layers-err-page-not-found = Page { $pageId } was not found in composition { $compId }.
+layers-err-layer-not-found = Layer { $layerId } was not found on page { $pageId } in composition { $compId }.
+layers-err-layer-locked = Layer { $id } is locked and cannot be reordered.
+layers-err-reorder-bounds = Layer { $id } is already at the stacking boundary.
+layers-err-protocol = Could not construct valid layer transaction: { $reason }

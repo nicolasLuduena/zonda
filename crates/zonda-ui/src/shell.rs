@@ -43,6 +43,12 @@ use crate::export::{
     view_export_trigger_button,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::layers::{
+    LayerReorderDirection, LayerTreeActionError, LayersPanelState,
+    build_reorder_layer_transaction, build_toggle_layer_lock_transaction,
+    build_toggle_layer_visibility_transaction, localize_layer_tree_action_error,
+};
+use crate::layers_view::view_layers_sidebar_panel;
 use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
@@ -287,6 +293,7 @@ pub(crate) struct ShellState {
     pub(crate) deliverables_panel: DeliverablesPanelState,
     pub(crate) deliverables_create_input: TextEdit,
     pub(crate) deliverables_rename_input: TextEdit,
+    pub(crate) layers_panel: LayersPanelState,
     palette: PaletteState,
     palette_input: TextEdit,
     pub(crate) time_travel: TimeTravelState,
@@ -299,8 +306,8 @@ pub(crate) struct ShellState {
     live_metrics: LiveText,
     pub(crate) layout: WorkspaceLayout,
     dragging_splitter: Option<SplitterHandle>,
-    selected_composition_id: Option<String>,
-    selected_page_id: Option<String>,
+    pub(crate) selected_composition_id: Option<String>,
+    pub(crate) selected_page_id: Option<String>,
     pending_select_page_id: Option<String>,
     active_static_canvas: Option<ActiveStaticCanvas>,
     base_static_scene: Option<EvaluatedScene>,
@@ -320,7 +327,7 @@ pub(crate) struct ShellState {
     live_video_telemetry: LiveText,
     live_playhead_progress: Live<f32>,
     live_playhead_offset: Live<[f32; 2]>,
-    selected_timeline_clip: Option<SelectedTimelineClip>,
+    pub(crate) selected_timeline_clip: Option<SelectedTimelineClip>,
     pending_select_clip: Option<(String, String)>,
     cache_wakeup: WakeupSlot,
     timeline_cache_worker: TimelineCacheWorker,
@@ -465,6 +472,7 @@ impl ShellState {
             deliverables_panel: DeliverablesPanelState::new(),
             deliverables_create_input: TextEdit::default(),
             deliverables_rename_input: TextEdit::default(),
+            layers_panel: LayersPanelState::new(),
             palette: PaletteState::new(),
             palette_input: TextEdit::default(),
             time_travel: TimeTravelState::new(),
@@ -697,6 +705,7 @@ impl ShellState {
                     self.deliverables_panel.reset();
                     self.deliverables_create_input = TextEdit::default();
                     self.deliverables_rename_input = TextEdit::default();
+                    self.layers_panel.reset();
                     self.layout.selection_mut().selected_deliverable_id = None;
                     self.selected_composition_id = None;
                     self.selected_page_id = None;
@@ -1040,6 +1049,7 @@ impl ShellState {
     fn refresh_active_canvas(&mut self) {
         let Some(mirror) = self.active_mirror.as_ref() else {
             self.deliverables_panel.reset();
+            self.layers_panel.reset();
             self.active_static_canvas = None;
             self.base_static_scene = None;
             self.canvas_manipulation.clear_selection();
@@ -1128,6 +1138,8 @@ impl ShellState {
                 );
             }
             self.active_static_canvas = Some(canvas);
+            self.layers_panel
+                .reconcile_with_project(proj, self.selected_composition_id.as_deref());
             self.refresh_active_safe_zone_preset();
             return;
         }
@@ -1193,11 +1205,15 @@ impl ShellState {
                     resolve_selected_clip(proj, &comp_id, self.selected_timeline_clip.as_ref());
             }
 
+            self.layers_panel
+                .reconcile_with_project(proj, Some(comp_id.as_str()));
             let plan = collect_composition_cache_plan(mirror.project_dir(), proj, &comp_id);
             self.sync_timeline_media_cache(plan);
         } else {
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
+            self.layers_panel
+                .reconcile_with_project(proj, self.selected_composition_id.as_deref());
         }
 
         self.refresh_active_safe_zone_preset();
@@ -1423,6 +1439,134 @@ impl ShellState {
             }
             Err(err) => {
                 let reason = localize_deliverable_action_error(&self.catalog, &err);
+                let mut args = FluentArgs::new();
+                args.set("reason", reason);
+                self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
+            }
+        }
+    }
+
+    pub(crate) fn toggle_layer_container_collapsed(&mut self, container_id: String) {
+        let _ = self.layers_panel.toggle_collapsed(&container_id);
+    }
+
+    pub(crate) fn select_layer_page_from_tree(&mut self, page_id: String) {
+        self.select_slide_page(page_id);
+    }
+
+    pub(crate) fn select_layer_from_tree(&mut self, page_id: String, layer_id: String) {
+        if self.selected_page_id.as_deref() != Some(page_id.as_str()) {
+            self.selected_page_id = Some(page_id);
+            self.canvas_manipulation.clear_selection();
+            self.pending_layer_preview = None;
+            self.layout.selection_mut().selected_layer_id = None;
+            self.refresh_active_canvas();
+        }
+        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
+        if let Some((_, _, page)) = resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            selected_deliv,
+        ) {
+            let _ = self.canvas_manipulation.select_layer(page, &layer_id);
+            self.layout.selection_mut().selected_layer_id =
+                self.canvas_manipulation.selected_layer_id.clone();
+        }
+    }
+
+    pub(crate) fn select_timeline_clip_from_tree(&mut self, track_id: String, clip_id: String) {
+        self.select_timeline_clip(track_id, clip_id, false);
+    }
+
+    pub(crate) fn trigger_toggle_layer_visibility(
+        &mut self,
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+    ) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("layers-tx-toggle-visibility");
+        match build_toggle_layer_visibility_transaction(
+            mirror.project(),
+            &composition_id,
+            &page_id,
+            &layer_id,
+            tx_label,
+        ) {
+            Ok(tx) => {
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(err) => {
+                let reason = localize_layer_tree_action_error(&self.catalog, &err);
+                let mut args = FluentArgs::new();
+                args.set("reason", reason);
+                self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_toggle_layer_lock(
+        &mut self,
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+    ) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("layers-tx-toggle-lock");
+        match build_toggle_layer_lock_transaction(
+            mirror.project(),
+            &composition_id,
+            &page_id,
+            &layer_id,
+            tx_label,
+        ) {
+            Ok(tx) => {
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(err) => {
+                let reason = localize_layer_tree_action_error(&self.catalog, &err);
+                let mut args = FluentArgs::new();
+                args.set("reason", reason);
+                self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_reorder_layer(
+        &mut self,
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        direction: LayerReorderDirection,
+    ) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("layers-tx-reorder");
+        match build_reorder_layer_transaction(
+            mirror.project(),
+            &composition_id,
+            &page_id,
+            &layer_id,
+            direction,
+            tx_label,
+        ) {
+            Ok(tx) => {
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(
+                LayerTreeActionError::LayerLocked { layer_id: _ }
+                | LayerTreeActionError::ReorderOutOfBounds {
+                    layer_id: _,
+                    direction: _,
+                },
+            ) => {}
+            Err(err) => {
+                let reason = localize_layer_tree_action_error(&self.catalog, &err);
                 let mut args = FluentArgs::new();
                 args.set("reason", reason);
                 self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
@@ -3440,6 +3584,10 @@ fn view_resource_sections(s: &ShellState) -> El {
             && s.active_mirror.is_some()
         {
             sections = sections.child(view_deliverables_sidebar_panel(s));
+        }
+
+        if section == ResourceSection::Layers && is_selected {
+            sections = sections.child(view_layers_sidebar_panel(s));
         }
 
         if section == ResourceSection::BrandPresets && is_selected {

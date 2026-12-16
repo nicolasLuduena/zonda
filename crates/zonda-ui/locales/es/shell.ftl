@@ -386,3 +386,43 @@ chat-send-tooltip = Enviar orden al agente ACP activo
 chat-cancel = Cancelar
 chat-cancel-tooltip = Cancelar el turno ACP en curso
 chat-action-failed = Error en el chat: { $reason }
+
+# Árbol jerárquico de capas en la barra lateral izquierda (U3b)
+layers-kind-image = Imagen
+layers-kind-text = Texto
+layers-kind-image-label = Capa de imagen
+layers-kind-text-label = Capa de texto
+layers-empty-no-composition = Añade una composición para inspeccionar y ordenar sus capas.
+layers-empty-page = Aún no hay capas en esta página.
+layers-empty-timed = Aún no hay pistas en esta composición temporal.
+layers-timed-readonly-hint = Pistas de composición temporal (edita clips en la línea de tiempo).
+layers-page-count = { $count ->
+    [one] 1 capa
+   *[other] { $count } capas
+}
+layers-page-collapse-tooltip = Contraer { $name }
+layers-page-expand-tooltip = Expandir { $name }
+layers-visibility-show = Mostrar
+layers-visibility-hide = Ocultar
+layers-visibility-show-tooltip = Mostrar capa { $name }
+layers-visibility-hide-tooltip = Ocultar capa { $name }
+layers-hidden-badge = Oculta
+layers-lock-lock = Bloquear
+layers-lock-unlock = Desbloquear
+layers-lock-lock-tooltip = Bloquear capa { $name }
+layers-lock-unlock-tooltip = Desbloquear capa { $name }
+layers-locked-badge = Bloq.
+layers-move-up-label = Subir capa
+layers-move-up-tooltip = Subir { $name } en el orden de apilamiento
+layers-move-down-label = Bajar capa
+layers-move-down-tooltip = Bajar { $name } en el orden de apilamiento
+layers-tx-toggle-visibility = Alternar visibilidad de capa
+layers-tx-toggle-lock = Alternar bloqueo de capa
+layers-tx-reorder = Reordenar capa
+layers-err-composition-not-found = No se encontró la composición { $id } en el proyecto.
+layers-err-composition-not-static = La composición { $id } no contiene páginas estáticas.
+layers-err-page-not-found = No se encontró la página { $pageId } en la composición { $compId }.
+layers-err-layer-not-found = No se encontró la capa { $layerId } en la página { $pageId } de la composición { $compId }.
+layers-err-layer-locked = La capa { $id } está bloqueada y no puede reordenarse.
+layers-err-reorder-bounds = La capa { $id } ya está en el límite de apilamiento.
+layers-err-protocol = No se pudo construir una transacción de capa válida: { $reason }

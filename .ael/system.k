@@ -1180,6 +1180,31 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("export::view_export_drawer")
         impl.symbol("export::view_export_trigger_button")
         impl.symbol("i18n::I18nCatalog")
+        impl.symbol("layers::ActiveCompositionLayerTree")
+        impl.symbol("layers::CompositionLayerHierarchy")
+        impl.symbol("layers::LayerNodeKind")
+        impl.symbol("layers::LayerPageGroup")
+        impl.symbol("layers::LayerReorderDirection")
+        impl.symbol("layers::LayerTreeActionError")
+        impl.symbol("layers::LayerTreeEntry")
+        impl.symbol("layers::LayersPanelState")
+        impl.symbol("layers::TimedClipNode")
+        impl.symbol("layers::TimedTrackGroup")
+        impl.symbol("layers::build_active_composition_layer_tree")
+        impl.symbol("layers::build_reorder_layer_to_index_transaction")
+        impl.symbol("layers::build_reorder_layer_transaction")
+        impl.symbol("layers::build_toggle_layer_lock_transaction")
+        impl.symbol("layers::build_toggle_layer_visibility_transaction")
+        impl.symbol("layers::layer_item_key")
+        impl.symbol("layers::layer_lock_key")
+        impl.symbol("layers::layer_move_down_key")
+        impl.symbol("layers::layer_move_up_key")
+        impl.symbol("layers::layer_name_key")
+        impl.symbol("layers::layer_page_group_key")
+        impl.symbol("layers::layer_page_header_key")
+        impl.symbol("layers::layer_page_toggle_key")
+        impl.symbol("layers::layer_visibility_key")
+        impl.symbol("layers::localize_layer_tree_action_error")
         impl.symbol("layout::WorkspaceLayout")
         impl.symbol("layout::WorkspaceMode")
         impl.symbol("theme::DirectionCTheme")
@@ -1289,6 +1314,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
     ]
 }
 
@@ -1464,6 +1490,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
         impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
     ]
 }
 
@@ -1498,6 +1525,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
     ]
 }
 
@@ -1518,6 +1546,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
     ]
 }
 
