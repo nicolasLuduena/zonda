@@ -1,7 +1,12 @@
+use std::io;
+
 use rune::{Color, El, Spring, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
-use zonda_doc::{MAX_CANVAS_DIMENSION, Project, validate_identifier};
+use zonda_doc::{
+    DEFAULT_MAX_JSON_DEPTH, ExportFormat, MAX_CANVAS_DIMENSION, Project, validate_identifier,
+};
 use zonda_render::GuideOverlayConfig;
+use zonda_time::FrameRate;
 
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::theme::DirectionCTheme;
@@ -24,6 +29,7 @@ const MAX_COMPOSITION_ID_BYTES: usize = 128;
 const MAX_PRESET_ID_BYTES: usize = 128;
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_ASPECT_RATIO_BYTES: usize = 32;
+const MAX_PLATFORMS_PER_PRESET: usize = 32;
 const MAX_EXT_METADATA_JSON_BYTES: usize = 64 * 1024;
 
 /// Action-safe guide stroke color matching `zonda_render::GuideOverlayConfig::safe_zones` (`#00E5FF`).
@@ -118,10 +124,11 @@ impl NormalizedSafeRect {
         let py = f64::from(ry) + f64::from(self.y) * f64::from(rh);
         let pw = f64::from(self.width) * f64::from(rw);
         let ph = f64::from(self.height) * f64::from(rh);
-        if !px.is_finite() || !py.is_finite() || !pw.is_finite() || !ph.is_finite() {
+        let out = [px as f32, py as f32, pw as f32, ph as f32];
+        if !out.iter().all(|v| v.is_finite()) || out[2] <= 0.0 || out[3] <= 0.0 {
             return None;
         }
-        Some([px as f32, py as f32, pw as f32, ph as f32])
+        Some(out)
     }
 }
 
@@ -193,28 +200,83 @@ pub struct ScaledSafeZoneOverlay {
     pub title_safe_px: [f32; 4],
 }
 
-/// Localized Fluent UI copy for the safe-zone toggle button and viewport overlay indicator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SafeZoneUiCopy {
-    pub toggle_label: String,
-    pub toggle_tooltip: String,
-    pub toggle_aria: String,
-    pub indicator_label: String,
-    pub action_label: String,
-    pub title_label: String,
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExportDefaults {
+    format: ExportFormat,
+    frame_rate: FrameRate,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawAppliedPresetMetadata {
     preset_id: String,
-    #[serde(default)]
-    plugin_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
+    plugin_id: String,
+    name: String,
     aspect_ratio: String,
     width: u32,
     height: u32,
+    platforms: Vec<String>,
+    export_defaults: RawExportDefaults,
     safe_zones: SafeZoneRects,
+}
+
+struct BoundedJsonBuffer {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedJsonBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl io::Write for BoundedJsonBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next_len = self.buf.len().saturating_add(data.len());
+        if next_len > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "preset metadata exceeds maximum allowed size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_json_value_depth(value: &serde_json::Value, max_depth: usize) -> bool {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return false;
+        }
+        match node {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+    true
 }
 
 fn validate_safe_text(
@@ -300,22 +362,21 @@ pub fn parse_applied_preset_metadata(
             reason: "preset metadata must be a JSON object".to_string(),
         });
     }
-
-    let serialized_len = serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .map_err(|err| SafeZoneError::MalformedMetadata {
-            key: key.clone(),
-            reason: err.to_string(),
-        })?;
-    if serialized_len > MAX_EXT_METADATA_JSON_BYTES {
+    if !validate_json_value_depth(value, DEFAULT_MAX_JSON_DEPTH) {
         return Err(SafeZoneError::MalformedMetadata {
             key,
-            reason: "preset metadata exceeds maximum allowed size".to_string(),
+            reason: "preset metadata exceeds maximum JSON nesting depth".to_string(),
         });
     }
 
+    let mut bounded = BoundedJsonBuffer::new(MAX_EXT_METADATA_JSON_BYTES);
+    serde_json::to_writer(&mut bounded, value).map_err(|err| SafeZoneError::MalformedMetadata {
+        key: key.clone(),
+        reason: err.to_string(),
+    })?;
+
     let raw: RawAppliedPresetMetadata =
-        serde_json::from_value(value.clone()).map_err(|err| SafeZoneError::MalformedMetadata {
+        serde_json::from_slice(&bounded.buf).map_err(|err| SafeZoneError::MalformedMetadata {
             key: key.clone(),
             reason: err.to_string(),
         })?;
@@ -327,16 +388,14 @@ pub fn parse_applied_preset_metadata(
         aspect_ratio,
         width,
         height,
+        platforms,
+        export_defaults,
         safe_zones,
     } = raw;
 
     validate_preset_id(&preset_id, "applied_preset.preset_id")?;
-    if let Some(ref pid) = plugin_id {
-        validate_preset_id(pid, "applied_preset.plugin_id")?;
-    }
-    if let Some(ref label) = name {
-        validate_safe_text(label, "applied_preset.name", MAX_LABEL_BYTES)?;
-    }
+    validate_preset_id(&plugin_id, "applied_preset.plugin_id")?;
+    validate_safe_text(&name, "applied_preset.name", MAX_LABEL_BYTES)?;
     validate_safe_text(
         &aspect_ratio,
         "applied_preset.aspect_ratio",
@@ -352,11 +411,34 @@ pub fn parse_applied_preset_metadata(
             reason: "dimensions must be in 1..=MAX_CANVAS_DIMENSION",
         });
     }
+    if platforms.is_empty() || platforms.len() > MAX_PLATFORMS_PER_PRESET {
+        return Err(SafeZoneError::InvalidField {
+            field: "applied_preset.platforms",
+            reason: "platforms must list between 1 and 32 target platforms",
+        });
+    }
+    for platform in &platforms {
+        validate_safe_text(platform, "applied_preset.platforms", MAX_LABEL_BYTES)?;
+    }
+    let RawExportDefaults { format, frame_rate } = export_defaults;
+    match format {
+        ExportFormat::Png
+        | ExportFormat::Jpg
+        | ExportFormat::Webp
+        | ExportFormat::Pdf
+        | ExportFormat::Mp4 => {}
+    }
+    if frame_rate.validate().is_err() {
+        return Err(SafeZoneError::InvalidField {
+            field: "applied_preset.export_defaults.frame_rate",
+            reason: "frame_rate numerator and denominator must be strictly positive",
+        });
+    }
     safe_zones.validate()?;
 
     Ok(Some(ResolvedSafeZonePreset {
         preset_id,
-        name,
+        name: Some(name),
         aspect_ratio,
         width,
         height,
@@ -386,13 +468,7 @@ pub fn infer_preset_from_dimensions(
     let g = gcd_u32(canvas_width, canvas_height);
     let rw = canvas_width / g;
     let rh = canvas_height / g;
-    let aspect_ratio = match (rw, rh) {
-        (9, 16) => "9:16".to_string(),
-        (4, 5) => "4:5".to_string(),
-        (1, 1) => "1:1".to_string(),
-        (16, 9) => "16:9".to_string(),
-        _ => format!("{rw}:{rh}"),
-    };
+    let aspect_ratio = format!("{rw}:{rh}");
     Some(ResolvedSafeZonePreset {
         preset_id: aspect_ratio.clone(),
         name: None,
@@ -457,43 +533,16 @@ pub fn compute_scaled_safe_zones(
     })
 }
 
-/// Resolves all user-facing Fluent strings for the safe-zone toggle and viewport indicator badge.
-pub fn resolve_safe_zone_ui_copy(
-    catalog: &I18nCatalog,
-    preset: Option<&ResolvedSafeZonePreset>,
-) -> SafeZoneUiCopy {
-    let toggle_label = catalog.lookup("viewport-safe-zones-toggle");
-    let toggle_tooltip = catalog.lookup("viewport-safe-zones-toggle-tooltip");
-    let toggle_aria = catalog.lookup("viewport-safe-zones-toggle-aria");
-    let action_label = catalog.lookup("viewport-safe-zones-action-label");
-    let title_label = catalog.lookup("viewport-safe-zones-title-label");
-
-    let preset_tag = preset
-        .map(|p| p.aspect_ratio.as_str())
-        .unwrap_or("16:9");
-    let mut preset_args = FluentArgs::new();
-    preset_args.set("preset", preset_tag);
-    let indicator_label = catalog.lookup_args("viewport-safe-zones-indicator", &preset_args);
-
-    SafeZoneUiCopy {
-        toggle_label,
-        toggle_tooltip,
-        toggle_aria,
-        indicator_label,
-        action_label,
-        title_label,
-    }
-}
-
 /// Renders the localized viewport toolbar button that toggles safe-zone overlay guides on/off.
 pub fn view_safe_zone_toggle_button<S: 'static>(
     theme: DirectionCTheme,
     catalog: &I18nCatalog,
-    preset: Option<&ResolvedSafeZonePreset>,
     enabled: bool,
     on_toggle: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let copy = resolve_safe_zone_ui_copy(catalog, preset);
+    let toggle_label = catalog.lookup("viewport-safe-zones-toggle");
+    let toggle_tooltip = catalog.lookup("viewport-safe-zones-toggle-tooltip");
+    let toggle_aria = catalog.lookup("viewport-safe-zones-toggle-aria");
     let dot_color = if enabled {
         Color::srgb(ACTION_SAFE_SWATCH_HEX)
     } else {
@@ -503,8 +552,8 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
     row()
         .key(SAFE_ZONE_TOGGLE_BTN_KEY)
         .role("button")
-        .label(copy.toggle_aria)
-        .help(copy.toggle_tooltip)
+        .label(toggle_aria)
+        .help(toggle_tooltip)
         .focusable(true)
         .focus_selected(enabled)
         .h(22.0)
@@ -536,7 +585,7 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
                 .a11y_hidden(),
         )
         .child(
-            text(copy.toggle_label)
+            text(toggle_label)
                 .font(DirectionCTheme::mono_tabular(
                     9.5,
                     if enabled { 700.0 } else { 500.0 },
@@ -555,12 +604,21 @@ pub fn view_safe_zone_indicator(
     catalog: &I18nCatalog,
     preset: Option<&ResolvedSafeZonePreset>,
 ) -> El {
-    let copy = resolve_safe_zone_ui_copy(catalog, preset);
+    let action_label = catalog.lookup("viewport-safe-zones-action-label");
+    let title_label = catalog.lookup("viewport-safe-zones-title-label");
+    let preset_tag = preset
+        .map(|p| p.aspect_ratio.as_str())
+        .unwrap_or("16:9");
+    let mut preset_args = FluentArgs::new();
+    preset_args.set("preset", preset_tag);
+    let indicator_label = catalog.lookup_args("viewport-safe-zones-indicator", &preset_args);
+
     let action_color = Color::srgb(ACTION_SAFE_SWATCH_HEX);
     let title_color = Color::srgb(TITLE_SAFE_SWATCH_HEX);
 
     col()
         .key(SAFE_ZONE_INDICATOR_KEY)
+        .min_w(0.0)
         .px(8.0)
         .py(5.0)
         .radius(6.0)
@@ -568,7 +626,7 @@ pub fn view_safe_zone_indicator(
         .border(1.0, theme.border_strong)
         .gap(3.0)
         .child(
-            text(copy.indicator_label)
+            text(indicator_label)
                 .key("viewport-safe-zone-preset-label")
                 .font(DirectionCTheme::mono_tabular(9.5, 700.0))
                 .color(theme.text_primary),
@@ -591,7 +649,7 @@ pub fn view_safe_zone_indicator(
                                 .a11y_hidden(),
                         )
                         .child(
-                            text(copy.action_label)
+                            text(action_label)
                                 .font(DirectionCTheme::mono_tabular(9.0, 600.0))
                                 .color(action_color),
                         ),
@@ -609,7 +667,7 @@ pub fn view_safe_zone_indicator(
                                 .a11y_hidden(),
                         )
                         .child(
-                            text(copy.title_label)
+                            text(title_label)
                                 .font(DirectionCTheme::mono_tabular(9.0, 600.0))
                                 .color(title_color),
                         ),
@@ -647,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn normalized_safe_rect_rejects_out_of_bounds_and_projects_exact_pixels() {
+    fn normalized_safe_rect_rejects_out_of_bounds_and_overflowing_f32_rects() {
         let std_zones = SafeZoneRects::standard_90_80();
         assert!(std_zones.validate().is_ok());
 
@@ -659,6 +717,14 @@ mod tests {
         assert!((px[1] - 70.0).abs() < 1e-4);
         assert!((px[2] - 180.0).abs() < 1e-4);
         assert!((px[3] - 360.0).abs() < 1e-4);
+
+        // Overflowing f64 -> f32 addition must return None rather than infinity.
+        assert!(
+            std_zones
+                .action_safe
+                .to_pixel_rect([f32::MAX, 0.0, f32::MAX, 100.0])
+                .is_none()
+        );
 
         let oob = NormalizedSafeRect {
             x: 0.6,

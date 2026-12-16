@@ -133,34 +133,7 @@ pub fn fit_canvas_rect_in_slot(
     canvas_width: u32,
     canvas_height: u32,
 ) -> Option<[f32; 4]> {
-    if canvas_width == 0 || canvas_height == 0 {
-        return None;
-    }
-    if !slot_rect.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let [slot_x, slot_y, slot_w, slot_h] = slot_rect;
-    if slot_w <= 0.0 || slot_h <= 0.0 {
-        return None;
-    }
-
-    let cw = f64::from(canvas_width);
-    let ch = f64::from(canvas_height);
-    let sw = f64::from(slot_w);
-    let sh = f64::from(slot_h);
-    let scale = (sw / cw).min(sh / ch);
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-
-    let max_w = sw.floor().max(1.0);
-    let max_h = sh.floor().max(1.0);
-    let fit_w = (cw * scale).floor().max(1.0).min(max_w);
-    let fit_h = (ch * scale).floor().max(1.0).min(max_h);
-    let fit_x = (f64::from(slot_x) + (sw - fit_w) * 0.5).floor();
-    let fit_y = (f64::from(slot_y) + (sh - fit_h) * 0.5).floor();
-
-    Some([fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32])
+    fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, 1.0)
 }
 
 /// Computes an integer-snapped, centered, aspect-ratio-preserving destination rectangle `[x, y, w, h]`
@@ -174,9 +147,6 @@ pub fn fit_canvas_rect_in_slot_with_zoom(
 ) -> Option<[f32; 4]> {
     if !zoom.is_finite() || zoom <= 0.0 {
         return None;
-    }
-    if (zoom - 1.0).abs() <= f32::EPSILON {
-        return fit_canvas_rect_in_slot(slot_rect, canvas_width, canvas_height);
     }
     if canvas_width == 0 || canvas_height == 0 {
         return None;
@@ -194,23 +164,30 @@ pub fn fit_canvas_rect_in_slot_with_zoom(
     let sw = f64::from(slot_w);
     let sh = f64::from(slot_h);
     let base_scale = (sw / cw).min(sh / ch);
-    let zoomed_scale = base_scale * f64::from(zoom);
-    if !zoomed_scale.is_finite() || zoomed_scale <= 0.0 {
+    let is_unit_zoom = (zoom - 1.0).abs() <= f32::EPSILON;
+    let scale = if is_unit_zoom {
+        base_scale
+    } else {
+        base_scale * f64::from(zoom)
+    };
+    if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
 
-    let fit_w = (cw * zoomed_scale).floor().max(1.0);
-    let fit_h = (ch * zoomed_scale).floor().max(1.0);
-    if !fit_w.is_finite() || !fit_h.is_finite() {
-        return None;
+    let mut fit_w = (cw * scale).floor().max(1.0);
+    let mut fit_h = (ch * scale).floor().max(1.0);
+    if is_unit_zoom {
+        fit_w = fit_w.min(sw.floor().max(1.0));
+        fit_h = fit_h.min(sh.floor().max(1.0));
     }
     let fit_x = (f64::from(slot_x) + (sw - fit_w) * 0.5).floor();
     let fit_y = (f64::from(slot_y) + (sh - fit_h) * 0.5).floor();
-    if !fit_x.is_finite() || !fit_y.is_finite() {
+
+    let out = [fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32];
+    if !out.iter().all(|v| v.is_finite()) || out[2] <= 0.0 || out[3] <= 0.0 {
         return None;
     }
-
-    Some([fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32])
+    Some(out)
 }
 
 /// Converts Rune's `EffectSite` metrics into `zonda-render`'s plain, Rune-free [`ViewportDrawParams`].
@@ -675,10 +652,10 @@ impl ViewportCompositor {
 impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
     fn render(&mut self, f: &mut Frame<'_, S>) {
         let has_slot = f.effect_slot(CANVAS_VIEWPORT_SLOT).is_some();
-        let active_guides = f.rt.state.active_guide_overlay();
-        let zoom = f.rt.state.viewport_zoom();
 
         if has_slot && let Some(video) = f.rt.state.active_video_viewport() {
+            let active_guides = f.rt.state.active_guide_overlay();
+            let zoom = f.rt.state.viewport_zoom();
             self.is_playing = video.is_playing || video.is_scrubbing;
             self.last_drew_own = true;
             let render_key = RenderDeviceKey(f.device_key().as_u64());
@@ -758,6 +735,8 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
             return;
         };
 
+        let active_guides = f.rt.state.active_guide_overlay();
+        let zoom = f.rt.state.viewport_zoom();
         self.last_drew_own = true;
         let render_key = RenderDeviceKey(f.device_key().as_u64());
         self.ensure_device(render_key, f.device);

@@ -268,7 +268,6 @@ pub(crate) struct ShellState {
     timeline_pixel_cache: HashMap<TimelineCacheContentKey, Pixels>,
     timeline_cache_in_flight: HashSet<TimelineCacheContentKey>,
     safe_zones_enabled: bool,
-    viewport_zoom: f32,
     active_safe_zone_preset: Option<ResolvedSafeZonePreset>,
 }
 
@@ -288,10 +287,6 @@ impl ViewportHost for ShellState {
             return None;
         }
         build_guide_overlay_config(true, self.active_safe_zone_preset.as_ref())
-    }
-
-    fn viewport_zoom(&self) -> f32 {
-        self.viewport_zoom
     }
 }
 
@@ -402,7 +397,6 @@ impl ShellState {
             timeline_pixel_cache: HashMap::new(),
             timeline_cache_in_flight: HashSet::new(),
             safe_zones_enabled: false,
-            viewport_zoom: 1.0,
             active_safe_zone_preset: None,
         };
 
@@ -3033,7 +3027,6 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     let safe_zone_btn = view_safe_zone_toggle_button(
         t,
         &s.catalog,
-        preset,
         s.safe_zones_enabled,
         |s: &mut ShellState, tx: &mut Tx| {
             s.toggle_safe_zones();
@@ -3505,7 +3498,6 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
     let safe_zone_btn = view_safe_zone_toggle_button(
         t,
         &s.catalog,
-        preset,
         s.safe_zones_enabled,
         |s: &mut ShellState, tx: &mut Tx| {
             s.toggle_safe_zones();
@@ -3679,23 +3671,33 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .live_text(&s.live_video_telemetry),
         );
 
-    let hud_bottom_row = if s.safe_zones_enabled {
-        row()
-            .key("video-hud-bottom-row")
+    let hud_bottom_row = row()
+        .key("video-hud-bottom-row")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_end()
+        .child(hud_bottom_pill);
+
+    // Stack the safe-zone indicator on its own row above the bottom telemetry pill so both
+    // badges stay non-overlapping even in narrow Chat-First panes down to MIN_RIGHT_WIDTH.
+    let hud_bottom_stack = if s.safe_zones_enabled {
+        col()
+            .key("video-hud-bottom-stack")
             .w_full()
             .min_w(0.0)
-            .items_end()
-            .justify_between()
-            .child(view_safe_zone_indicator(t, &s.catalog, preset))
-            .child(hud_bottom_pill)
+            .gap(6.0)
+            .child(
+                row()
+                    .key("video-hud-safe-zone-row")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .child(view_safe_zone_indicator(t, &s.catalog, preset)),
+            )
+            .child(hud_bottom_row)
     } else {
-        row()
-            .key("video-hud-bottom-row")
-            .w_full()
-            .min_w(0.0)
-            .items_center()
-            .justify_end()
-            .child(hud_bottom_pill)
+        hud_bottom_row
     };
 
     let hud_overlay = col()
@@ -3714,7 +3716,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .items_center()
                 .child(hud_top_pill),
         )
-        .child(hud_bottom_row);
+        .child(hud_bottom_stack);
 
     // Reserve `El::effect(CANVAS_VIEWPORT_SLOT)` before the HUD overlay inside `.clip_rounded(10.0)`
     // so Rune renders HUD badges cleanly on top of the custom wgpu planar YUV420P video pass.
