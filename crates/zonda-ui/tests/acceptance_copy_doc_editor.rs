@@ -744,31 +744,18 @@ fn copy_doc_editor_state_transactions_draft_sync_external_updates_and_adversaria
     assert_eq!(resolve_active_deliverable_id(&empty_proj, None), None);
 
     // 2. Build ReadOnlyMirror with copy docs and sync editor state
-    let mut mirror = ReadOnlyMirror::from_parts(canonical_dir.clone(), 0, project.clone());
     let mut initial_docs = BTreeMap::new();
     initial_docs.insert(
         "docs/caption.md".to_string(),
         INITIAL_CAPTION_EN.to_string(),
     );
     initial_docs.insert("docs/script.md".to_string(), INITIAL_SCRIPT_EN.to_string());
-    let seed_tx = zonda_ui::daemon::TxResult {
-        project_dir: canonical_dir.to_string_lossy().into_owned(),
-        base_revision: 0,
-        revision: 1,
-        diff: zonda_proto::DocumentDiff {
-            base_revision: 0,
-            revision: 1,
-            label: "Seed copy docs".to_string(),
-            kind: zonda_proto::DiffKind::Commit,
-            ops: vec![DiffOp::DocumentReplaced {
-                previous: Box::new(project.clone()),
-                next: Box::new(project.clone()),
-                previous_copy_docs: BTreeMap::new(),
-                next_copy_docs: initial_docs.clone(),
-            }],
-        },
-    };
-    assert!(mirror.apply_tx_result(&seed_tx));
+    let mut mirror = ReadOnlyMirror::from_parts_with_copy_docs(
+        canonical_dir.clone(),
+        1,
+        project.clone(),
+        initial_docs.clone(),
+    );
 
     let mut editor = CopyDocEditorState::new();
     assert_eq!(editor.active_copy_doc_id(), None);
@@ -1440,6 +1427,40 @@ async fn daemon_live_ws_sync_copy_doc_edits_templates_time_travel_restore_and_ad
     );
 }
 
+fn cargo_dependency_lines(cargo_toml: &str) -> Vec<&str> {
+    let mut in_deps = false;
+    let mut lines = Vec::new();
+    for raw_line in cargo_toml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+            in_deps = section == "dependencies"
+                || section == "dev-dependencies"
+                || section == "build-dependencies"
+                || section.ends_with(".dependencies")
+                || section.ends_with(".dev-dependencies")
+                || section.ends_with(".build-dependencies")
+                || section.starts_with("dependencies.")
+                || section.starts_with("dev-dependencies.")
+                || section.starts_with("build-dependencies.");
+            if in_deps {
+                lines.push(trimmed);
+            }
+            continue;
+        }
+        if in_deps {
+            let without_comment = trimmed.split('#').next().unwrap_or("").trim();
+            if !without_comment.is_empty() {
+                lines.push(without_comment);
+            }
+        }
+    }
+    lines
+}
+
 #[test]
 fn layer_firewall_and_crate_boundaries_for_copy_doc_editor() {
     let root = repo_root();
@@ -1447,13 +1468,14 @@ fn layer_firewall_and_crate_boundaries_for_copy_doc_editor() {
     // zonda-ui must never depend on zonda-engine or zondad
     let ui_cargo = fs::read_to_string(root.join("crates/zonda-ui/Cargo.toml"))
         .expect("read crates/zonda-ui/Cargo.toml");
+    let ui_deps = cargo_dependency_lines(&ui_cargo);
     assert!(
-        !ui_cargo.contains("zonda-engine"),
-        "zonda-ui must never depend on zonda-engine"
+        !ui_deps.iter().any(|line| line.contains("zonda-engine")),
+        "zonda-ui must never depend on zonda-engine: {ui_deps:?}"
     );
     assert!(
-        !ui_cargo.contains("zondad"),
-        "zonda-ui must never depend on zondad"
+        !ui_deps.iter().any(|line| line.contains("zondad")),
+        "zonda-ui must never depend on zondad: {ui_deps:?}"
     );
 
     // Core/protocol/plugin crates must never depend on or import rune
@@ -1464,9 +1486,10 @@ fn layer_firewall_and_crate_boundaries_for_copy_doc_editor() {
     ] {
         let cargo_toml = fs::read_to_string(root.join(crate_dir).join("Cargo.toml"))
             .unwrap_or_else(|e| panic!("read {crate_dir}/Cargo.toml: {e}"));
+        let crate_deps = cargo_dependency_lines(&cargo_toml);
         assert!(
-            !cargo_toml.contains("rune"),
-            "{crate_dir}/Cargo.toml must never depend on rune"
+            !crate_deps.iter().any(|line| line.contains("rune")),
+            "{crate_dir}/Cargo.toml must never depend on rune: {crate_deps:?}"
         );
         let src_dir = root.join(crate_dir).join("src");
         for entry in fs::read_dir(&src_dir).expect("read src dir") {
