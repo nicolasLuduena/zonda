@@ -212,24 +212,26 @@ impl ResourceSection {
     }
 }
 
-/// Sub-tabs inside the Chat / Copy / Inspector pane reserved for U5a–U5e surfaces.
+/// Sub-tabs inside the Chat / Copy / Transcript / Inspector pane reserved for U5a–U5e surfaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ChatPaneTab {
     #[default]
     Chat,
     CopyDoc,
+    Transcript,
     Inspector,
 }
 
 impl ChatPaneTab {
     /// Ordered list of Chat pane tabs.
-    pub const ALL: [Self; 3] = [Self::Chat, Self::CopyDoc, Self::Inspector];
+    pub const ALL: [Self; 4] = [Self::Chat, Self::CopyDoc, Self::Transcript, Self::Inspector];
 
     /// Returns the stable Rune element key for this tab button.
     pub const fn element_key(self) -> &'static str {
         match self {
             Self::Chat => "chat-tab-chat",
             Self::CopyDoc => "chat-tab-copy",
+            Self::Transcript => "chat-tab-transcript",
             Self::Inspector => "chat-tab-inspector",
         }
     }
@@ -239,7 +241,19 @@ impl ChatPaneTab {
         match self {
             Self::Chat => "chat-tab-chat",
             Self::CopyDoc => "chat-tab-copy",
+            Self::Transcript => "chat-tab-transcript",
             Self::Inspector => "chat-tab-inspector",
+        }
+    }
+
+    /// Returns a balanced flex-grow weight so longer localized labels (e.g. Spanish
+    /// `Transcripción`) fit comfortably inside the 330pt Editor-First right pane without clipping.
+    pub const fn tab_flex_weight(self) -> f32 {
+        match self {
+            Self::Chat => 0.72,
+            Self::CopyDoc => 0.98,
+            Self::Transcript => 1.38,
+            Self::Inspector => 0.98,
         }
     }
 }

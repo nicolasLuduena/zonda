@@ -23,14 +23,14 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
     CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES, MissingMedia, Page, ParseLimits,
-    Project, SmartMedia, Timeline, read_bounded_file, validate_bcp47_language_tag,
-    validate_identifier, validate_json_depth, validate_no_traversal,
+    Project, SmartMedia, Timeline, TranscriptDocument, read_bounded_file, sha256_bytes,
+    validate_bcp47_language_tag, validate_identifier, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_proto::{
     CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
-    apply_audio_track_clips_delta, apply_track_clips_delta,
+    apply_audio_track_clips_delta, apply_track_clips_delta, apply_transcript_words_delta,
 };
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
@@ -973,6 +973,26 @@ impl DaemonConnection {
             .await
     }
 
+    pub async fn transcript_doc(
+        &self,
+        project_dir: &Path,
+        transcript_id: &str,
+    ) -> Result<Option<TranscriptDocument>, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        validate_identifier(transcript_id, "transcript_id")?;
+        let body = TranscriptDocBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            transcript_id: transcript_id.to_string(),
+        };
+        let resp: TranscriptDocResponse = self
+            .request_json(Method::POST, "/v1/projects/transcript/doc", &body)
+            .await?;
+        if let Some(doc) = &resp.transcript {
+            doc.validate()?;
+        }
+        Ok(resp.transcript)
+    }
+
     pub async fn list_commands(
         &self,
         project_dir: Option<&Path>,
@@ -1810,8 +1830,25 @@ impl DaemonConnection {
     }
 }
 
+#[derive(Serialize)]
+struct TranscriptDocBody {
+    project_dir: String,
+    transcript_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranscriptDocResponse {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    transcript_id: String,
+    #[serde(default)]
+    transcript: Option<TranscriptDocument>,
+}
+
 /// Client-side read-only `zonda-doc` mirror kept in sync with `zondad` WebSocket diffs and
-/// automatic HTTP full-state snapshot resync on any revision gap (ADR-0001, ADR-0002).
+/// automatic HTTP full-state snapshot resync on any revision gap.
 #[derive(Debug, Clone)]
 pub struct ReadOnlyMirror {
     project_dir: PathBuf,
@@ -1819,6 +1856,7 @@ pub struct ReadOnlyMirror {
     project: Project,
     copy_docs: BTreeMap<String, String>,
     missing_media: Vec<MissingMedia>,
+    transcript_docs: BTreeMap<String, TranscriptDocument>,
 }
 
 impl ReadOnlyMirror {
@@ -1827,12 +1865,16 @@ impl ReadOnlyMirror {
         project_dir: &Path,
     ) -> Result<Self, DaemonError> {
         let snapshot = conn.snapshot(project_dir).await?;
+        let canonical_dir = PathBuf::from(&snapshot.project_dir);
+        let transcript_docs =
+            fetch_transcript_docs_bounded(conn, &canonical_dir, &snapshot.project).await?;
         Ok(Self {
-            project_dir: PathBuf::from(snapshot.project_dir),
+            project_dir: canonical_dir,
             revision: snapshot.revision,
             project: snapshot.project,
             copy_docs: snapshot.copy_docs,
             missing_media: snapshot.missing_media,
+            transcript_docs,
         })
     }
 
@@ -1843,6 +1885,7 @@ impl ReadOnlyMirror {
             project,
             copy_docs: BTreeMap::new(),
             missing_media: Vec::new(),
+            transcript_docs: BTreeMap::new(),
         }
     }
 
@@ -1858,6 +1901,24 @@ impl ReadOnlyMirror {
             project,
             copy_docs,
             missing_media: Vec::new(),
+            transcript_docs: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_parts_with_docs(
+        project_dir: PathBuf,
+        revision: u64,
+        project: Project,
+        copy_docs: BTreeMap<String, String>,
+        transcript_docs: BTreeMap<String, TranscriptDocument>,
+    ) -> Self {
+        Self {
+            project_dir,
+            revision,
+            project,
+            copy_docs,
+            missing_media: Vec::new(),
+            transcript_docs,
         }
     }
 
@@ -1883,6 +1944,14 @@ impl ReadOnlyMirror {
 
     pub(crate) fn set_missing_media(&mut self, missing_media: Vec<MissingMedia>) {
         self.missing_media = missing_media;
+    }
+
+    pub fn transcript_docs(&self) -> &BTreeMap<String, TranscriptDocument> {
+        &self.transcript_docs
+    }
+
+    pub fn transcript_doc(&self, id: &str) -> Option<&TranscriptDocument> {
+        self.transcript_docs.get(id)
     }
 
     /// Attempts to reconcile a committed [`TxResult`] directly in memory without an HTTP round-trip.
@@ -1913,12 +1982,21 @@ impl ReadOnlyMirror {
         }
         let mut staged = self.project.clone();
         let mut staged_copy_docs = self.copy_docs.clone();
-        if apply_diff_ops(&mut staged, &mut staged_copy_docs, &diff.ops).is_ok()
+        let mut staged_transcript_docs = self.transcript_docs.clone();
+        if apply_diff_ops(
+            &mut staged,
+            &mut staged_copy_docs,
+            &mut staged_transcript_docs,
+            &diff.ops,
+        )
+        .is_ok()
             && staged.validate().is_ok()
             && copy_docs_consistent_with_project(&staged, &staged_copy_docs)
+            && transcript_docs_consistent_with_project(&staged, &staged_transcript_docs)
         {
             self.project = staged;
             self.copy_docs = staged_copy_docs;
+            self.transcript_docs = staged_transcript_docs;
             self.revision = revision;
             true
         } else {
@@ -1965,9 +2043,13 @@ impl ReadOnlyMirror {
                     }));
                 }
                 let snapshot = conn.snapshot(&self.project_dir).await?;
+                let transcript_docs =
+                    fetch_transcript_docs_bounded(conn, &self.project_dir, &snapshot.project)
+                        .await?;
                 self.project = snapshot.project;
                 self.copy_docs = snapshot.copy_docs;
                 self.missing_media = snapshot.missing_media;
+                self.transcript_docs = transcript_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -1984,9 +2066,13 @@ impl ReadOnlyMirror {
                 }
                 let local_revision = self.revision;
                 let snapshot = conn.snapshot(&self.project_dir).await?;
+                let transcript_docs =
+                    fetch_transcript_docs_bounded(conn, &self.project_dir, &snapshot.project)
+                        .await?;
                 self.project = snapshot.project;
                 self.copy_docs = snapshot.copy_docs;
                 self.missing_media = snapshot.missing_media;
+                self.transcript_docs = transcript_docs;
                 self.revision = snapshot.revision;
                 Ok(Some(MirrorSyncOutcome::Resynced {
                     expected_base_revision: local_revision,
@@ -1996,6 +2082,34 @@ impl ReadOnlyMirror {
             }
         }
     }
+}
+
+async fn fetch_transcript_docs_bounded(
+    conn: &DaemonConnection,
+    project_dir: &Path,
+    project: &Project,
+) -> Result<BTreeMap<String, TranscriptDocument>, DaemonError> {
+    let mut docs = BTreeMap::new();
+    for id in project.transcripts.keys() {
+        if let Some(doc) = conn.transcript_doc(project_dir, id).await? {
+            docs.insert(id.clone(), doc);
+        }
+    }
+    Ok(docs)
+}
+
+fn transcript_docs_consistent_with_project(
+    project: &Project,
+    transcript_docs: &BTreeMap<String, TranscriptDocument>,
+) -> bool {
+    project.transcripts.iter().all(|(id, asset)| {
+        transcript_docs.get(id).is_some_and(|doc| {
+            doc.id == asset.id
+                && doc.language == asset.language
+                && doc.words.len() == asset.word_count as usize
+                && doc.duration() == asset.duration
+        })
+    })
 }
 
 fn copy_docs_consistent_with_project(
@@ -2063,6 +2177,7 @@ fn find_timeline_mut<'a>(
 fn apply_diff_ops(
     project: &mut Project,
     copy_docs: &mut BTreeMap<String, String>,
+    transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
     ops: &[DiffOp],
 ) -> Result<(), DaemonError> {
     for op in ops {
@@ -2547,11 +2662,34 @@ fn apply_diff_ops(
             }
             DiffOp::TranscriptRemoved { transcript_id } => {
                 let _ = project.transcripts.remove(transcript_id);
+                let _ = transcript_docs.remove(transcript_id);
             }
-            DiffOp::TranscriptDocsUpdated { updates: _ } => {
+            DiffOp::TranscriptDocsUpdated { updates } => {
                 op.validate().map_err(|err| DaemonError::MirrorApply {
                     reason: err.to_string(),
                 })?;
+                let mut staged = Vec::with_capacity(updates.len());
+                for (transcript_id, delta) in updates {
+                    let next_doc =
+                        delta
+                            .apply(transcript_docs.get(transcript_id))
+                            .map_err(|err| DaemonError::MirrorApply {
+                                reason: format!(
+                                    "transcript `{transcript_id}` document diverged in mirror: {err}"
+                                ),
+                            })?;
+                    staged.push((transcript_id.clone(), next_doc));
+                }
+                for (transcript_id, next_doc) in staged {
+                    match next_doc {
+                        Some(doc) => {
+                            transcript_docs.insert(transcript_id, doc);
+                        }
+                        None => {
+                            let _ = transcript_docs.remove(&transcript_id);
+                        }
+                    }
+                }
             }
             DiffOp::TrackAdded {
                 composition_id,
@@ -2876,7 +3014,7 @@ fn apply_diff_ops(
                 audio_track_deltas,
                 old_transcript_asset,
                 new_transcript_asset,
-                removed_words: _,
+                removed_words,
                 reverted,
             } => {
                 op.validate().map_err(|err| DaemonError::MirrorApply {
@@ -2890,6 +3028,39 @@ fn apply_diff_ops(
                 if existing_asset != old_transcript_asset.as_ref() {
                     return Err(DaemonError::MirrorApply {
                         reason: format!("transcript `{transcript_id}` asset diverged in mirror"),
+                    });
+                }
+                let existing_doc = transcript_docs.get(transcript_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "transcript `{transcript_id}` document missing in mirror during cut"
+                        ),
+                    }
+                })?;
+                let rebuilt_doc = apply_transcript_words_delta(
+                    existing_doc,
+                    transcript_removed_ranges,
+                    removed_words,
+                    *reverted,
+                )
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: format!("transcript `{transcript_id}` delta failed in mirror: {err}"),
+                })?;
+                let rendered_rebuilt = rebuilt_doc.to_json_pretty().map_err(|err| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "rebuilt transcript `{transcript_id}` failed serialization in mirror: {err}"
+                        ),
+                    }
+                })?;
+                if rebuilt_doc.words.len() != new_transcript_asset.word_count as usize
+                    || rebuilt_doc.duration() != new_transcript_asset.duration
+                    || sha256_bytes(rendered_rebuilt.as_bytes()) != new_transcript_asset.sha256
+                {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "rebuilt transcript `{transcript_id}` checksum diverged in mirror"
+                        ),
                     });
                 }
 
@@ -3008,6 +3179,7 @@ fn apply_diff_ops(
                 project
                     .transcripts
                     .insert(transcript_id.clone(), (**new_transcript_asset).clone());
+                transcript_docs.insert(transcript_id.clone(), rebuilt_doc);
             }
             DiffOp::SmartMediaAdded { media } => {
                 op.validate().map_err(|err| DaemonError::MirrorApply {
@@ -3094,6 +3266,10 @@ pub enum BridgeCommand {
     Undo,
     Redo,
     DispatchTx {
+        transaction: Transaction,
+    },
+    DispatchTranscriptCut {
+        project_dir: PathBuf,
         transaction: Transaction,
     },
     FetchSnapshots,
@@ -3291,6 +3467,7 @@ pub enum BridgeActionErrorKind {
     ApplyPlatformPreset,
     InstantiateCopyTemplate,
     Transaction,
+    TranscriptCut,
     FetchSnapshots,
     CreateSnapshot,
     RestoreSnapshot,
@@ -4417,6 +4594,41 @@ async fn handle_bridge_command(
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::Transaction,
                 false,
+                tx_res,
+            )
+            .await
+        }
+        BridgeCommand::DispatchTranscriptCut {
+            project_dir,
+            transaction,
+        } => {
+            let Some(active_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::TranscriptCut,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            if active_dir != project_dir {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::TranscriptCut,
+                        reason: "transcript-err-stale-project".to_string(),
+                    },
+                    None,
+                );
+            }
+            let tx_res = c.dispatch_tx(&active_dir, &transaction).await;
+            reconcile_local_tx_result(
+                conn,
+                paths,
+                active_mirror,
+                ws_stream,
+                recent_local_tx_echoes,
+                BridgeActionErrorKind::TranscriptCut,
                 tx_res,
             )
             .await

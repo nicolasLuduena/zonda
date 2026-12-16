@@ -10,6 +10,7 @@ use rune::{
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
 use zonda_doc::{EvaluatedScene, Page, Transform2D};
+use zonda_proto::TranscriptCutMode;
 use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
@@ -92,6 +93,11 @@ use crate::timeline_cache::{
     CompositionCachePlan, TimelineCacheContentKey, TimelineCacheWorker,
     collect_composition_cache_plan,
 };
+use crate::transcript::{
+    ActiveTranscriptView, TranscriptPanelState, build_transcript_cut_transaction,
+    localize_transcript_action_error, resolve_active_transcript_view,
+};
+use crate::transcript_view::{TranscriptHost, view_transcript_panel};
 use crate::viewport::{
     ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
     build_add_page_transaction, build_reorder_page_transaction, evaluate_active_static_canvas,
@@ -396,6 +402,9 @@ pub(crate) struct ShellState {
     chat_preview_wakeup: WakeupSlot,
     chat_preview_worker: ChatPreviewWorker,
     chat_preview_cache: BoundedPreviewCache<Pixels>,
+    transcript_panel: TranscriptPanelState,
+    transcript_cut_project_dir: Option<PathBuf>,
+    transcript_undo_pending: bool,
 }
 
 impl ViewportHost for ShellState {
@@ -593,6 +602,9 @@ impl ShellState {
                 MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS,
                 MAX_FAILED_CHAT_PREVIEWS,
             ),
+            transcript_panel: TranscriptPanelState::new(),
+            transcript_cut_project_dir: None,
+            transcript_undo_pending: false,
         };
 
         if let Some(ev) = initial_event {
@@ -708,6 +720,9 @@ impl ShellState {
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 self.chat_preview_cache.clear_in_flight();
+                self.transcript_panel.set_cut_pending(false);
+                self.transcript_cut_project_dir = None;
+                self.transcript_undo_pending = false;
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -742,6 +757,7 @@ impl ShellState {
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
                     self.layers_panel.reset();
+                    self.transcript_panel.reset();
                     force_copy_sync = true;
                 }
                 if let Some(sk) = skills_catalog {
@@ -769,6 +785,9 @@ impl ShellState {
                 self.chat_pending_prompt = None;
                 self.chat_preview_cache.clear_in_flight();
                 self.chat.mark_disconnected(Some(reason.clone()));
+                self.transcript_panel.reset();
+                self.transcript_cut_project_dir = None;
+                self.transcript_undo_pending = false;
                 self.status = DaemonStatus::Disconnected(reason);
                 self.ws_live = false;
                 self.command_registry = None;
@@ -812,10 +831,18 @@ impl ShellState {
                     self.layers_panel.reset();
                     self.reset_media_panel_state();
                     self.skills_panel.reset_for_project_switch(next_dir.clone());
+                    self.transcript_panel.reset();
+                    self.transcript_cut_project_dir = None;
+                    self.transcript_undo_pending = false;
                     self.layout.selection_mut().selected_deliverable_id = None;
                     self.selected_composition_id = None;
                     self.selected_page_id = None;
                     self.selected_timeline_clip = None;
+                } else {
+                    self.transcript_panel.set_cut_pending(false);
+                    self.transcript_cut_project_dir = None;
+                    self.transcript_undo_pending = false;
+                    self.transcript_panel.set_error(None);
                 }
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
@@ -966,6 +993,11 @@ impl ShellState {
                 snapshots,
                 force_copy_sync: event_force_copy_sync,
             } => {
+                if let Some(active) = &self.active_mirror
+                    && active.project_dir() != mirror.project_dir()
+                {
+                    return;
+                }
                 match self.pending_copy_notice.as_ref() {
                     Some(PendingCopyNotice::Saved {
                         path,
@@ -998,6 +1030,16 @@ impl ShellState {
                     .and_then(|m| m.project().ext.get("zonda.skills"))
                     .cloned();
                 let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
+                let cut_was_pending = self.transcript_panel.is_cut_pending();
+                self.transcript_panel.set_cut_pending(false);
+                self.transcript_cut_project_dir = None;
+                self.transcript_undo_pending = false;
+                if cut_was_pending {
+                    self.transcript_panel.set_error(None);
+                    self.transcript_panel.set_notice(Some(
+                        self.catalog.lookup("transcript-cut-applied-notice"),
+                    ));
+                }
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -1065,6 +1107,10 @@ impl ShellState {
                     .and_then(|m| m.project().ext.get("zonda.skills"))
                     .cloned();
                 let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
+                self.transcript_panel.set_cut_pending(false);
+                self.transcript_cut_project_dir = None;
+                self.transcript_undo_pending = false;
+                self.transcript_panel.set_error(None);
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -1353,6 +1399,9 @@ impl ShellState {
                         self.media_relink_input.text = pending;
                     }
                 }
+                if kind == BridgeActionErrorKind::Undo {
+                    self.transcript_undo_pending = false;
+                }
                 let localized_reason = if matches!(
                     kind,
                     BridgeActionErrorKind::FetchSkills | BridgeActionErrorKind::ToggleSkill
@@ -1363,6 +1412,24 @@ impl ShellState {
                 };
                 let mut args = FluentArgs::new();
                 args.set("reason", localized_reason);
+                if kind == BridgeActionErrorKind::TranscriptCut {
+                    let matches_active = self.transcript_cut_project_dir.as_deref().is_none_or(
+                        |pending_dir| {
+                            self.active_mirror
+                                .as_ref()
+                                .is_some_and(|m| m.project_dir() == pending_dir)
+                        },
+                    );
+                    self.transcript_panel.set_cut_pending(false);
+                    self.transcript_cut_project_dir = None;
+                    if matches_active {
+                        self.transcript_panel.set_notice(None);
+                        self.transcript_panel.set_error(Some(
+                            self.catalog.lookup_args("transcript-cut-failed", &args),
+                        ));
+                    }
+                    return;
+                }
                 if kind == BridgeActionErrorKind::Chat {
                     self.chat_submit_pending = false;
                     if let Some(pending) = self.chat_pending_prompt.take()
@@ -1389,6 +1456,7 @@ impl ShellState {
                     BridgeActionErrorKind::ApplyPlatformPreset => "platform-preset-apply-failed",
                     BridgeActionErrorKind::InstantiateCopyTemplate => "copy-doc-template-failed",
                     BridgeActionErrorKind::Transaction => "tx-dispatch-failed",
+                    BridgeActionErrorKind::TranscriptCut => "transcript-cut-failed",
                     BridgeActionErrorKind::FetchSnapshots => "time-travel-fetch-failed",
                     BridgeActionErrorKind::CreateSnapshot => "time-travel-create-failed",
                     BridgeActionErrorKind::RestoreSnapshot => "time-travel-restore-failed",
@@ -1462,6 +1530,9 @@ impl ShellState {
         let Some(mirror) = self.active_mirror.as_ref() else {
             self.deliverables_panel.reset();
             self.layers_panel.reset();
+            self.transcript_panel.reset();
+            self.transcript_cut_project_dir = None;
+            self.transcript_undo_pending = false;
             self.active_static_canvas = None;
             self.base_static_scene = None;
             self.canvas_manipulation.clear_selection();
@@ -1553,6 +1624,7 @@ impl ShellState {
             self.active_static_canvas = Some(canvas);
             self.layers_panel
                 .reconcile_with_project(proj, self.selected_composition_id.as_deref());
+            self.transcript_panel.reconcile_with_view(None, 0);
             self.refresh_active_safe_zone_preset();
             return;
         }
@@ -1620,6 +1692,17 @@ impl ShellState {
 
             self.layers_panel
                 .reconcile_with_project(proj, Some(comp_id.as_str()));
+            let tr_view = resolve_active_transcript_view(
+                proj,
+                mirror.transcript_docs(),
+                selected_deliv.as_deref(),
+                Some(comp_id.as_str()),
+                &self.transcript_panel,
+            );
+            self.transcript_panel.reconcile_with_view(
+                tr_view.as_ref().map(|v| v.transcript_id.as_str()),
+                tr_view.as_ref().map_or(0, |v| v.total_word_count),
+            );
             let plan = collect_composition_cache_plan(mirror.project_dir(), proj, &comp_id);
             self.sync_timeline_media_cache(plan);
         } else {
@@ -1630,6 +1713,7 @@ impl ShellState {
                 self.layers_panel
                     .reconcile_with_project(mirror.project(), active_comp_id.as_deref());
             }
+            self.transcript_panel.reconcile_with_view(None, 0);
         }
 
         self.refresh_active_safe_zone_preset();
@@ -1774,6 +1858,7 @@ impl ShellState {
         self.pending_copy_notice = None;
         self.layout.selection_mut().selected_layer_id = None;
         self.layers_panel.reset();
+        self.transcript_panel.clear_selection();
         self.refresh_active_canvas();
         self.sync_copy_doc_editor(false);
     }
@@ -3621,6 +3706,139 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+impl TranscriptHost for ShellState {
+    fn transcript_state(&self) -> &TranscriptPanelState {
+        &self.transcript_panel
+    }
+
+    fn transcript_active_view(&self) -> Option<ActiveTranscriptView> {
+        let mirror = self.active_mirror.as_ref()?;
+        resolve_active_transcript_view(
+            mirror.project(),
+            mirror.transcript_docs(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+            self.selected_composition_id.as_deref(),
+            &self.transcript_panel,
+        )
+    }
+
+    fn transcript_has_timed_composition(&self) -> bool {
+        self.video_playback.is_some()
+    }
+
+    fn transcript_is_connected(&self) -> bool {
+        matches!(self.status, DaemonStatus::Connected { .. }) && self.active_mirror.is_some()
+    }
+
+    fn transcript_catalog(&self) -> &I18nCatalog {
+        &self.catalog
+    }
+
+    fn transcript_theme(&self) -> DirectionCTheme {
+        self.theme
+    }
+
+    fn transcript_live_timecode(&self) -> &LiveText {
+        &self.live_timecode
+    }
+
+    fn transcript_select_id(&mut self, transcript_id: String) {
+        self.transcript_panel.select_transcript(transcript_id);
+    }
+
+    fn transcript_click_word(&mut self, word_index: u32, seek_tick: Ticks) {
+        let _ = self.transcript_panel.click_word(word_index, seek_tick, false);
+        self.transcript_panel.set_notice(None);
+        if let (Some(mirror), Some(video)) = (&self.active_mirror, self.video_playback.as_mut()) {
+            let _ = video.scrub_to_coalesced(mirror.project(), seek_tick, true);
+            self.refresh_video_live_hud();
+        }
+    }
+
+    fn transcript_toggle_span_extend(&mut self) {
+        let _ = self.transcript_panel.toggle_span_extend();
+    }
+
+    fn transcript_set_cut_mode(&mut self, mode: TranscriptCutMode) {
+        self.transcript_panel.set_cut_mode(mode);
+    }
+
+    fn transcript_clear_selection(&mut self) {
+        self.transcript_panel.clear_selection();
+        self.transcript_panel.set_error(None);
+        self.transcript_panel.set_notice(None);
+    }
+
+    fn transcript_dispatch_cut(&mut self) {
+        if self.transcript_panel.is_cut_pending() {
+            return;
+        }
+        if !matches!(self.status, DaemonStatus::Connected { .. }) {
+            return;
+        }
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let Some(view) = self.transcript_active_view() else {
+            return;
+        };
+        let Some(selection) = view.selection else {
+            let msg = localize_transcript_action_error(
+                &self.catalog,
+                &crate::transcript::TranscriptActionError::NoWordSpanSelected,
+            );
+            self.transcript_panel.set_error(Some(msg));
+            return;
+        };
+
+        let mut label_args = FluentArgs::new();
+        label_args.set("transcript", view.transcript_id.clone());
+        label_args.set("start", i64::from(selection.start_index()));
+        label_args.set("end", i64::from(selection.end_index()));
+        let tx_label = self
+            .catalog
+            .lookup_args("transcript-cut-tx-label", &label_args);
+
+        match build_transcript_cut_transaction(
+            mirror.project(),
+            mirror.transcript_docs(),
+            &view.composition_id,
+            &view.transcript_id,
+            view.cut_mode,
+            selection,
+            view.timeline_offset,
+            tx_label,
+        ) {
+            Ok(transaction) => {
+                let project_dir = mirror.project_dir().to_path_buf();
+                self.transcript_panel.set_cut_pending(true);
+                self.transcript_panel.set_error(None);
+                self.transcript_panel.set_notice(None);
+                self.transcript_cut_project_dir = Some(project_dir.clone());
+                self.bridge.send_async(BridgeCommand::DispatchTranscriptCut {
+                    project_dir,
+                    transaction,
+                });
+            }
+            Err(err) => {
+                let msg = localize_transcript_action_error(&self.catalog, &err);
+                self.transcript_panel.set_notice(None);
+                self.transcript_panel.set_error(Some(msg));
+            }
+        }
+    }
+
+    fn transcript_dispatch_undo(&mut self) {
+        if !matches!(self.status, DaemonStatus::Connected { .. }) || self.active_mirror.is_none() {
+            return;
+        }
+        self.transcript_panel.set_error(None);
+        self.transcript_panel.set_notice(None);
+        self.transcript_undo_pending = true;
+        self.bridge.send_async(BridgeCommand::Undo);
+    }
+}
+
 impl ChatHost for ShellState {
     fn chat_state(&self) -> &ChatPaneState {
         &self.chat
@@ -3755,9 +3973,13 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
             // media import/relink/consolidate request is in flight during scripted headless runs.
             std::thread::sleep(Duration::from_millis(3));
             events = s.bridge.drain_events();
-        } else if s.export_starts_pending > 0 || s.export_drawer.has_active_jobs() {
-            // Yield briefly (<= 2 ms, well under the 8.33 ms 120Hz budget) only while an export job is
-            // in flight so async zondad progress/completion WS updates land during scripted headless runs.
+        } else if s.export_starts_pending > 0
+            || s.export_drawer.has_active_jobs()
+            || s.transcript_panel.is_cut_pending()
+            || s.transcript_undo_pending
+        {
+            // Yield briefly (<= 2 ms, well under the 8.33 ms 120Hz budget) while an async daemon
+            // job or transcript cut/undo is in flight so WS updates land during scripted headless runs.
             std::thread::sleep(Duration::from_millis(2));
             events = s.bridge.drain_events();
         }
@@ -4645,7 +4867,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         .fill(t.bg_surface)
         .border(1.0, t.border_subtle)
         .items_center()
-        .gap(3.0);
+        .gap(2.0);
 
     for tab in ChatPaneTab::ALL {
         let is_selected = active_tab == tab;
@@ -4656,10 +4878,10 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                 .label(tab_label.clone())
                 .focusable(true)
                 .focus_selected(is_selected)
-                .grow(1.0)
+                .grow(tab.tab_flex_weight())
                 .min_w(0.0)
                 .h(24.0)
-                .px(6.0)
+                .px(4.0)
                 .radius(5.0)
                 .fill(if is_selected {
                     t.bg_surface_raised
@@ -4676,7 +4898,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                     text(tab_label)
                         .truncate()
                         .font(DirectionCTheme::sans(
-                            11.5,
+                            10.5,
                             if is_selected { 600.0 } else { 500.0 },
                         ))
                         .color(if is_selected {
@@ -4689,6 +4911,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     }
 
     let show_acp_chat = s.active_mirror.is_some() && active_tab == ChatPaneTab::Chat;
+    let show_transcript = s.active_mirror.is_some() && active_tab == ChatPaneTab::Transcript;
 
     let heading_group = col()
         .key("pane-chat-heading-group")
@@ -4712,7 +4935,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                 .color(t.text_muted),
         );
 
-    let header_top = if show_acp_chat && let Some(mirror) = &s.active_mirror {
+    let header_top = if (show_acp_chat || show_transcript) && let Some(mirror) = &s.active_mirror {
         let mut rev_args = FluentArgs::new();
         rev_args.set("rev", mirror.revision() as i64);
         let rev_label = s.catalog.lookup_args("shell-revision-badge", &rev_args);
@@ -4845,6 +5068,14 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                 "chat-active-deliverable-badge",
             ));
         content = content.child(deliverable_bar).child(view_acp_chat_body(s));
+    } else if show_transcript {
+        content = content.child(view_transcript_panel(
+            s,
+            Some(view_active_deliverable_badge(
+                s,
+                "chat-active-deliverable-badge",
+            )),
+        ));
     } else {
         if let Some(mirror) = &s.active_mirror {
             let proj = mirror.project();
@@ -5216,8 +5447,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         .clip_x()
         .child(header)
         .child(content);
-
-    if active_tab != ChatPaneTab::CopyDoc || s.active_mirror.is_none() {
+    if !show_transcript && (active_tab != ChatPaneTab::CopyDoc || s.active_mirror.is_none()) {
         pane = pane.child(composer_dock);
     }
 
@@ -8738,5 +8968,114 @@ mod tests {
             command_registry: None,
         });
         assert!(!state.skills_panel.is_reload_in_flight());
+    }
+
+    #[test]
+    fn transcript_panel_resets_across_project_switches_disconnects_and_guards_stale_events() {
+        let mut state = make_disconnected_shell(None);
+        let proj_a = Project::new("ProjA", "2026-12-16T00:00:00Z").expect("proj_a");
+        let proj_b = Project::new("ProjB", "2026-12-16T00:00:00Z").expect("proj_b");
+
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 1001,
+            port: 0,
+            recent_projects: Vec::new(),
+            active_mirror: Some(ReadOnlyMirror::from_parts(
+                PathBuf::from("/tmp/tr-proj-a"),
+                0,
+                proj_a.clone(),
+            )),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+
+        // Populate transcript state + mark cut pending for proj-a
+        state.transcript_panel.select_transcript("tr-a".to_string());
+        let _ = state.transcript_panel.select_word_span(1, 3);
+        state.transcript_panel.set_cut_pending(true);
+        state.transcript_cut_project_dir = Some(PathBuf::from("/tmp/tr-proj-a"));
+
+        // Double-click guard: dispatching cut while pending is a no-op
+        state.transcript_dispatch_cut();
+        assert!(state.transcript_panel.is_cut_pending());
+        assert_eq!(state.transcript_panel.error(), None);
+
+        // BridgeEvent::Connected pointing to proj-b resets all transcript panel state
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 1002,
+            port: 0,
+            recent_projects: Vec::new(),
+            active_mirror: Some(ReadOnlyMirror::from_parts(
+                PathBuf::from("/tmp/tr-proj-b"),
+                0,
+                proj_b.clone(),
+            )),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(state.transcript_panel, TranscriptPanelState::new());
+        assert_eq!(state.transcript_cut_project_dir, None);
+
+        // Stale cross-project MirrorSynced for proj-a must be ignored while proj-b is active
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: ReadOnlyMirror::from_parts(PathBuf::from("/tmp/tr-proj-a"), 5, proj_a.clone()),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+        });
+        assert_eq!(
+            state
+                .active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf()),
+            Some(PathBuf::from("/tmp/tr-proj-b"))
+        );
+
+        // Stale cross-project TranscriptCut ActionError does not pollute proj-b
+        state.transcript_cut_project_dir = Some(PathBuf::from("/tmp/tr-proj-a"));
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::TranscriptCut,
+            reason: "transcript-err-stale-project".to_string(),
+        });
+        assert_eq!(state.transcript_panel.error(), None);
+        assert!(!state.transcript_panel.is_cut_pending());
+
+        // ProjectsUpdated switching back to proj-a resets transcript state cleanly
+        state.transcript_panel.select_transcript("tr-b".to_string());
+        let _ = state.transcript_panel.select_word_span(0, 1);
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(ReadOnlyMirror::from_parts(
+                PathBuf::from("/tmp/tr-proj-a"),
+                1,
+                proj_a,
+            )),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(state.transcript_panel, TranscriptPanelState::new());
+
+        // Disconnected clears transcript state cleanly
+        state.transcript_panel.select_transcript("tr-a".to_string());
+        let _ = state.transcript_panel.select_word_span(0, 2);
+        state.transcript_panel.set_cut_pending(true);
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "connection lost".to_string(),
+        });
+        assert_eq!(state.transcript_panel, TranscriptPanelState::new());
+        assert_eq!(state.transcript_cut_project_dir, None);
     }
 }

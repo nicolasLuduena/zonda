@@ -91,6 +91,7 @@ resource-slot-ready-hint = Ranura del espacio lista para los recursos del proyec
 # Pestañas de Chat e Inspector (U5a–U5e)
 chat-tab-chat = Chat
 chat-tab-copy = Textos
+chat-tab-transcript = Transcripción
 chat-tab-inspector = Inspector
 chat-slot-ready-hint = Selecciona un proyecto o envía una orden ACP para aplicar transacciones no destructivas.
 chat-composer-placeholder = Pide a Zonda editar, ajustar o subtitular…
@@ -570,3 +571,49 @@ skills-err-id-traversal = El identificador de la habilidad no puede contener rut
 skills-err-id-charset = El identificador de la habilidad contiene caracteres no válidos.
 skills-err-no-active-project = Abre un proyecto para guardar anulaciones de habilidades por proyecto.
 skills-err-disconnected = El demonio está desconectado.
+
+# Visor de transcripción Whisper clicable (U5c)
+transcript-panel-title = Transcripción Whisper
+transcript-word-count = { $count ->
+    [one] { $count } palabra
+   *[other] { $count } palabras
+}
+transcript-lang-badge = Idioma: { $lang }
+transcript-playhead-label = Cabezal
+transcript-selector-label = TRANSCRIPCIÓN
+transcript-empty-static-title = Se requiere composición temporal
+transcript-empty-static-body = Cambia a un entregable temporal para ver marcas de tiempo de Whisper por palabra, hacer clic para buscar y cortar rangos.
+transcript-empty-none-title = Sin transcripción cargada
+transcript-empty-none-body = Ejecuta la transcripción de Whisper en esta composición temporal para ver palabras clicables y aplicar cortes.
+transcript-selection-hint = Haz clic en una palabra para buscar. Usa Rango para marcar varias y luego Cortar.
+transcript-selection-summary = { $count ->
+    [one] Selección #{ $start } ({ $count } palabra · { $from }–{ $to })
+   *[other] Selección #{ $start }–#{ $end } ({ $count } palabras · { $from }–{ $to })
+}
+transcript-extend-span-btn = Rango
+transcript-extend-span-armed = Fin…
+transcript-extend-span-tooltip = Activa la selección de rango: haz clic en otra palabra para seleccionar el rango entre ambas
+transcript-mode-delete = Eliminar
+transcript-mode-keep = Conservar
+transcript-btn-cut = Cortar
+transcript-btn-cut-pending = Cortando…
+transcript-btn-cut-tooltip = Ejecuta una transacción reversible de corte de transcripción para el rango seleccionado
+transcript-btn-clear = Limpiar
+transcript-btn-undo = Deshacer
+transcript-btn-undo-tooltip = Deshacer la última transacción
+transcript-word-seek-tooltip = Haz clic para mover el visor a { $time }
+transcript-truncated-notice = Mostrando las primeras { $shown } de { $total } palabras
+transcript-cut-tx-label = Corte de transcripción ({ $transcript }: #{ $start }–#{ $end })
+transcript-cut-applied-notice = Corte de transcripción aplicado — reversible con Deshacer
+transcript-cut-failed = Falló el corte de transcripción: { $reason }
+transcript-err-comp-not-found = No se encontró la composición { $id } en el proyecto.
+transcript-err-comp-not-timed = La composición { $id } es estática y no tiene línea de tiempo.
+transcript-err-not-found = No se encontró la transcripción { $id } en el proyecto.
+transcript-err-doc-not-loaded = El documento de transcripción { $id } aún no está cargado.
+transcript-err-no-selection = Selecciona al menos una palabra antes de cortar.
+transcript-err-word-out-of-range = La palabra #{ $index } está fuera de rango ({ $count } palabras disponibles).
+transcript-err-cannot-delete-all = No se pueden eliminar las { $count } palabras; debe quedar al menos una.
+transcript-err-exceeds-duration = El rango de transcripción supera la duración de la línea de tiempo.
+transcript-err-shared-across-compositions = La transcripción { $transcript } también se usa en la composición { $other }.
+transcript-err-protocol = No se pudo construir una transacción de corte válida: { $reason }
+transcript-err-stale-project = El proyecto activo cambió antes de poder enviar el corte de transcripción.
