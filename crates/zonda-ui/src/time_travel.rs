@@ -90,6 +90,12 @@ impl TimeTravelState {
         }
     }
 
+    pub fn insert_newest_snapshot(&mut self, snapshot: TimeTravelSnapshot) {
+        self.snapshots
+            .retain(|existing| existing.snapshot_id != snapshot.snapshot_id);
+        self.snapshots.insert(0, snapshot);
+    }
+
     pub fn snapshots(&self) -> &[TimeTravelSnapshot] {
         &self.snapshots
     }

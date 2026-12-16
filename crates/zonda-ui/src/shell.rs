@@ -508,7 +508,6 @@ impl ShellState {
             BridgeEvent::SnapshotCreated {
                 project_dir,
                 snapshot,
-                snapshots,
             } => {
                 if self
                     .active_mirror
@@ -518,8 +517,9 @@ impl ShellState {
                     let mut args = FluentArgs::new();
                     args.set("label", snapshot.label.clone());
                     let notice = self.catalog.lookup_args("time-travel-created-notice", &args);
-                    self.time_travel.set_snapshots(snapshots);
-                    self.time_travel.select_snapshot(snapshot.snapshot_id);
+                    let snap_id = snapshot.snapshot_id.clone();
+                    self.time_travel.insert_newest_snapshot(snapshot);
+                    self.time_travel.select_snapshot(snap_id);
                     self.time_travel.set_notice(Some(notice));
                     self.error_banner = None;
                 }
@@ -1175,10 +1175,12 @@ impl ShellState {
 
     fn open_palette(&mut self, tx: &mut Tx) {
         if matches!(self.status, DaemonStatus::Connected { .. }) {
-            self.dispatch_bridge_command(BridgeCommand::FetchCommands);
+            if self.command_registry.is_some() {
+                self.bridge.send_async(BridgeCommand::FetchCommands);
+            } else {
+                self.dispatch_bridge_command(BridgeCommand::FetchCommands);
+            }
             if self.active_mirror.is_some() {
-                // Snapshots are pre-hydrated on connect/project-switch/create/WS-diff; refresh
-                // asynchronously so opening Ctrl+Shift+P never stalls a 120Hz frame.
                 self.bridge.send_async(BridgeCommand::FetchSnapshots);
             }
         }

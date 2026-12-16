@@ -2345,7 +2345,6 @@ pub enum BridgeEvent {
     SnapshotCreated {
         project_dir: PathBuf,
         snapshot: TimeTravelSnapshot,
-        snapshots: Vec<TimeTravelSnapshot>,
     },
     SnapshotRestored {
         mirror: ReadOnlyMirror,
@@ -3336,21 +3335,13 @@ async fn handle_bridge_command(
                 );
             };
             match c.create_time_travel_snapshot(&project_dir, &label).await {
-                Ok(resp) => {
-                    let snapshots = c
-                        .list_time_travel_snapshots(&project_dir)
-                        .await
-                        .map(|list| list.snapshots)
-                        .unwrap_or_else(|_| vec![resp.snapshot.clone()]);
-                    (
-                        BridgeEvent::SnapshotCreated {
-                            project_dir: PathBuf::from(resp.project_dir),
-                            snapshot: resp.snapshot,
-                            snapshots,
-                        },
-                        None,
-                    )
-                }
+                Ok(resp) => (
+                    BridgeEvent::SnapshotCreated {
+                        project_dir: PathBuf::from(resp.project_dir),
+                        snapshot: resp.snapshot,
+                    },
+                    None,
+                ),
                 Err(err) => bridge_action_error(
                     conn,
                     ws_stream,
