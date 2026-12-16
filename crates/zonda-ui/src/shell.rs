@@ -24,12 +24,21 @@ use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
-use crate::palette::{PaletteAction, PaletteState, build_palette_items};
+use crate::palette::{
+    PaletteAction, PaletteState, build_palette_items_with_snapshots, format_shortcut_display,
+};
 use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
+use crate::time_travel::{
+    TIME_TRAVEL_LABEL_INPUT_KEY, TimeTravelState, checkpoint_label_error_key,
+    localize_client_error_reason, snapshot_id_error_key,
+};
+use crate::time_travel_view::{
+    is_time_travel_shortcut, view_copy_docs_panel, view_time_travel_drawer,
+};
 use crate::timeline::{
     SelectedTimelineClip, TimelineLaneKind, build_move_clip_transaction,
     build_ripple_delete_clip_transaction, build_split_clip_transaction, build_timeline_snapshot,
@@ -206,15 +215,15 @@ enum DaemonStatus {
     Disconnected(String),
 }
 
-struct ShellState {
-    catalog: I18nCatalog,
-    theme: DirectionCTheme,
+pub(crate) struct ShellState {
+    pub(crate) catalog: I18nCatalog,
+    pub(crate) theme: DirectionCTheme,
     bridge: DaemonBridge,
     projects_dir: Option<PathBuf>,
     status: DaemonStatus,
     ws_live: bool,
     recent_projects: Vec<RegistryEntry>,
-    active_mirror: Option<ReadOnlyMirror>,
+    pub(crate) active_mirror: Option<ReadOnlyMirror>,
     command_registry: Option<CommandRegistryResponse>,
     plugins_catalog: Option<BrandPresetsCatalog>,
     switcher_expanded: bool,
@@ -222,9 +231,11 @@ struct ShellState {
     open_folder_input: TextEdit,
     palette: PaletteState,
     palette_input: TextEdit,
+    pub(crate) time_travel: TimeTravelState,
+    pub(crate) time_travel_label_input: TextEdit,
     next_untitled_index: u32,
     error_banner: Option<String>,
-    headless: bool,
+    pub(crate) headless: bool,
     live_metrics: LiveText,
     layout: WorkspaceLayout,
     dragging_splitter: Option<SplitterHandle>,
@@ -340,6 +351,8 @@ impl ShellState {
             open_folder_input,
             palette: PaletteState::new(),
             palette_input: TextEdit::default(),
+            time_travel: TimeTravelState::new(),
+            time_travel_label_input: TextEdit::default(),
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -381,6 +394,10 @@ impl ShellState {
     }
 
     fn apply_bridge_event(&mut self, event: BridgeEvent) {
+        let prev_dir = self
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
         match event {
             BridgeEvent::Connected {
                 pid,
@@ -390,6 +407,7 @@ impl ShellState {
                 ws_live,
                 command_registry,
                 plugins_catalog,
+                snapshots,
             } => {
                 self.status = DaemonStatus::Connected { pid, port };
                 self.recent_projects = recent_projects;
@@ -398,6 +416,16 @@ impl ShellState {
                 self.command_registry = command_registry;
                 self.plugins_catalog = plugins_catalog;
                 self.error_banner = None;
+                let new_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                if prev_dir != new_dir {
+                    self.time_travel.clear_for_project_switch();
+                }
+                if let Some(snaps) = snapshots {
+                    self.time_travel.set_snapshots(snaps);
+                }
             }
             BridgeEvent::Disconnected { reason } => {
                 self.status = DaemonStatus::Disconnected(reason);
@@ -411,6 +439,7 @@ impl ShellState {
                 ws_live,
                 command_registry,
                 plugins_catalog,
+                snapshots,
             } => {
                 let prev_dir = self
                     .active_mirror
@@ -428,6 +457,17 @@ impl ShellState {
                     self.plugins_catalog = plugins_catalog;
                 }
                 self.error_banner = None;
+                self.time_travel.set_error(None);
+                let new_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                if prev_dir != new_dir {
+                    self.time_travel.clear_for_project_switch();
+                }
+                if let Some(snaps) = snapshots {
+                    self.time_travel.set_snapshots(snaps);
+                }
             }
             BridgeEvent::CommandsLoaded { registry } => {
                 self.command_registry = Some(registry);
@@ -446,14 +486,75 @@ impl ShellState {
                 mirror,
                 ws_live,
                 command_registry,
+                snapshots,
             } => {
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
+                self.time_travel.set_error(None);
+                if let Some(snaps) = snapshots {
+                    self.time_travel.set_snapshots(snaps);
+                }
+            }
+            BridgeEvent::SnapshotsLoaded {
+                project_dir,
+                snapshots,
+            } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                {
+                    self.time_travel.set_snapshots(snapshots);
+                }
+            }
+            BridgeEvent::SnapshotCreated {
+                project_dir,
+                snapshot,
+            } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                {
+                    let mut args = FluentArgs::new();
+                    args.set("label", snapshot.label.clone());
+                    let notice = self.catalog.lookup_args("time-travel-created-notice", &args);
+                    let snap_id = snapshot.snapshot_id.clone();
+                    self.time_travel.insert_newest_snapshot(snapshot);
+                    self.time_travel.select_snapshot(snap_id);
+                    self.time_travel.set_notice(Some(notice));
+                    self.error_banner = None;
+                }
+            }
+            BridgeEvent::SnapshotRestored {
+                mirror,
+                ws_live,
+                command_registry,
+                snapshot_id,
+            } => {
+                self.active_mirror = Some(mirror);
+                self.ws_live = ws_live;
+                self.command_registry = command_registry;
+                self.error_banner = None;
+                let label = self
+                    .time_travel
+                    .snapshots()
+                    .iter()
+                    .find(|s| s.snapshot_id == snapshot_id)
+                    .map(|s| s.label.clone())
+                    .unwrap_or(snapshot_id);
+                let mut args = FluentArgs::new();
+                args.set("label", label);
+                let notice = self
+                    .catalog
+                    .lookup_args("time-travel-restored-notice", &args);
+                self.time_travel.set_notice(Some(notice));
             }
             BridgeEvent::ActionError { kind, reason } => {
+                let localized_reason = localize_client_error_reason(&self.catalog, &reason);
                 let mut args = FluentArgs::new();
-                args.set("reason", reason);
+                args.set("reason", localized_reason);
                 let key = match kind {
                     BridgeActionErrorKind::CreateProject => "switcher-create-failed",
                     BridgeActionErrorKind::OpenProject => "switcher-open-failed",
@@ -464,8 +565,23 @@ impl ShellState {
                     BridgeActionErrorKind::ApplyBrandKit => "brand-kit-apply-failed",
                     BridgeActionErrorKind::ApplyPlatformPreset => "platform-preset-apply-failed",
                     BridgeActionErrorKind::Transaction => "tx-dispatch-failed",
+                    BridgeActionErrorKind::FetchSnapshots => "time-travel-fetch-failed",
+                    BridgeActionErrorKind::CreateSnapshot => "time-travel-create-failed",
+                    BridgeActionErrorKind::RestoreSnapshot => "time-travel-restore-failed",
                 };
-                self.error_banner = Some(self.catalog.lookup_args(key, &args));
+                let msg = self.catalog.lookup_args(key, &args);
+                self.error_banner = Some(msg.clone());
+                self.time_travel.set_notice(None);
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::FetchSnapshots
+                        | BridgeActionErrorKind::CreateSnapshot
+                        | BridgeActionErrorKind::RestoreSnapshot
+                        | BridgeActionErrorKind::Undo
+                        | BridgeActionErrorKind::Redo
+                ) {
+                    self.time_travel.set_error(Some(msg));
+                }
                 self.pending_select_page_id = None;
             }
         }
@@ -1039,11 +1155,12 @@ impl ShellState {
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        build_palette_items(
+        build_palette_items_with_snapshots(
             &self.catalog,
             self.command_registry.as_ref(),
             &self.recent_projects,
             active_dir,
+            self.time_travel.snapshots(),
         )
     }
 
@@ -1062,7 +1179,14 @@ impl ShellState {
 
     fn open_palette(&mut self, tx: &mut Tx) {
         if matches!(self.status, DaemonStatus::Connected { .. }) {
-            self.dispatch_bridge_command(BridgeCommand::FetchCommands);
+            if self.command_registry.is_some() {
+                self.bridge.send_async(BridgeCommand::FetchCommands);
+            } else {
+                self.dispatch_bridge_command(BridgeCommand::FetchCommands);
+            }
+            if self.active_mirror.is_some() {
+                self.bridge.send_async(BridgeCommand::FetchSnapshots);
+            }
         }
         self.palette_input = TextEdit::default();
         let items = self.build_current_palette_items();
@@ -1075,20 +1199,20 @@ impl ShellState {
         self.palette_input = TextEdit::default();
     }
 
-    fn confirm_palette_selection(&mut self) {
+    fn confirm_palette_selection(&mut self, tx: &mut Tx) {
         self.sync_palette_query();
         if let Some(action) = self.palette.confirm_selected() {
             self.palette_input = TextEdit::default();
-            self.execute_palette_action(action);
+            self.execute_palette_action(action, Some(tx));
         }
     }
 
-    fn confirm_palette_action(&mut self, action: PaletteAction) {
+    fn confirm_palette_action(&mut self, action: PaletteAction, tx: &mut Tx) {
         self.close_palette();
-        self.execute_palette_action(action);
+        self.execute_palette_action(action, Some(tx));
     }
 
-    fn is_daemon_command_enabled(&self, command_id: &str) -> bool {
+    pub(crate) fn is_daemon_command_enabled(&self, command_id: &str) -> bool {
         self.command_registry
             .as_ref()
             .and_then(|reg| reg.commands.iter().find(|c| c.id == command_id))
@@ -1119,7 +1243,122 @@ impl ShellState {
         self.dispatch_bridge_command(BridgeCommand::ReloadPlugins);
     }
 
-    fn execute_palette_action(&mut self, action: PaletteAction) {
+    fn open_time_travel_drawer(&mut self, focus_input: bool, tx: Option<&mut Tx>) {
+        if self.active_mirror.is_none() {
+            return;
+        }
+        self.time_travel.open();
+        self.time_travel.set_notice(None);
+        self.time_travel.set_error(None);
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            if self.headless && !self.time_travel.snapshots().is_empty() {
+                // Already hydrated by boot/create/WS sync; refresh off-thread to preserve 120Hz budget.
+                self.bridge.send_async(BridgeCommand::FetchSnapshots);
+            } else {
+                self.dispatch_bridge_command(BridgeCommand::FetchSnapshots);
+            }
+        }
+        if focus_input
+            && let Some(tx) = tx
+        {
+            tx.focus(TIME_TRAVEL_LABEL_INPUT_KEY, false);
+        }
+    }
+
+    fn toggle_time_travel_drawer(&mut self, tx: &mut Tx) {
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        } else {
+            self.open_time_travel_drawer(false, Some(tx));
+        }
+    }
+
+    pub(crate) fn trigger_create_time_travel_checkpoint(&mut self) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let raw = self.time_travel_label_input.text.clone();
+        let label = if raw.trim().is_empty() && !raw.chars().any(char::is_control) {
+            let mut args = FluentArgs::new();
+            args.set("rev", mirror.revision().to_string());
+            self.catalog.lookup_args("time-travel-default-label", &args)
+        } else if let Some(err_key) = checkpoint_label_error_key(&raw) {
+            let reason = self.catalog.lookup(err_key);
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("time-travel-invalid-label", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        } else {
+            raw.trim().to_string()
+        };
+        self.time_travel.set_error(None);
+        self.time_travel_label_input = TextEdit::default();
+        self.dispatch_bridge_command(BridgeCommand::CreateSnapshot { label });
+    }
+
+    pub(crate) fn trigger_restore_time_travel_snapshot(&mut self, snapshot_id: String) {
+        if self.active_mirror.is_none() {
+            let reason = self.catalog.lookup("time-travel-err-no-active-project");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("time-travel-restore-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        }
+        if let Some(err_key) = snapshot_id_error_key(&snapshot_id) {
+            let reason = self.catalog.lookup(err_key);
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self.catalog.lookup_args("time-travel-restore-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        }
+        self.error_banner = None;
+        self.time_travel.set_error(None);
+        self.time_travel.set_notice(None);
+        self.dispatch_bridge_command(BridgeCommand::RestoreSnapshot { snapshot_id });
+    }
+
+    pub(crate) fn trigger_undo_action(&mut self) {
+        self.error_banner = None;
+        self.time_travel.set_error(None);
+        self.time_travel.set_notice(None);
+        self.dispatch_bridge_command(BridgeCommand::Undo);
+    }
+
+    pub(crate) fn trigger_redo_action(&mut self) {
+        self.error_banner = None;
+        self.time_travel.set_error(None);
+        self.time_travel.set_notice(None);
+        self.dispatch_bridge_command(BridgeCommand::Redo);
+    }
+
+    pub(crate) fn handle_time_travel_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if is_command_palette_shortcut(ev) {
+            tx.instant();
+            self.open_palette(tx);
+            return true;
+        }
+        match &ev.key {
+            Key::Escape => {
+                tx.instant();
+                self.time_travel.close();
+                true
+            }
+            Key::Enter => {
+                tx.instant();
+                self.trigger_create_time_travel_checkpoint();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction, tx: Option<&mut Tx>) {
         match action {
             PaletteAction::CreateProject { suggested_name } => {
                 if let Some(name) = suggested_name
@@ -1134,10 +1373,22 @@ impl ShellState {
                 self.trigger_switch_project(path);
             }
             PaletteAction::Undo => {
-                self.dispatch_bridge_command(BridgeCommand::Undo);
+                self.trigger_undo_action();
             }
             PaletteAction::Redo => {
-                self.dispatch_bridge_command(BridgeCommand::Redo);
+                self.trigger_redo_action();
+            }
+            PaletteAction::OpenTimeTravel => {
+                self.open_time_travel_drawer(false, tx);
+            }
+            PaletteAction::CreateTimeTravelSnapshot => {
+                self.open_time_travel_drawer(true, tx);
+            }
+            PaletteAction::RestoreTimeTravelSnapshot {
+                snapshot_id,
+                label: _,
+            } => {
+                self.trigger_restore_time_travel_snapshot(snapshot_id);
             }
             PaletteAction::SwitchLocale { tag } => {
                 self.set_locale(&tag);
@@ -1222,7 +1473,7 @@ fn handle_palette_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Enter => {
             tx.instant();
-            s.confirm_palette_selection();
+            s.confirm_palette_selection(tx);
             true
         }
         _ => false,
@@ -1250,6 +1501,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
     }
+    if !s.palette.is_open() && is_time_travel_shortcut(ev) && s.active_mirror.is_some() {
+        tx.instant();
+        s.toggle_time_travel_drawer(tx);
+        return true;
+    }
+    if !s.palette.is_open() && s.time_travel.is_open() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.time_travel.close();
+        return true;
+    }
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
@@ -1263,11 +1524,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         };
         if s.is_daemon_command_enabled(command_id) {
             tx.instant();
-            s.dispatch_bridge_command(cmd);
+            match cmd {
+                BridgeCommand::Undo => s.trigger_undo_action(),
+                BridgeCommand::Redo => s.trigger_redo_action(),
+                other => s.dispatch_bridge_command(other),
+            }
             return true;
         }
     }
     if !s.palette.is_open()
+        && !s.time_travel.is_open()
         && s.video_playback.is_some()
         && !ev.mods.cmd
         && !ev.mods.ctrl
@@ -2370,17 +2636,32 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
             .catalog
             .lookup_args("stage-compositions-count", &comp_args);
 
+        let mut tt_args = FluentArgs::new();
+        tt_args.set("shortcut", format_shortcut_display("Mod+Shift+H"));
+        let time_travel_tooltip = s
+            .catalog
+            .lookup_args("time-travel-trigger-tooltip", &tt_args);
         let header_badges = row()
             .key("active-project-badges")
             .items_center()
             .gap(6.0)
             .child(
                 el().key("active-revision-badge")
+                    .role("button")
+                    .label(rev_label.clone())
+                    .help(time_travel_tooltip)
+                    .focusable(true)
                     .px(7.0)
                     .py(3.0)
                     .radius(5.0)
                     .fill(t.accent_amber_soft)
+                    .hover_fill(t.accent_amber.alpha(0.24))
                     .border(1.0, t.accent_amber.alpha(0.35))
+                    .motion(motion::SNAPPY)
+                    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.open_time_travel_drawer(false, Some(tx));
+                    })
                     .child(
                         text(rev_label)
                             .font(DirectionCTheme::mono_tabular(10.5, 600.0))
@@ -2569,34 +2850,40 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         content = content.child(empty_card);
     }
 
-    let active_tab_title = s.catalog.lookup(active_tab.label_key());
-    let slot_hint = s.catalog.lookup("chat-slot-ready-hint");
-    let slot_card = col()
-        .key("slot-chat-active-panel")
-        .w_full()
-        .min_w(0.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(9.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(6.0)
-        .child(
-            text(active_tab_title)
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(12.5, 600.0))
-                .color(t.text_primary),
-        )
-        .child(
-            text(slot_hint)
-                .w_full()
-                .min_w(0.0)
-                .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
-                .color(t.text_secondary),
-        );
+    let slot_card = if active_tab == ChatPaneTab::CopyDoc
+        && let Some(mirror) = &s.active_mirror
+    {
+        view_copy_docs_panel(&s.catalog, t, mirror)
+    } else {
+        let active_tab_title = s.catalog.lookup(active_tab.label_key());
+        let slot_hint = s.catalog.lookup("chat-slot-ready-hint");
+        col()
+            .key("slot-chat-active-panel")
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(12.0)
+            .radius(9.0)
+            .fill(t.bg_surface)
+            .border(1.0, t.border_subtle)
+            .gap(6.0)
+            .child(
+                text(active_tab_title)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(12.5, 600.0))
+                    .color(t.text_primary),
+            )
+            .child(
+                text(slot_hint)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
+                    .color(t.text_secondary),
+            )
+    };
     content = content.child(slot_card);
 
     let composer_placeholder = s.catalog.lookup("chat-composer-placeholder");
@@ -4573,7 +4860,7 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                     if row_enabled {
                         tx.instant();
-                        s.confirm_palette_action(row_action.clone());
+                        s.confirm_palette_action(row_action.clone(), tx);
                     }
                 })
                 .child(
@@ -4716,6 +5003,10 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         .fill(t.bg_canvas)
         .child(view_top_bar(s))
         .child(body);
+
+    if s.time_travel.is_open() {
+        root = root.child(view_time_travel_drawer(s));
+    }
 
     if s.palette.is_open() {
         root = root.child(view_command_palette_overlay(s));

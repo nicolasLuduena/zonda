@@ -166,9 +166,9 @@ pub struct CommandRegistryResponse {
 /// Extensible daemon command registry holding validated [`CommandDescriptor`] entries.
 ///
 /// Ships only actions that exist on `main` today (`project.create`, `project.switch`, `edit.undo`,
-/// `edit.redo`, `brand_kit.apply`, `platform_preset.apply`); later slices (`U3e`, `U4e`, `U5d`)
-/// register additional descriptors via [`CommandRegistry::register`] without stubbing unbuilt
-/// features.
+/// `edit.redo`, `brand_kit.apply`, `platform_preset.apply`, `snapshot.open`, `snapshot.create`,
+/// `snapshot.restore`); later slices (`U3e`, `U4e`) register additional descriptors via
+/// [`CommandRegistry::register`] without stubbing unbuilt features.
 #[derive(Debug, Clone, Default)]
 pub struct CommandRegistry {
     commands: BTreeMap<String, CommandDescriptor>,
@@ -325,6 +325,83 @@ impl CommandRegistry {
                         default_value: None,
                     },
                 ],
+            },
+            CommandDescriptor {
+                id: "snapshot.open".to_string(),
+                title_key: "cmd-snapshot-open-title".to_string(),
+                category_key: "cmd-category-history".to_string(),
+                keywords: vec![
+                    "snapshot".to_string(),
+                    "time".to_string(),
+                    "travel".to_string(),
+                    "history".to_string(),
+                    "checkpoint".to_string(),
+                    "restore".to_string(),
+                    "jump".to_string(),
+                    "instantanea".to_string(),
+                    "historial".to_string(),
+                    "viaje".to_string(),
+                    "tiempo".to_string(),
+                    "restaurar".to_string(),
+                ],
+                shortcut: Some("Mod+Shift+H".to_string()),
+                enabled: true,
+                requires_project: true,
+                args: Vec::new(),
+            },
+            CommandDescriptor {
+                id: "snapshot.create".to_string(),
+                title_key: "cmd-snapshot-create-title".to_string(),
+                category_key: "cmd-category-history".to_string(),
+                keywords: vec![
+                    "snapshot".to_string(),
+                    "checkpoint".to_string(),
+                    "save".to_string(),
+                    "backup".to_string(),
+                    "create".to_string(),
+                    "time".to_string(),
+                    "travel".to_string(),
+                    "instantanea".to_string(),
+                    "crear".to_string(),
+                    "punto".to_string(),
+                    "guardar".to_string(),
+                ],
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: vec![CommandArgSpec {
+                    name: "label".to_string(),
+                    label_key: "cmd-arg-snapshot-label".to_string(),
+                    kind: CommandArgKind::String,
+                    required: false,
+                    default_value: None,
+                }],
+            },
+            CommandDescriptor {
+                id: "snapshot.restore".to_string(),
+                title_key: "cmd-snapshot-restore-title".to_string(),
+                category_key: "cmd-category-history".to_string(),
+                keywords: vec![
+                    "snapshot".to_string(),
+                    "restore".to_string(),
+                    "revert".to_string(),
+                    "jump".to_string(),
+                    "checkpoint".to_string(),
+                    "history".to_string(),
+                    "restaurar".to_string(),
+                    "instantanea".to_string(),
+                    "volver".to_string(),
+                ],
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: vec![CommandArgSpec {
+                    name: "snapshot_id".to_string(),
+                    label_key: "cmd-arg-snapshot-id".to_string(),
+                    kind: CommandArgKind::String,
+                    required: true,
+                    default_value: None,
+                }],
             },
         ];
 

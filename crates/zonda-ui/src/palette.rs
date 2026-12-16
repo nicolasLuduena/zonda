@@ -2,9 +2,14 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use crate::daemon::{
-    CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject,
+    CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject, TimeTravelSnapshot,
+    TimeTravelSnapshotKind,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+
+/// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
+/// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
+pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
 
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,10 +18,13 @@ pub enum PaletteAction {
     SwitchProject { path: PathBuf, title: String },
     Undo,
     Redo,
+    OpenTimeTravel,
+    CreateTimeTravelSnapshot,
+    RestoreTimeTravelSnapshot { snapshot_id: String, label: String },
     SwitchLocale { tag: String },
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { preset_id: String },
-    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`, `U5d`).
+    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`).
     DaemonCommand { id: String },
 }
 
@@ -48,6 +56,18 @@ pub fn build_palette_items(
     recent_projects: &[RegistryEntry],
     active_project_dir: Option<&Path>,
 ) -> Vec<PaletteItem> {
+    build_palette_items_with_snapshots(catalog, registry, recent_projects, active_project_dir, &[])
+}
+
+/// Merges `zondad`'s advertised command registry, searchable Projects, Time Travel Snapshots, and
+/// local BCP-47 UI actions into localized Command Palette entries.
+pub fn build_palette_items_with_snapshots(
+    catalog: &I18nCatalog,
+    registry: Option<&CommandRegistryResponse>,
+    recent_projects: &[RegistryEntry],
+    active_project_dir: Option<&Path>,
+    snapshots: &[TimeTravelSnapshot],
+) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let active_dir_str = active_project_dir.map(|p| p.to_string_lossy().into_owned());
 
@@ -58,9 +78,12 @@ pub fn build_palette_items(
         for desc in &reg.commands {
             if matches!(
                 desc.id.as_str(),
-                "project.switch" | "brand_kit.apply" | "platform_preset.apply"
+                "project.switch"
+                    | "brand_kit.apply"
+                    | "platform_preset.apply"
+                    | "snapshot.restore"
             ) {
-                // Expanded below into concrete searchable project or per-pack rows.
+                // Expanded below into concrete searchable project, pack, or snapshot rows.
                 continue;
             }
 
@@ -127,6 +150,8 @@ pub fn build_palette_items(
                 },
                 "edit.undo" => PaletteAction::Undo,
                 "edit.redo" => PaletteAction::Redo,
+                "snapshot.open" => PaletteAction::OpenTimeTravel,
+                "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
                 },
@@ -179,6 +204,51 @@ pub fn build_palette_items(
             keywords: vec!["redo".to_string()],
             enabled: false,
             action: PaletteAction::Redo,
+        });
+        items.push(PaletteItem {
+            id: "snapshot.open".to_string(),
+            title: catalog.lookup("cmd-snapshot-open-title"),
+            category: catalog.lookup("cmd-category-history"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Shift+H")),
+            keywords: vec![
+                "snapshot".to_string(),
+                "time".to_string(),
+                "travel".to_string(),
+                "history".to_string(),
+                "checkpoint".to_string(),
+                "restore".to_string(),
+                "jump".to_string(),
+                "instantanea".to_string(),
+                "historial".to_string(),
+                "viaje".to_string(),
+                "tiempo".to_string(),
+                "restaurar".to_string(),
+            ],
+            enabled: false,
+            action: PaletteAction::OpenTimeTravel,
+        });
+        items.push(PaletteItem {
+            id: "snapshot.create".to_string(),
+            title: catalog.lookup("cmd-snapshot-create-title"),
+            category: catalog.lookup("cmd-category-history"),
+            subtitle: None,
+            shortcut: None,
+            keywords: vec![
+                "snapshot".to_string(),
+                "checkpoint".to_string(),
+                "save".to_string(),
+                "backup".to_string(),
+                "create".to_string(),
+                "time".to_string(),
+                "travel".to_string(),
+                "instantanea".to_string(),
+                "crear".to_string(),
+                "punto".to_string(),
+                "guardar".to_string(),
+            ],
+            enabled: false,
+            action: PaletteAction::CreateTimeTravelSnapshot,
         });
     }
 
@@ -234,7 +304,59 @@ pub fn build_palette_items(
         });
     }
 
-    // 3. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
+    // 3. Searchable Time Travel Snapshots for jumping/restoring directly from Ctrl+Shift+P.
+    if !snapshots.is_empty() {
+        let history_category = catalog.lookup("cmd-category-history");
+        let restore_desc = registry.and_then(|r| r.commands.iter().find(|c| c.id == "snapshot.restore"));
+        let restore_enabled = restore_desc.is_some_and(|c| c.enabled);
+        let restore_keywords = restore_desc
+            .map(|c| c.keywords.clone())
+            .unwrap_or_else(|| {
+                vec![
+                    "snapshot".to_string(),
+                    "restore".to_string(),
+                    "revert".to_string(),
+                    "checkpoint".to_string(),
+                    "restaurar".to_string(),
+                    "instantanea".to_string(),
+                ]
+            });
+
+        for snap in snapshots.iter().take(MAX_PALETTE_SNAPSHOT_ITEMS) {
+            let mut title_args = FluentArgs::new();
+            title_args.set("label", snap.label.clone());
+            let title = catalog.lookup_args("cmd-snapshot-restore-item", &title_args);
+
+            let kind_label = match snap.kind {
+                TimeTravelSnapshotKind::Named => catalog.lookup("time-travel-kind-named"),
+                TimeTravelSnapshotKind::Auto => catalog.lookup("time-travel-kind-auto"),
+            };
+            let mut rev_args = FluentArgs::new();
+            rev_args.set("rev", snap.revision.to_string());
+            let rev_label = catalog.lookup_args("shell-revision-badge", &rev_args);
+
+            let mut keywords = restore_keywords.clone();
+            keywords.push(snap.label.clone());
+            keywords.push(snap.snapshot_id.clone());
+            keywords.push(kind_label.clone());
+
+            items.push(PaletteItem {
+                id: format!("snapshot.restore:{}", snap.snapshot_id),
+                title,
+                category: history_category.clone(),
+                subtitle: Some(format!("{rev_label} · {kind_label}")),
+                shortcut: None,
+                keywords,
+                enabled: restore_enabled,
+                action: PaletteAction::RestoreTimeTravelSnapshot {
+                    snapshot_id: snap.snapshot_id.clone(),
+                    label: snap.label.clone(),
+                },
+            });
+        }
+    }
+
+    // 4. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
     let locale_category = catalog.lookup("cmd-category-locale");
     for tag in catalog.available_locales() {
         let display_name = catalog
@@ -701,5 +823,85 @@ mod tests {
         state.open(items);
         assert!(state.confirm_index(999).is_none());
         assert!(state.is_open());
+    }
+
+    #[test]
+    fn offline_palette_disables_snapshot_restore_items_even_with_active_project() {
+        let catalog = I18nCatalog::bundled().expect("bundled");
+        let snaps = vec![TimeTravelSnapshot {
+            snapshot_id: "snap-1".to_string(),
+            label: "Saved Cut".to_string(),
+            kind: TimeTravelSnapshotKind::Named,
+            created_at: "2026-12-15T12:00:00Z".to_string(),
+            revision: 1,
+            uncompressed_bytes: 512,
+            compressed_bytes: 256,
+            payload_sha256: "a".repeat(64),
+        }];
+        let items = build_palette_items_with_snapshots(
+            &catalog,
+            None,
+            &[],
+            Some(Path::new("/tmp/project")),
+            &snaps,
+        );
+        let restore_item = items
+            .iter()
+            .find(|i| matches!(i.action, PaletteAction::RestoreTimeTravelSnapshot { .. }))
+            .expect("restore snapshot item");
+        assert!(
+            !restore_item.enabled,
+            "snapshot restore items must be disabled when zondad registry is offline"
+        );
+    }
+
+    #[test]
+    fn offline_palette_matches_spanish_snapshot_keywords_and_caps_snapshot_expansion() {
+        let mut catalog = I18nCatalog::bundled().expect("bundled");
+        catalog.set_locale("es").expect("set es");
+
+        let snaps: Vec<TimeTravelSnapshot> = (0..200u64)
+            .map(|i| TimeTravelSnapshot {
+                snapshot_id: format!("snap-{i:04}"),
+                label: format!("Punto {i}"),
+                kind: TimeTravelSnapshotKind::Named,
+                created_at: "2026-12-15T12:00:00Z".to_string(),
+                revision: i,
+                uncompressed_bytes: 512,
+                compressed_bytes: 256,
+                payload_sha256: "a".repeat(64),
+            })
+            .collect();
+
+        let items = build_palette_items_with_snapshots(&catalog, None, &[], None, &snaps);
+        let restore_count = items
+            .iter()
+            .filter(|i| matches!(i.action, PaletteAction::RestoreTimeTravelSnapshot { .. }))
+            .count();
+        assert_eq!(
+            restore_count, MAX_PALETTE_SNAPSHOT_ITEMS,
+            "palette must cap expanded snapshot restore entries to preserve 120Hz filtering"
+        );
+
+        let by_instantanea = filter_palette_items(&items, "instantanea");
+        assert!(
+            by_instantanea
+                .iter()
+                .any(|m| m.item.id == "snapshot.open" && m.item.action == PaletteAction::OpenTimeTravel),
+            "offline Spanish query `instantanea` must find snapshot.open"
+        );
+        assert!(
+            by_instantanea.iter().any(|m| {
+                m.item.id == "snapshot.create"
+                    && m.item.action == PaletteAction::CreateTimeTravelSnapshot
+            }),
+            "offline Spanish query `instantanea` must find snapshot.create"
+        );
+
+        let by_historial = filter_palette_items(&items, "historial");
+        assert!(
+            by_historial.iter().any(|m| m.item.id == "snapshot.open"),
+            "offline Spanish query `historial` must find snapshot.open"
+        );
     }
 }
