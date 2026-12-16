@@ -967,7 +967,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(10.0, 500.0))
+                .font(DirectionCTheme::sans(11.0, 400.0))
                 .color(t.text_muted),
         );
     }
@@ -1008,7 +1008,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .child(
                     text(badge_text)
                         .key(COPY_DOC_DIRTY_BADGE_KEY)
-                        .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                        .font(DirectionCTheme::mono_tabular(10.5, 600.0))
                         .color(badge_fg),
                 ),
         );
@@ -1045,7 +1045,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
             })
             .child(
                 text(new_btn_label)
-                    .font(DirectionCTheme::sans(10.5, 600.0))
+                    .font(DirectionCTheme::sans(11.5, 600.0))
                     .color(if can_create_doc {
                         t.text_primary
                     } else {
@@ -1139,7 +1139,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .truncate()
                         .font(DirectionCTheme::sans(
                             11.5,
-                            if is_selected { 600.0 } else { 500.0 },
+                            if is_selected { 600.0 } else { 400.0 },
                         ))
                         .color(if is_selected {
                             t.text_primary
@@ -1153,7 +1153,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(9.5, 400.0))
+                        .font(DirectionCTheme::mono_tabular(11.0, 400.0))
                         .color(if is_selected {
                             t.accent_amber
                         } else {
@@ -1166,7 +1166,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(10.0, 400.0))
+                        .font(DirectionCTheme::sans(11.0, 400.0))
                         .color(t.text_muted),
                 );
             tabs_strip = tabs_strip.child(card);
@@ -1196,7 +1196,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(10.5, 500.0))
+                        .font(DirectionCTheme::sans(11.0, 400.0))
                         .color(t.accent_amber),
                 )
                 .child(
@@ -1217,7 +1217,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         })
                         .child(
                             text(reload_label)
-                                .font(DirectionCTheme::sans(10.0, 600.0))
+                                .font(DirectionCTheme::sans(11.5, 600.0))
                                 .color(t.accent_amber_ink),
                         ),
                 ),
@@ -1240,7 +1240,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(10.5, 500.0))
+                        .font(DirectionCTheme::sans(11.5, 400.0))
                         .color(t.status_error),
                 ),
         );
@@ -1309,7 +1309,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         })
                         .child(
                             text(save_label)
-                                .font(DirectionCTheme::sans(11.0, 600.0))
+                                .font(DirectionCTheme::sans(11.5, 600.0))
                                 .color(if can_save {
                                     t.accent_amber_ink
                                 } else {
@@ -1347,7 +1347,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         })
                         .child(
                             text(revert_label)
-                                .font(DirectionCTheme::sans(11.0, 500.0))
+                                .font(DirectionCTheme::sans(11.5, 400.0))
                                 .color(if can_revert {
                                     t.text_primary
                                 } else {
@@ -1383,7 +1383,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
     let editor_aria = catalog.lookup("copy-doc-editor-aria-label");
     let editor_field = text_input(
         &s.copy_doc_edit,
-        DirectionCTheme::mono_tabular(11.5, 400.0).lh(17.0),
+        DirectionCTheme::sans(12.0, 400.0).lh(17.0),
     )
     .key(COPY_DOC_EDITOR_INPUT_KEY)
     .label(editor_aria)
@@ -1472,7 +1472,7 @@ fn view_small_action_btn(
         })
         .child(
             text(label)
-                .font(DirectionCTheme::sans(10.5, 500.0))
+                .font(DirectionCTheme::sans(11.5, 400.0))
                 .color(if enabled {
                     t.text_primary
                 } else {
@@ -1513,11 +1513,12 @@ fn view_social_copy_guides_section(
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(9.5, 600.0).tracking(0.8))
+                .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
                 .color(t.text_muted),
         );
 
     // Wrapped platform guide selector chips (up to 3 per row so zero clipping even at 280px!)
+    let live_graphemes = count_graphemes(draft);
     let mut chip_grid = col()
         .key(COPY_DOC_GUIDE_SELECTOR_KEY)
         .w_full()
@@ -1527,11 +1528,19 @@ fn view_social_copy_guides_section(
     for chunk in guides.chunks(3) {
         let mut chip_row = row().w_full().min_w(0.0).gap(4.0);
         for guide in chunk {
-            let metrics = evaluate_copy_guide_live(guide, draft);
+            let chip_limit = guide.max_graphemes.max(1);
+            let chip_warn = guide.warn_at_graphemes.clamp(1, chip_limit);
+            let chip_status = if live_graphemes > chip_limit {
+                CopyLimitStatusUi::Overflow
+            } else if live_graphemes >= chip_warn {
+                CopyLimitStatusUi::Warning
+            } else {
+                CopyLimitStatusUi::Ok
+            };
             let is_selected =
                 selected_guide.is_some_and(|active| active.platform_id == guide.platform_id);
             let chip_label = localized_guide_name(catalog, guide);
-            let dot_color = limit_status_color(t, metrics.status);
+            let dot_color = limit_status_color(t, chip_status);
             let platform_id_owned = guide.platform_id.clone();
 
             chip_row = chip_row.child(
@@ -1562,7 +1571,6 @@ fn view_social_copy_guides_section(
                     )
                     .items_center()
                     .gap(4.0)
-                    .motion(motion::SNAPPY)
                     .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                         tx.instant();
                         s.copy_doc_editor.select_platform(platform_id_owned.clone());
@@ -1579,8 +1587,8 @@ fn view_social_copy_guides_section(
                             .min_w(0.0)
                             .truncate()
                             .font(DirectionCTheme::sans(
-                                10.0,
-                                if is_selected { 600.0 } else { 500.0 },
+                                11.5,
+                                if is_selected { 600.0 } else { 400.0 },
                             ))
                             .color(if is_selected {
                                 t.text_primary
@@ -1633,7 +1641,7 @@ fn view_social_copy_guides_section(
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(11.5, 600.0))
+                    .font(DirectionCTheme::mono_tabular(11.0, 600.0))
                     .color(if metrics.status == CopyLimitStatusUi::Overflow {
                         t.status_error
                     } else {
@@ -1650,7 +1658,7 @@ fn view_social_copy_guides_section(
                     .child(
                         text(status_text)
                             .key(COPY_DOC_LIMIT_STATUS_KEY)
-                            .font(DirectionCTheme::sans(10.0, 600.0))
+                            .font(DirectionCTheme::sans(11.5, 600.0))
                             .color(status_color),
                     ),
             );
@@ -1664,8 +1672,7 @@ fn view_social_copy_guides_section(
             .min_w(0.0)
             .h(5.0)
             .radius(3.0)
-            .fill(t.bg_surface_raised)
-            .clip_rounded(3.0);
+            .fill(t.bg_surface_raised);
         if fill_weight > 0.0 {
             bar_track = bar_track.child(
                 el().key(COPY_DOC_LIMIT_BAR_FILL_KEY)
@@ -1735,7 +1742,7 @@ fn view_social_copy_guides_section(
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
                     .color(if metrics.hook_overflow {
                         t.accent_amber
                     } else {
@@ -1748,7 +1755,7 @@ fn view_social_copy_guides_section(
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
                     .color(if metrics.hashtag_overflow {
                         t.accent_amber
                     } else {
@@ -1761,7 +1768,7 @@ fn view_social_copy_guides_section(
                     .shrink()
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::sans(9.5, 600.0))
+                    .font(DirectionCTheme::sans(11.5, 600.0))
                     .color(if metrics.has_cta {
                         t.status_emerald
                     } else if metrics.missing_cta {
@@ -1780,7 +1787,7 @@ fn view_social_copy_guides_section(
                     .w_full()
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
                     .color(if metrics.status == CopyLimitStatusUi::Overflow {
                         t.status_error
                     } else {
@@ -1820,7 +1827,7 @@ fn view_social_copy_templates_section(
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(9.5, 600.0).tracking(0.8))
+                .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
                 .color(t.text_muted),
         );
 
@@ -1862,7 +1869,6 @@ fn view_social_copy_templates_section(
                     .hover_fill(t.bg_surface_hover)
                     .border(1.0, t.border_subtle)
                     .center()
-                    .motion(motion::SNAPPY)
                     .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                         tx.instant();
                         s.trigger_insert_copy_template(
@@ -1876,7 +1882,7 @@ fn view_social_copy_templates_section(
                             .w_full()
                             .min_w(0.0)
                             .truncate()
-                            .font(DirectionCTheme::sans(10.5, 500.0))
+                            .font(DirectionCTheme::sans(11.5, 400.0))
                             .color(t.text_primary),
                     ),
             );
