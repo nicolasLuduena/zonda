@@ -103,7 +103,8 @@ impl HistoryEntry {
 
 pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
     match op {
-        DiffOp::DeliverableCreated { deliverable: _ }
+        DiffOp::CompositionCreated { composition: _ }
+        | DiffOp::DeliverableCreated { deliverable: _ }
         | DiffOp::DeliverableRenamed {
             deliverable_id: _,
             old_name: _,
@@ -263,7 +264,8 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             old_media: _,
             new_media: _,
         } => true,
-        DiffOp::DeliverableRemoved { deliverable_id: _ }
+        DiffOp::CompositionRemoved { composition_id: _ }
+        | DiffOp::DeliverableRemoved { deliverable_id: _ }
         | DiffOp::PageRemoved {
             composition_id: _,
             index: _,
@@ -301,6 +303,10 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
 
 pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
     match op {
+        DiffOp::CompositionCreated { composition } => Some(DiffOp::CompositionRemoved {
+            composition_id: composition.id.clone(),
+        }),
+        DiffOp::CompositionRemoved { composition_id: _ } => None,
         DiffOp::DeliverableCreated { deliverable } => Some(DiffOp::DeliverableRemoved {
             deliverable_id: deliverable.id.clone(),
         }),

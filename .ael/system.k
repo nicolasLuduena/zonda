@@ -1185,6 +1185,18 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("theme::DirectionCTheme")
         impl.symbol("daemon::DaemonConnection")
         impl.symbol("daemon::ReadOnlyMirror")
+        impl.symbol("deliverables::CreatedDeliverableTx")
+        impl.symbol("deliverables::DeliverableActionError")
+        impl.symbol("deliverables::DeliverableCompositionKind")
+        impl.symbol("deliverables::DeliverableListItem")
+        impl.symbol("deliverables::DeliverablesPanelState")
+        impl.symbol("deliverables::build_create_deliverable_transaction")
+        impl.symbol("deliverables::build_rename_deliverable_transaction")
+        impl.symbol("deliverables::list_project_deliverables")
+        impl.symbol("deliverables::localize_deliverable_action_error")
+        impl.symbol("deliverables::resolve_active_deliverable_id")
+        impl.symbol("deliverables::resolve_active_deliverable_item")
+        impl.symbol("deliverables::resolve_deliverable_id_for_composition")
         impl.symbol("palette::PaletteState")
         impl.symbol("palette::build_palette_items")
         impl.symbol("palette::build_palette_items_with_snapshots")
@@ -1270,6 +1282,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
     ]
 }
 
@@ -1475,6 +1488,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
     ]
 }
 
@@ -1493,6 +1507,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
     ]
 }
 

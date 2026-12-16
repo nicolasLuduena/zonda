@@ -11,6 +11,8 @@
 pub mod brand_presets;
 pub mod canvas_transform;
 pub mod daemon;
+pub mod deliverables;
+mod deliverables_view;
 pub mod export;
 pub mod i18n;
 pub mod layout;

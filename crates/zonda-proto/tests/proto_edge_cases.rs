@@ -344,3 +344,104 @@ fn document_replaced_delta_copy_docs_validation_enforces_symmetry_and_attached_m
     };
     assert!(bad_missing_removed.validate().is_err());
 }
+
+#[test]
+fn create_composition_enforces_timed_track_and_clip_count_bounds() {
+    use zonda_doc::{
+        Clip, ColorRgba, Composition, CompositionKind, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS,
+        Timeline, Track, TrackKind, Transform2D,
+    };
+    use zonda_time::{FrameRate, Rational, Ticks};
+
+    let duration = Ticks::from_seconds(10_000).expect("duration");
+
+    // 1. Exceeding maximum track count is rejected before structural validation.
+    let too_many_tracks: Vec<Track> = (0..=MAX_AUDIO_TRACKS)
+        .map(|i| Track {
+            id: format!("track-{i}"),
+            name: format!("Track {i}"),
+            kind: TrackKind::Video,
+            visible: true,
+            clips: Vec::new(),
+        })
+        .collect();
+    let cmd_too_many_tracks = Command::CreateComposition {
+        composition: Composition {
+            id: "comp-too-many-tracks".to_string(),
+            name: "Too Many Tracks".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 1920,
+                    height: 1080,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration,
+                    tracks: too_many_tracks,
+                },
+            },
+        },
+    };
+    let err = cmd_too_many_tracks
+        .validate()
+        .expect_err("timed composition with > MAX_AUDIO_TRACKS must be rejected");
+    assert!(
+        matches!(
+            err,
+            ProtoError::InvalidField {
+                field: "timeline.tracks",
+                reason: _,
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 2. Exceeding maximum per-track clip count is rejected before O(N^2) overlap checks.
+    let too_many_clips: Vec<Clip> = (0..=MAX_AUDIO_CLIPS_PER_TRACK)
+        .map(|i| Clip {
+            id: format!("clip-{i}"),
+            name: format!("Clip {i}"),
+            media_id: "media-1".to_string(),
+            timeline_in: Ticks::new(i as i64 * 1_000),
+            duration: Ticks::new(500),
+            source_in: Ticks::ZERO,
+            playback_rate: Rational::new(1, 1).expect("1x"),
+            opacity: 1.0,
+            transform: Transform2D::identity(),
+        })
+        .collect();
+    let cmd_too_many_clips = Command::CreateComposition {
+        composition: Composition {
+            id: "comp-too-many-clips".to_string(),
+            name: "Too Many Clips".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: 1920,
+                    height: 1080,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration,
+                    tracks: vec![Track {
+                        id: "track-0".to_string(),
+                        name: "Video 1".to_string(),
+                        kind: TrackKind::Video,
+                        visible: true,
+                        clips: too_many_clips,
+                    }],
+                },
+            },
+        },
+    };
+    let err = cmd_too_many_clips
+        .validate()
+        .expect_err("timed track with > MAX_AUDIO_CLIPS_PER_TRACK clips must be rejected");
+    assert!(
+        matches!(
+            err,
+            ProtoError::InvalidField {
+                field: "timeline.tracks",
+                reason: _,
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
