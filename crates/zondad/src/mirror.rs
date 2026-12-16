@@ -321,6 +321,25 @@ fn apply_single_op(
     op: &DiffOp,
 ) -> Result<(), DaemonError> {
     match op {
+        DiffOp::CompositionCreated { composition } => {
+            if project.compositions.contains_key(&composition.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("composition `{}` already exists in mirror", composition.id),
+                });
+            }
+            project
+                .compositions
+                .insert(composition.id.clone(), composition.clone());
+            Ok(())
+        }
+        DiffOp::CompositionRemoved { composition_id } => {
+            if project.compositions.remove(composition_id).is_none() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("composition `{composition_id}` not found in mirror"),
+                });
+            }
+            Ok(())
+        }
         DiffOp::DeliverableCreated { deliverable } => {
             project
                 .deliverables

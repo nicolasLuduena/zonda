@@ -8,7 +8,7 @@ use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
-use zonda_doc::{CompositionKind, EvaluatedScene, Page, Transform2D};
+use zonda_doc::{EvaluatedScene, Page, Transform2D};
 use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
@@ -26,6 +26,12 @@ use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
     DaemonPaths, ReadOnlyMirror, RegistryEntry,
 };
+use crate::deliverables::{
+    DeliverableActionError, DeliverableCompositionKind, DeliverableListItem,
+    DeliverablesPanelState, build_create_deliverable_transaction,
+    build_rename_deliverable_transaction, list_project_deliverables,
+};
+use crate::deliverables_view::{view_active_deliverable_badge, view_deliverables_sidebar_panel};
 use crate::export::{
     ExportDrawerCallbacks, ExportDrawerState, ExportDrawerViewModel, ExportProfile, RevealStatus,
     display_export_path, reveal_export_path_in_os, validate_reveal_export_path, view_export_drawer,
@@ -245,6 +251,9 @@ pub(crate) struct ShellState {
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
+    pub(crate) deliverables_panel: DeliverablesPanelState,
+    pub(crate) deliverables_create_input: TextEdit,
+    pub(crate) deliverables_rename_input: TextEdit,
     palette: PaletteState,
     palette_input: TextEdit,
     pub(crate) time_travel: TimeTravelState,
@@ -255,7 +264,7 @@ pub(crate) struct ShellState {
     error_banner: Option<String>,
     pub(crate) headless: bool,
     live_metrics: LiveText,
-    layout: WorkspaceLayout,
+    pub(crate) layout: WorkspaceLayout,
     dragging_splitter: Option<SplitterHandle>,
     selected_composition_id: Option<String>,
     selected_page_id: Option<String>,
@@ -401,6 +410,9 @@ impl ShellState {
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
+            deliverables_panel: DeliverablesPanelState::new(),
+            deliverables_create_input: TextEdit::default(),
+            deliverables_rename_input: TextEdit::default(),
             palette: PaletteState::new(),
             palette_input: TextEdit::default(),
             time_travel: TimeTravelState::new(),
@@ -525,6 +537,15 @@ impl ShellState {
                     .as_ref()
                     .map(|m| m.project_dir().to_path_buf());
                 let project_changed = prev_dir != next_dir;
+                if project_changed {
+                    self.deliverables_panel.reset();
+                    self.deliverables_create_input = TextEdit::default();
+                    self.deliverables_rename_input = TextEdit::default();
+                    self.layout.selection_mut().selected_deliverable_id = None;
+                    self.selected_composition_id = None;
+                    self.selected_page_id = None;
+                    self.selected_timeline_clip = None;
+                }
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
@@ -714,6 +735,7 @@ impl ShellState {
                 }
                 self.pending_select_page_id = None;
                 self.pending_layer_preview = None;
+                self.deliverables_panel.clear_pending_select();
             }
         }
         self.refresh_active_canvas();
@@ -733,6 +755,7 @@ impl ShellState {
 
     fn refresh_active_canvas(&mut self) {
         let Some(mirror) = self.active_mirror.as_ref() else {
+            self.deliverables_panel.reset();
             self.active_static_canvas = None;
             self.base_static_scene = None;
             self.canvas_manipulation.clear_selection();
@@ -745,6 +768,16 @@ impl ShellState {
             return;
         };
         let proj = mirror.project();
+        let prev_selected_deliv = self.layout.selection().selected_deliverable_id.clone();
+        let next_selected_deliv = self
+            .deliverables_panel
+            .reconcile_with_project(proj, prev_selected_deliv.as_deref());
+        if next_selected_deliv != prev_selected_deliv {
+            self.layout.selection_mut().selected_deliverable_id = next_selected_deliv;
+            self.selected_composition_id = None;
+            self.selected_page_id = None;
+            self.selected_timeline_clip = None;
+        }
         let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
 
         if let Some(pending) = self.pending_select_page_id.as_deref()
@@ -1006,7 +1039,7 @@ impl ShellState {
         }
     }
 
-    fn select_deliverable(&mut self, deliverable_id: String) {
+    pub(crate) fn select_deliverable(&mut self, deliverable_id: String) {
         self.layout.selection_mut().selected_deliverable_id = Some(deliverable_id);
         self.selected_composition_id = None;
         self.selected_page_id = None;
@@ -1015,6 +1048,96 @@ impl ShellState {
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
         self.refresh_active_canvas();
+    }
+
+    pub(crate) fn active_deliverable_item(&self) -> Option<DeliverableListItem> {
+        let mirror = self.active_mirror.as_ref()?;
+        list_project_deliverables(
+            mirror.project(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        )
+        .into_iter()
+        .find(|item| item.is_active)
+    }
+
+    pub(crate) fn trigger_create_deliverable(&mut self, kind: DeliverableCompositionKind) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let raw_input = self.deliverables_create_input.text.trim().to_string();
+        let name = if raw_input.is_empty() {
+            let next_idx = mirror.project().deliverables.len().saturating_add(1) as i64;
+            let mut args = FluentArgs::new();
+            args.set("index", next_idx);
+            self.catalog.lookup_args(kind.default_name_key(), &args)
+        } else {
+            raw_input
+        };
+        let default_page_name = self.catalog.lookup("deliverables-default-page-name");
+        let tx_label = self.catalog.lookup(kind.create_tx_label_key());
+
+        match build_create_deliverable_transaction(
+            mirror.project(),
+            kind,
+            &name,
+            &default_page_name,
+            tx_label,
+        ) {
+            Ok(created) => {
+                self.deliverables_create_input = TextEdit::default();
+                self.deliverables_panel
+                    .set_pending_select(created.deliverable_id);
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx {
+                    transaction: created.transaction,
+                });
+            }
+            Err(err) => {
+                let mut args = FluentArgs::new();
+                args.set("reason", err.to_string());
+                self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
+            }
+        }
+    }
+
+    pub(crate) fn begin_rename_deliverable(&mut self, deliverable_id: String, tx: &mut Tx) {
+        self.deliverables_rename_input = TextEdit::default();
+        self.deliverables_panel.begin_rename(deliverable_id.clone());
+        tx.focus(format!("deliverable-rename-input-{deliverable_id}"), false);
+    }
+
+    pub(crate) fn cancel_rename_deliverable(&mut self) {
+        self.deliverables_panel.cancel_rename();
+        self.deliverables_rename_input = TextEdit::default();
+    }
+
+    pub(crate) fn confirm_rename_deliverable(&mut self) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let Some(deliverable_id) = self.deliverables_panel.renaming_id().map(str::to_string) else {
+            return;
+        };
+        let tx_label = self.catalog.lookup("deliverables-tx-rename");
+        match build_rename_deliverable_transaction(
+            mirror.project(),
+            &deliverable_id,
+            &self.deliverables_rename_input.text,
+            tx_label,
+        ) {
+            Ok(tx) => {
+                self.deliverables_panel.cancel_rename();
+                self.deliverables_rename_input = TextEdit::default();
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(DeliverableActionError::UnchangedName { .. }) => {
+                self.cancel_rename_deliverable();
+            }
+            Err(err) => {
+                let mut args = FluentArgs::new();
+                args.set("reason", err.to_string());
+                self.error_banner = Some(self.catalog.lookup_args("tx-dispatch-failed", &args));
+            }
+        }
     }
 
     fn select_timeline_clip(&mut self, track_id: String, clip_id: String, is_audio: bool) {
@@ -2909,126 +3032,9 @@ fn view_resource_sections(s: &ShellState) -> El {
 
         if section == ResourceSection::Deliverables
             && is_selected
-            && let Some(mirror) = &s.active_mirror
-            && mirror.project().deliverables.len() > 1
+            && s.active_mirror.is_some()
         {
-            let proj = mirror.project();
-            let active_deliv_id = s
-                .layout
-                .selection()
-                .selected_deliverable_id
-                .as_deref()
-                .or_else(|| {
-                    s.selected_composition_id.as_deref().and_then(|cid| {
-                        proj.deliverables
-                            .values()
-                            .find(|d| d.composition_id == cid)
-                            .map(|d| d.id.as_str())
-                    })
-                })
-                .or_else(|| proj.deliverables.keys().next().map(String::as_str));
-
-            let timed_badge = s.catalog.lookup("deliverable-kind-timed");
-            let static_badge = s.catalog.lookup("deliverable-kind-static");
-
-            let mut deliv_list = col()
-                .key("deliverables-list")
-                .w_full()
-                .min_w(0.0)
-                .pl(8.0)
-                .gap(4.0);
-
-            for (deliv_id, deliv) in &proj.deliverables {
-                let is_active = active_deliv_id == Some(deliv_id.as_str());
-                let is_timed = proj.compositions.get(&deliv.composition_id).is_some_and(|c| {
-                    matches!(c.body, CompositionKind::Timed { .. })
-                });
-                let badge = if is_timed {
-                    timed_badge.clone()
-                } else {
-                    static_badge.clone()
-                };
-                let mut tip_args = FluentArgs::new();
-                tip_args.set("name", deliv.name.clone());
-                let tip = s
-                    .catalog
-                    .lookup_args("deliverable-switch-tooltip", &tip_args);
-                let click_id = deliv_id.clone();
-
-                deliv_list = deliv_list.child(
-                    row()
-                        .key(format!("deliverable-item-{deliv_id}"))
-                        .role("button")
-                        .label(deliv.name.clone())
-                        .help(tip)
-                        .focusable(true)
-                        .focus_selected(is_active)
-                        .w_full()
-                        .min_w(0.0)
-                        .h(26.0)
-                        .px(8.0)
-                        .radius(5.0)
-                        .fill(if is_active {
-                            t.bg_surface_raised
-                        } else {
-                            t.bg_canvas
-                        })
-                        .hover_fill(t.bg_surface_hover)
-                        .border(
-                            1.0,
-                            if is_active {
-                                t.accent_amber.alpha(0.6)
-                            } else {
-                                t.border_subtle
-                            },
-                        )
-                        .items_center()
-                        .justify_between()
-                        .gap(6.0)
-                        .motion(Spring::NONE)
-                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                            s.select_deliverable(click_id.clone());
-                            tx.instant();
-                        })
-                        .child(
-                            text(deliv.name.clone())
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::sans(
-                                    11.0,
-                                    if is_active { 600.0 } else { 500.0 },
-                                ))
-                                .color(if is_active {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                }),
-                        )
-                        .child(
-                            el().key(format!("deliverable-kind-badge-{deliv_id}"))
-                                .px(5.0)
-                                .py(1.5)
-                                .radius(4.0)
-                                .fill(if is_timed {
-                                    t.accent_amber_soft
-                                } else {
-                                    t.status_emerald_soft
-                                })
-                                .child(
-                                    text(badge)
-                                        .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                                        .color(if is_timed {
-                                            t.accent_amber
-                                        } else {
-                                            t.status_emerald
-                                        }),
-                                ),
-                        ),
-                );
-            }
-
-            sections = sections.child(deliv_list);
+            sections = sections.child(view_deliverables_sidebar_panel(s));
         }
 
         if section == ResourceSection::BrandPresets && is_selected {
@@ -3480,6 +3486,26 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     } else {
         let active_tab_title = s.catalog.lookup(active_tab.label_key());
         let slot_hint = s.catalog.lookup("chat-slot-ready-hint");
+        let mut slot_header = row()
+            .key("slot-chat-active-header")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(active_tab_title)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(12.5, 600.0))
+                    .color(t.text_primary),
+            );
+        if s.active_mirror.is_some() {
+            slot_header =
+                slot_header.child(view_active_deliverable_badge(s, "chat-active-deliverable-badge"));
+        }
+
         col()
             .key("slot-chat-active-panel")
             .w_full()
@@ -3490,14 +3516,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
             .fill(t.bg_surface)
             .border(1.0, t.border_subtle)
             .gap(6.0)
-            .child(
-                text(active_tab_title)
-                    .w_full()
-                    .min_w(0.0)
-                    .truncate()
-                    .font(DirectionCTheme::sans(12.5, 600.0))
-                    .color(t.text_primary),
-            )
+            .child(slot_header)
             .child(
                 text(slot_hint)
                     .w_full()
@@ -5029,6 +5048,45 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         s.catalog.lookup("pane-canvas-mode-compact")
     };
 
+    let mut header_badges = row()
+        .key("pane-canvas-header-badges")
+        .items_center()
+        .gap(6.0);
+    if s.active_mirror.is_some() {
+        header_badges = header_badges.child(view_active_deliverable_badge(
+            s,
+            "canvas-active-deliverable-badge",
+        ));
+    }
+    header_badges = header_badges.child(
+        el().key("pane-canvas-density-badge")
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(if is_editor_first {
+                t.accent_amber_soft
+            } else {
+                t.bg_surface_raised
+            })
+            .border(
+                1.0,
+                if is_editor_first {
+                    t.accent_amber.alpha(0.4)
+                } else {
+                    t.border_subtle
+                },
+            )
+            .child(
+                text(density_label)
+                    .font(DirectionCTheme::mono_tabular(10.5, 600.0))
+                    .color(if is_editor_first {
+                        t.accent_amber
+                    } else {
+                        t.text_secondary
+                    }),
+            ),
+    );
+
     let header = row()
         .key("pane-canvas-header")
         .w_full()
@@ -5062,34 +5120,7 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                         .color(t.text_muted),
                 ),
         )
-        .child(
-            el().key("pane-canvas-density-badge")
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(if is_editor_first {
-                    t.accent_amber_soft
-                } else {
-                    t.bg_surface_raised
-                })
-                .border(
-                    1.0,
-                    if is_editor_first {
-                        t.accent_amber.alpha(0.4)
-                    } else {
-                        t.border_subtle
-                    },
-                )
-                .child(
-                    text(density_label)
-                        .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                        .color(if is_editor_first {
-                            t.accent_amber
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-        );
+        .child(header_badges);
 
     if let (Some(active), Some(mirror)) = (&s.active_static_canvas, &s.active_mirror)
         && let Some((_, _, pages)) = resolve_active_static_composition(

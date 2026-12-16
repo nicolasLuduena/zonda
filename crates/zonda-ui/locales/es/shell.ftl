@@ -319,3 +319,24 @@ canvas-handle-bottom-right-label = Escalar esquina inferior derecha
 canvas-tx-move-layer = Mover capa
 canvas-tx-scale-layer = Escalar capa
 canvas-selection-readout = Capa { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%
+
+# Gestión de entregables en la barra lateral izquierda (U3a)
+deliverables-create-name-placeholder = Nombre del nuevo entregable…
+deliverables-create-static = + Estática
+deliverables-create-static-tooltip = Crear un nuevo entregable estático con una composición estática
+deliverables-create-timed = + Temporal
+deliverables-create-timed-tooltip = Crear un nuevo entregable temporal con una composición temporal
+deliverables-rename-button = Renombrar
+deliverables-rename-tooltip = Renombrar entregable { $name }
+deliverables-rename-placeholder = Nuevo nombre…
+deliverables-rename-confirm = Guardar
+deliverables-rename-cancel = Cancelar
+deliverables-empty-hint = Aún no hay entregables. Crea un entregable estático o temporal arriba.
+deliverables-default-page-name = Página 1
+deliverables-default-static-name = Entregable estático { $index }
+deliverables-default-timed-name = Entregable temporal { $index }
+deliverables-tx-create-static = Crear entregable estático
+deliverables-tx-create-timed = Crear entregable temporal
+deliverables-tx-rename = Renombrar entregable
+deliverables-active-indicator = { $name } · { $kind }
+deliverables-active-none = Sin entregable activo

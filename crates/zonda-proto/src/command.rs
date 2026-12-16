@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    AudioClip, Clip, CopyDoc, Deliverable, DocError, ExportFormat, Layer, LayerKind,
-    LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Track,
-    TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
+    AudioClip, Clip, Composition, CompositionKind, CopyDoc, Deliverable, DocError, ExportFormat,
+    Layer, LayerKind, LayerProperty, MAX_AUDIO_GAIN, MAX_CANVAS_DIMENSION,
+    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
+    MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Timeline, Track, TranscriptAsset,
+    TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
     validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
     validate_json_value_depth as doc_validate_json_value_depth, validate_label,
@@ -142,6 +143,9 @@ impl RippleDeleteTarget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Creates a new static or timed [`Composition`] inside `Project.compositions`.
+    CreateComposition { composition: Composition },
+
     /// Creates a new [`Deliverable`] referencing an existing [`zonda_doc::Composition`].
     CreateDeliverable { deliverable: Deliverable },
 
@@ -364,6 +368,7 @@ impl Command {
     /// Validates all static field invariants of this [`Command`] exhaustively.
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self {
+            Self::CreateComposition { composition } => validate_composition_static(composition),
             Self::CreateDeliverable { deliverable } => validate_deliverable_static(deliverable),
             Self::RenameDeliverable {
                 deliverable_id,
@@ -1008,6 +1013,88 @@ pub(crate) fn validate_document_replaced_copy_docs(
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_composition_static(composition: &Composition) -> Result<(), ProtoError> {
+    let Composition { id, name, body } = composition;
+
+    validate_identifier(id, "composition.id")?;
+    validate_label(name, "composition.name")?;
+
+    match body {
+        CompositionKind::Static { pages } => {
+            if pages.is_empty() {
+                return Err(ProtoError::InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition must contain at least 1 page",
+                });
+            }
+            if pages.len() > MAX_STATIC_PAGES {
+                return Err(ProtoError::InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition exceeds maximum supported page count",
+                });
+            }
+            let mut seen_page_ids = BTreeSet::new();
+            for page in pages {
+                page.validate_structure()?;
+                if !seen_page_ids.insert(page.id.as_str()) {
+                    return Err(ProtoError::InvalidField {
+                        field: "composition.pages",
+                        reason: "duplicate page id within composition",
+                    });
+                }
+            }
+        }
+        CompositionKind::Timed { timeline } => {
+            let Timeline {
+                width,
+                height,
+                background,
+                frame_rate,
+                duration,
+                tracks,
+            } = timeline;
+            validate_canvas_dimensions(*width, *height, "timeline.dimensions")?;
+            background.validate()?;
+            frame_rate
+                .validate()
+                .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+            if *duration <= Ticks::ZERO {
+                return Err(ProtoError::InvalidField {
+                    field: "timeline.duration",
+                    reason: "timeline duration must be strictly positive",
+                });
+            }
+            let mut seen_track_ids = BTreeSet::new();
+            let mut seen_clip_ids = BTreeSet::new();
+            for track in tracks {
+                track.validate_structure()?;
+                if !seen_track_ids.insert(track.id.as_str()) {
+                    return Err(ProtoError::InvalidField {
+                        field: "timeline.tracks",
+                        reason: "duplicate track id within timeline",
+                    });
+                }
+                for clip in &track.clips {
+                    let clip_range = validate_clip_static(clip)?;
+                    if clip_range.end > *duration {
+                        return Err(ProtoError::InvalidField {
+                            field: "timeline.tracks",
+                            reason: "clip end exceeds timeline duration",
+                        });
+                    }
+                    if !seen_clip_ids.insert(clip.id.as_str()) {
+                        return Err(ProtoError::InvalidField {
+                            field: "timeline.tracks",
+                            reason: "duplicate clip id across tracks in timeline",
+                        });
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 

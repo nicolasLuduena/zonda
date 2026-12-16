@@ -319,3 +319,24 @@ canvas-handle-bottom-right-label = Scale bottom-right corner
 canvas-tx-move-layer = Move layer
 canvas-tx-scale-layer = Scale layer
 canvas-selection-readout = Layer { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%
+
+# Left Sidebar Deliverables management (U3a)
+deliverables-create-name-placeholder = New deliverable name…
+deliverables-create-static = + Static
+deliverables-create-static-tooltip = Create a new static Deliverable backed by a static Composition
+deliverables-create-timed = + Timed
+deliverables-create-timed-tooltip = Create a new timed Deliverable backed by a timed Composition
+deliverables-rename-button = Rename
+deliverables-rename-tooltip = Rename deliverable { $name }
+deliverables-rename-placeholder = New name…
+deliverables-rename-confirm = Save
+deliverables-rename-cancel = Cancel
+deliverables-empty-hint = No deliverables yet. Create a static or timed deliverable above.
+deliverables-default-page-name = Page 1
+deliverables-default-static-name = Static Deliverable { $index }
+deliverables-default-timed-name = Timed Deliverable { $index }
+deliverables-tx-create-static = Create static deliverable
+deliverables-tx-create-timed = Create timed deliverable
+deliverables-tx-rename = Rename deliverable
+deliverables-active-indicator = { $name } · { $kind }
+deliverables-active-none = No active deliverable

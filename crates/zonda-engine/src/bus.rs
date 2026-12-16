@@ -607,6 +607,23 @@ fn apply_command(
     cmd.validate()?;
 
     match cmd {
+        Command::CreateComposition { composition } => {
+            if project.compositions.contains_key(&composition.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "composition",
+                    id: composition.id,
+                });
+            }
+            composition.validate_with_transcripts(&project.media, &project.transcripts)?;
+            let composition_id = composition.id.clone();
+            project
+                .compositions
+                .insert(composition_id.clone(), composition.clone());
+            Ok((
+                DiffOp::CompositionCreated { composition },
+                DiffOp::CompositionRemoved { composition_id },
+            ))
+        }
         Command::CreateDeliverable { deliverable } => {
             if project.deliverables.contains_key(&deliverable.id) {
                 return Err(EngineError::DuplicateId {
@@ -1589,6 +1606,40 @@ fn apply_diff_op(
     op.validate()?;
 
     match op {
+        DiffOp::CompositionCreated { composition } => {
+            if project.compositions.contains_key(&composition.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CompositionCreated: composition id already exists",
+                });
+            }
+            composition.validate_with_transcripts(&project.media, &project.transcripts)?;
+            project
+                .compositions
+                .insert(composition.id.clone(), composition.clone());
+            Ok(())
+        }
+        DiffOp::CompositionRemoved { composition_id } => {
+            if project
+                .deliverables
+                .values()
+                .any(|d| d.composition_id == *composition_id)
+                || project.audio_tracks.contains_key(composition_id)
+                || project
+                    .variable_bindings
+                    .iter()
+                    .any(|b| b.composition_id == *composition_id)
+            {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CompositionRemoved while still referenced",
+                });
+            }
+            if project.compositions.remove(composition_id).is_none() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay CompositionRemoved: composition not found",
+                });
+            }
+            Ok(())
+        }
         DiffOp::DeliverableCreated { deliverable } => {
             if project.deliverables.contains_key(&deliverable.id) {
                 return Err(EngineError::CorruptHistory {

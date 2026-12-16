@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    AudioClip, Clip, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
+    AudioClip, Clip, Composition, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
     MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, MAX_TRANSCRIPT_WORDS, Page,
-    Project, SmartMedia, Track, TranscriptAsset, TranscriptWord, Transform2D,
-    Variable, VariableId, VariableValue, validate_copy_doc_content, validate_copy_doc_path,
-    validate_copy_doc_rel_path, validate_identifier, validate_label,
+    Project, SmartMedia, Track, TranscriptAsset, TranscriptWord, Transform2D, Variable, VariableId,
+    VariableValue, validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
+    validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -14,9 +14,9 @@ use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bound
 use crate::command::{
     MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, validate_audio_clip_static,
     validate_canvas_dimensions, validate_clip_bounds_static, validate_clip_static,
-    validate_deliverable_static, validate_document_replaced_copy_docs, validate_ext_map_proto,
-    validate_ext_namespace, validate_json_value_depth, validate_layer_static,
-    validate_positive_nonnegative_range, validate_variable_proto,
+    validate_composition_static, validate_deliverable_static, validate_document_replaced_copy_docs,
+    validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
+    validate_layer_static, validate_positive_nonnegative_range, validate_variable_proto,
 };
 use crate::error::ProtoError;
 use crate::transcript_delta::TranscriptDocDelta;
@@ -325,6 +325,12 @@ pub enum DiffKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DiffOp {
+    CompositionCreated {
+        composition: Composition,
+    },
+    CompositionRemoved {
+        composition_id: String,
+    },
     DeliverableCreated {
         deliverable: Deliverable,
     },
@@ -554,6 +560,11 @@ impl DiffOp {
     /// Validates all static field invariants of this [`DiffOp`] exhaustively.
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self {
+            Self::CompositionCreated { composition } => validate_composition_static(composition),
+            Self::CompositionRemoved { composition_id } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                Ok(())
+            }
             Self::DeliverableCreated { deliverable } => validate_deliverable_static(deliverable),
             Self::DeliverableRemoved { deliverable_id } => {
                 validate_identifier(deliverable_id, "diff.deliverable_id")?;
