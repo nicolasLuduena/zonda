@@ -235,11 +235,7 @@ fn create_timed_transcript_project(
         .transcripts
         .insert(transcript_asset.id.clone(), transcript_asset);
 
-    let caption_dur = duration
-        .checked_sub(caption_offset)
-        .ok()
-        .filter(|t| *t > Ticks::ZERO)
-        .unwrap_or(duration);
+    let caption_dur = transcript_doc.duration();
 
     let timed_comp = Composition {
         id: "comp-reel".to_string(),
