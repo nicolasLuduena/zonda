@@ -7,8 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +47,7 @@ fn main() {
     let mut default_delay_ms: u64 = 0;
     let mut label = String::from("zonda-mock-acp");
     let mut advertise_mcp_http = true;
+    let mut script_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--delay-ms" => {
@@ -61,6 +64,11 @@ fn main() {
             }
             "--no-mcp-http" => {
                 advertise_mcp_http = false;
+            }
+            "--script" => {
+                if let Some(val) = args.next() {
+                    script_path = Some(PathBuf::from(val));
+                }
             }
             _ => {}
         }
@@ -282,6 +290,20 @@ fn main() {
                         }
                     });
                     if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if prompt_text.contains("[mcp-script]") {
+                    let ctx = McpScriptCtx {
+                        session_id: &session_id,
+                        turn_counter,
+                        cwd: &session_cwd,
+                        latest_context: latest_context.as_ref(),
+                        script_path: script_path.as_deref(),
+                    };
+                    if run_mcp_script_workflow(&mut out, &id, &ctx, zonda_mcp.as_ref()).is_err() {
                         break;
                     }
                     continue;
@@ -1395,4 +1417,405 @@ fn decode_chunked_body(mut input: &str) -> Result<String, String> {
             .ok_or_else(|| "missing CRLF after chunk".to_string())?;
     }
     Ok(out)
+}
+
+const MAX_SCRIPT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SCRIPT_STEPS: usize = 64;
+
+struct McpScriptCtx<'a> {
+    session_id: &'a str,
+    turn_counter: u64,
+    cwd: &'a str,
+    latest_context: Option<&'a Value>,
+    script_path: Option<&'a std::path::Path>,
+}
+
+fn run_mcp_script_workflow(
+    out: &mut impl Write,
+    req_id: &Value,
+    ctx: &McpScriptCtx<'_>,
+    endpoint: Option<&HttpMcpEndpoint>,
+) -> io::Result<()> {
+    let Some(mcp) = endpoint else {
+        let err_resp = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": "no Zonda HTTP MCP server provided in session/new mcpServers"
+            }
+        });
+        return write_json(out, &err_resp);
+    };
+
+    match execute_mcp_script(out, ctx, mcp) {
+        Ok(summary) => {
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": ctx.session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": summary }
+                        }
+                    }
+                }),
+            )?;
+            write_json(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "stopReason": "end_turn" }
+                }),
+            )
+        }
+        Err(err_msg) => write_json(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32001,
+                    "message": err_msg
+                }
+            }),
+        ),
+    }
+}
+
+fn load_script_json(script_path: &std::path::Path) -> Result<Value, String> {
+    let meta = fs::symlink_metadata(script_path).map_err(|e| {
+        format!(
+            "failed reading script metadata `{}`: {e}",
+            script_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "script path `{}` must not be a symlink",
+            script_path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "script path `{}` is not a regular file",
+            script_path.display()
+        ));
+    }
+    let file = fs::File::open(script_path)
+        .map_err(|e| format!("failed opening script `{}`: {e}", script_path.display()))?;
+    let file_meta = file.metadata().map_err(|e| {
+        format!(
+            "failed inspecting open script `{}`: {e}",
+            script_path.display()
+        )
+    })?;
+    if !file_meta.is_file() {
+        return Err(format!(
+            "script path `{}` is not a regular file",
+            script_path.display()
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_SCRIPT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("failed reading script `{}`: {e}", script_path.display()))?;
+    if raw_bytes.len() as u64 > MAX_SCRIPT_FILE_BYTES {
+        return Err(format!(
+            "script file exceeds maximum {} bytes",
+            MAX_SCRIPT_FILE_BYTES
+        ));
+    }
+    let raw_script = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("non-UTF-8 script `{}`: {e}", script_path.display()))?;
+    serde_json::from_str(&raw_script)
+        .map_err(|e| format!("invalid script JSON `{}`: {e}", script_path.display()))
+}
+
+fn execute_mcp_script(
+    out: &mut impl Write,
+    ctx: &McpScriptCtx<'_>,
+    mcp: &HttpMcpEndpoint,
+) -> Result<String, String> {
+    let script_path = ctx
+        .script_path
+        .ok_or_else(|| "missing --script <path> CLI argument for [mcp-script]".to_string())?;
+    let script = load_script_json(script_path)?;
+
+    // 1. Validate required ACP session context (active .md Skills, Brand Kit, locale).
+    if let Some(req_ctx) = script.get("require_context") {
+        let actual_ctx = ctx
+            .latest_context
+            .ok_or_else(|| "script required zondaContext but none was received in session/new or session/prompt".to_string())?;
+        if let Some(expected_locale) = req_ctx.get("locale").and_then(Value::as_str) {
+            let actual_locale = actual_ctx.get("locale").and_then(Value::as_str);
+            if actual_locale != Some(expected_locale) {
+                return Err(format!(
+                    "zondaContext locale mismatch: expected `{expected_locale}`, got `{actual_locale:?}`"
+                ));
+            }
+        }
+        if let Some(expected_bk) = req_ctx.get("brand_kit_id").and_then(Value::as_str) {
+            let actual_bk = actual_ctx
+                .get("brand_kit")
+                .and_then(|bk| bk.get("brand_kit_id"))
+                .and_then(Value::as_str);
+            if actual_bk != Some(expected_bk) {
+                return Err(format!(
+                    "zondaContext brand_kit_id mismatch: expected `{expected_bk}`, got `{actual_bk:?}`"
+                ));
+            }
+        }
+        if let Some(required_skills) = req_ctx.get("required_skills").and_then(Value::as_array) {
+            let active_skills: Vec<&str> = actual_ctx
+                .get("skills")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("id").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for req_skill in required_skills {
+                if let Some(skill_id) = req_skill.as_str()
+                    && !active_skills.contains(&skill_id)
+                {
+                    return Err(format!(
+                        "zondaContext missing required active skill `{skill_id}`; received {active_skills:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. MCP initialize & tools/list verification.
+    let _init = call_mcp_rpc(
+        mcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "clientInfo": { "name": "zonda-mock-acp", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {}
+            }
+        }),
+    )?;
+    let tools_resp = call_mcp_rpc(
+        mcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )?;
+    let tools_arr = tools_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "MCP tools/list missing result.tools array".to_string())?;
+    let tool_names: Vec<&str> = tools_arr
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    for required in [
+        "inspect_project",
+        "inspect_deliverable",
+        "inspect_copy_docs",
+        "inspect_transcript",
+        "dispatch_transaction",
+        "run_media_tool",
+        "reload_plugins",
+        "render_frame",
+    ] {
+        if !tool_names.contains(&required) {
+            return Err(format!("MCP server missing required tool `{required}`"));
+        }
+    }
+
+    // 3. Execute scripted MCP tool calls sequentially with structured ACP tool_call updates.
+    let steps = script
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "script JSON missing `steps` array".to_string())?;
+    if steps.len() > MAX_SCRIPT_STEPS {
+        return Err(format!(
+            "script exceeds maximum {} steps",
+            MAX_SCRIPT_STEPS
+        ));
+    }
+
+    let mut rpc_id: u64 = 10;
+    for (idx, step) in steps.iter().enumerate() {
+        let step_id = step
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("step-{idx}"));
+        let tool_call_id = format!("tc-{}-{step_id}", ctx.turn_counter);
+        let title = step
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("MCP Tool Call");
+        let kind = step
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("read");
+        let tool_name = step
+            .get("tool")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("script step `{step_id}` missing `tool` string"))?;
+        let mut arguments = step.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        if let Some(obj) = arguments.as_object_mut()
+            && obj.get("project_dir").and_then(Value::as_str) == Some("$CWD")
+        {
+            obj.insert("project_dir".to_string(), Value::String(ctx.cwd.to_string()));
+        }
+
+        let _ = write_json(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": ctx.session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tool_call_id,
+                        "title": title,
+                        "kind": kind,
+                        "status": "in_progress"
+                    }
+                }
+            }),
+        );
+
+        let result = call_mcp_tool(mcp, rpc_id, tool_name, arguments);
+        rpc_id = rpc_id.saturating_add(1);
+
+        match result {
+            Ok(tool_res) => {
+                let raw_output = if tool_name == "render_frame" {
+                    let summary = summarize_render_tool_result(&tool_res)?;
+                    json!({ "renders": [summary] })
+                } else {
+                    json!({
+                        "tool": tool_name,
+                        "structuredContent": tool_res.get("structuredContent").cloned().unwrap_or(Value::Null)
+                    })
+                };
+                let _ = write_json(
+                    out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": ctx.session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": tool_call_id,
+                                "status": "completed",
+                                "rawOutput": raw_output
+                            }
+                        }
+                    }),
+                );
+            }
+            Err(err_msg) => {
+                let _ = write_json(
+                    out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": ctx.session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": tool_call_id,
+                                "status": "failed",
+                                "rawOutput": { "error": err_msg }
+                            }
+                        }
+                    }),
+                );
+                return Err(err_msg);
+            }
+        }
+    }
+
+    Ok(format!(
+        "Completed scripted ACP turn ({} MCP step(s)).",
+        steps.len()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_script_json_accepts_valid_regular_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("script.json");
+        fs::write(&path, r#"{"steps":[]}"#)?;
+        let parsed = load_script_json(&path)?;
+        assert_eq!(parsed, json!({ "steps": [] }));
+        Ok(())
+    }
+
+    #[test]
+    fn load_script_json_rejects_oversized_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("oversized.json");
+        let oversized = vec![b' '; (MAX_SCRIPT_FILE_BYTES as usize) + 1];
+        fs::write(&path, oversized)?;
+        let Err(err) = load_script_json(&path) else {
+            return Err("oversized file must be rejected".into());
+        };
+        assert!(
+            err.contains("exceeds maximum"),
+            "unexpected error for oversized script: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_script_json_rejects_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let Err(err) = load_script_json(dir.path()) else {
+            return Err("directory must be rejected".into());
+        };
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error for directory: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_script_json_rejects_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let target = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        fs::write(&target, r#"{"steps":[]}"#)?;
+        symlink(&target, &link)?;
+        let Err(err) = load_script_json(&link) else {
+            return Err("symlink must be rejected".into());
+        };
+        assert!(
+            err.contains("must not be a symlink"),
+            "unexpected error for symlink: {err}"
+        );
+        Ok(())
+    }
 }

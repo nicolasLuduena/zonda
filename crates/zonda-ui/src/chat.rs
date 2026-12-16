@@ -890,6 +890,7 @@ pub struct ChatPaneState {
     last_sequences: HashMap<(String, String), u64>,
     cancel_requested: bool,
     chat_error: Option<String>,
+    revision: u64,
 }
 
 impl ChatPaneState {
@@ -904,7 +905,16 @@ impl ChatPaneState {
             last_sequences: HashMap::new(),
             cancel_requested: false,
             chat_error: None,
+            revision: 0,
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn active_profile(&self) -> ChatAgentProfile {
@@ -920,6 +930,7 @@ impl ChatPaneState {
         if let Some(thread) = self.active_thread.as_mut() {
             thread.profile = profile;
         }
+        self.bump_revision();
     }
 
     pub fn preferred_thread_id(&self) -> Option<&str> {
@@ -928,6 +939,7 @@ impl ChatPaneState {
 
     pub fn set_preferred_thread_id(&mut self, thread_id: Option<String>) {
         self.preferred_thread_id = thread_id;
+        self.bump_revision();
     }
 
     pub fn threads(&self) -> &[ChatThreadSummary] {
@@ -936,6 +948,7 @@ impl ChatPaneState {
 
     pub fn set_threads(&mut self, threads: Vec<ChatThreadSummary>) {
         self.threads = threads;
+        self.bump_revision();
     }
 
     pub fn active_skills(&self) -> &[ActiveSkillBadge] {
@@ -944,6 +957,7 @@ impl ChatPaneState {
 
     pub fn set_active_skills(&mut self, skills: Vec<ActiveSkillBadge>) {
         self.active_skills = skills;
+        self.bump_revision();
     }
 
     pub fn active_thread(&self) -> Option<&ChatThread> {
@@ -956,6 +970,7 @@ impl ChatPaneState {
 
     pub fn set_chat_error(&mut self, err: Option<String>) {
         self.chat_error = err;
+        self.bump_revision();
     }
 
     pub fn cancel_requested(&self) -> bool {
@@ -964,6 +979,7 @@ impl ChatPaneState {
 
     pub fn set_cancel_requested(&mut self, requested: bool) {
         self.cancel_requested = requested;
+        self.bump_revision();
     }
 
     pub fn reset_for_project(&mut self) {
@@ -974,6 +990,7 @@ impl ChatPaneState {
         self.last_sequences.clear();
         self.cancel_requested = false;
         self.chat_error = None;
+        self.bump_revision();
     }
 
     /// Transitions any locally streaming turn out of `Running` when the daemon disconnects so the
@@ -992,6 +1009,7 @@ impl ChatPaneState {
                 }
             }
         }
+        self.bump_revision();
     }
 
     pub fn clear_active_thread(&mut self) {
@@ -999,6 +1017,7 @@ impl ChatPaneState {
         self.expanded_steps.clear();
         self.cancel_requested = false;
         self.chat_error = None;
+        self.bump_revision();
     }
 
     pub fn select_loaded_thread(&mut self, thread: ChatThread) {
@@ -1014,6 +1033,7 @@ impl ChatPaneState {
         self.preferred_thread_id = Some(thread.id.clone());
         self.active_thread = Some(thread);
         self.chat_error = None;
+        self.bump_revision();
     }
 
     pub fn is_turn_running(&self) -> bool {
@@ -1048,6 +1068,7 @@ impl ChatPaneState {
             if existing.started_at.is_empty() {
                 existing.started_at = started_at;
             }
+            self.bump_revision();
             return;
         }
         thread.turns.push(ChatTurn {
@@ -1066,6 +1087,7 @@ impl ChatPaneState {
         if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {
             summary.turn_count = thread.turns.len();
         }
+        self.bump_revision();
     }
 
     /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
@@ -1206,6 +1228,7 @@ impl ChatPaneState {
         if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {
             summary.turn_count = thread.turns.len();
         }
+        self.bump_revision();
         true
     }
 
@@ -1215,13 +1238,15 @@ impl ChatPaneState {
 
     /// Toggles the expanded state of `tool_call_id` and returns the new expanded state (`true` = expanded).
     pub fn toggle_step_expanded(&mut self, tool_call_id: &str) -> bool {
-        if self.expanded_steps.contains(tool_call_id) {
+        let expanded = if self.expanded_steps.contains(tool_call_id) {
             let _ = self.expanded_steps.remove(tool_call_id);
             false
         } else {
             self.expanded_steps.insert(tool_call_id.to_string());
             true
-        }
+        };
+        self.bump_revision();
+        expanded
     }
 
     /// Purely collects deduplicated [`ChatPreviewJob`]s for all `render_frame` visual QA captures
@@ -1455,6 +1480,7 @@ pub(crate) struct BoundedPreviewCache<V> {
     failed: HashSet<ChatPreviewKey>,
     failed_order: VecDeque<ChatPreviewKey>,
     max_failed: usize,
+    revision: u64,
 }
 
 impl<V> BoundedPreviewCache<V> {
@@ -1467,7 +1493,12 @@ impl<V> BoundedPreviewCache<V> {
             failed: HashSet::new(),
             failed_order: VecDeque::new(),
             max_failed: max_failed.max(1),
+            revision: 0,
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn get_pixel(&self, key: &ChatPreviewKey) -> Option<&V> {
@@ -1504,6 +1535,7 @@ impl<V> BoundedPreviewCache<V> {
             };
             let _ = self.pixels.remove(&oldest);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn insert_failed(&mut self, key: ChatPreviewKey) {
@@ -1520,6 +1552,7 @@ impl<V> BoundedPreviewCache<V> {
             };
             let _ = self.failed.remove(&oldest);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn clear_in_flight(&mut self) {
@@ -1532,6 +1565,7 @@ impl<V> BoundedPreviewCache<V> {
         self.in_flight.clear();
         self.failed.clear();
         self.failed_order.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn max_pixels(&self) -> usize {
@@ -1844,5 +1878,122 @@ mod tests {
             matches!(err, ChatPreviewError::InvalidPath { .. }),
             "expected InvalidPath for relative output_path, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn chat_pane_state_and_preview_cache_mutators_monotonically_bump_revision() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        let mut prev = state.revision();
+        let assert_bumped = |curr: u64, prev: &mut u64, label: &str| {
+            assert!(
+                curr > *prev,
+                "{label} must strictly bump revision (prev={}, curr={curr})",
+                *prev
+            );
+            *prev = curr;
+        };
+
+        state.set_selected_profile(ChatAgentProfile::ClaudeCode);
+        assert_bumped(state.revision(), &mut prev, "set_selected_profile");
+
+        state.set_preferred_thread_id(Some("thr-1".to_string()));
+        assert_bumped(state.revision(), &mut prev, "set_preferred_thread_id");
+
+        state.set_threads(vec![ChatThreadSummary {
+            id: "thr-1".to_string(),
+            profile: ChatAgentProfile::ClaudeCode,
+            title: Some("Campaign".to_string()),
+            turn_count: 0,
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+        }]);
+        assert_bumped(state.revision(), &mut prev, "set_threads");
+
+        state.set_active_skills(vec![ActiveSkillBadge {
+            id: "social-reels".to_string(),
+            name: "Social Reels".to_string(),
+            source: "project".to_string(),
+        }]);
+        assert_bumped(state.revision(), &mut prev, "set_active_skills");
+
+        state.set_chat_error(Some("temporary error".to_string()));
+        assert_bumped(state.revision(), &mut prev, "set_chat_error");
+
+        state.set_cancel_requested(true);
+        assert_bumped(state.revision(), &mut prev, "set_cancel_requested");
+
+        state.select_loaded_thread(ChatThread {
+            schema_version: 1,
+            id: "thr-1".to_string(),
+            project_dir: "/tmp/proj".to_string(),
+            profile: ChatAgentProfile::ClaudeCode,
+            title: Some("Campaign".to_string()),
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            turns: Vec::new(),
+        });
+        assert_bumped(state.revision(), &mut prev, "select_loaded_thread");
+
+        state.begin_optimistic_turn(
+            "thr-1",
+            "turn-1",
+            1,
+            "Build reel".to_string(),
+            "2026-12-16T00:00:01Z".to_string(),
+        );
+        assert_bumped(state.revision(), &mut prev, "begin_optimistic_turn");
+
+        assert!(state.apply_agent_event(
+            "thr-1",
+            "turn-1",
+            1,
+            ChatAgentEvent::MessageChunk {
+                text: "Working...".to_string(),
+            },
+        ));
+        assert_bumped(state.revision(), &mut prev, "apply_agent_event");
+
+        // Duplicate sequence is ignored and must not bump revision.
+        assert!(!state.apply_agent_event(
+            "thr-1",
+            "turn-1",
+            1,
+            ChatAgentEvent::MessageChunk {
+                text: "dup".to_string(),
+            },
+        ));
+        assert_eq!(state.revision(), prev);
+
+        let _ = state.toggle_step_expanded("tc-1");
+        assert_bumped(state.revision(), &mut prev, "toggle_step_expanded");
+
+        state.mark_disconnected(Some("offline".to_string()));
+        assert_bumped(state.revision(), &mut prev, "mark_disconnected");
+
+        state.clear_active_thread();
+        assert_bumped(state.revision(), &mut prev, "clear_active_thread");
+
+        state.reset_for_project();
+        assert_bumped(state.revision(), &mut prev, "reset_for_project");
+
+        // BoundedPreviewCache mutators monotonically bump revision.
+        let mut cache: BoundedPreviewCache<u32> = BoundedPreviewCache::new(4, 2);
+        let mut cprev = cache.revision();
+        let k1 = ChatPreviewKey {
+            project_dir: PathBuf::from("/tmp/proj"),
+            path_key: ".zonda/cache/qa/1.png".to_string(),
+            sha256: None,
+        };
+        let k2 = ChatPreviewKey {
+            project_dir: PathBuf::from("/tmp/proj"),
+            path_key: ".zonda/cache/qa/2.png".to_string(),
+            sha256: None,
+        };
+        cache.insert_pixel(k1, 1);
+        assert_bumped(cache.revision(), &mut cprev, "cache.insert_pixel");
+        cache.insert_failed(k2);
+        assert_bumped(cache.revision(), &mut cprev, "cache.insert_failed");
+        cache.clear_all();
+        assert_bumped(cache.revision(), &mut cprev, "cache.clear_all");
     }
 }

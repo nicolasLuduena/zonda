@@ -262,6 +262,22 @@ pub fn seconds_to_ticks(seconds: f64) -> Ticks {
     Ticks::new(raw.clamp(0.0, i64::MAX as f64) as i64)
 }
 
+struct PendingDecoderOpen {
+    generation: u64,
+    source_path: PathBuf,
+    source_time: Ticks,
+    result: Result<AsyncVideoDecoder, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingOpenTarget {
+    generation: u64,
+    source_path: PathBuf,
+    cache_key: String,
+    clip_id: String,
+    source_time: Ticks,
+}
+
 /// In-process 120Hz video playback controller wiring `zonda-doc` pure evaluation to
 /// `zonda-media`'s async `ffmpeg-next` planar `YUV420P` triple-buffer decoder.
 pub struct VideoPlaybackController {
@@ -277,8 +293,13 @@ pub struct VideoPlaybackController {
     evaluated_frame: EvaluatedFrame,
     active_cache_key: Option<String>,
     active_source_path: Option<PathBuf>,
+    active_media_key: Option<(u64, String, String)>,
     active_clip_id: Option<String>,
     decoder: Option<AsyncVideoDecoder>,
+    open_generation: Arc<AtomicU64>,
+    pending_open: Arc<Mutex<Option<PendingDecoderOpen>>>,
+    pending_open_target: Option<PendingOpenTarget>,
+    deferred_open: bool,
     stream_generation: u64,
     last_requested_source_frame: Option<(String, i64)>,
     telemetry: Arc<VideoUploadTelemetry>,
@@ -302,6 +323,36 @@ impl VideoPlaybackController {
         wakeup_slot: WakeupSlot,
         headless: bool,
     ) -> Option<Self> {
+        Self::open_for_project_with_settle(
+            project_dir,
+            project,
+            revision,
+            selected_deliverable_id,
+            selected_composition_id,
+            initial_playhead,
+            autoplay,
+            wakeup_slot,
+            headless,
+            headless,
+        )
+    }
+
+    /// Opens a playback controller while allowing post-startup headless composition switches
+    /// (such as Time Travel restores or deliverable switches) to decode the initial frame
+    /// asynchronously off the 120Hz UI thread when `settle_initial` is `false`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_for_project_with_settle(
+        project_dir: &Path,
+        project: &Project,
+        revision: u64,
+        selected_deliverable_id: Option<&str>,
+        selected_composition_id: Option<&str>,
+        initial_playhead: Ticks,
+        autoplay: bool,
+        wakeup_slot: WakeupSlot,
+        headless: bool,
+        settle_initial: bool,
+    ) -> Option<Self> {
         let meta = resolve_active_timed_composition(
             project,
             selected_deliverable_id,
@@ -323,8 +374,13 @@ impl VideoPlaybackController {
             evaluated_frame,
             active_cache_key: None,
             active_source_path: None,
+            active_media_key: None,
             active_clip_id: None,
             decoder: None,
+            open_generation: Arc::new(AtomicU64::new(0)),
+            pending_open: Arc::new(Mutex::new(None)),
+            pending_open_target: None,
+            deferred_open: false,
             stream_generation: 0,
             last_requested_source_frame: None,
             telemetry: Arc::new(VideoUploadTelemetry::new()),
@@ -332,7 +388,7 @@ impl VideoPlaybackController {
             headless,
             last_error: None,
         };
-        controller.sync_decoder_for_current_frame(project, true);
+        controller.sync_decoder_for_current_frame_ex(project, true, settle_initial);
         Some(controller)
     }
 
@@ -348,6 +404,7 @@ impl VideoPlaybackController {
         };
         let revision_changed = self.revision != revision;
         self.project_dir = project_dir.to_path_buf();
+        self.active_media_key = None;
         self.meta = meta;
         self.revision = revision;
         self.playhead = clamp_playhead(self.playhead, self.meta.duration);
@@ -372,6 +429,10 @@ impl VideoPlaybackController {
 
     pub fn is_scrubbing(&self) -> bool {
         self.scrubbing
+    }
+
+    pub(crate) fn has_deferred_open(&self) -> bool {
+        self.deferred_open
     }
 
     /// Returns how many stale seek requests were coalesced in `zonda-media`'s `pending_seek` mailbox.
@@ -518,6 +579,13 @@ impl VideoPlaybackController {
     /// Returns `true` when playback is active and playhead/decoder state was stepped.
     /// Does zero work and returns `false` when paused.
     pub fn tick(&mut self, project: &Project, t: f64) -> bool {
+        if self.last_seen_t.is_some() && self.deferred_open {
+            self.deferred_open = false;
+            if let Some(target) = self.pending_open_target.clone() {
+                self.spawn_decoder_open(target);
+            }
+        }
+        self.poll_pending_decoder_open();
         if !t.is_finite() {
             return false;
         }
@@ -586,10 +654,167 @@ impl VideoPlaybackController {
         if let Some(mut decoder) = self.decoder.take() {
             decoder.stop();
         }
+        self.bump_open_generation();
+        self.deferred_open = false;
+        self.pending_open_target = None;
+        self.clear_pending_open_slot();
         self.active_cache_key = None;
         self.active_source_path = None;
+        self.active_media_key = None;
         self.active_clip_id = None;
         self.last_requested_source_frame = None;
+    }
+
+    fn bump_open_generation(&self) -> u64 {
+        self.open_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn clear_pending_open_slot(&self) {
+        if let Ok(mut slot) = self.pending_open.lock()
+            && let Some(opened) = slot.take()
+            && let Ok(mut dec) = opened.result
+        {
+            dec.stop();
+        }
+    }
+
+    fn store_pending_decoder_open(
+        slot: &Mutex<Option<PendingDecoderOpen>>,
+        current_gen: &AtomicU64,
+        opened: PendingDecoderOpen,
+    ) -> bool {
+        if current_gen.load(Ordering::Acquire) != opened.generation {
+            if let Ok(mut stale) = opened.result {
+                stale.stop();
+            }
+            return false;
+        }
+        match slot.lock() {
+            Ok(mut guard) => {
+                if current_gen.load(Ordering::Acquire) != opened.generation {
+                    if let Ok(mut stale) = opened.result {
+                        stale.stop();
+                    }
+                    return false;
+                }
+                if let Some(prev) = guard.as_ref()
+                    && prev.generation >= opened.generation
+                {
+                    if let Ok(mut stale) = opened.result {
+                        stale.stop();
+                    }
+                    return false;
+                }
+                if let Some(prev) = guard.replace(opened)
+                    && let Ok(mut stale) = prev.result
+                {
+                    stale.stop();
+                }
+                true
+            }
+            Err(_) => {
+                if let Ok(mut stale) = opened.result {
+                    stale.stop();
+                }
+                false
+            }
+        }
+    }
+
+    fn spawn_decoder_open(&mut self, target: PendingOpenTarget) {
+        let slot = Arc::clone(&self.pending_open);
+        let current_gen = Arc::clone(&self.open_generation);
+        let wakeup = self.wakeup_slot.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("zonda-video-open".to_string())
+            .spawn(move || {
+                if current_gen.load(Ordering::Acquire) != target.generation {
+                    return;
+                }
+                let result =
+                    AsyncVideoDecoder::open(&target.source_path, wakeup.decoder_callback())
+                        .inspect(|dec| {
+                            dec.request_seek(target.source_time);
+                        })
+                        .map_err(|err| err.to_string());
+                let stored = Self::store_pending_decoder_open(
+                    &slot,
+                    &current_gen,
+                    PendingDecoderOpen {
+                        generation: target.generation,
+                        source_path: target.source_path,
+                        source_time: target.source_time,
+                        result,
+                    },
+                );
+                if stored {
+                    wakeup.wake();
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.pending_open_target = None;
+            self.deferred_open = false;
+            self.active_source_path = None;
+            self.active_media_key = None;
+            self.active_cache_key = None;
+            self.active_clip_id = None;
+            self.last_error = Some(format!("failed spawning video decoder open thread: {err}"));
+        }
+    }
+
+    fn poll_pending_decoder_open(&mut self) {
+        let ready = self
+            .pending_open
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(opened) = ready else {
+            return;
+        };
+        let matches_target = self.pending_open_target.as_ref().is_some_and(|target| {
+            target.generation == opened.generation && target.source_path == opened.source_path
+        });
+        if !matches_target {
+            if let Ok(mut stale) = opened.result {
+                stale.stop();
+            }
+            return;
+        }
+        let Some(target) = self.pending_open_target.take() else {
+            if let Ok(mut stale) = opened.result {
+                stale.stop();
+            }
+            return;
+        };
+        self.deferred_open = false;
+        match opened.result {
+            Ok(dec) => {
+                if target.source_time != opened.source_time {
+                    dec.request_seek(target.source_time);
+                }
+                let source_frame_idx = dec
+                    .probe()
+                    .frame_rate
+                    .ticks_to_frame_floor(target.source_time)
+                    .unwrap_or(0);
+                self.decoder = Some(dec);
+                self.stream_generation = self.stream_generation.saturating_add(1);
+                self.active_source_path = Some(target.source_path);
+                self.active_cache_key = Some(target.cache_key.clone());
+                self.active_clip_id = Some(target.clip_id);
+                self.last_requested_source_frame = Some((target.cache_key, source_frame_idx));
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+                self.active_source_path = None;
+                self.active_media_key = None;
+                self.active_cache_key = None;
+                self.active_clip_id = None;
+            }
+        }
     }
 
     fn sync_decoder_for_current_frame(&mut self, project: &Project, force_seek: bool) {
@@ -610,6 +835,12 @@ impl VideoPlaybackController {
             .cloned();
 
         let Some(vid) = primary_video else {
+            if self.pending_open_target.is_some() || self.deferred_open {
+                self.bump_open_generation();
+                self.deferred_open = false;
+                self.pending_open_target = None;
+                self.clear_pending_open_slot();
+            }
             self.active_cache_key = None;
             self.active_clip_id = None;
             return;
@@ -619,11 +850,21 @@ impl VideoPlaybackController {
             self.last_error = Some(format!("missing smart media record `{}`", vid.media_id));
             return;
         };
-        let resolved_path = match resolve_smart_media_path(&self.project_dir, media) {
-            Ok(path) => path,
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                return;
+        let resolved_path = if self.decoder.is_some()
+            && let Some(cached_path) = self.active_source_path.as_ref()
+            && self.active_media_key.as_ref().is_some_and(|(rev, id, path)| {
+                *rev == self.revision && id == &vid.media_id && path == &media.asset_path
+            })
+        {
+            cached_path.clone()
+        } else {
+            match resolve_smart_media_path(&self.project_dir, media) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.active_media_key = None;
+                    self.last_error = Some(err.to_string());
+                    return;
+                }
             }
         };
 
@@ -636,11 +877,55 @@ impl VideoPlaybackController {
             if let Some(mut old) = self.decoder.take() {
                 old.stop();
             }
+            if !settle_headless {
+                if let Some(target) = self.pending_open_target.as_mut()
+                    && target.source_path == resolved_path
+                {
+                    target.cache_key = cache_key.clone();
+                    target.clip_id = vid.clip_id.clone();
+                    target.source_time = vid.source_time;
+                    self.active_cache_key = Some(cache_key);
+                    self.active_clip_id = Some(vid.clip_id.clone());
+                    return;
+                }
+                let generation = self.bump_open_generation();
+                self.clear_pending_open_slot();
+                let target = PendingOpenTarget {
+                    generation,
+                    source_path: resolved_path.clone(),
+                    cache_key: cache_key.clone(),
+                    clip_id: vid.clip_id.clone(),
+                    source_time: vid.source_time,
+                };
+                self.pending_open_target = Some(target.clone());
+                self.active_source_path = Some(resolved_path);
+                self.active_cache_key = Some(cache_key);
+                self.active_clip_id = Some(vid.clip_id.clone());
+                self.last_requested_source_frame = None;
+                if self.last_seen_t.is_none() {
+                    // Defer FFmpeg open spawn by one frame so background decoder init never
+                    // competes for CPU/L3 cache with the composition-switch layout frame.
+                    self.deferred_open = true;
+                } else {
+                    self.deferred_open = false;
+                    self.spawn_decoder_open(target);
+                }
+                return;
+            }
+            self.bump_open_generation();
+            self.deferred_open = false;
+            self.pending_open_target = None;
+            self.clear_pending_open_slot();
             match AsyncVideoDecoder::open(&resolved_path, self.wakeup_slot.decoder_callback()) {
                 Ok(dec) => {
                     self.decoder = Some(dec);
                     self.stream_generation = self.stream_generation.saturating_add(1);
                     self.active_source_path = Some(resolved_path);
+                    self.active_media_key = Some((
+                        self.revision,
+                        vid.media_id.clone(),
+                        media.asset_path.clone(),
+                    ));
                     self.active_cache_key = Some(cache_key.clone());
                     self.active_clip_id = Some(vid.clip_id.clone());
                     self.last_requested_source_frame = None;
@@ -649,6 +934,7 @@ impl VideoPlaybackController {
                 Err(err) => {
                     self.last_error = Some(err.to_string());
                     self.active_source_path = None;
+                    self.active_media_key = None;
                     self.active_cache_key = None;
                     self.active_clip_id = None;
                     return;
@@ -663,6 +949,11 @@ impl VideoPlaybackController {
             self.active_clip_id = Some(vid.clip_id.clone());
             self.last_requested_source_frame = None;
         }
+        self.active_media_key = Some((
+            self.revision,
+            vid.media_id.clone(),
+            media.asset_path.clone(),
+        ));
 
         let Some(decoder) = self.decoder.as_ref() else {
             return;
@@ -737,5 +1028,296 @@ mod tests {
         assert_eq!(marker, "view_rebuilds=2");
         assert_eq!(ViewRebuildCounter::parse_tree_marker(&marker), Some(2));
         assert_eq!(ViewRebuildCounter::parse_tree_marker("other=2"), None);
+    }
+
+    fn make_timed_video_project(video_path: &Path) -> Project {
+        use zonda_doc::{
+            Clip, ColorRgba, Composition, CompositionKind, MediaKind, MediaStorage, Project,
+            SmartMedia, Timeline, Track, TrackKind, Transform2D,
+        };
+        use zonda_time::Rational;
+
+        let mut project = Project::new("Playback Unit Test", "2026-12-16T00:00:00Z").expect("proj");
+        project.media.insert(
+            "media-v1".to_string(),
+            SmartMedia {
+                id: "media-v1".to_string(),
+                kind: MediaKind::Video,
+                storage: MediaStorage::PathReference,
+                asset_path: video_path.to_string_lossy().into_owned(),
+                sha256: "a".repeat(64),
+                size_bytes: 1024,
+                width: 320,
+                height: 180,
+                duration: Some(Ticks::from_seconds(2).expect("2s")),
+            },
+        );
+        project.compositions.insert(
+            "comp-timed".to_string(),
+            Composition {
+                id: "comp-timed".to_string(),
+                name: "Timed Reel".to_string(),
+                body: CompositionKind::Timed {
+                    timeline: Timeline {
+                        width: 320,
+                        height: 180,
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        frame_rate: FrameRate::FPS_30,
+                        duration: Ticks::from_seconds(2).expect("2s"),
+                        tracks: vec![Track {
+                            id: "track-v1".to_string(),
+                            name: "Video".to_string(),
+                            kind: TrackKind::Video,
+                            visible: true,
+                            clips: vec![Clip {
+                                id: "clip-v1".to_string(),
+                                name: "Clip 1".to_string(),
+                                media_id: "media-v1".to_string(),
+                                timeline_in: Ticks::ZERO,
+                                duration: Ticks::from_seconds(2).expect("2s"),
+                                source_in: Ticks::ZERO,
+                                playback_rate: Rational::ONE,
+                                opacity: 1.0,
+                                transform: Transform2D::identity(),
+                            }],
+                        }],
+                    },
+                },
+            },
+        );
+        project
+    }
+
+    fn v1_fixture_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root")
+            .join("tests")
+            .join("fixtures")
+            .join("v1_bt709_quads.mp4")
+    }
+
+    #[test]
+    fn stale_open_generation_does_not_clobber_newer_target() {
+        let fixture = v1_fixture_path();
+        let project = make_timed_video_project(&fixture);
+        let mut controller = VideoPlaybackController::open_for_project_with_settle(
+            Path::new("/tmp/playback-gen-test"),
+            &project,
+            1,
+            None,
+            Some("comp-timed"),
+            Ticks::ZERO,
+            false,
+            WakeupSlot::new(),
+            true,
+            false,
+        )
+        .expect("timed controller");
+
+        assert!(controller.has_deferred_open());
+        let gen1 = controller
+            .pending_open_target
+            .as_ref()
+            .expect("target gen1")
+            .generation;
+        let gen2 = controller.bump_open_generation();
+        assert!(gen2 > gen1);
+
+        // Worker finishing with stale gen1 must be rejected and never stored.
+        let stored_stale = VideoPlaybackController::store_pending_decoder_open(
+            &controller.pending_open,
+            &controller.open_generation,
+            PendingDecoderOpen {
+                generation: gen1,
+                source_path: fixture.clone(),
+                source_time: Ticks::ZERO,
+                result: Err("stale gen1 error".to_string()),
+            },
+        );
+        assert!(!stored_stale, "stale generation must not be stored");
+        assert!(controller.pending_open.lock().expect("lock").is_none());
+
+        // Worker finishing with current gen2 succeeds, and a subsequent stale gen1 cannot clobber it.
+        let stored_curr = VideoPlaybackController::store_pending_decoder_open(
+            &controller.pending_open,
+            &controller.open_generation,
+            PendingDecoderOpen {
+                generation: gen2,
+                source_path: fixture.clone(),
+                source_time: Ticks::from_millis(100).expect("100ms"),
+                result: Err("gen2 marker".to_string()),
+            },
+        );
+        assert!(stored_curr);
+
+        let stored_late_stale = VideoPlaybackController::store_pending_decoder_open(
+            &controller.pending_open,
+            &controller.open_generation,
+            PendingDecoderOpen {
+                generation: gen1,
+                source_path: fixture.clone(),
+                source_time: Ticks::ZERO,
+                result: Err("late stale clobber".to_string()),
+            },
+        );
+        assert!(!stored_late_stale);
+        assert_eq!(
+            controller
+                .pending_open
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .map(|p| p.generation),
+            Some(gen2),
+            "gen2 slot entry must remain intact"
+        );
+
+        // Even if a stale generation reaches poll_pending_decoder_open, it must not clobber
+        // a newer pending_open_target.
+        controller
+            .pending_open_target
+            .as_mut()
+            .expect("target")
+            .generation = gen2.wrapping_add(1);
+        controller.poll_pending_decoder_open();
+        assert_eq!(
+            controller
+                .pending_open_target
+                .as_ref()
+                .map(|t| t.generation),
+            Some(gen2.wrapping_add(1)),
+            "mismatched poll result must leave newer pending_open_target untouched"
+        );
+        assert!(controller.decoder.is_none());
+    }
+
+    #[test]
+    fn mid_open_seek_updates_target_and_issues_followup_seek() {
+        let fixture = v1_fixture_path();
+        let project = make_timed_video_project(&fixture);
+        let mut controller = VideoPlaybackController::open_for_project_with_settle(
+            Path::new("/tmp/playback-mid-open-seek"),
+            &project,
+            1,
+            None,
+            Some("comp-timed"),
+            Ticks::ZERO,
+            false,
+            WakeupSlot::new(),
+            true,
+            false,
+        )
+        .expect("timed controller");
+
+        let t_initial = Ticks::from_millis(200).expect("200ms");
+        let t_latest = Ticks::from_millis(500).expect("500ms");
+
+        // Scrub while still deferred updates the deferred target in place.
+        controller.scrub_to_coalesced(&project, t_initial, false);
+        assert!(controller.has_deferred_open());
+        assert_eq!(
+            controller
+                .pending_open_target
+                .as_ref()
+                .map(|t| t.source_time),
+            Some(t_initial)
+        );
+
+        // Simulate worker already spawned at `t_initial`, then a mid-open scrub arrives for `t_latest`.
+        controller.deferred_open = false;
+        let active_gen = controller
+            .pending_open_target
+            .as_ref()
+            .expect("target")
+            .generation;
+        controller.scrub_to_coalesced(&project, t_latest, false);
+        assert_eq!(
+            controller
+                .pending_open_target
+                .as_ref()
+                .map(|t| (t.generation, t.source_time)),
+            Some((active_gen, t_latest)),
+            "mid-open scrub on same path must preserve generation and update source_time"
+        );
+
+        // Worker finishes opening for `t_initial`; poll_pending_decoder_open must install the
+        // decoder and issue a follow-up request_seek for `t_latest`.
+        let dec = AsyncVideoDecoder::open(&fixture, Box::new(|| {})).expect("open fixture");
+        dec.request_seek(t_initial);
+        let stored = VideoPlaybackController::store_pending_decoder_open(
+            &controller.pending_open,
+            &controller.open_generation,
+            PendingDecoderOpen {
+                generation: active_gen,
+                source_path: fixture.clone(),
+                source_time: t_initial,
+                result: Ok(dec),
+            },
+        );
+        assert!(stored);
+
+        controller.poll_pending_decoder_open();
+        assert!(controller.pending_open_target.is_none());
+        let installed = controller.decoder.as_ref().expect("decoder installed");
+        let expected_frame_idx = installed
+            .probe()
+            .frame_rate
+            .ticks_to_frame_floor(t_latest)
+            .expect("frame idx");
+        assert_eq!(
+            controller.last_requested_source_frame,
+            Some(("track-v1/clip-v1".to_string(), expected_frame_idx))
+        );
+        assert!(installed.wait_until_settled(Duration::from_secs(3)));
+        let decoded = installed
+            .handoff()
+            .try_take_newer(0)
+            .expect("decoded frame after follow-up seek");
+        assert!(
+            decoded.pts >= Ticks::from_millis(450).expect("450ms"),
+            "follow-up seek must advance decoder to ~500ms, got {:?}",
+            decoded.pts
+        );
+        installed.handoff().recycle(decoded);
+    }
+
+    #[test]
+    fn deferred_open_lifecycle_clears_and_opens_after_second_tick() {
+        let fixture = v1_fixture_path();
+        let project = make_timed_video_project(&fixture);
+        let mut controller = VideoPlaybackController::open_for_project_with_settle(
+            Path::new("/tmp/playback-deferred-lifecycle"),
+            &project,
+            1,
+            None,
+            Some("comp-timed"),
+            Ticks::ZERO,
+            false,
+            WakeupSlot::new(),
+            true,
+            false,
+        )
+        .expect("timed controller");
+
+        assert!(controller.has_deferred_open());
+        // First tick records last_seen_t while keeping open deferred past layout frame.
+        let _ = controller.tick(&project, 0.0);
+        assert!(controller.has_deferred_open());
+
+        // Second tick clears deferred_open and spawns the off-thread decoder open.
+        let _ = controller.tick(&project, 0.016);
+        assert!(!controller.has_deferred_open());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while controller.decoder.is_none() && std::time::Instant::now() < deadline {
+            let _ = controller.tick(&project, 0.032);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            controller.decoder.is_some(),
+            "off-thread open must settle cleanly after deferred tick"
+        );
     }
 }

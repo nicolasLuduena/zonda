@@ -1378,6 +1378,8 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_skills_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
+        impl.file("crates/zondad/tests/acceptance_campaign_pack_e2e.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs")
     ]
 }
 
@@ -1538,6 +1540,8 @@ impl.Bind(ref.invariant("non_destructive_smart_media")) {
         impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
         impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
+        impl.file("crates/zondad/tests/acceptance_campaign_pack_e2e.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs")
     ]
 }
 
@@ -1610,6 +1614,8 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_skills_sidebar.rs")
         impl.file("crates/zondad/tests/acceptance_command_registry_skills_reload.rs")
         impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
+        impl.file("crates/zondad/tests/acceptance_campaign_pack_e2e.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs")
     ]
 }
 
@@ -1635,6 +1641,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_skills_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs")
     ]
 }
 
@@ -1646,5 +1653,7 @@ impl.Bind(ref.invariant("sqlite_time_travel_snapshots")) {
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
+        impl.file("crates/zondad/tests/acceptance_campaign_pack_e2e.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs")
     ]
 }

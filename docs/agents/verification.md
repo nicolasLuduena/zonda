@@ -91,6 +91,8 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_command_registry_skills_reload.rs`
 - `crates/zonda-ui/tests/acceptance_skills_sidebar.rs`
 - `crates/zonda-ui/tests/acceptance_transcript_viewer.rs`
+- `crates/zondad/tests/acceptance_campaign_pack_e2e.rs`
+- `crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs`
 
 ## Threat model and adversarial checks
 

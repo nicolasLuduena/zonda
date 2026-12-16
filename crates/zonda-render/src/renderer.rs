@@ -1770,14 +1770,10 @@ impl SceneRenderer {
             })?;
         gpu.ensure_effect_uniform_slots(device, required_effect_slots)?;
 
-        let has_video = frame
-            .layers
-            .iter()
-            .any(|layer| matches!(layer, EvaluatedLayer::Video(_)));
         gpu.ensure_rgba_pipeline(device, params.format);
-        if has_video {
-            gpu.ensure_yuv_pipeline(device, params.format);
-        }
+        // Pre-warm the planar YUV420P pipeline alongside RGBA on initial render so mid-session
+        // Static -> Timed composition switches never stall a 120Hz frame on shader compilation.
+        gpu.ensure_yuv_pipeline(device, params.format);
 
         // Ensure runtime `.wgsl` pipelines for `params.format` are reserved & cached up front
         // without evicting any pipeline needed by the current frame.

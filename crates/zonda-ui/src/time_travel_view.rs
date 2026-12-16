@@ -105,13 +105,33 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         let selected_id = s.time_travel.selected_snapshot_id();
         let visible_limit = s.time_travel.visible_limit();
         for (idx, snap) in visible.iter().take(visible_limit).enumerate() {
-            list_col = list_col.child(view_snapshot_card(
-                s,
+            let is_selected = selected_id == Some(snap.snapshot_id.as_str());
+            let card_key = (
                 idx,
-                snap,
-                selected_id == Some(snap.snapshot_id.as_str()),
-                &restore_btn_label,
-                &restore_tooltip,
+                snap.snapshot_id.as_str(),
+                snap.kind,
+                snap.revision,
+                snap.label.as_str(),
+                snap.uncompressed_bytes,
+                snap.compressed_bytes,
+                snap.created_at.as_str(),
+                is_selected,
+                s.catalog.resolved_locale(),
+                s.headless,
+            );
+            list_col = list_col.child(rune::memo(
+                format!("time-travel-row-{idx}"),
+                card_key,
+                || {
+                    view_snapshot_card(
+                        s,
+                        idx,
+                        snap,
+                        is_selected,
+                        &restore_btn_label,
+                        &restore_tooltip,
+                    )
+                },
             ));
         }
         let remaining = visible.len().saturating_sub(visible_limit);
@@ -147,10 +167,36 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         }
     }
 
+    let locale = s.catalog.resolved_locale();
+    let header_el = rune::memo("time-travel-header", locale, || {
+        view_drawer_header(s, drawer_title.clone())
+    });
+    let create_key = (
+        &s.time_travel_label_input,
+        s.active_mirror.is_some(),
+        locale,
+    );
+    let create_el = rune::memo("time-travel-create-section", create_key, || {
+        view_create_section(s)
+    });
+    let filter_key = (
+        s.time_travel.filter(),
+        s.time_travel.snapshots().len(),
+        s.time_travel
+            .snapshots()
+            .iter()
+            .filter(|snap| snap.kind == TimeTravelSnapshotKind::Named)
+            .count(),
+        locale,
+    );
+    let filter_el = rune::memo("time-travel-filter-bar", filter_key, || {
+        view_filter_bar(s)
+    });
+
     let drawer = col()
         .key("time-travel-drawer")
         .role("dialog")
-        .label(drawer_title.clone())
+        .label(drawer_title)
         .w(DRAWER_WIDTH)
         .h_full()
         .fill(t.bg_surface)
@@ -159,10 +205,10 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         .instant_changes()
         .instant_entrances()
         .on_press(|_: &mut ShellState| {})
-        .child(view_drawer_header(s, drawer_title))
+        .child(header_el)
         .child(view_undo_redo_bar(s))
-        .child(view_create_section(s))
-        .child(view_filter_bar(s))
+        .child(create_el)
+        .child(filter_el)
         .child(list_col);
 
     row()
