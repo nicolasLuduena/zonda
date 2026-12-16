@@ -1,0 +1,1040 @@
+use zonda_doc::{
+    EvaluatedLayer, EvaluatedScene, EvaluatedVisualSource, Layer, LayerKind, Page, Project,
+    Transform2D,
+};
+use zonda_proto::{Command, Transaction};
+
+use crate::viewport::fit_canvas_rect_in_slot;
+
+/// Minimum allowed absolute layer scale factor along either axis during interactive scaling.
+pub const MIN_LAYER_SCALE: f32 = 0.05;
+/// Maximum allowed absolute layer scale factor along either axis during interactive scaling.
+pub const MAX_LAYER_SCALE: f32 = 64.0;
+/// Default pointer hit radius (in logical points) around a selected Layer's corner scale handles.
+pub const DEFAULT_HANDLE_HIT_RADIUS: f32 = 12.0;
+/// Minimum transform delta required on pointer release to commit a `TransformLayer` Transaction.
+pub const DRAG_COMMIT_EPSILON: f32 = 1e-3;
+
+/// Visual square size (in logical points) of each rendered corner scale handle.
+pub const SELECTION_HANDLE_SIZE: f32 = 10.0;
+
+/// Stable Rune element keys for the active Layer selection overlay.
+pub const SELECTION_BOUNDS_KEY: &str = "canvas-selection-bounds";
+pub const SELECTION_READOUT_KEY: &str = "canvas-selection-readout";
+
+/// Corner scale handle of a selected [`Layer`] bounding box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScaleHandle {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl ScaleHandle {
+    /// Canonical corner ordering matching [`LayerBounds::corners`].
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    /// Index into [`LayerBounds::corners`].
+    pub const fn corner_index(self) -> usize {
+        match self {
+            Self::TopLeft => 0,
+            Self::TopRight => 1,
+            Self::BottomLeft => 2,
+            Self::BottomRight => 3,
+        }
+    }
+
+    /// Signed local-axis direction `(+1/-1, +1/-1)` from layer center to this corner.
+    pub const fn axis_signs(self) -> (f64, f64) {
+        match self {
+            Self::TopLeft => (-1.0, -1.0),
+            Self::TopRight => (1.0, -1.0),
+            Self::BottomLeft => (-1.0, 1.0),
+            Self::BottomRight => (1.0, 1.0),
+        }
+    }
+
+    /// Stable Rune element key for this corner handle.
+    pub const fn element_key(self) -> &'static str {
+        match self {
+            Self::TopLeft => "canvas-handle-top-left",
+            Self::TopRight => "canvas-handle-top-right",
+            Self::BottomLeft => "canvas-handle-bottom-left",
+            Self::BottomRight => "canvas-handle-bottom-right",
+        }
+    }
+
+    /// Fluent `.ftl` key for this corner handle's accessible label.
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::TopLeft => "canvas-handle-top-left-label",
+            Self::TopRight => "canvas-handle-top-right-label",
+            Self::BottomLeft => "canvas-handle-bottom-left-label",
+            Self::BottomRight => "canvas-handle-bottom-right-label",
+        }
+    }
+}
+
+/// Active direct-manipulation gesture mode on the static GPU canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragMode {
+    Move,
+    Scale(ScaleHandle),
+}
+
+/// Snapshot of Rune's live `EffectSite` pass origin and scale captured during GPU compositing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportEffectSiteMetrics {
+    pub pass_origin: [f32; 2],
+    pub scale: f32,
+}
+
+/// Bidirectional coordinate transform mapping between viewport window logical space, slot-local
+/// logical space, isolated render-pass device pixels (`EffectSite::origin` + `scale`), and
+/// Composition canvas space, accounting for letterboxing, zoom, and pan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasViewportTransform {
+    pub slot_rect: [f32; 4],
+    pub fitted_rect: [f32; 4],
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub zoom: f32,
+    pub pan: [f32; 2],
+    pub pass_origin: [f32; 2],
+    pub scale: f32,
+}
+
+impl CanvasViewportTransform {
+    /// Builds a default 1× fit-to-viewport transform (`zoom = 1.0`, `pan = [0, 0]`,
+    /// `pass_origin = [0, 0]`, `scale = 1.0`) matching [`fit_canvas_rect_in_slot`].
+    pub fn fit(slot_rect: [f32; 4], canvas_width: u32, canvas_height: u32) -> Option<Self> {
+        Self::new(
+            slot_rect,
+            canvas_width,
+            canvas_height,
+            1.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            1.0,
+        )
+    }
+
+    /// Builds a full viewport coordinate transform with explicit zoom, pan, isolated render-pass
+    /// `EffectSite::origin` (`pass_origin`), and display `scale` (device pixels per logical point).
+    pub fn new(
+        slot_rect: [f32; 4],
+        canvas_width: u32,
+        canvas_height: u32,
+        zoom: f32,
+        pan: [f32; 2],
+        pass_origin: [f32; 2],
+        scale: f32,
+    ) -> Option<Self> {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return None;
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let [pan_x, pan_y] = pan;
+        let [orig_x, orig_y] = pass_origin;
+        if !pan_x.is_finite() || !pan_y.is_finite() || !orig_x.is_finite() || !orig_y.is_finite() {
+            return None;
+        }
+
+        let base_fit = fit_canvas_rect_in_slot(slot_rect, canvas_width, canvas_height)?;
+        let fitted_rect = if (zoom - 1.0).abs() <= f32::EPSILON && pan_x == 0.0 && pan_y == 0.0 {
+            base_fit
+        } else {
+            let [bx, by, bw, bh] = base_fit;
+            let fit_w = bw * zoom;
+            let fit_h = bh * zoom;
+            if !fit_w.is_finite() || !fit_h.is_finite() || fit_w <= 0.0 || fit_h <= 0.0 {
+                return None;
+            }
+            let center_x = bx + bw * 0.5;
+            let center_y = by + bh * 0.5;
+            let fit_x = center_x - fit_w * 0.5 + pan_x;
+            let fit_y = center_y - fit_h * 0.5 + pan_y;
+            if !fit_x.is_finite() || !fit_y.is_finite() {
+                return None;
+            }
+            [fit_x, fit_y, fit_w, fit_h]
+        };
+
+        Some(Self {
+            slot_rect,
+            fitted_rect,
+            canvas_width,
+            canvas_height,
+            zoom,
+            pan,
+            pass_origin,
+            scale,
+        })
+    }
+
+    /// Maps a point in window logical points into Composition canvas pixel coordinates.
+    pub fn viewport_to_canvas(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        let [px, py] = point;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let [fx, fy, fw, fh] = self.fitted_rect;
+        if fw <= 0.0 || fh <= 0.0 || self.canvas_width == 0 || self.canvas_height == 0 {
+            return None;
+        }
+        let cx = ((f64::from(px) - f64::from(fx)) / f64::from(fw)) * f64::from(self.canvas_width);
+        let cy = ((f64::from(py) - f64::from(fy)) / f64::from(fh)) * f64::from(self.canvas_height);
+        let cx = cx as f32;
+        let cy = cy as f32;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        Some([cx, cy])
+    }
+
+    /// Maps a Composition canvas pixel coordinate into window logical points.
+    pub fn canvas_to_viewport(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        let [cx, cy] = point;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        if self.canvas_width == 0 || self.canvas_height == 0 {
+            return None;
+        }
+        let [fx, fy, fw, fh] = self.fitted_rect;
+        let vx = f64::from(fx) + (f64::from(cx) / f64::from(self.canvas_width)) * f64::from(fw);
+        let vy = f64::from(fy) + (f64::from(cy) / f64::from(self.canvas_height)) * f64::from(fh);
+        let vx = vx as f32;
+        let vy = vy as f32;
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        Some([vx, vy])
+    }
+
+    /// Maps a slot-local logical point (`Drag::x`, `Drag::y`) into Composition canvas pixels.
+    pub fn slot_local_to_canvas(&self, local_point: [f32; 2]) -> Option<[f32; 2]> {
+        let [lx, ly] = local_point;
+        if !lx.is_finite() || !ly.is_finite() {
+            return None;
+        }
+        let [sx, sy, _, _] = self.slot_rect;
+        self.viewport_to_canvas([sx + lx, sy + ly])
+    }
+
+    /// Maps a Composition canvas pixel coordinate into slot-local logical points.
+    pub fn canvas_to_slot_local(&self, canvas_point: [f32; 2]) -> Option<[f32; 2]> {
+        let [vx, vy] = self.canvas_to_viewport(canvas_point)?;
+        let [sx, sy, _, _] = self.slot_rect;
+        let lx = vx - sx;
+        let ly = vy - sy;
+        if !lx.is_finite() || !ly.is_finite() {
+            return None;
+        }
+        Some([lx, ly])
+    }
+
+    /// Maps an isolated render-pass device pixel point (accounting for `EffectSite::origin` and
+    /// `EffectSite::scale`) into Composition canvas pixel coordinates.
+    pub fn pass_device_to_canvas(&self, pass_point: [f32; 2]) -> Option<[f32; 2]> {
+        let [px, py] = pass_point;
+        if !px.is_finite() || !py.is_finite() || !self.scale.is_finite() || self.scale <= 0.0 {
+            return None;
+        }
+        let [ox, oy] = self.pass_origin;
+        let vx = ((f64::from(px) + f64::from(ox)) / f64::from(self.scale)) as f32;
+        let vy = ((f64::from(py) + f64::from(oy)) / f64::from(self.scale)) as f32;
+        self.viewport_to_canvas([vx, vy])
+    }
+
+    /// Maps a Composition canvas pixel coordinate into isolated render-pass device pixels
+    /// (accounting for `EffectSite::origin` and `EffectSite::scale`).
+    pub fn canvas_to_pass_device(&self, canvas_point: [f32; 2]) -> Option<[f32; 2]> {
+        let [vx, vy] = self.canvas_to_viewport(canvas_point)?;
+        let [ox, oy] = self.pass_origin;
+        let px = (f64::from(vx) * f64::from(self.scale) - f64::from(ox)) as f32;
+        let py = (f64::from(vy) * f64::from(self.scale) - f64::from(oy)) as f32;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        Some([px, py])
+    }
+
+    /// Converts a logical viewport pointer delta (`Drag::dx`, `Drag::dy`) into a Composition
+    /// canvas pixel delta.
+    pub fn viewport_delta_to_canvas(&self, delta: [f32; 2]) -> Option<[f32; 2]> {
+        let [dx, dy] = delta;
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let [_, _, fw, fh] = self.fitted_rect;
+        if fw <= 0.0 || fh <= 0.0 || self.canvas_width == 0 || self.canvas_height == 0 {
+            return None;
+        }
+        let dcx = (f64::from(dx) / f64::from(fw)) * f64::from(self.canvas_width);
+        let dcy = (f64::from(dy) / f64::from(fh)) * f64::from(self.canvas_height);
+        let dcx = dcx as f32;
+        let dcy = dcy as f32;
+        if !dcx.is_finite() || !dcy.is_finite() {
+            return None;
+        }
+        Some([dcx, dcy])
+    }
+
+    /// Converts a Composition-space rectangle `[x, y, w, h]` into a slot-local logical rectangle.
+    pub fn canvas_rect_to_slot_local(&self, canvas_rect: [f32; 4]) -> Option<[f32; 4]> {
+        let [x, y, w, h] = canvas_rect;
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0
+        {
+            return None;
+        }
+        let [x0, y0] = self.canvas_to_slot_local([x, y])?;
+        let [x1, y1] = self.canvas_to_slot_local([x + w, y + h])?;
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if !rw.is_finite() || !rh.is_finite() {
+            return None;
+        }
+        Some([x0, y0, rw, rh])
+    }
+}
+
+/// Oriented corner positions and axis-aligned bounding box of a [`Layer`] in Composition space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerBounds {
+    pub natural_width: f32,
+    pub natural_height: f32,
+    pub aabb: [f32; 4],
+    /// Corner positions in Composition space ordered `[TopLeft, TopRight, BottomLeft, BottomRight]`.
+    pub corners: [[f32; 2]; 4],
+}
+
+/// Live in-flight drag gesture state (Move or Corner Scale) kept locally in `zonda-ui` without
+/// committing intermediate daemon Transactions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveLayerDrag {
+    pub composition_id: String,
+    pub page_id: String,
+    pub layer_id: String,
+    pub mode: DragMode,
+    pub natural_size: [f32; 2],
+    pub start_canvas_point: [f32; 2],
+    pub start_transform: Transform2D,
+    pub preview_transform: Transform2D,
+    pub moved: bool,
+}
+
+/// Result produced when an interactive canvas drag gesture ends or cancels.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragCommitOutcome {
+    Commit {
+        layer_id: String,
+        transform: Transform2D,
+        transaction: Transaction,
+    },
+    NoOp,
+    Cancelled,
+}
+
+/// State machine coordinating Layer selection, live drag-move/scale previews, and single-commit
+/// atomic `Transaction` generation on pointer release.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CanvasManipulationState {
+    pub selected_layer_id: Option<String>,
+    pub active_drag: Option<ActiveLayerDrag>,
+}
+
+impl CanvasManipulationState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn selected_layer_id(&self) -> Option<&str> {
+        self.selected_layer_id.as_deref()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    pub fn active_drag(&self) -> Option<&ActiveLayerDrag> {
+        self.active_drag.as_ref()
+    }
+
+    pub fn preview_transform_for(&self, layer_id: &str) -> Option<Transform2D> {
+        let drag = self.active_drag.as_ref()?;
+        if drag.layer_id == layer_id {
+            Some(drag.preview_transform)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_layer_id = None;
+        self.active_drag = None;
+    }
+
+    /// Reconciles selection and active drag state against an updated [`Page`] mirror snapshot,
+    /// clearing selection whenever the Layer is removed, hidden, or locked.
+    pub fn sync_with_page(&mut self, page: &Page) {
+        if let Some(sel_id) = self.selected_layer_id.as_deref() {
+            let valid = page
+                .layers
+                .iter()
+                .find(|layer| layer.id == sel_id)
+                .is_some_and(|layer| layer.visible && !layer.locked);
+            if !valid {
+                self.selected_layer_id = None;
+                self.active_drag = None;
+            }
+        }
+        if let Some(drag) = self.active_drag.as_ref() {
+            let valid = drag.page_id == page.id
+                && page
+                    .layers
+                    .iter()
+                    .find(|layer| layer.id == drag.layer_id)
+                    .is_some_and(|layer| layer.visible && !layer.locked);
+            if !valid {
+                self.active_drag = None;
+            }
+        }
+    }
+
+    /// Handles a primary pointer press in Composition space: hit-tests visible, unlocked Layers
+    /// back-to-front (topmost first), updates selection, and arms a `DragMode::Move` gesture.
+    ///
+    /// Clicking empty canvas or a locked/hidden region clears selection and starts no drag.
+    pub fn pointer_down(
+        &mut self,
+        project: &Project,
+        composition_id: &str,
+        page: &Page,
+        canvas_point: [f32; 2],
+    ) -> Option<String> {
+        self.active_drag = None;
+        let [px, py] = canvas_point;
+        if !px.is_finite() || !py.is_finite() {
+            self.selected_layer_id = None;
+            return None;
+        }
+
+        let Some(hit_id) = hit_test_layer_at_canvas_point(project, page, canvas_point) else {
+            self.selected_layer_id = None;
+            return None;
+        };
+
+        let Some(layer) = page.layers.iter().find(|l| l.id == hit_id) else {
+            self.selected_layer_id = None;
+            return None;
+        };
+        if !layer.visible || layer.locked || layer.transform.validate().is_err() {
+            self.selected_layer_id = None;
+            return None;
+        }
+        let Some(natural_size) = layer_natural_size(project, layer) else {
+            self.selected_layer_id = None;
+            return None;
+        };
+
+        self.selected_layer_id = Some(hit_id.clone());
+        self.active_drag = Some(ActiveLayerDrag {
+            composition_id: composition_id.to_string(),
+            page_id: page.id.clone(),
+            layer_id: hit_id.clone(),
+            mode: DragMode::Move,
+            natural_size,
+            start_canvas_point: canvas_point,
+            start_transform: layer.transform,
+            preview_transform: layer.transform,
+            moved: false,
+        });
+        Some(hit_id)
+    }
+
+    /// Begins an interactive corner-handle scale gesture for `layer_id`, strictly rejecting
+    /// missing, hidden, locked, or invalid Layers.
+    pub fn begin_scale_handle_drag(
+        &mut self,
+        project: &Project,
+        composition_id: &str,
+        page: &Page,
+        layer_id: &str,
+        handle: ScaleHandle,
+        canvas_point: [f32; 2],
+    ) -> bool {
+        let [px, py] = canvas_point;
+        if !px.is_finite() || !py.is_finite() {
+            return false;
+        }
+        let Some(layer) = page.layers.iter().find(|l| l.id == layer_id) else {
+            return false;
+        };
+        if !layer.visible || layer.locked || layer.transform.validate().is_err() {
+            return false;
+        }
+        let Some(natural_size) = layer_natural_size(project, layer) else {
+            return false;
+        };
+
+        self.selected_layer_id = Some(layer.id.clone());
+        self.active_drag = Some(ActiveLayerDrag {
+            composition_id: composition_id.to_string(),
+            page_id: page.id.clone(),
+            layer_id: layer.id.clone(),
+            mode: DragMode::Scale(handle),
+            natural_size,
+            start_canvas_point: canvas_point,
+            start_transform: layer.transform,
+            preview_transform: layer.transform,
+            moved: false,
+        });
+        true
+    }
+
+    /// Updates the live preview [`Transform2D`] for the active drag gesture without emitting any
+    /// daemon Transaction. Non-finite coordinates are safely ignored without corrupting state.
+    pub fn pointer_move(&mut self, canvas_point: [f32; 2]) -> Option<Transform2D> {
+        let [px, py] = canvas_point;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let drag = self.active_drag.as_mut()?;
+        let delta = [
+            px - drag.start_canvas_point[0],
+            py - drag.start_canvas_point[1],
+        ];
+        let next = match drag.mode {
+            DragMode::Move => compute_moved_transform(drag.start_transform, delta)?,
+            DragMode::Scale(handle) => {
+                compute_scaled_transform(drag.start_transform, drag.natural_size, handle, delta)?
+            }
+        };
+        drag.preview_transform = next;
+        drag.moved = transform_exceeds_epsilon(drag.start_transform, next);
+        Some(next)
+    }
+
+    /// Completes the active drag gesture, emitting exactly one atomic `TransformLayer`
+    /// [`Transaction`] if and only if the final transform differs from the pre-drag transform
+    /// beyond [`DRAG_COMMIT_EPSILON`].
+    pub fn pointer_up(&mut self, tx_label: String) -> DragCommitOutcome {
+        let Some(drag) = self.active_drag.take() else {
+            return DragCommitOutcome::NoOp;
+        };
+        if !transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) {
+            return DragCommitOutcome::NoOp;
+        }
+        let Some(transaction) = build_transform_layer_transaction(
+            &drag.composition_id,
+            &drag.page_id,
+            &drag.layer_id,
+            drag.preview_transform,
+            tx_label,
+        ) else {
+            return DragCommitOutcome::NoOp;
+        };
+        DragCommitOutcome::Commit {
+            layer_id: drag.layer_id,
+            transform: drag.preview_transform,
+            transaction,
+        }
+    }
+
+    /// Cancels an active drag (e.g. on Escape or focus loss), reverting live preview state and
+    /// committing zero Transactions.
+    pub fn cancel_drag(&mut self) -> DragCommitOutcome {
+        if self.active_drag.take().is_some() {
+            DragCommitOutcome::Cancelled
+        } else {
+            DragCommitOutcome::NoOp
+        }
+    }
+}
+
+/// Overlay geometry computed in slot-local logical points for rendering the active Layer's
+/// selection frame, 4 corner scale handles, and coordinate/scale readout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedLayerOverlay {
+    pub layer_id: String,
+    pub layer_name: String,
+    pub transform: Transform2D,
+    pub bounds_slot_local: [f32; 4],
+    pub handle_centers_slot_local: [(ScaleHandle, [f32; 2]); 4],
+}
+
+/// Computes the slot-local logical overlay geometry for the currently selected visible, unlocked
+/// [`Layer`] (incorporating any live drag preview or pending commit transform override).
+pub fn compute_selected_layer_overlay(
+    project: &Project,
+    page: &Page,
+    selected_layer_id: &str,
+    transform_override: Option<Transform2D>,
+    viewport: &CanvasViewportTransform,
+) -> Option<SelectedLayerOverlay> {
+    let layer = page.layers.iter().find(|l| l.id == selected_layer_id)?;
+    if !layer.visible || layer.locked {
+        return None;
+    }
+    let effective_transform = transform_override.unwrap_or(layer.transform);
+    let natural_size = layer_natural_size(project, layer)?;
+    let bounds = compute_layer_bounds(natural_size, effective_transform)?;
+    let bounds_slot_local = viewport.canvas_rect_to_slot_local(bounds.aabb)?;
+    let [c_tl, c_tr, c_bl, c_br] = bounds.corners;
+    let p_tl = viewport.canvas_to_slot_local(c_tl)?;
+    let p_tr = viewport.canvas_to_slot_local(c_tr)?;
+    let p_bl = viewport.canvas_to_slot_local(c_bl)?;
+    let p_br = viewport.canvas_to_slot_local(c_br)?;
+
+    Some(SelectedLayerOverlay {
+        layer_id: layer.id.clone(),
+        layer_name: layer.name.clone(),
+        transform: effective_transform,
+        bounds_slot_local,
+        handle_centers_slot_local: [
+            (ScaleHandle::TopLeft, p_tl),
+            (ScaleHandle::TopRight, p_tr),
+            (ScaleHandle::BottomLeft, p_bl),
+            (ScaleHandle::BottomRight, p_br),
+        ],
+    })
+}
+
+/// Resolves the unscaled natural width and height (in Composition pixels) of a [`Layer`].
+pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> {
+    match &layer.content {
+        LayerKind::Image { media_id } => {
+            let media = project.media.get(media_id)?;
+            if media.width == 0 || media.height == 0 {
+                return None;
+            }
+            Some([media.width as f32, media.height as f32])
+        }
+        LayerKind::Text {
+            text,
+            language: _,
+            style,
+        } => {
+            if !style.font_size.is_finite() || style.font_size <= 0.0 {
+                return None;
+            }
+            let font_size = style.font_size;
+            let char_advance = font_size * 0.6;
+            let line_height = font_size * 1.25;
+
+            let chars_per_line = match style.max_width {
+                Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
+                    Some((max_w / char_advance).floor().max(1.0) as usize)
+                }
+                _ => None,
+            };
+
+            let mut max_chars: usize = 1;
+            let mut explicit_line_count: usize = 0;
+            let mut wrapped_lines: usize = 0;
+            for line in text.lines() {
+                let char_count = line.chars().count();
+                max_chars = max_chars.max(char_count);
+                explicit_line_count += 1;
+                if let Some(cpl) = chars_per_line {
+                    wrapped_lines += char_count.max(1).div_ceil(cpl).max(1);
+                }
+            }
+            if explicit_line_count == 0 {
+                explicit_line_count = 1;
+                if chars_per_line.is_some() {
+                    wrapped_lines = 1;
+                }
+            }
+
+            let raw_width = (max_chars as f32 * char_advance).max(font_size);
+            let (width, total_lines) = match style.max_width {
+                Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
+                    (raw_width.min(max_w).max(font_size), wrapped_lines.max(1))
+                }
+                _ => (raw_width, explicit_line_count),
+            };
+            let height = (total_lines as f32 * line_height).max(font_size);
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return None;
+            }
+            Some([width, height])
+        }
+    }
+}
+
+/// Computes the oriented corner coordinates and axis-aligned bounding box of a Layer in
+/// Composition space using the exact same transform convention as `zonda-render`.
+pub fn compute_layer_bounds(natural_size: [f32; 2], transform: Transform2D) -> Option<LayerBounds> {
+    let [nw, nh] = natural_size;
+    if !nw.is_finite() || !nh.is_finite() || nw <= 0.0 || nh <= 0.0 {
+        return None;
+    }
+    transform.validate().ok()?;
+
+    let Transform2D {
+        x,
+        y,
+        scale_x,
+        scale_y,
+        rotation_deg,
+    } = transform;
+
+    let half_w = 0.5 * f64::from(nw) * f64::from(scale_x.abs());
+    let half_h = 0.5 * f64::from(nh) * f64::from(scale_y.abs());
+    if !half_w.is_finite() || !half_h.is_finite() {
+        return None;
+    }
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
+    let cx = f64::from(x);
+    let cy = f64::from(y);
+
+    let local_corners = [
+        (-half_w, -half_h),
+        (half_w, -half_h),
+        (-half_w, half_h),
+        (half_w, half_h),
+    ];
+
+    let mut corners = [[0.0_f32; 2]; 4];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for (dst, (lx, ly)) in corners.iter_mut().zip(local_corners) {
+        let px = cx + (lx * cos_t - ly * sin_t);
+        let py = cy + (lx * sin_t + ly * cos_t);
+        let px_f32 = px as f32;
+        let py_f32 = py as f32;
+        if !px.is_finite() || !py.is_finite() || !px_f32.is_finite() || !py_f32.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+        *dst = [px_f32, py_f32];
+    }
+
+    let aabb = [
+        min_x as f32,
+        min_y as f32,
+        (max_x - min_x) as f32,
+        (max_y - min_y) as f32,
+    ];
+    if !aabb.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    Some(LayerBounds {
+        natural_width: nw,
+        natural_height: nh,
+        aabb,
+        corners,
+    })
+}
+
+/// Hit-tests all [`Layer`]s on `page` in front-to-back order (topmost painter order first),
+/// strictly skipping hidden (`!layer.visible`) and locked (`layer.locked`) Layers.
+pub fn hit_test_layer_at_canvas_point(
+    project: &Project,
+    page: &Page,
+    canvas_point: [f32; 2],
+) -> Option<String> {
+    let [px, py] = canvas_point;
+    if !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+
+    for layer in page.layers.iter().rev() {
+        if !layer.visible || layer.locked {
+            continue;
+        }
+        if layer.transform.validate().is_err() {
+            continue;
+        }
+        let Some([nw, nh]) = layer_natural_size(project, layer) else {
+            continue;
+        };
+        let Transform2D {
+            x,
+            y,
+            scale_x,
+            scale_y,
+            rotation_deg,
+        } = layer.transform;
+        let half_w = 0.5 * f64::from(nw) * f64::from(scale_x.abs());
+        let half_h = 0.5 * f64::from(nh) * f64::from(scale_y.abs());
+        if !half_w.is_finite() || !half_h.is_finite() || half_w <= 0.0 || half_h <= 0.0 {
+            continue;
+        }
+
+        let dx = f64::from(px) - f64::from(x);
+        let dy = f64::from(py) - f64::from(y);
+        let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
+        // Inverse rotate by -rotation_deg into layer-local space
+        let lx = dx * cos_t + dy * sin_t;
+        let ly = -dx * sin_t + dy * cos_t;
+
+        if lx.abs() <= half_w && ly.abs() <= half_h {
+            return Some(layer.id.clone());
+        }
+    }
+
+    None
+}
+
+/// Hit-tests the four corner scale handles of `bounds` in slot-local logical points, returning
+/// the closest handle within `hit_radius_logical`.
+pub fn hit_test_scale_handle(
+    bounds: &LayerBounds,
+    viewport: &CanvasViewportTransform,
+    pointer_slot_local: [f32; 2],
+    hit_radius_logical: f32,
+) -> Option<ScaleHandle> {
+    let [px, py] = pointer_slot_local;
+    if !px.is_finite()
+        || !py.is_finite()
+        || !hit_radius_logical.is_finite()
+        || hit_radius_logical <= 0.0
+    {
+        return None;
+    }
+    let radius_sq = f64::from(hit_radius_logical) * f64::from(hit_radius_logical);
+    let mut best: Option<(ScaleHandle, f64)> = None;
+
+    for (handle, corner) in ScaleHandle::ALL.into_iter().zip(bounds.corners) {
+        let Some([cx, cy]) = viewport.canvas_to_slot_local(corner) else {
+            continue;
+        };
+        let dx = f64::from(px) - f64::from(cx);
+        let dy = f64::from(py) - f64::from(cy);
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq <= radius_sq && best.is_none_or(|(_, prev)| dist_sq < prev) {
+            best = Some((handle, dist_sq));
+        }
+    }
+
+    best.map(|(handle, _)| handle)
+}
+
+/// Builds a validated single-command atomic `Command::TransformLayer` [`Transaction`].
+pub fn build_transform_layer_transaction(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    transform: Transform2D,
+    tx_label: String,
+) -> Option<Transaction> {
+    transform.validate().ok()?;
+    Transaction::single(
+        tx_label,
+        Command::TransformLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            transform,
+        },
+    )
+    .ok()
+}
+
+/// Produces a preview copy of `scene` with `layer_id`'s [`Transform2D`] overridden without
+/// mutating the daemon or the read-only `Project` mirror.
+pub fn apply_preview_transform_to_scene(
+    scene: &EvaluatedScene,
+    layer_id: &str,
+    transform: Transform2D,
+) -> EvaluatedScene {
+    let mut out = scene.clone();
+    if transform.validate().is_err() {
+        return out;
+    }
+    for layer in &mut out.layers {
+        match layer {
+            EvaluatedLayer::Image(img) if img.layer_id == layer_id => {
+                img.transform = transform;
+            }
+            EvaluatedLayer::Text(txt) if txt.layer_id == layer_id => {
+                txt.transform = transform;
+            }
+            EvaluatedLayer::Filtered(filtered) => match &mut filtered.source {
+                EvaluatedVisualSource::Image(img) if img.layer_id == layer_id => {
+                    img.transform = transform;
+                }
+                EvaluatedVisualSource::Text(txt) if txt.layer_id == layer_id => {
+                    txt.transform = transform;
+                }
+                EvaluatedVisualSource::Image(_)
+                | EvaluatedVisualSource::Text(_)
+                | EvaluatedVisualSource::Video(_)
+                | EvaluatedVisualSource::Caption(_) => {}
+            },
+            EvaluatedLayer::Image(_)
+            | EvaluatedLayer::Text(_)
+            | EvaluatedLayer::Video(_)
+            | EvaluatedLayer::Audio(_)
+            | EvaluatedLayer::Caption(_)
+            | EvaluatedLayer::Transition(_) => {}
+        }
+    }
+    out
+}
+
+fn compute_moved_transform(start: Transform2D, delta_canvas: [f32; 2]) -> Option<Transform2D> {
+    let [dx, dy] = delta_canvas;
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let next = Transform2D {
+        x: start.x + dx,
+        y: start.y + dy,
+        scale_x: start.scale_x,
+        scale_y: start.scale_y,
+        rotation_deg: start.rotation_deg,
+    };
+    next.validate().ok()?;
+    Some(next)
+}
+
+fn compute_scaled_transform(
+    start: Transform2D,
+    natural_size: [f32; 2],
+    handle: ScaleHandle,
+    delta_canvas: [f32; 2],
+) -> Option<Transform2D> {
+    let [nw_f32, nh_f32] = natural_size;
+    let [dx_f32, dy_f32] = delta_canvas;
+    if !nw_f32.is_finite()
+        || !nh_f32.is_finite()
+        || nw_f32 <= 0.0
+        || nh_f32 <= 0.0
+        || !dx_f32.is_finite()
+        || !dy_f32.is_finite()
+    {
+        return None;
+    }
+    start.validate().ok()?;
+
+    let nw = f64::from(nw_f32);
+    let nh = f64::from(nh_f32);
+    let (sx_sign, sy_sign) = handle.axis_signs();
+    let orig_sign_x = if start.scale_x < 0.0 { -1.0_f64 } else { 1.0_f64 };
+    let orig_sign_y = if start.scale_y < 0.0 { -1.0_f64 } else { 1.0_f64 };
+
+    let hw0 = 0.5 * nw * f64::from(start.scale_x.abs());
+    let hh0 = 0.5 * nh * f64::from(start.scale_y.abs());
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(start.rotation_deg));
+    // Project canvas drag delta into the layer's rotated local frame (-rotation_deg)
+    let dlx = f64::from(dx_f32) * cos_t + f64::from(dy_f32) * sin_t;
+    let dly = -f64::from(dx_f32) * sin_t + f64::from(dy_f32) * cos_t;
+
+    let raw_w = 2.0 * hw0 + sx_sign * dlx;
+    let raw_h = 2.0 * hh0 + sy_sign * dly;
+
+    let new_abs_sx = (raw_w / nw).clamp(f64::from(MIN_LAYER_SCALE), f64::from(MAX_LAYER_SCALE));
+    let new_abs_sy = (raw_h / nh).clamp(f64::from(MIN_LAYER_SCALE), f64::from(MAX_LAYER_SCALE));
+
+    let hw1 = 0.5 * nw * new_abs_sx;
+    let hh1 = 0.5 * nh * new_abs_sy;
+
+    // Keep the opposite corner anchored in layer-local space, then rotate shift back to canvas space
+    let shift_lx = sx_sign * (hw1 - hw0);
+    let shift_ly = sy_sign * (hh1 - hh0);
+    let new_x = f64::from(start.x) + (shift_lx * cos_t - shift_ly * sin_t);
+    let new_y = f64::from(start.y) + (shift_lx * sin_t + shift_ly * cos_t);
+
+    let next = Transform2D {
+        x: new_x as f32,
+        y: new_y as f32,
+        scale_x: (orig_sign_x * new_abs_sx) as f32,
+        scale_y: (orig_sign_y * new_abs_sy) as f32,
+        rotation_deg: start.rotation_deg,
+    };
+    next.validate().ok()?;
+    Some(next)
+}
+
+fn transform_exceeds_epsilon(a: Transform2D, b: Transform2D) -> bool {
+    (a.x - b.x).abs() > DRAG_COMMIT_EPSILON
+        || (a.y - b.y).abs() > DRAG_COMMIT_EPSILON
+        || (a.scale_x - b.scale_x).abs() > DRAG_COMMIT_EPSILON
+        || (a.scale_y - b.scale_y).abs() > DRAG_COMMIT_EPSILON
+        || (a.rotation_deg - b.rotation_deg).abs() > DRAG_COMMIT_EPSILON
+}
+
+fn exact_sin_cos_deg(deg: f64) -> (f64, f64) {
+    let norm = deg.rem_euclid(360.0);
+    if norm == 0.0 {
+        (0.0, 1.0)
+    } else if (norm - 90.0).abs() <= 1e-12 {
+        (1.0, 0.0)
+    } else if (norm - 180.0).abs() <= 1e-12 {
+        (0.0, -1.0)
+    } else if (norm - 270.0).abs() <= 1e-12 {
+        (-1.0, 0.0)
+    } else {
+        norm.to_radians().sin_cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_corner_scale_anchors_opposite_corner_accurately() {
+        let start = Transform2D {
+            x: 200.0,
+            y: 150.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 90.0,
+        };
+        let initial_bounds = compute_layer_bounds([100.0, 80.0], start).expect("initial bounds");
+        let scaled = compute_scaled_transform(start, [100.0, 80.0], ScaleHandle::BottomRight, [-20.0, 40.0])
+            .expect("scaled rotated");
+        let new_bounds = compute_layer_bounds([100.0, 80.0], scaled).expect("new bounds");
+        // Opposite corner (TopLeft, index 0) remains anchored after 90-degree rotated scale
+        assert!((new_bounds.corners[0][0] - initial_bounds.corners[0][0]).abs() < 1e-3);
+        assert!((new_bounds.corners[0][1] - initial_bounds.corners[0][1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn compute_layer_bounds_rejects_f32_narrowing_overflow() {
+        let overflow_transform = Transform2D {
+            x: 3.4e38,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        };
+        assert!(compute_layer_bounds([1e38, 100.0], overflow_transform).is_none());
+    }
+
+    #[test]
+    fn handle_metadata_keys_are_distinct_and_stable() {
+        let keys: Vec<&str> = ScaleHandle::ALL.iter().map(|h| h.element_key()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "canvas-handle-top-left",
+                "canvas-handle-top-right",
+                "canvas-handle-bottom-left",
+                "canvas-handle-bottom-right",
+            ]
+        );
+    }
+}

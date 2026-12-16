@@ -1148,6 +1148,22 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("brand_presets::sanitize_key_segment")
         impl.symbol("brand_presets::validate_pack_id")
         impl.symbol("brand_presets::view_brand_presets_panel")
+        impl.symbol("canvas_transform::ActiveLayerDrag")
+        impl.symbol("canvas_transform::CanvasManipulationState")
+        impl.symbol("canvas_transform::CanvasViewportTransform")
+        impl.symbol("canvas_transform::DragCommitOutcome")
+        impl.symbol("canvas_transform::DragMode")
+        impl.symbol("canvas_transform::LayerBounds")
+        impl.symbol("canvas_transform::ScaleHandle")
+        impl.symbol("canvas_transform::SelectedLayerOverlay")
+        impl.symbol("canvas_transform::ViewportEffectSiteMetrics")
+        impl.symbol("canvas_transform::apply_preview_transform_to_scene")
+        impl.symbol("canvas_transform::build_transform_layer_transaction")
+        impl.symbol("canvas_transform::compute_layer_bounds")
+        impl.symbol("canvas_transform::compute_selected_layer_overlay")
+        impl.symbol("canvas_transform::hit_test_layer_at_canvas_point")
+        impl.symbol("canvas_transform::hit_test_scale_handle")
+        impl.symbol("canvas_transform::layer_natural_size")
         impl.symbol("export::ExportDrawerCallbacks")
         impl.symbol("export::ExportDrawerState")
         impl.symbol("export::ExportDrawerViewModel")
@@ -1253,6 +1269,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
     ]
 }
 
@@ -1425,6 +1442,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-engine/tests/acceptance_smart_media_transactions.rs")
         impl.file("crates/zondad/tests/acceptance_media_relink_consolidate_ws.rs")
         impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
     ]
 }
 
@@ -1456,6 +1474,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
         impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
     ]
 }
 
@@ -1473,6 +1492,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
     ]
 }
 

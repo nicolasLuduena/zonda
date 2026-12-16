@@ -309,3 +309,13 @@ export-reveal-button = Mostrar ruta
 export-reveal-ready = Archivo listo en { $path }
 export-reveal-failed = No se pudo mostrar la salida: { $reason }
 export-action-failed = Error de exportación: { $reason }
+
+# Selección, arrastre y escala interactiva de capas en el lienzo (U4b)
+canvas-selection-bounds-label = Límites de la capa seleccionada
+canvas-handle-top-left-label = Escalar esquina superior izquierda
+canvas-handle-top-right-label = Escalar esquina superior derecha
+canvas-handle-bottom-left-label = Escalar esquina inferior izquierda
+canvas-handle-bottom-right-label = Escalar esquina inferior derecha
+canvas-tx-move-layer = Mover capa
+canvas-tx-scale-layer = Escalar capa
+canvas-selection-readout = Capa { $name } · X { $x } · Y { $y } · Escala { $scaleX }% × { $scaleY }%

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::tok::motion;
@@ -8,13 +8,19 @@ use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
-use zonda_doc::{CompositionKind, Page};
+use zonda_doc::{CompositionKind, EvaluatedScene, Page, Transform2D};
 use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
 use crate::brand_presets::{
     BrandPresetsCatalog, BrandPresetsViewModel, resolve_active_composition_id,
     view_brand_presets_panel,
+};
+use crate::canvas_transform::{
+    CanvasManipulationState, CanvasViewportTransform, DEFAULT_HANDLE_HIT_RADIUS, DragCommitOutcome,
+    DragMode, SELECTION_BOUNDS_KEY, SELECTION_HANDLE_SIZE, SELECTION_READOUT_KEY, ScaleHandle,
+    ViewportEffectSiteMetrics, apply_preview_transform_to_scene, compute_layer_bounds,
+    compute_selected_layer_overlay, hit_test_scale_handle, layer_natural_size,
 };
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
@@ -255,6 +261,11 @@ pub(crate) struct ShellState {
     selected_page_id: Option<String>,
     pending_select_page_id: Option<String>,
     active_static_canvas: Option<ActiveStaticCanvas>,
+    base_static_scene: Option<EvaluatedScene>,
+    static_viewport_rect: Option<[f32; 4]>,
+    viewport_site_metrics: Arc<Mutex<Option<ViewportEffectSiteMetrics>>>,
+    canvas_manipulation: CanvasManipulationState,
+    pending_layer_preview: Option<(String, String, String, Transform2D)>,
     view_rebuilds: ViewRebuildCounter,
     video_wakeup: WakeupSlot,
     video_playback: Option<VideoPlaybackController>,
@@ -295,6 +306,26 @@ impl ViewportHost for ShellState {
         }
         build_guide_overlay_config(true, self.active_safe_zone_preset.as_ref())
     }
+
+    fn viewport_site_metrics_slot(&self) -> Option<Arc<Mutex<Option<ViewportEffectSiteMetrics>>>> {
+        Some(Arc::clone(&self.viewport_site_metrics))
+    }
+}
+
+fn resolve_active_static_page<'a>(
+    mirror: Option<&'a ReadOnlyMirror>,
+    active: Option<&'a ActiveStaticCanvas>,
+    selected_deliverable_id: Option<&str>,
+) -> Option<(&'a zonda_doc::Project, &'a ActiveStaticCanvas, &'a Page)> {
+    let mirror = mirror?;
+    let active = active?;
+    let (_, _, pages) = resolve_active_static_composition(
+        mirror.project(),
+        selected_deliverable_id,
+        Some(active.composition_id.as_str()),
+    )?;
+    let page = pages.get(active.page_index)?;
+    Some((mirror.project(), active, page))
 }
 
 impl ShellState {
@@ -386,6 +417,11 @@ impl ShellState {
             selected_page_id: config.page,
             pending_select_page_id: None,
             active_static_canvas: None,
+            base_static_scene: None,
+            static_viewport_rect: None,
+            viewport_site_metrics: Arc::new(Mutex::new(None)),
+            canvas_manipulation: CanvasManipulationState::new(),
+            pending_layer_preview: None,
             view_rebuilds: ViewRebuildCounter::new(),
             video_wakeup: WakeupSlot::new(),
             video_playback: None,
@@ -455,6 +491,9 @@ impl ShellState {
                         self.export_drawer.sync_with_project(mirror.project(), None);
                         self.bridge.send_async(BridgeCommand::ListExportJobs);
                     }
+                    self.canvas_manipulation.clear_selection();
+                    self.pending_layer_preview = None;
+                    self.layout.selection_mut().selected_layer_id = None;
                 }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -467,6 +506,8 @@ impl ShellState {
                 self.plugins_catalog = None;
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                let _ = self.canvas_manipulation.cancel_drag();
+                self.pending_layer_preview = None;
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
@@ -511,6 +552,9 @@ impl ShellState {
                     .map(|m| m.project_dir().to_path_buf());
                 if prev_dir != new_dir {
                     self.time_travel.clear_for_project_switch();
+                    self.canvas_manipulation.clear_selection();
+                    self.pending_layer_preview = None;
+                    self.layout.selection_mut().selected_layer_id = None;
                 }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -669,6 +713,7 @@ impl ShellState {
                     self.time_travel.set_error(Some(msg));
                 }
                 self.pending_select_page_id = None;
+                self.pending_layer_preview = None;
             }
         }
         self.refresh_active_canvas();
@@ -689,6 +734,10 @@ impl ShellState {
     fn refresh_active_canvas(&mut self) {
         let Some(mirror) = self.active_mirror.as_ref() else {
             self.active_static_canvas = None;
+            self.base_static_scene = None;
+            self.canvas_manipulation.clear_selection();
+            self.pending_layer_preview = None;
+            self.layout.selection_mut().selected_layer_id = None;
             self.video_playback = None;
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
@@ -696,12 +745,12 @@ impl ShellState {
             return;
         };
         let proj = mirror.project();
-        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
+        let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
 
         if let Some(pending) = self.pending_select_page_id.as_deref()
             && let Some((_, _, pages)) = resolve_active_static_composition(
                 proj,
-                selected_deliv,
+                selected_deliv.as_deref(),
                 self.selected_composition_id.as_deref(),
             )
             && pages.iter().any(|p| p.id == pending)
@@ -713,27 +762,63 @@ impl ShellState {
             mirror.project_dir(),
             proj,
             mirror.revision(),
-            selected_deliv,
+            selected_deliv.as_deref(),
             self.selected_composition_id.as_deref(),
             self.selected_page_id.as_deref(),
         );
-        if let Some(canvas) = &evaluated {
+        if let Some(mut canvas) = evaluated {
+            let canvas_target_changed = self.active_static_canvas.as_ref().is_some_and(|prev| {
+                prev.composition_id != canvas.composition_id || prev.page_id != canvas.page_id
+            });
             self.selected_composition_id = Some(canvas.composition_id.clone());
             self.selected_page_id = Some(canvas.page_id.clone());
             self.video_playback = None;
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
-            self.active_static_canvas = evaluated;
+            self.pending_layer_preview = None;
+
+            if canvas_target_changed {
+                self.canvas_manipulation.clear_selection();
+            }
+            if let Some((_, _, pages)) = resolve_active_static_composition(
+                proj,
+                selected_deliv.as_deref(),
+                Some(canvas.composition_id.as_str()),
+            ) && let Some(active_page) = pages.get(canvas.page_index)
+            {
+                self.canvas_manipulation.sync_with_page(active_page);
+            } else {
+                self.canvas_manipulation.clear_selection();
+            }
+            self.layout.selection_mut().selected_layer_id =
+                self.canvas_manipulation.selected_layer_id.clone();
+
+            self.base_static_scene = Some(canvas.scene.clone());
+            if let Some(drag) = self.canvas_manipulation.active_drag()
+                && drag.composition_id == canvas.composition_id
+                && drag.page_id == canvas.page_id
+            {
+                canvas.scene = apply_preview_transform_to_scene(
+                    &canvas.scene,
+                    &drag.layer_id,
+                    drag.preview_transform,
+                );
+            }
+            self.active_static_canvas = Some(canvas);
             self.refresh_active_safe_zone_preset();
             return;
         }
         self.active_static_canvas = None;
+        self.base_static_scene = None;
+        self.canvas_manipulation.clear_selection();
+        self.pending_layer_preview = None;
+        self.layout.selection_mut().selected_layer_id = None;
 
         // No static composition active: check for a timed video composition.
         let same_timed = self.video_playback.as_ref().is_some_and(|vp| {
             let resolved = crate::playback::resolve_active_timed_composition(
                 proj,
-                selected_deliv,
+                selected_deliv.as_deref(),
                 self.selected_composition_id.as_deref(),
             );
             resolved.is_some_and(|meta| meta.composition_id == vp.meta().composition_id)
@@ -757,7 +842,7 @@ impl ShellState {
                 mirror.project_dir(),
                 proj,
                 mirror.revision(),
-                selected_deliv,
+                selected_deliv.as_deref(),
                 self.selected_composition_id.as_deref(),
                 initial_ticks,
                 self.autoplay,
@@ -926,6 +1011,9 @@ impl ShellState {
         self.selected_composition_id = None;
         self.selected_page_id = None;
         self.selected_timeline_clip = None;
+        self.canvas_manipulation.clear_selection();
+        self.pending_layer_preview = None;
+        self.layout.selection_mut().selected_layer_id = None;
         self.refresh_active_canvas();
     }
 
@@ -1096,7 +1184,247 @@ impl ShellState {
 
     fn select_slide_page(&mut self, page_id: String) {
         self.selected_page_id = Some(page_id);
+        self.canvas_manipulation.clear_selection();
+        self.pending_layer_preview = None;
+        self.layout.selection_mut().selected_layer_id = None;
         self.refresh_active_canvas();
+    }
+
+    fn set_static_viewport_rect(&mut self, rect: [f32; 4]) {
+        if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            self.static_viewport_rect = Some(rect);
+        }
+    }
+
+    fn active_static_page(&self) -> Option<(&zonda_doc::Project, &ActiveStaticCanvas, &Page)> {
+        resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        )
+    }
+
+    fn static_viewport_transform(&self) -> Option<CanvasViewportTransform> {
+        let active = self.active_static_canvas.as_ref()?;
+        let slot_rect = self.static_viewport_rect?;
+        let (pass_origin, scale) = self
+            .viewport_site_metrics
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map_or(([0.0, 0.0], 1.0), |m| (m.pass_origin, m.scale));
+        CanvasViewportTransform::new(
+            slot_rect,
+            active.scene.canvas_width,
+            active.scene.canvas_height,
+            self.viewport_zoom(),
+            [0.0, 0.0],
+            pass_origin,
+            scale,
+        )
+    }
+
+    fn effective_selected_layer_transform(&self, layer_id: &str) -> Option<Transform2D> {
+        if let Some(t) = self.canvas_manipulation.preview_transform_for(layer_id) {
+            return Some(t);
+        }
+        let active = self.active_static_canvas.as_ref()?;
+        if let Some((comp_id, page_id, pending_id, t)) = &self.pending_layer_preview
+            && comp_id == &active.composition_id
+            && page_id == &active.page_id
+            && pending_id == layer_id
+        {
+            return Some(*t);
+        }
+        None
+    }
+
+    fn apply_live_canvas_preview(&mut self, layer_id: &str, transform: Transform2D) {
+        if let (Some(base), Some(active)) = (
+            self.base_static_scene.as_ref(),
+            self.active_static_canvas.as_mut(),
+        ) {
+            active.scene = apply_preview_transform_to_scene(base, layer_id, transform);
+        }
+    }
+
+    fn restore_committed_canvas_scene(&mut self) {
+        if let (Some(base), Some(active)) = (
+            self.base_static_scene.as_ref(),
+            self.active_static_canvas.as_mut(),
+        ) {
+            active.scene = base.clone();
+        }
+    }
+
+    fn handle_canvas_viewport_drag(&mut self, d: &Drag) {
+        if d.w.is_finite() && d.h.is_finite() && d.w > 0.0 && d.h > 0.0 {
+            let [sx, sy, _, _] = self.static_viewport_rect.unwrap_or([0.0, 0.0, d.w, d.h]);
+            self.static_viewport_rect = Some([sx, sy, d.w, d.h]);
+        }
+        match d.phase {
+            Phase::Down => {
+                if self.pending_layer_preview.is_some() {
+                    return;
+                }
+                let Some(vp) = self.static_viewport_transform() else {
+                    return;
+                };
+                let Some(canvas_pt) = vp.slot_local_to_canvas([d.start_x, d.start_y]) else {
+                    return;
+                };
+                {
+                    let Some((proj, active, page)) = resolve_active_static_page(
+                        self.active_mirror.as_ref(),
+                        self.active_static_canvas.as_ref(),
+                        self.layout.selection().selected_deliverable_id.as_deref(),
+                    ) else {
+                        return;
+                    };
+                    let comp_id = active.composition_id.as_str();
+
+                    // If a Layer is already selected and pointer lands within a corner scale handle,
+                    // arm a scale drag; otherwise perform full Z-order hit-testing.
+                    let hit_handle = self
+                        .canvas_manipulation
+                        .selected_layer_id()
+                        .and_then(|sel_id| {
+                            let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+                            if !layer.visible || layer.locked {
+                                return None;
+                            }
+                            let nat = layer_natural_size(proj, layer)?;
+                            let bounds = compute_layer_bounds(nat, layer.transform)?;
+                            let handle = hit_test_scale_handle(
+                                &bounds,
+                                &vp,
+                                [d.start_x, d.start_y],
+                                DEFAULT_HANDLE_HIT_RADIUS,
+                            )?;
+                            Some((sel_id.to_string(), handle))
+                        });
+
+                    if let Some((sel_id, handle)) = hit_handle {
+                        let _ = self.canvas_manipulation.begin_scale_handle_drag(
+                            proj, comp_id, page, &sel_id, handle, canvas_pt,
+                        );
+                    } else {
+                        let _ = self
+                            .canvas_manipulation
+                            .pointer_down(proj, comp_id, page, canvas_pt);
+                    }
+                }
+                self.layout.selection_mut().selected_layer_id =
+                    self.canvas_manipulation.selected_layer_id.clone();
+            }
+            Phase::Move => {
+                self.apply_canvas_drag_delta([d.dx, d.dy]);
+            }
+            Phase::Up => {
+                self.finish_canvas_drag([d.dx, d.dy], d.cancelled());
+            }
+        }
+    }
+
+    fn handle_canvas_scale_handle_drag(&mut self, handle: ScaleHandle, d: &Drag) {
+        match d.phase {
+            Phase::Down => {
+                if self.pending_layer_preview.is_some() {
+                    return;
+                }
+                let Some(sel_id) = self
+                    .canvas_manipulation
+                    .selected_layer_id()
+                    .map(str::to_string)
+                else {
+                    return;
+                };
+                let Some((proj, active, page)) = resolve_active_static_page(
+                    self.active_mirror.as_ref(),
+                    self.active_static_canvas.as_ref(),
+                    self.layout.selection().selected_deliverable_id.as_deref(),
+                ) else {
+                    return;
+                };
+                let comp_id = active.composition_id.as_str();
+                let Some(layer) = page.layers.iter().find(|l| l.id == sel_id) else {
+                    return;
+                };
+                let Some(nat) = layer_natural_size(proj, layer) else {
+                    return;
+                };
+                let Some(bounds) = compute_layer_bounds(nat, layer.transform) else {
+                    return;
+                };
+                let Some(&corner_pt) = bounds.corners.get(handle.corner_index()) else {
+                    return;
+                };
+                let _ = self.canvas_manipulation.begin_scale_handle_drag(
+                    proj, comp_id, page, &sel_id, handle, corner_pt,
+                );
+            }
+            Phase::Move => {
+                self.apply_canvas_drag_delta([d.dx, d.dy]);
+            }
+            Phase::Up => {
+                self.finish_canvas_drag([d.dx, d.dy], d.cancelled());
+            }
+        }
+    }
+
+    fn apply_canvas_drag_delta(&mut self, delta_logical: [f32; 2]) {
+        let Some(vp) = self.static_viewport_transform() else {
+            return;
+        };
+        let Some(delta_canvas) = vp.viewport_delta_to_canvas(delta_logical) else {
+            return;
+        };
+        let Some((layer_id, start_pt)) = self
+            .canvas_manipulation
+            .active_drag()
+            .map(|drag| (drag.layer_id.clone(), drag.start_canvas_point))
+        else {
+            return;
+        };
+        let next_pt = [start_pt[0] + delta_canvas[0], start_pt[1] + delta_canvas[1]];
+        if let Some(preview) = self.canvas_manipulation.pointer_move(next_pt) {
+            self.apply_live_canvas_preview(&layer_id, preview);
+        }
+    }
+
+    fn finish_canvas_drag(&mut self, delta_logical: [f32; 2], cancelled: bool) {
+        if cancelled {
+            let _ = self.canvas_manipulation.cancel_drag();
+            self.restore_committed_canvas_scene();
+            return;
+        }
+        self.apply_canvas_drag_delta(delta_logical);
+        let Some((comp_id, page_id, mode)) = self
+            .canvas_manipulation
+            .active_drag()
+            .map(|drag| (drag.composition_id.clone(), drag.page_id.clone(), drag.mode))
+        else {
+            return;
+        };
+        let tx_label_key = match mode {
+            DragMode::Move => "canvas-tx-move-layer",
+            DragMode::Scale(_) => "canvas-tx-scale-layer",
+        };
+        let tx_label = self.catalog.lookup(tx_label_key);
+        match self.canvas_manipulation.pointer_up(tx_label) {
+            DragCommitOutcome::Commit {
+                layer_id,
+                transform,
+                transaction,
+            } => {
+                self.pending_layer_preview = Some((comp_id, page_id, layer_id.clone(), transform));
+                self.apply_live_canvas_preview(&layer_id, transform);
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction });
+            }
+            DragCommitOutcome::NoOp | DragCommitOutcome::Cancelled => {
+                self.restore_committed_canvas_scene();
+            }
+        }
     }
 
     fn trigger_add_page(&mut self) {
@@ -1558,6 +1886,10 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_undo_action(&mut self) {
+        if self.canvas_manipulation.is_dragging() {
+            let _ = self.canvas_manipulation.cancel_drag();
+            self.restore_committed_canvas_scene();
+        }
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
@@ -1565,6 +1897,10 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_redo_action(&mut self) {
+        if self.canvas_manipulation.is_dragging() {
+            let _ = self.canvas_manipulation.cancel_drag();
+            self.restore_committed_canvas_scene();
+        }
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
@@ -1767,6 +2103,13 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_export_shortcut(ev) {
         tx.instant();
         s.toggle_export_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && s.canvas_manipulation.is_dragging() && matches!(&ev.key, Key::Escape)
+    {
+        tx.instant();
+        let _ = s.canvas_manipulation.cancel_drag();
+        s.restore_committed_canvas_scene();
         return true;
     }
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
@@ -3333,6 +3676,110 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     // Place `El::effect(CANVAS_VIEWPORT_SLOT)` inside `.clip_rounded(10.0)` with 12pt inset
     // padding so Rune exercises its isolated layer path (`origin`, `size`, `format`, `scissor`,
     // `srgb_blend`) while keeping the aspect-fitted artwork completely unobstructed.
+    let mut viewport_layer = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(116.0)
+        .child(
+            effect(CANVAS_VIEWPORT_SLOT)
+                .key("canvas-gpu-viewport")
+                .label(aria_label)
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(116.0)
+                .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
+                    s.set_static_viewport_rect(rect);
+                    tx.live_only();
+                })
+                .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
+                    s.handle_canvas_viewport_drag(d);
+                    tx.instant();
+                }),
+        );
+
+    if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
+        && let Some((proj, _, page)) = s.active_static_page()
+        && let Some(vp) = s.static_viewport_transform()
+        && let Some(overlay) = compute_selected_layer_overlay(
+            proj,
+            page,
+            sel_id,
+            s.effective_selected_layer_transform(sel_id),
+            &vp,
+        )
+    {
+        let [bx, by, bw, bh] = overlay.bounds_slot_local;
+        let bounds_label = s.catalog.lookup("canvas-selection-bounds-label");
+        viewport_layer = viewport_layer.child(
+            el().key(SELECTION_BOUNDS_KEY)
+                .label(bounds_label)
+                .absolute(bx, by)
+                .size(bw.max(2.0), bh.max(2.0))
+                .border(1.5, t.accent_amber)
+                .fill(t.accent_amber.alpha(0.06)),
+        );
+
+        let half_handle = SELECTION_HANDLE_SIZE * 0.5;
+        for (handle, [hx, hy]) in overlay.handle_centers_slot_local {
+            let handle_label = s.catalog.lookup(handle.label_key());
+            let cursor = match handle {
+                ScaleHandle::TopLeft | ScaleHandle::BottomRight => Cursor::ResizeNwse,
+                ScaleHandle::TopRight | ScaleHandle::BottomLeft => Cursor::ResizeNesw,
+            };
+            viewport_layer = viewport_layer.child(
+                el().key(handle.element_key())
+                    .label(handle_label)
+                    .cursor(cursor)
+                    .absolute(hx - half_handle, hy - half_handle)
+                    .size(SELECTION_HANDLE_SIZE, SELECTION_HANDLE_SIZE)
+                    .radius(2.0)
+                    .fill(t.text_primary)
+                    .hover_fill(t.accent_amber)
+                    .border(1.5, t.accent_amber)
+                    .on_drag(move |s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
+                        s.handle_canvas_scale_handle_drag(handle, d);
+                        tx.instant();
+                    }),
+            );
+        }
+
+        let mut readout_args = FluentArgs::new();
+        readout_args.set("name", overlay.layer_name);
+        readout_args.set("x", format!("{:.0}", overlay.transform.x.round()));
+        readout_args.set("y", format!("{:.0}", overlay.transform.y.round()));
+        readout_args.set(
+            "scaleX",
+            format!("{:.0}", (overlay.transform.scale_x * 100.0).round()),
+        );
+        readout_args.set(
+            "scaleY",
+            format!("{:.0}", (overlay.transform.scale_y * 100.0).round()),
+        );
+        let readout_text = s
+            .catalog
+            .lookup_args("canvas-selection-readout", &readout_args);
+        let max_readout_w = (vp.slot_rect[2] - 28.0).max(120.0);
+        let readout_y = if s.safe_zones_enabled { 42.0 } else { 6.0 };
+        viewport_layer = viewport_layer.child(
+            el().key(SELECTION_READOUT_KEY)
+                .absolute(6.0, readout_y)
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(t.bg_surface_raised.alpha(0.92))
+                .border(1.0, t.accent_amber.alpha(0.55))
+                .child(
+                    text(readout_text)
+                        .max_w(max_readout_w)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                        .color(t.text_primary),
+                ),
+        );
+    }
+
     let mut gpu_stage = col()
         .key("slot-canvas-viewport-surface")
         .w_full()
@@ -3345,15 +3792,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
         .clip_rounded(10.0)
         .fill(t.bg_surface)
         .border(1.0, t.border_subtle)
-        .child(
-            effect(CANVAS_VIEWPORT_SLOT)
-                .key("canvas-gpu-viewport")
-                .label(aria_label)
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(116.0),
-        );
+        .child(viewport_layer);
 
     if s.safe_zones_enabled {
         gpu_stage = gpu_stage.child(

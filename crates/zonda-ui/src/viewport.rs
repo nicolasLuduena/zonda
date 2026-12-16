@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rune::compose::{Compositor, Frame};
 use rune::wgpu;
@@ -13,6 +14,7 @@ use zonda_render::{
     Yuv420pPlaneData, YuvColorRange, YuvColorSpace, clamp_scissor,
 };
 
+use crate::canvas_transform::ViewportEffectSiteMetrics;
 use crate::playback::{ActiveVideoViewportSnapshot, VideoStreamSource};
 
 /// Stable `El::effect` slot mark reserving the main static GPU canvas viewport inside `zonda-ui`.
@@ -57,6 +59,10 @@ pub trait ViewportHost: 'static {
 
     fn viewport_zoom(&self) -> f32 {
         1.0
+    }
+
+    fn viewport_site_metrics_slot(&self) -> Option<Arc<Mutex<Option<ViewportEffectSiteMetrics>>>> {
+        None
     }
 }
 
@@ -766,12 +772,21 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
             return;
         }
 
+        let site_metrics_slot = f.rt.state.viewport_site_metrics_slot();
         let renderer = &mut self.renderer;
         let scene = &active.scene;
         let guides_ref = active_guides.as_ref();
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if site.mark != CANVAS_VIEWPORT_SLOT {
                 return;
+            }
+            if let Some(slot) = &site_metrics_slot
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = Some(ViewportEffectSiteMetrics {
+                    pass_origin: site.origin,
+                    scale: site.scale,
+                });
             }
             let Some(params) = build_viewport_draw_params_with_zoom(
                 site.instance.rect,
