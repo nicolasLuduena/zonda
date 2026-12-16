@@ -383,6 +383,27 @@ impl CanvasManipulationState {
         self.active_drag = None;
     }
 
+    /// Selects a visible, unlocked [`Layer`] by ID on `page` (for example from the Left Sidebar
+    /// Layers tree), cancelling any in-flight drag. Clears selection and returns `false` when the
+    /// target Layer is missing, hidden, locked, or carries an invalid transform.
+    pub fn select_layer(&mut self, page: &Page, layer_id: &str) -> bool {
+        self.active_drag = None;
+        let valid = page
+            .layers
+            .iter()
+            .find(|layer| layer.id == layer_id)
+            .is_some_and(|layer| {
+                layer.visible && !layer.locked && layer.transform.validate().is_ok()
+            });
+        if valid {
+            self.selected_layer_id = Some(layer_id.to_string());
+            true
+        } else {
+            self.selected_layer_id = None;
+            false
+        }
+    }
+
     /// Reconciles selection and active drag state against an updated [`Page`] mirror snapshot,
     /// clearing selection whenever the Layer is removed, hidden, or locked.
     pub fn sync_with_page(&mut self, page: &Page) {
