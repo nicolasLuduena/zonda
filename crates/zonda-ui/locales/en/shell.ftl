@@ -309,3 +309,13 @@ export-reveal-button = Reveal Path
 export-reveal-ready = Output ready at { $path }
 export-reveal-failed = Could not reveal output: { $reason }
 export-action-failed = Export failed: { $reason }
+
+# Interactive Canvas Layer Selection, Move & Scale (U4b)
+canvas-selection-bounds-label = Selected layer bounds
+canvas-handle-top-left-label = Scale top-left corner
+canvas-handle-top-right-label = Scale top-right corner
+canvas-handle-bottom-left-label = Scale bottom-left corner
+canvas-handle-bottom-right-label = Scale bottom-right corner
+canvas-tx-move-layer = Move layer
+canvas-tx-scale-layer = Scale layer
+canvas-selection-readout = Layer { $name } · X { $x } · Y { $y } · Scale { $scaleX }% × { $scaleY }%

@@ -9,6 +9,7 @@
 )]
 
 pub mod brand_presets;
+pub mod canvas_transform;
 pub mod daemon;
 pub mod export;
 pub mod i18n;
