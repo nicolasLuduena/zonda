@@ -53,6 +53,7 @@ use crate::discovery::{
     write_discovery_atomic,
 };
 use crate::error::DaemonError;
+use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
@@ -60,10 +61,11 @@ use crate::protocol::{
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
-    InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
-    RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    HealthResponse, InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
@@ -272,6 +274,7 @@ pub(crate) struct AppState {
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
     pub(crate) chats: Arc<ChatManager>,
+    pub(crate) exports: Arc<ExportJobManager>,
     command_registry: Arc<CommandRegistry>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
@@ -688,6 +691,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
                     chats,
+                    exports: Arc::new(ExportJobManager::new()),
                     command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
@@ -769,6 +773,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/prompt", post(handle_chat_prompt))
                     .route("/v1/chats/cancel", post(handle_chat_cancel))
                     .route("/v1/chats/close", post(handle_chat_close))
+                    .route("/v1/exports/start", post(handle_export_start))
+                    .route("/v1/exports/list", post(handle_export_list))
+                    .route("/v1/exports/get", post(handle_export_get))
+                    .route("/v1/exports/cancel", post(handle_export_cancel))
                     .route(MCP_ENDPOINT_PATH, post(handle_mcp))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
@@ -2636,6 +2644,58 @@ async fn handle_chat_close(
     Ok(Json(resp))
 }
 
+async fn handle_export_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExportJobResponse>, ApiError> {
+    let req: ExportStartRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let project = {
+        let mut session = session_lock.lock().await;
+        let _ = state.reload_session_and_notify(&canonical_dir, &mut session);
+        session.engine.project().clone()
+    };
+    let resp = state.exports.start_export(
+        canonical_dir,
+        project,
+        &req,
+        Arc::clone(&state.offscreen_gpu),
+        state.ws_tx.clone(),
+    )?;
+    Ok(Json(resp))
+}
+
+async fn handle_export_list(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExportJobListResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    Ok(Json(state.exports.list_exports(&canonical_dir)))
+}
+
+async fn handle_export_get(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExportJobResponse>, ApiError> {
+    let req: ExportJobRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.exports.get_export(&canonical_dir, &req.job_id)?;
+    Ok(Json(resp))
+}
+
+async fn handle_export_cancel(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExportCancelResponse>, ApiError> {
+    let req: ExportJobRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state
+        .exports
+        .cancel_export(&canonical_dir, &req.job_id, &state.ws_tx)?;
+    Ok(Json(resp))
+}
+
 async fn handle_shutdown(State(state): State<AppState>) -> Json<ShutdownResponse> {
     let _ = state.shutdown_tx.send(true);
     Json(ShutdownResponse {
@@ -2706,6 +2766,7 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::Diff { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ResyncRequired { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::AgentEvent { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. }) => true,
                         };
                         if matches
@@ -2872,6 +2933,7 @@ impl IntoResponse for ApiError {
                 | PluginError::ShaderNotFound { .. },
             )
             | DaemonError::CopyDocNotFound { .. }
+            | DaemonError::ExportJobNotFound { .. }
             | DaemonError::Media(
                 MediaError::MediaNotFound { .. }
                 | MediaError::MissingSource { .. }
@@ -2938,6 +3000,7 @@ impl IntoResponse for ApiError {
                 | AcpError::HostRejected { .. },
             )
             | DaemonError::InvalidChatPrompt { .. }
+            | DaemonError::InvalidExportRequest { .. }
             | DaemonError::NotAFile { .. }
             | DaemonError::MalformedJson { .. }
             | DaemonError::InvalidUtf8 { .. }
@@ -2948,6 +3011,7 @@ impl IntoResponse for ApiError {
             DaemonError::NonLoopbackBind { .. } => StatusCode::FORBIDDEN,
             DaemonError::AlreadyRunning { .. }
             | DaemonError::ChatThreadExists { .. }
+            | DaemonError::TooManyActiveExports { .. }
             | DaemonError::Acp(AcpError::TurnInProgress) => StatusCode::CONFLICT,
             DaemonError::Acp(
                 AcpError::Protocol { .. }

@@ -64,6 +64,15 @@ pub enum DaemonError {
     #[error("invalid chat prompt: {reason}")]
     InvalidChatPrompt { reason: &'static str },
 
+    #[error("invalid export request: {reason}")]
+    InvalidExportRequest { reason: &'static str },
+
+    #[error("export job `{job_id}` not found")]
+    ExportJobNotFound { job_id: String },
+
+    #[error("too many active export jobs (limit {limit})")]
+    TooManyActiveExports { limit: usize },
+
     #[error("non-loopback bind address rejected: {addr} (zondad binds strictly to 127.0.0.1 or [::1])")]
     NonLoopbackBind { addr: SocketAddr },
 

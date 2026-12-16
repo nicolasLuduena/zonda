@@ -158,7 +158,9 @@ impl DocumentMirror {
         message: &WsServerMessage,
     ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
         match message {
-            WsServerMessage::Hello { .. } | WsServerMessage::AgentEvent { .. } => Ok(None),
+            WsServerMessage::Hello { .. }
+            | WsServerMessage::AgentEvent { .. }
+            | WsServerMessage::ExportJobEvent { .. } => Ok(None),
             WsServerMessage::Diff {
                 project_dir,
                 base_revision,

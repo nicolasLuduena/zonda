@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
-use zonda_doc::{MissingMedia, Project, ShaderParamValue, TranscriptAsset, TranscriptDocument};
+use zonda_doc::{
+    ExportFormat, MissingMedia, Project, ShaderParamValue, TranscriptAsset, TranscriptDocument,
+};
 use zonda_engine::SnapshotMetadata;
-use zonda_media::{ConsolidateEntry, RelinkOutcome};
+use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_plugin::{
     CopyGuideEvaluation, LoadedPlugin, PluginRegistry, PluginWarning, ResolvedBrandKit,
     ResolvedCaptionStyle, ResolvedCopyGuide, ResolvedCopyTemplate, ResolvedMediaTool,
@@ -406,6 +408,74 @@ pub enum WsServerMessage {
         sequence: u64,
         event: AgentEvent,
     },
+    ExportJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: ExportJobRecord,
+    },
+}
+
+/// Tracked state of a single Export Job coordinated by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportJobRecord {
+    pub job_id: String,
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub deliverable_name: String,
+    pub composition_id: String,
+    pub format: ExportFormat,
+    pub progress: ExportJobProgress,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_paths: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Request payload for `POST /v1/exports/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportStartRequest {
+    pub project_dir: String,
+    pub deliverable_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ExportFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+}
+
+/// Request payload identifying a tracked Export Job (`get`, `cancel`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportJobRefRequest {
+    pub project_dir: String,
+    pub job_id: String,
+}
+
+/// Response returned by `POST /v1/exports/start` and `POST /v1/exports/get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportJobResponse {
+    pub project_dir: String,
+    pub job: ExportJobRecord,
+}
+
+/// Response returned by `POST /v1/exports/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportJobListResponse {
+    pub project_dir: String,
+    pub jobs: Vec<ExportJobRecord>,
+}
+
+/// Response returned by `POST /v1/exports/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportCancelResponse {
+    pub project_dir: String,
+    pub job_id: String,
+    pub cancelled: bool,
+    pub job: ExportJobRecord,
 }
 
 /// Request payload for `POST /v1/chats/start`.
