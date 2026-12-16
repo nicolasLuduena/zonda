@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use rune::tok::motion;
@@ -6,16 +7,17 @@ use rune::{
 };
 
 use crate::chat::{
-    ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatToolCallRecord, ChatToolCallStatus,
-    ChatTurn, ChatTurnStatus, RenderFramePreviewRef, extract_render_frame_previews,
-    sanitize_element_key_part,
+    ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatThreadSummary, ChatToolCallRecord,
+    ChatToolCallStatus, ChatTurn, ChatTurnStatus, RenderFramePreviewRef, StepRenderKeys,
+    compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::theme::DirectionCTheme;
 
 const PREVIEW_THUMB_W: f32 = 160.0;
 const PREVIEW_THUMB_H: f32 = 120.0;
-const MAX_VISIBLE_THREAD_CHIPS: usize = 6;
+const MAX_INLINE_THREAD_CHIPS: usize = 6;
+const MAX_THREADS_PER_OVERFLOW_ROW: usize = 3;
 
 /// Minimal host trait implemented by `ShellState` so the ACP Chat Pane view builders remain
 /// cleanly modularized outside `shell.rs`.
@@ -27,13 +29,14 @@ pub(crate) trait ChatHost: 'static {
     fn chat_theme(&self) -> DirectionCTheme;
     fn chat_active_project_dir(&self) -> Option<&Path>;
     fn chat_is_headless(&self) -> bool;
+    fn chat_is_submit_pending(&self) -> bool;
     fn chat_preview_pixels(&self, key: &ChatPreviewKey) -> Option<&Pixels>;
     fn chat_preview_failed(&self, key: &ChatPreviewKey) -> bool;
 
     fn chat_select_profile(&mut self, profile: ChatAgentProfile);
     fn chat_select_thread(&mut self, thread_id: String);
     fn chat_start_new_thread(&mut self);
-    fn chat_toggle_step(&mut self, tool_call_id: String);
+    fn chat_toggle_step(&mut self, step_expand_key: String);
     fn chat_submit_prompt(&mut self);
     fn chat_cancel_turn(&mut self);
 }
@@ -117,7 +120,8 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
     } else {
         let send_label = catalog.lookup("chat-send");
         let send_tooltip = catalog.lookup("chat-send-tooltip");
-        let can_send = has_project && !s.chat_input().text.trim().is_empty();
+        let can_send =
+            has_project && !s.chat_is_submit_pending() && !s.chat_input().text.trim().is_empty();
         el().key("chat-send-btn")
             .role("button")
             .label(send_label.clone())
@@ -316,6 +320,8 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
         );
 
     let skills = chat.active_skills();
+    let mut used_skill_keys = HashSet::new();
+    let mut skill_global_idx: usize = 0;
     for (row_idx, pair) in skills.chunks(2).enumerate() {
         let mut skill_row = row()
             .key(format!("chat-skills-row-{row_idx}"))
@@ -323,7 +329,8 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
             .min_w(0.0)
             .gap(4.0);
         for skill in pair {
-            let safe_id = sanitize_element_key_part(&skill.id);
+            let safe_id = disambiguate_element_key(&mut used_skill_keys, &skill.id, skill_global_idx);
+            skill_global_idx = skill_global_idx.saturating_add(1);
             skill_row = skill_row.child(
                 el().key(format!("chat-skill-badge-{safe_id}"))
                     .grow(1.0)
@@ -425,78 +432,139 @@ fn view_thread_bar<S: ChatHost>(s: &S) -> El {
 
     let threads = chat.threads();
     if !threads.is_empty() {
-        let mut chips = row()
-            .key("chat-thread-chips")
-            .w_full()
-            .min_w(0.0)
-            .gap(5.0);
-        for summary in threads.iter().take(MAX_VISIBLE_THREAD_CHIPS) {
-            let is_selected = active_id == Some(summary.id.as_str());
-            let safe_id = sanitize_element_key_part(&summary.id);
-            let display = summary
-                .title
-                .as_deref()
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or(&summary.id);
-            let display_text = if display.is_empty() {
-                untitled.clone()
-            } else {
-                display.to_string()
-            };
-            let tid_for_click = summary.id.clone();
-
-            chips = chips.child(
-                el().key(format!("chat-thread-item-{safe_id}"))
-                    .role("button")
-                    .label(display_text.clone())
-                    .focusable(true)
-                    .focus_selected(is_selected)
-                    .grow(1.0)
+        let mut used_thread_keys = HashSet::new();
+        let rows = partition_thread_rows(threads);
+        if rows.len() == 1 {
+            let mut chips = row()
+                .key("chat-thread-chips")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0);
+            if let Some(single_row) = rows.first() {
+                for (idx, summary) in single_row.iter().enumerate() {
+                    let safe_id =
+                        disambiguate_element_key(&mut used_thread_keys, &summary.id, idx);
+                    chips = chips.child(view_thread_chip::<S>(
+                        t,
+                        active_id,
+                        &untitled,
+                        summary,
+                        safe_id,
+                    ));
+                }
+            }
+            bar = bar.child(chips);
+        } else {
+            let mut chips_scroll = col()
+                .key("chat-thread-chips")
+                .w_full()
+                .min_w(0.0)
+                .max_h(84.0)
+                .scroll(ScrollSpec::default())
+                .gap(4.0);
+            let mut global_idx: usize = 0;
+            for (row_idx, chunk) in rows.iter().enumerate() {
+                let mut chip_row = row()
+                    .key(format!("chat-thread-chips-row-{row_idx}"))
+                    .w_full()
                     .min_w(0.0)
-                    .h(24.0)
-                    .px(7.0)
-                    .radius(5.0)
-                    .fill(if is_selected {
-                        t.accent_amber_soft
-                    } else {
-                        t.bg_canvas
-                    })
-                    .hover_fill(t.bg_surface_hover)
-                    .border(
-                        1.0,
-                        if is_selected {
-                            t.accent_amber.alpha(0.5)
-                        } else {
-                            t.border_subtle
-                        },
-                    )
-                    .items_center()
-                    .motion(Spring::NONE)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        tx.instant();
-                        s.chat_select_thread(tid_for_click.clone());
-                    })
-                    .child(
-                        text(display_text)
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(
-                                10.5,
-                                if is_selected { 600.0 } else { 500.0 },
-                            ))
-                            .color(if is_selected {
-                                t.accent_amber
-                            } else {
-                                t.text_secondary
-                            }),
-                    ),
-            );
+                    .gap(5.0);
+                for summary in *chunk {
+                    let safe_id =
+                        disambiguate_element_key(&mut used_thread_keys, &summary.id, global_idx);
+                    global_idx = global_idx.saturating_add(1);
+                    chip_row = chip_row.child(view_thread_chip::<S>(
+                        t,
+                        active_id,
+                        &untitled,
+                        summary,
+                        safe_id,
+                    ));
+                }
+                chips_scroll = chips_scroll.child(chip_row);
+            }
+            bar = bar.child(chips_scroll);
         }
-        bar = bar.child(chips);
     }
 
     bar
+}
+
+fn partition_thread_rows(threads: &[ChatThreadSummary]) -> Vec<&[ChatThreadSummary]> {
+    if threads.is_empty() {
+        return Vec::new();
+    }
+    if threads.len() <= MAX_INLINE_THREAD_CHIPS {
+        return vec![threads];
+    }
+    threads.chunks(MAX_THREADS_PER_OVERFLOW_ROW).collect()
+}
+
+fn view_thread_chip<S: ChatHost>(
+    t: DirectionCTheme,
+    active_id: Option<&str>,
+    untitled: &str,
+    summary: &ChatThreadSummary,
+    safe_id: String,
+) -> El {
+    let is_selected = active_id == Some(summary.id.as_str());
+    let display = summary
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&summary.id);
+    let display_text = if display.is_empty() {
+        untitled.to_string()
+    } else {
+        display.to_string()
+    };
+    let tid_for_click = summary.id.clone();
+
+    el().key(format!("chat-thread-item-{safe_id}"))
+        .role("button")
+        .label(display_text.clone())
+        .focusable(true)
+        .focus_selected(is_selected)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .px(7.0)
+        .radius(5.0)
+        .fill(if is_selected {
+            t.accent_amber_soft
+        } else {
+            t.bg_canvas
+        })
+        .hover_fill(t.bg_surface_hover)
+        .border(
+            1.0,
+            if is_selected {
+                t.accent_amber.alpha(0.5)
+            } else {
+                t.border_subtle
+            },
+        )
+        .items_center()
+        .motion(Spring::NONE)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.chat_select_thread(tid_for_click.clone());
+        })
+        .child(
+            text(display_text)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(
+                    10.5,
+                    if is_selected { 600.0 } else { 500.0 },
+                ))
+                .color(if is_selected {
+                    t.accent_amber
+                } else {
+                    t.text_secondary
+                }),
+        )
 }
 
 fn view_messages<S: ChatHost>(s: &S, catalog: &I18nCatalog, t: DirectionCTheme) -> El {
@@ -515,8 +583,13 @@ fn view_messages<S: ChatHost>(s: &S, catalog: &I18nCatalog, t: DirectionCTheme) 
         return list.child(view_empty_thread_card(catalog, t));
     }
 
+    let step_keys = compute_unique_step_keys(&thread.turns);
     for (turn_idx, turn) in thread.turns.iter().enumerate() {
-        list = list.child(view_turn(s, turn_idx, turn));
+        let turn_step_keys = step_keys
+            .get(turn_idx)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        list = list.child(view_turn(s, turn_idx, turn, turn_step_keys));
     }
     list
 }
@@ -541,7 +614,12 @@ fn view_empty_thread_card(catalog: &I18nCatalog, t: DirectionCTheme) -> El {
         )
 }
 
-fn view_turn<S: ChatHost>(s: &S, turn_idx: usize, turn: &ChatTurn) -> El {
+fn view_turn<S: ChatHost>(
+    s: &S,
+    turn_idx: usize,
+    turn: &ChatTurn,
+    step_keys: &[StepRenderKeys],
+) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let you_label = catalog.lookup("chat-turn-you-label");
@@ -625,20 +703,35 @@ fn view_turn<S: ChatHost>(s: &S, turn_idx: usize, turn: &ChatTurn) -> El {
                     .color(t.text_muted),
             );
 
-        for step in &turn.steps {
-            steps_col = steps_col.child(view_step_card(s, step));
+        for (step_idx, step) in turn.steps.iter().enumerate() {
+            let fallback;
+            let keys = match step_keys.get(step_idx) {
+                Some(k) => k,
+                None => {
+                    fallback = StepRenderKeys {
+                        element_key: format!("step-{turn_idx}-{step_idx}"),
+                        expand_key: format!("{}@{turn_idx}:{step_idx}", step.tool_call_id),
+                    };
+                    &fallback
+                }
+            };
+            steps_col = steps_col.child(view_step_card(s, step, keys));
         }
         card = card.child(steps_col);
     }
 
     // Inline visual QA previews extracted from any completed render_frame step in this turn.
-    for step in &turn.steps {
+    for (step_idx, step) in turn.steps.iter().enumerate() {
         if let Some(raw_output) = step.raw_output.as_ref() {
             let previews = extract_render_frame_previews(raw_output);
             if !previews.is_empty() {
-                let safe_step_id = sanitize_element_key_part(&step.tool_call_id);
+                let fallback_key = format!("step-{turn_idx}-{step_idx}");
+                let safe_step_id = step_keys
+                    .get(step_idx)
+                    .map(|k| k.element_key.as_str())
+                    .unwrap_or(fallback_key.as_str());
                 for (preview_idx, preview) in previews.iter().enumerate() {
-                    card = card.child(view_preview_card(s, &safe_step_id, preview_idx, preview));
+                    card = card.child(view_preview_card(s, safe_step_id, preview_idx, preview));
                 }
             }
         }
@@ -682,12 +775,12 @@ fn view_turn<S: ChatHost>(s: &S, turn_idx: usize, turn: &ChatTurn) -> El {
     card.child(reply_box)
 }
 
-fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord) -> El {
+fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRenderKeys) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
-    let safe_id = sanitize_element_key_part(&step.tool_call_id);
-    let is_expanded = chat.is_step_expanded(&step.tool_call_id);
+    let safe_id = keys.element_key.as_str();
+    let is_expanded = chat.is_step_expanded(&keys.expand_key);
     let status_label = catalog.lookup(step.status.label_key());
     let toggle_action = catalog.lookup(if is_expanded {
         "chat-step-collapse"
@@ -695,7 +788,7 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord) -> El {
         "chat-step-expand"
     });
     let (status_fg, status_bg) = step_status_colors(step.status, t);
-    let step_id_for_click = step.tool_call_id.clone();
+    let step_id_for_click = keys.expand_key.clone();
 
     let header_btn = row()
         .key(format!("chat-step-toggle-{safe_id}"))
@@ -978,5 +1071,54 @@ fn step_status_colors(status: ChatToolCallStatus, t: DirectionCTheme) -> (Color,
         ChatToolCallStatus::Completed => (t.status_emerald, t.status_emerald_soft),
         ChatToolCallStatus::Cancelled => (t.text_secondary, t.bg_surface_raised),
         ChatToolCallStatus::Failed => (t.status_error, t.status_error_soft),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_summary(id: &str) -> ChatThreadSummary {
+        ChatThreadSummary {
+            id: id.to_string(),
+            profile: ChatAgentProfile::Mock,
+            title: Some(format!("Thread {id}")),
+            turn_count: 1,
+            created_at: "2026-12-15T00:00:00Z".to_string(),
+            updated_at: "2026-12-15T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn thread_partition_keeps_inline_row_up_to_six_and_preserves_all_threads_past_six() {
+        let six: Vec<ChatThreadSummary> = (0..6).map(|i| make_summary(&format!("t-{i}"))).collect();
+        let rows_six = partition_thread_rows(&six);
+        assert_eq!(rows_six.len(), 1);
+        assert_eq!(rows_six[0].len(), 6);
+
+        let ten: Vec<ChatThreadSummary> =
+            (0..10).map(|i| make_summary(&format!("t-{i}"))).collect();
+        let rows_ten = partition_thread_rows(&ten);
+        assert!(rows_ten.len() > 1, "expected multi-row overflow past 6 threads");
+        let flattened_ids: Vec<&str> = rows_ten
+            .iter()
+            .flat_map(|row| row.iter().map(|s| s.id.as_str()))
+            .collect();
+        assert_eq!(flattened_ids.len(), 10);
+        assert_eq!(flattened_ids[0], "t-0");
+        assert_eq!(flattened_ids[6], "t-6");
+        assert_eq!(flattened_ids[9], "t-9");
+    }
+
+    #[test]
+    fn disambiguate_element_key_avoids_thread_and_skill_sanitizer_collisions() {
+        let mut used = HashSet::new();
+        let k0 = disambiguate_element_key(&mut used, "thread/alpha", 0);
+        let k1 = disambiguate_element_key(&mut used, "thread:alpha", 1);
+        let k2 = disambiguate_element_key(&mut used, "thread alpha", 2);
+        assert_eq!(k0, "thread-alpha");
+        assert_ne!(k0, k1);
+        assert_ne!(k1, k2);
+        assert_ne!(k0, k2);
     }
 }

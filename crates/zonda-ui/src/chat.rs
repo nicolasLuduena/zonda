@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -502,6 +503,11 @@ pub fn resolve_safe_preview_path(
             });
         }
         let abs_path = Path::new(abs);
+        if !abs_path.is_absolute() {
+            return Err(ChatPreviewError::InvalidPath {
+                reason: "output_path must be an absolute path",
+            });
+        }
         validate_no_traversal(abs_path)?;
         abs_path.to_path_buf()
     } else {
@@ -903,10 +909,7 @@ impl ChatPaneState {
     }
 
     pub fn active_profile(&self) -> ChatAgentProfile {
-        self.active_thread
-            .as_ref()
-            .map(|t| t.profile)
-            .unwrap_or(self.selected_profile)
+        self.selected_profile
     }
 
     pub fn selected_profile(&self) -> ChatAgentProfile {
@@ -915,6 +918,9 @@ impl ChatPaneState {
 
     pub fn set_selected_profile(&mut self, profile: ChatAgentProfile) {
         self.selected_profile = profile;
+        if let Some(thread) = self.active_thread.as_mut() {
+            thread.profile = profile;
+        }
     }
 
     pub fn preferred_thread_id(&self) -> Option<&str> {
@@ -969,6 +975,24 @@ impl ChatPaneState {
         self.last_sequences.clear();
         self.cancel_requested = false;
         self.chat_error = None;
+    }
+
+    /// Transitions any locally streaming turn out of `Running` when the daemon disconnects so the
+    /// UI never remains permanently stuck in `Streaming…`.
+    pub(crate) fn mark_disconnected(&mut self, reason: Option<String>) {
+        self.cancel_requested = false;
+        self.last_sequences.clear();
+        if let Some(thread) = self.active_thread.as_mut() {
+            for turn in &mut thread.turns {
+                if turn.status == ChatTurnStatus::Running {
+                    turn.status = ChatTurnStatus::Failed;
+                    turn.stop_reason = Some(ChatStopReason::Error);
+                    if turn.error.is_none() {
+                        turn.error = reason.clone();
+                    }
+                }
+            }
+        }
     }
 
     pub fn clear_active_thread(&mut self) {
@@ -1240,24 +1264,39 @@ impl ChatPaneState {
 
     /// Formats a tool-call JSON payload with optional headless `project_dir` path sanitization so
     /// headless snapshots stay pixel-deterministic across ephemeral temporary directories.
+    ///
+    /// Streams JSON serialization into a bounded writer so oversized payloads terminate early
+    /// instead of allocating and pretty-printing megabytes on the UI thread.
     pub fn format_step_payload_sanitized(
         value: &Value,
         project_dir: Option<&Path>,
         headless: bool,
     ) -> String {
-        let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
-        let cleaned = if headless && let Some(dir) = project_dir {
-            let dir_str = dir.to_string_lossy();
-            if !dir_str.is_empty() {
-                pretty.replace(dir_str.as_ref(), "<project>")
-            } else {
-                pretty
-            }
+        let sanitize_dir = if headless {
+            project_dir
+                .map(|d| d.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
         } else {
-            pretty
+            None
+        };
+        let write_limit = if sanitize_dir.is_some() {
+            MAX_FORMATTED_PAYLOAD_BYTES.saturating_add(1024)
+        } else {
+            MAX_FORMATTED_PAYLOAD_BYTES.saturating_add(4)
+        };
+        let mut writer = BoundedPayloadWriter::new(write_limit);
+        let serialize_res = serde_json::to_writer_pretty(&mut writer, value);
+        if serialize_res.is_err() && !writer.truncated {
+            return "{}".to_string();
+        }
+        let truncated = writer.truncated;
+        let pretty = writer.into_utf8_prefix();
+        let cleaned = match sanitize_dir.as_deref() {
+            Some(dir_str) => pretty.replace(dir_str, "<project>"),
+            None => pretty,
         };
 
-        if cleaned.len() <= MAX_FORMATTED_PAYLOAD_BYTES {
+        if !truncated && cleaned.len() <= MAX_FORMATTED_PAYLOAD_BYTES {
             return cleaned;
         }
 
@@ -1273,6 +1312,246 @@ impl ChatPaneState {
             .to_string();
         bounded.push_str(suffix);
         bounded
+    }
+}
+
+struct BoundedPayloadWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedPayloadWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(4_096)),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn into_utf8_prefix(mut self) -> String {
+        // Trim up to 3 trailing bytes if truncation split a multi-byte UTF-8 sequence.
+        let mut valid_len = self.buf.len();
+        for _ in 0..4 {
+            let Some(slice) = self.buf.get(..valid_len) else {
+                valid_len = 0;
+                break;
+            };
+            match std::str::from_utf8(slice) {
+                Ok(_) => break,
+                Err(err) => {
+                    valid_len = err.valid_up_to();
+                }
+            }
+        }
+        self.buf.truncate(valid_len);
+        String::from_utf8(self.buf).unwrap_or_default()
+    }
+}
+
+impl Write for BoundedPayloadWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= remaining {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            if remaining > 0
+                && let Some(head) = data.get(..remaining)
+            {
+                self.buf.extend_from_slice(head);
+            }
+            self.truncated = true;
+            Err(io::Error::other("payload byte budget reached"))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Unique, deterministic element-key segment and expand-state key for a single rendered step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepRenderKeys {
+    pub element_key: String,
+    pub expand_key: String,
+}
+
+/// Computes unique element-key segments and expand-state keys for every `(turn_idx, step_idx)` in
+/// a thread's turns. Preserves the exact `sanitize_element_key_part(tool_call_id)` and raw
+/// `tool_call_id` for the first occurrence, disambiguating reused or sanitizer-colliding IDs.
+pub(crate) fn compute_unique_step_keys(turns: &[ChatTurn]) -> Vec<Vec<StepRenderKeys>> {
+    let mut used_element_keys = HashSet::new();
+    let mut used_expand_keys = HashSet::new();
+    let mut out = Vec::with_capacity(turns.len());
+
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        let mut turn_keys = Vec::with_capacity(turn.steps.len());
+        for (step_idx, step) in turn.steps.iter().enumerate() {
+            let base_el = sanitize_element_key_part(&step.tool_call_id);
+            let element_key = if used_element_keys.insert(base_el.clone()) {
+                base_el
+            } else {
+                let mut candidate = format!("{base_el}-{turn_idx}-{step_idx}");
+                let mut counter: usize = 2;
+                while !used_element_keys.insert(candidate.clone()) {
+                    candidate = format!("{base_el}-{turn_idx}-{step_idx}-{counter}");
+                    counter = counter.saturating_add(1);
+                }
+                candidate
+            };
+
+            let expand_key = if used_expand_keys.insert(step.tool_call_id.clone()) {
+                step.tool_call_id.clone()
+            } else {
+                let mut candidate = format!("{}@{turn_idx}:{step_idx}", step.tool_call_id);
+                let mut counter: usize = 2;
+                while !used_expand_keys.insert(candidate.clone()) {
+                    candidate = format!("{}@{turn_idx}:{step_idx}:{counter}", step.tool_call_id);
+                    counter = counter.saturating_add(1);
+                }
+                candidate
+            };
+
+            turn_keys.push(StepRenderKeys {
+                element_key,
+                expand_key,
+            });
+        }
+        out.push(turn_keys);
+    }
+    out
+}
+
+/// Disambiguates a sanitized element key segment against `used`, preserving the exact base key
+/// on first occurrence and appending `-{idx}` (or `-{idx}-{n}`) on collision.
+pub(crate) fn disambiguate_element_key(
+    used: &mut HashSet<String>,
+    raw_id: &str,
+    idx: usize,
+) -> String {
+    let base = sanitize_element_key_part(raw_id);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut candidate = format!("{base}-{idx}");
+    let mut counter: usize = 2;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{base}-{idx}-{counter}");
+        counter = counter.saturating_add(1);
+    }
+    candidate
+}
+
+/// Bounded in-memory preview cache with strict FIFO/LRU eviction on both decoded textures and
+/// failed-preview tombstones, plus explicit full clearing across project switches.
+#[derive(Debug)]
+pub(crate) struct BoundedPreviewCache<V> {
+    pixels: HashMap<ChatPreviewKey, V>,
+    pixel_order: VecDeque<ChatPreviewKey>,
+    max_pixels: usize,
+    in_flight: HashSet<ChatPreviewKey>,
+    failed: HashSet<ChatPreviewKey>,
+    failed_order: VecDeque<ChatPreviewKey>,
+    max_failed: usize,
+}
+
+impl<V> BoundedPreviewCache<V> {
+    pub(crate) fn new(max_pixels: usize, max_failed: usize) -> Self {
+        Self {
+            pixels: HashMap::new(),
+            pixel_order: VecDeque::new(),
+            max_pixels: max_pixels.max(1),
+            in_flight: HashSet::new(),
+            failed: HashSet::new(),
+            failed_order: VecDeque::new(),
+            max_failed: max_failed.max(1),
+        }
+    }
+
+    pub(crate) fn get_pixel(&self, key: &ChatPreviewKey) -> Option<&V> {
+        self.pixels.get(key)
+    }
+
+    pub(crate) fn is_failed(&self, key: &ChatPreviewKey) -> bool {
+        self.failed.contains(key)
+    }
+
+    pub(crate) fn is_tracked(&self, key: &ChatPreviewKey) -> bool {
+        self.pixels.contains_key(key)
+            || self.in_flight.contains(key)
+            || self.failed.contains(key)
+    }
+
+    pub(crate) fn mark_in_flight(&mut self, key: ChatPreviewKey) {
+        self.in_flight.insert(key);
+    }
+
+    pub(crate) fn insert_pixel(&mut self, key: ChatPreviewKey, value: V) {
+        let _ = self.in_flight.remove(&key);
+        if self.failed.remove(&key) {
+            self.failed_order.retain(|k| k != &key);
+        }
+        if self.pixels.contains_key(&key) {
+            self.pixel_order.retain(|k| k != &key);
+        }
+        self.pixels.insert(key.clone(), value);
+        self.pixel_order.push_back(key);
+        while self.pixels.len() > self.max_pixels {
+            let Some(oldest) = self.pixel_order.pop_front() else {
+                break;
+            };
+            let _ = self.pixels.remove(&oldest);
+        }
+    }
+
+    pub(crate) fn insert_failed(&mut self, key: ChatPreviewKey) {
+        let _ = self.in_flight.remove(&key);
+        if self.failed.contains(&key) {
+            self.failed_order.retain(|k| k != &key);
+        } else {
+            self.failed.insert(key.clone());
+        }
+        self.failed_order.push_back(key);
+        while self.failed.len() > self.max_failed {
+            let Some(oldest) = self.failed_order.pop_front() else {
+                break;
+            };
+            let _ = self.failed.remove(&oldest);
+        }
+    }
+
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.pixels.clear();
+        self.pixel_order.clear();
+        self.in_flight.clear();
+        self.failed.clear();
+        self.failed_order.clear();
+    }
+
+    pub(crate) fn max_pixels(&self) -> usize {
+        self.max_pixels
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pixel_len(&self) -> usize {
+        self.pixels.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_len(&self) -> usize {
+        self.failed.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
     }
 }
 
@@ -1336,5 +1615,235 @@ mod tests {
         assert_eq!(previews.len(), 1);
         assert_eq!(previews[0].deliverable_id.as_deref(), Some("deliv-1"));
         assert_eq!(previews[0].width, Some(120));
+    }
+
+    #[test]
+    fn switching_profile_updates_active_profile_even_with_loaded_thread() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::ClaudeCode);
+        state.select_loaded_thread(ChatThread {
+            schema_version: 1,
+            id: "thread-1".to_string(),
+            project_dir: "/tmp/proj".to_string(),
+            profile: ChatAgentProfile::Mock,
+            title: Some("QA".to_string()),
+            created_at: "2026-12-15T00:00:00Z".to_string(),
+            updated_at: "2026-12-15T00:00:00Z".to_string(),
+            turns: Vec::new(),
+        });
+        assert_eq!(state.active_profile(), ChatAgentProfile::Mock);
+
+        state.set_selected_profile(ChatAgentProfile::GeminiCli);
+        assert_eq!(state.active_profile(), ChatAgentProfile::GeminiCli);
+        assert_eq!(
+            state.active_thread().map(|t| t.profile),
+            Some(ChatAgentProfile::GeminiCli)
+        );
+
+        state.set_selected_profile(ChatAgentProfile::Codex);
+        assert_eq!(state.active_profile(), ChatAgentProfile::Codex);
+    }
+
+    #[test]
+    fn mark_disconnected_transitions_running_turn_out_of_streaming() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        state.select_loaded_thread(ChatThread {
+            schema_version: 1,
+            id: "thread-1".to_string(),
+            project_dir: "/tmp/proj".to_string(),
+            profile: ChatAgentProfile::Mock,
+            title: None,
+            created_at: "2026-12-15T00:00:00Z".to_string(),
+            updated_at: "2026-12-15T00:00:00Z".to_string(),
+            turns: Vec::new(),
+        });
+        state.begin_optimistic_turn(
+            "thread-1",
+            "turn-1",
+            1,
+            "render qa".to_string(),
+            "2026-12-15T00:00:01Z".to_string(),
+        );
+        state.set_cancel_requested(true);
+        assert!(state.is_turn_running());
+
+        state.mark_disconnected(Some("daemon connection closed".to_string()));
+        assert!(!state.is_turn_running());
+        assert!(!state.cancel_requested());
+        let turn = &state.active_thread().expect("active thread").turns[0];
+        assert_eq!(turn.status, ChatTurnStatus::Failed);
+        assert_eq!(turn.stop_reason, Some(ChatStopReason::Error));
+        assert_eq!(turn.error.as_deref(), Some("daemon connection closed"));
+    }
+
+    #[test]
+    fn bounded_payload_formatter_stops_early_on_large_unicode_payload() {
+        let mut items = Vec::with_capacity(2_000);
+        for idx in 0..2_000 {
+            items.push(json!({
+                "index": idx,
+                "caption": "🚀 Diseño creativo español — campaña Q2 con acentos y emojis ✨",
+                "blob": "x".repeat(512),
+            }));
+        }
+        let huge = json!({ "items": items });
+        let formatted = ChatPaneState::format_step_payload(&huge);
+        assert!(
+            formatted.len() <= MAX_FORMATTED_PAYLOAD_BYTES,
+            "formatted payload exceeded cap: {} > {}",
+            formatted.len(),
+            MAX_FORMATTED_PAYLOAD_BYTES
+        );
+        assert!(formatted.ends_with("\n…"));
+
+        // Small payloads match serde_json::to_string_pretty exactly.
+        let small = json!({ "a": 1, "b": ["ok"] });
+        assert_eq!(
+            ChatPaneState::format_step_payload(&small),
+            serde_json::to_string_pretty(&small).expect("pretty")
+        );
+    }
+
+    #[test]
+    fn compute_unique_step_keys_disambiguates_reused_and_colliding_tool_call_ids() {
+        let make_step = |id: &str| ChatToolCallRecord {
+            tool_call_id: id.to_string(),
+            title: "step".to_string(),
+            kind: None,
+            status: ChatToolCallStatus::Completed,
+            raw_input: None,
+            raw_output: None,
+        };
+        let long_prefix = "a".repeat(64);
+        let turns = vec![
+            ChatTurn {
+                turn_id: "t1".to_string(),
+                turn_index: 1,
+                prompt: "p1".to_string(),
+                assistant_text: String::new(),
+                thought_text: None,
+                steps: vec![
+                    make_step("tc-1-render-frame"),
+                    make_step("tc/1"),
+                    make_step("tc:1"),
+                    make_step(&format!("{long_prefix}-alpha")),
+                    make_step(&format!("{long_prefix}-beta")),
+                ],
+                status: ChatTurnStatus::Completed,
+                stop_reason: Some(ChatStopReason::EndTurn),
+                error: None,
+                started_at: String::new(),
+                completed_at: None,
+            },
+            ChatTurn {
+                turn_id: "t2".to_string(),
+                turn_index: 2,
+                prompt: "p2".to_string(),
+                assistant_text: String::new(),
+                thought_text: None,
+                steps: vec![make_step("tc-1-render-frame")],
+                status: ChatTurnStatus::Completed,
+                stop_reason: Some(ChatStopReason::EndTurn),
+                error: None,
+                started_at: String::new(),
+                completed_at: None,
+            },
+        ];
+
+        let keys = compute_unique_step_keys(&turns);
+        // First occurrence preserves exact deterministic key for frozen tests.
+        assert_eq!(keys[0][0].element_key, "tc-1-render-frame");
+        assert_eq!(keys[0][0].expand_key, "tc-1-render-frame");
+
+        // Reused ID in turn 1 gets distinct element & expand keys.
+        assert_eq!(keys[1][0].element_key, "tc-1-render-frame-1-0");
+        assert_eq!(keys[1][0].expand_key, "tc-1-render-frame@1:0");
+
+        // All element keys and expand keys across the entire thread are globally unique.
+        let mut el_set = HashSet::new();
+        let mut exp_set = HashSet::new();
+        for turn_keys in &keys {
+            for k in turn_keys {
+                assert!(
+                    el_set.insert(k.element_key.clone()),
+                    "duplicate element_key `{}`",
+                    k.element_key
+                );
+                assert!(
+                    exp_set.insert(k.expand_key.clone()),
+                    "duplicate expand_key `{}`",
+                    k.expand_key
+                );
+            }
+        }
+        assert_eq!(el_set.len(), 6);
+        assert_eq!(exp_set.len(), 6);
+    }
+
+    #[test]
+    fn bounded_preview_cache_enforces_hard_pixel_and_failed_caps_and_clears_on_project_switch() {
+        let mut cache: BoundedPreviewCache<u32> = BoundedPreviewCache::new(4, 3);
+        let key = |n: u32| ChatPreviewKey {
+            project_dir: PathBuf::from("/tmp/proj"),
+            path_key: format!(".zonda/cache/qa/frame_{n}.png"),
+            sha256: None,
+        };
+
+        for n in 0..10 {
+            cache.mark_in_flight(key(n));
+            cache.insert_pixel(key(n), n);
+            assert!(cache.pixel_len() <= 4);
+        }
+        assert_eq!(cache.pixel_len(), 4);
+        assert_eq!(cache.in_flight_len(), 0);
+        // Oldest 0..6 evicted, newest 6..10 retained.
+        for n in 0..6 {
+            assert!(cache.get_pixel(&key(n)).is_none());
+        }
+        for n in 6..10 {
+            assert_eq!(cache.get_pixel(&key(n)), Some(&n));
+        }
+
+        // Failed tombstones are also hard-capped.
+        for n in 100..108 {
+            cache.insert_failed(key(n));
+            assert!(cache.failed_len() <= 3);
+        }
+        assert_eq!(cache.failed_len(), 3);
+        assert!(!cache.is_failed(&key(100)));
+        assert!(cache.is_failed(&key(107)));
+
+        // Project switch clears everything cleanly.
+        cache.mark_in_flight(key(200));
+        cache.clear_all();
+        assert_eq!(cache.pixel_len(), 0);
+        assert_eq!(cache.failed_len(), 0);
+        assert_eq!(cache.in_flight_len(), 0);
+    }
+
+    #[test]
+    fn resolve_safe_preview_path_rejects_relative_output_path() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("proj");
+        let qa_dir = project_dir.join(".zonda").join("cache").join("qa");
+        fs::create_dir_all(&qa_dir).expect("mkdir qa");
+        let png_path = qa_dir.join("frame.png");
+        fs::write(&png_path, [137u8, 80, 78, 71]).expect("write stub");
+
+        let rel_output_ref = RenderFramePreviewRef {
+            relative_path: None,
+            output_path: Some(".zonda/cache/qa/frame.png".to_string()),
+            deliverable_id: None,
+            composition_id: None,
+            width: None,
+            height: None,
+            mime_type: Some("image/png".to_string()),
+            sha256: None,
+        };
+        let err = resolve_safe_preview_path(&project_dir, &rel_output_ref)
+            .expect_err("relative output_path must be rejected");
+        assert!(
+            matches!(err, ChatPreviewError::InvalidPath { .. }),
+            "expected InvalidPath for relative output_path, got: {err:?}"
+        );
     }
 }

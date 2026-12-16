@@ -22,7 +22,9 @@ use crate::canvas_transform::{
     ViewportEffectSiteMetrics, apply_preview_transform_to_scene, compute_layer_bounds,
     compute_selected_layer_overlay, hit_test_scale_handle, layer_natural_size,
 };
-use crate::chat::{ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatPreviewWorker};
+use crate::chat::{
+    BoundedPreviewCache, ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatPreviewWorker,
+};
 use crate::chat_view::{ChatHost, view_acp_chat_body, view_acp_chat_composer};
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
@@ -103,6 +105,7 @@ const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_TIMELINE_PIXELS: usize = 256;
 const MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS: usize = 64;
+const MAX_FAILED_CHAT_PREVIEWS: usize = 256;
 
 /// Custom application launch options parsed from `rune::extra_args()`.
 #[derive(Clone, Debug, Default)]
@@ -328,11 +331,12 @@ pub(crate) struct ShellState {
     active_safe_zone_preset: Option<ResolvedSafeZonePreset>,
     chat: ChatPaneState,
     chat_input: TextEdit,
+    chat_bootstrapped: bool,
+    chat_submit_pending: bool,
+    chat_pending_prompt: Option<String>,
     chat_preview_wakeup: WakeupSlot,
     chat_preview_worker: ChatPreviewWorker,
-    chat_preview_pixels: HashMap<ChatPreviewKey, Pixels>,
-    chat_preview_in_flight: HashSet<ChatPreviewKey>,
-    chat_preview_failed: HashSet<ChatPreviewKey>,
+    chat_preview_cache: BoundedPreviewCache<Pixels>,
 }
 
 impl ViewportHost for ShellState {
@@ -505,17 +509,22 @@ impl ShellState {
             active_safe_zone_preset: None,
             chat,
             chat_input,
+            chat_bootstrapped: false,
+            chat_submit_pending: false,
+            chat_pending_prompt: None,
             chat_preview_wakeup,
             chat_preview_worker,
-            chat_preview_pixels: HashMap::new(),
-            chat_preview_in_flight: HashSet::new(),
-            chat_preview_failed: HashSet::new(),
+            chat_preview_cache: BoundedPreviewCache::new(
+                MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS,
+                MAX_FAILED_CHAT_PREVIEWS,
+            ),
         };
 
         if let Some(ev) = initial_event {
             state.apply_bridge_event(ev);
         }
         state.bootstrap_chat_state();
+        state.chat_bootstrapped = true;
         state.refresh_active_canvas();
         state.refresh_live_metrics();
         state.refresh_video_live_hud();
@@ -523,7 +532,7 @@ impl ShellState {
     }
 
     fn bootstrap_chat_state(&mut self) {
-        if !matches!(self.status, DaemonStatus::Connected { .. }) {
+        if !matches!(self.status, DaemonStatus::Connected { .. }) || self.active_mirror.is_none() {
             return;
         }
         let cmd = BridgeCommand::LoadChatState {
@@ -548,16 +557,18 @@ impl ShellState {
         else {
             return;
         };
-        let jobs = self.chat.collect_preview_jobs(&project_dir);
+        let mut jobs = self.chat.collect_preview_jobs(&project_dir);
+        let max_pixels = self.chat_preview_cache.max_pixels();
+        let start = jobs.len().saturating_sub(max_pixels);
+        if start > 0 {
+            let _ = jobs.drain(..start);
+        }
         let mut missing = Vec::new();
         for job in jobs {
-            if self.chat_preview_pixels.contains_key(&job.key)
-                || self.chat_preview_in_flight.contains(&job.key)
-                || self.chat_preview_failed.contains(&job.key)
-            {
+            if self.chat_preview_cache.is_tracked(&job.key) {
                 continue;
             }
-            self.chat_preview_in_flight.insert(job.key.clone());
+            self.chat_preview_cache.mark_in_flight(job.key.clone());
             missing.push(job);
         }
         if !missing.is_empty() {
@@ -569,16 +580,6 @@ impl ShellState {
                 let _ = self.drain_chat_preview_results();
             }
         }
-        if self.chat_preview_pixels.len() > MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS {
-            let active_keys: HashSet<ChatPreviewKey> = self
-                .chat
-                .collect_preview_jobs(&project_dir)
-                .into_iter()
-                .map(|j| j.key)
-                .collect();
-            self.chat_preview_pixels
-                .retain(|k, _| active_keys.contains(k));
-        }
     }
 
     fn drain_chat_preview_results(&mut self) -> bool {
@@ -588,13 +589,12 @@ impl ShellState {
         }
         let mut updated = false;
         for result in results {
-            let _ = self.chat_preview_in_flight.remove(&result.key);
             if !result.failed && result.width > 0 && result.height > 0 {
                 let pixels = Pixels::from_shared(result.width, result.height, result.rgba);
-                self.chat_preview_pixels.insert(result.key, pixels);
+                self.chat_preview_cache.insert_pixel(result.key, pixels);
                 updated = true;
             } else {
-                self.chat_preview_failed.insert(result.key);
+                self.chat_preview_cache.insert_failed(result.key);
                 updated = true;
             }
         }
@@ -624,6 +624,9 @@ impl ShellState {
                 self.command_registry = command_registry;
                 self.plugins_catalog = plugins_catalog;
                 self.error_banner = None;
+                self.chat_submit_pending = false;
+                self.chat_pending_prompt = None;
+                self.chat_preview_cache.clear_in_flight();
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -632,6 +635,11 @@ impl ShellState {
                     self.time_travel.clear_for_project_switch();
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
+                    self.chat.reset_for_project();
+                    if prev_dir.is_some() {
+                        self.chat.set_preferred_thread_id(None);
+                    }
+                    self.chat_preview_cache.clear_all();
                     if self.export_drawer.is_open()
                         && let Some(mirror) = &self.active_mirror
                     {
@@ -642,11 +650,24 @@ impl ShellState {
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
                 }
+                if self.chat_bootstrapped && new_dir.is_some() {
+                    self.bridge.send_async(BridgeCommand::LoadChatState {
+                        locale: self.catalog.active_locale().to_string(),
+                        preferred_thread_id: self
+                            .chat
+                            .preferred_thread_id()
+                            .map(ToOwned::to_owned),
+                    });
+                }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
             }
             BridgeEvent::Disconnected { reason } => {
+                self.chat_submit_pending = false;
+                self.chat_pending_prompt = None;
+                self.chat_preview_cache.clear_in_flight();
+                self.chat.mark_disconnected(Some(reason.clone()));
                 self.status = DaemonStatus::Disconnected(reason);
                 self.ws_live = false;
                 self.command_registry = None;
@@ -709,8 +730,9 @@ impl ShellState {
                     self.layout.selection_mut().selected_layer_id = None;
                     self.chat.reset_for_project();
                     self.chat.set_preferred_thread_id(None);
-                    self.chat_preview_in_flight.clear();
-                    self.chat_preview_failed.clear();
+                    self.chat_submit_pending = false;
+                    self.chat_pending_prompt = None;
+                    self.chat_preview_cache.clear_all();
                     if next_dir.is_some() {
                         self.bridge.send_async(BridgeCommand::LoadChatState {
                             locale: self.catalog.active_locale().to_string(),
@@ -882,6 +904,8 @@ impl ShellState {
                 ack,
                 prompt,
             } => {
+                self.chat_submit_pending = false;
+                self.chat_pending_prompt = None;
                 if self
                     .active_mirror
                     .as_ref()
@@ -952,6 +976,13 @@ impl ShellState {
                 let mut args = FluentArgs::new();
                 args.set("reason", localized_reason);
                 if kind == BridgeActionErrorKind::Chat {
+                    self.chat_submit_pending = false;
+                    if let Some(pending) = self.chat_pending_prompt.take()
+                        && self.chat_input.text.is_empty()
+                    {
+                        self.chat_input = TextEdit::default();
+                        self.chat_input.text = pending;
+                    }
                     self.chat.set_cancel_requested(false);
                     self.chat
                         .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
@@ -2567,12 +2598,16 @@ impl ChatHost for ShellState {
         self.headless
     }
 
+    fn chat_is_submit_pending(&self) -> bool {
+        self.chat_submit_pending
+    }
+
     fn chat_preview_pixels(&self, key: &ChatPreviewKey) -> Option<&Pixels> {
-        self.chat_preview_pixels.get(key)
+        self.chat_preview_cache.get_pixel(key)
     }
 
     fn chat_preview_failed(&self, key: &ChatPreviewKey) -> bool {
-        self.chat_preview_failed.contains(key)
+        self.chat_preview_cache.is_failed(key)
     }
 
     fn chat_select_profile(&mut self, profile: ChatAgentProfile) {
@@ -2594,19 +2629,21 @@ impl ChatHost for ShellState {
         });
     }
 
-    fn chat_toggle_step(&mut self, tool_call_id: String) {
-        let _ = self.chat.toggle_step_expanded(&tool_call_id);
+    fn chat_toggle_step(&mut self, step_expand_key: String) {
+        let _ = self.chat.toggle_step_expanded(&step_expand_key);
     }
 
     fn chat_submit_prompt(&mut self) {
-        if self.active_mirror.is_none() || self.chat.is_turn_running() {
+        if self.active_mirror.is_none() || self.chat.is_turn_running() || self.chat_submit_pending {
             return;
         }
         let trimmed = self.chat_input.text.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
-        self.chat_input.text.clear();
+        self.chat_input = TextEdit::default();
+        self.chat_submit_pending = true;
+        self.chat_pending_prompt = Some(trimmed.clone());
         self.chat.set_chat_error(None);
         let existing_thread_id = self.chat.active_thread().map(|t| t.id.clone());
         let create_thread_id = if existing_thread_id.is_none() {
@@ -6426,4 +6463,204 @@ pub fn run_shell() {
     App::new_with(spec, move || ShellState::new(config.clone(), headless))
         .compositor(ViewportCompositor::new())
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{ChatThread, ChatTurnStatus};
+    use crate::daemon::ChatPromptAck;
+    use zonda_doc::Project;
+
+    fn make_test_mirror(dir: &Path, title: &str) -> ReadOnlyMirror {
+        let project = Project::new(title, "2026-12-15T00:00:00Z").expect("test project");
+        ReadOnlyMirror::from_parts(dir.to_path_buf(), 1, project)
+    }
+
+    fn make_disconnected_shell(preferred_thread: Option<&str>) -> ShellState {
+        let config = LaunchConfig {
+            runtime_dir: Some(PathBuf::from("/nonexistent/../invalid")),
+            chat_profile: Some(ChatAgentProfile::Mock),
+            chat_thread: preferred_thread.map(str::to_string),
+            ..LaunchConfig::default()
+        };
+        ShellState::new(config, false)
+    }
+
+    fn make_test_thread(project_dir: &Path, id: &str, profile: ChatAgentProfile) -> ChatThread {
+        ChatThread {
+            schema_version: 1,
+            id: id.to_string(),
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            profile,
+            title: Some("QA Thread".to_string()),
+            created_at: "2026-12-15T00:00:00Z".to_string(),
+            updated_at: "2026-12-15T00:00:00Z".to_string(),
+            turns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn disconnect_clears_streaming_pending_submit_and_in_flight_previews_and_reconnect_resets_project()
+    {
+        let mut state = make_disconnected_shell(Some("thread-cli"));
+        assert!(state.chat_bootstrapped);
+        assert_eq!(state.chat.preferred_thread_id(), Some("thread-cli"));
+
+        let proj_a = PathBuf::from("/tmp/zonda-test-proj-a");
+        let proj_b = PathBuf::from("/tmp/zonda-test-proj-b");
+
+        // Async initial connect from None -> proj_a preserves CLI preferred_thread_id.
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 9001,
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&proj_a, "Proj A")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(state.chat.preferred_thread_id(), Some("thread-cli"));
+
+        // Seed an active running turn, pending submit, cached pixel, and in-flight preview.
+        state
+            .chat
+            .select_loaded_thread(make_test_thread(&proj_a, "thread-cli", ChatAgentProfile::Mock));
+        state.chat.begin_optimistic_turn(
+            "thread-cli",
+            "turn-1",
+            1,
+            "check frame".to_string(),
+            "2026-12-15T00:00:01Z".to_string(),
+        );
+        state.chat_submit_pending = true;
+        state.chat_pending_prompt = Some("check frame".to_string());
+        let key_a = ChatPreviewKey {
+            project_dir: proj_a.clone(),
+            path_key: ".zonda/cache/qa/a.png".to_string(),
+            sha256: None,
+        };
+        let key_inflight = ChatPreviewKey {
+            project_dir: proj_a.clone(),
+            path_key: ".zonda/cache/qa/b.png".to_string(),
+            sha256: None,
+        };
+        state
+            .chat_preview_cache
+            .insert_pixel(key_a.clone(), Pixels::from_shared(1, 1, Arc::from([255u8; 4])));
+        state.chat_preview_cache.mark_in_flight(key_inflight);
+        assert!(state.chat.is_turn_running());
+
+        // Disconnect must clear pending submit, in-flight previews, and Running status.
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon exited".to_string(),
+        });
+        assert!(!state.chat_submit_pending);
+        assert!(state.chat_pending_prompt.is_none());
+        assert_eq!(state.chat_preview_cache.in_flight_len(), 0);
+        assert!(!state.chat.is_turn_running());
+        assert_eq!(
+            state.chat.active_thread().expect("thread").turns[0].status,
+            ChatTurnStatus::Failed
+        );
+
+        // Reconnecting onto a different project clears cached preview pixels and chat state.
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 43,
+            port: 9002,
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&proj_b, "Proj B")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(state.chat_preview_cache.pixel_len(), 0);
+        assert!(state.chat.active_thread().is_none());
+        assert!(state.chat.preferred_thread_id().is_none());
+    }
+
+    #[test]
+    fn chat_submit_pending_guard_prevents_duplicates_and_recovers_prompt_on_chat_error() {
+        let mut state = make_disconnected_shell(None);
+        let proj = PathBuf::from("/tmp/zonda-test-submit");
+        state.active_mirror = Some(make_test_mirror(&proj, "Submit Proj"));
+        state.chat_input.text = "Render QA frame".to_string();
+
+        // First submit clears TextEdit cleanly and arms pending guard.
+        state.chat_submit_prompt();
+        assert!(state.chat_is_submit_pending());
+        assert!(state.chat_input.text.is_empty());
+
+        // Second submit while pending is ignored (leaves newly typed text untouched).
+        state.chat_input.text = "duplicate".to_string();
+        state.chat_submit_prompt();
+        assert_eq!(state.chat_input.text, "duplicate");
+        assert!(state.chat_is_submit_pending());
+
+        // If composer is empty when ActionError::Chat arrives, original prompt is restored.
+        state.chat_input = TextEdit::default();
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::Chat,
+            reason: "agent spawn failed".to_string(),
+        });
+        assert!(!state.chat_is_submit_pending());
+        assert_eq!(state.chat_input.text, "Render QA frame");
+        assert!(state.chat.chat_error().is_some());
+
+        // Resubmit succeeds and ChatPromptSubmitted clears the pending guard.
+        state.chat_submit_prompt();
+        assert!(state.chat_is_submit_pending());
+        let thread = make_test_thread(&proj, "thread-1", ChatAgentProfile::Mock);
+        state.apply_bridge_event(BridgeEvent::ChatPromptSubmitted {
+            project_dir: proj.clone(),
+            thread,
+            threads: Vec::new(),
+            ack: ChatPromptAck {
+                project_dir: proj.to_string_lossy().into_owned(),
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                turn_index: 1,
+            },
+            prompt: "Render QA frame".to_string(),
+        });
+        assert!(!state.chat_is_submit_pending());
+        assert!(state.chat.is_turn_running());
+    }
+
+    #[test]
+    fn preview_cache_hard_caps_textures_and_clears_on_project_switch() {
+        let mut state = make_disconnected_shell(None);
+        let proj_a = PathBuf::from("/tmp/zonda-test-cache-a");
+        let proj_b = PathBuf::from("/tmp/zonda-test-cache-b");
+        state.active_mirror = Some(make_test_mirror(&proj_a, "Cache A"));
+
+        for idx in 0..(MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS + 12) {
+            let key = ChatPreviewKey {
+                project_dir: proj_a.clone(),
+                path_key: format!(".zonda/cache/qa/frame_{idx}.png"),
+                sha256: None,
+            };
+            state
+                .chat_preview_cache
+                .insert_pixel(key, Pixels::from_shared(1, 1, Arc::from([128u8; 4])));
+        }
+        assert_eq!(
+            state.chat_preview_cache.pixel_len(),
+            MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS
+        );
+
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&proj_b, "Cache B")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(state.chat_preview_cache.pixel_len(), 0);
+        assert_eq!(state.chat_preview_cache.failed_len(), 0);
+        assert_eq!(state.chat_preview_cache.in_flight_len(), 0);
+    }
 }
