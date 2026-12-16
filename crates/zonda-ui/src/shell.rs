@@ -527,6 +527,10 @@ impl ShellState {
                 {
                     self.time_travel.set_snapshots(snapshots);
                 }
+                if self.palette.is_open() {
+                    self.refresh_palette_items();
+                }
+                return;
             }
             BridgeEvent::SnapshotCreated {
                 project_dir,
@@ -5115,9 +5119,64 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         .description(ViewRebuildCounter::format_tree_marker(rebuilds))
         .w_full()
         .h_full()
-        .fill(t.bg_canvas)
-        .child(view_top_bar(s))
-        .child(body);
+        .fill(t.bg_canvas);
+
+    // Pre-warm the Command Palette's cold font sizes into Rune's glyph atlas during the initial
+    // startup frame (placed underneath workspace chrome in z-order so it never intercepts clicks),
+    // keeping the first Ctrl+Shift+P keypress comfortably inside the 8.33 ms 120Hz frame budget.
+    if !s.palette.is_open() {
+        const WARMUP_GLYPHS: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:.-+()…↑↓·↵";
+        root = root.child(
+            col()
+                .key("palette-glyph-warmup")
+                .absolute(0.0, 0.0)
+                .w(420.0)
+                .a11y_hidden()
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.0, 500.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.0, 600.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(14.0, 500.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.0, 400.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    root = root.child(view_top_bar(s)).child(body);
 
     if s.time_travel.is_open() {
         root = root.child(view_time_travel_drawer(s));

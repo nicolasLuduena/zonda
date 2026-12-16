@@ -14,13 +14,14 @@ use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, RgbaImageBuffer, compare_rgba_images,
 };
 use zonda_time::{FrameRate, Rational, Ticks};
-use zonda_ui::daemon::DaemonConnection;
+use zonda_ui::daemon::{CommandRegistryResponse, DaemonConnection};
 use zonda_ui::i18n::I18nCatalog;
+use zonda_ui::palette::{PaletteAction, build_palette_items};
 use zonda_ui::playback::{VideoPlaybackController, WakeupSlot};
 use zonda_ui::safe_zones::{
-    PLATFORM_PRESET_EXT_NAMESPACE, SAFE_ZONE_INDICATOR_KEY, SAFE_ZONE_TOGGLE_BTN_KEY,
-    SafeZoneRects, SafeZoneSource, build_guide_overlay_config, compute_scaled_safe_zones,
-    format_safe_zone_indicator_label, parse_applied_preset_metadata,
+    PALETTE_CMD_TOGGLE_SAFE_ZONES_ID, PLATFORM_PRESET_EXT_NAMESPACE, SAFE_ZONE_INDICATOR_KEY,
+    SAFE_ZONE_TOGGLE_BTN_KEY, SafeZoneRects, SafeZoneSource, build_guide_overlay_config,
+    compute_scaled_safe_zones, format_safe_zone_indicator_label, parse_applied_preset_metadata,
     resolve_composition_safe_zones,
 };
 use zonda_ui::viewport::{
@@ -359,6 +360,36 @@ fn adversarial_oversized_deep_and_schema_tampered_preset_ext_rejected_without_pa
         .expect("safe aspect fallback");
     assert_eq!(fallback.source, SafeZoneSource::InferredCanvasAspect);
     assert_eq!(fallback.aspect_ratio, "16:9");
+}
+
+#[test]
+fn command_palette_gates_safe_zone_toggle_on_active_project_when_connected() {
+    let catalog = I18nCatalog::bundled().expect("bundled catalog");
+    let no_project_registry = CommandRegistryResponse {
+        commands: Vec::new(),
+        projects: Vec::new(),
+        active_project: None,
+    };
+    let no_proj_items = build_palette_items(&catalog, Some(&no_project_registry), &[], None);
+    assert!(
+        !no_proj_items
+            .iter()
+            .any(|i| i.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID),
+        "connected empty-workspace palette must omit ToggleSafeZones when no project is active"
+    );
+
+    let active_proj_items = build_palette_items(
+        &catalog,
+        Some(&no_project_registry),
+        &[],
+        Some(Path::new("/tmp/zonda-demo")),
+    );
+    let safe_item = active_proj_items
+        .iter()
+        .find(|i| i.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID)
+        .expect("connected active-project palette must include ToggleSafeZones");
+    assert!(safe_item.enabled);
+    assert_eq!(safe_item.action, PaletteAction::ToggleSafeZones);
 }
 
 #[test]
