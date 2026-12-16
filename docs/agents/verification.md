@@ -61,6 +61,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_copy_doc_ws_sync.rs`
 - `crates/zondad/tests/acceptance_timeline_edit_mirror_sync.rs`
 - `crates/zondad/tests/acceptance_command_registry.rs`
+- `crates/zondad/tests/acceptance_command_registry_brand_presets.rs`
 - `crates/zonda-ui/tests/acceptance_i18n_and_theme.rs`
 - `crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs`
 - `crates/zonda-ui/tests/acceptance_headless_shell.rs`
@@ -74,6 +75,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_command_palette.rs`
 - `crates/zonda-ui/tests/acceptance_headless_command_palette.rs`
 - `crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs`
+- `crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs`
 
 ## Threat model and adversarial checks
 
