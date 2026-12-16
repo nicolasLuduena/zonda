@@ -761,8 +761,8 @@ fn copy_doc_editor_state_transactions_draft_sync_external_updates_and_adversaria
             label: "Seed copy docs".to_string(),
             kind: zonda_proto::DiffKind::Commit,
             ops: vec![DiffOp::DocumentReplaced {
-                previous_project: Box::new(project.clone()),
-                next_project: Box::new(project.clone()),
+                previous: Box::new(project.clone()),
+                next: Box::new(project.clone()),
                 previous_copy_docs: BTreeMap::new(),
                 next_copy_docs: initial_docs.clone(),
             }],
