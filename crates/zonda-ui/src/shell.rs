@@ -1737,7 +1737,9 @@ impl ShellState {
 
         if !missing_jobs.is_empty() {
             self.timeline_cache_worker.submit_jobs(missing_jobs);
-            if self.headless {
+            // Block synchronously only during pre-frame-0 startup so initial snapshots have
+            // warmed filmstrips/waveforms without stalling subsequent 120Hz poll() frames.
+            if self.headless && self.view_rebuilds.count() == 0 {
                 let _ = self
                     .timeline_cache_worker
                     .wait_until_idle(HEADLESS_CACHE_TIMEOUT);

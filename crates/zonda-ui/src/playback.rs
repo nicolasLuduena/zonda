@@ -614,8 +614,8 @@ impl VideoPlaybackController {
 
         let cache_key = yuv_layer_cache_key(&vid.track_id, &vid.clip_id);
         let needs_reopen = self.decoder.is_none()
-            || self.active_source_path.as_deref() != Some(resolved_path.as_path())
-            || self.active_cache_key.as_deref() != Some(cache_key.as_str());
+            || self.active_source_path.as_deref() != Some(resolved_path.as_path());
+        let cache_key_changed = self.active_cache_key.as_deref() != Some(cache_key.as_str());
 
         if needs_reopen {
             if let Some(mut old) = self.decoder.take() {
@@ -639,6 +639,14 @@ impl VideoPlaybackController {
                     return;
                 }
             }
+        } else if cache_key_changed {
+            // Same underlying source file (e.g., clip split or transcript cut): reuse the running
+            // decoder without reopening FFmpeg, and bump stream_generation so the compositor
+            // uploads the frame under the new clip's GPU texture cache key.
+            self.stream_generation = self.stream_generation.saturating_add(1);
+            self.active_cache_key = Some(cache_key.clone());
+            self.active_clip_id = Some(vid.clip_id.clone());
+            self.last_requested_source_frame = None;
         }
 
         let Some(decoder) = self.decoder.as_ref() else {
@@ -652,7 +660,7 @@ impl VideoPlaybackController {
             .unwrap_or(0);
         let request_key = (cache_key, source_frame_idx);
 
-        if force_seek || needs_reopen {
+        if force_seek || needs_reopen || cache_key_changed {
             self.last_requested_source_frame = Some(request_key);
             decoder.request_seek(vid.source_time);
             if self.headless && settle_headless {
