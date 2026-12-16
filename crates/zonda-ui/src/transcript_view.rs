@@ -1,4 +1,3 @@
-use rune::tok::motion;
 use rune::{El, LiveText, Spring, Tx, col, el, row, text};
 use zonda_proto::TranscriptCutMode;
 use zonda_time::Ticks;
@@ -753,7 +752,7 @@ fn view_word_list<S: TranscriptHost>(
             )
             .items_center()
             .gap(8.0)
-            .motion(motion::SNAPPY)
+            .motion(Spring::NONE)
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 s.transcript_click_word(idx, seek_tick);

@@ -353,7 +353,7 @@ impl VideoPlaybackController {
         self.playhead = clamp_playhead(self.playhead, self.meta.duration);
         if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
             self.evaluated_frame = frame;
-            self.sync_decoder_for_current_frame_ex(project, revision_changed, true);
+            self.sync_decoder_for_current_frame_ex(project, revision_changed, false);
         }
         true
     }
@@ -462,6 +462,21 @@ impl VideoPlaybackController {
         if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
             self.evaluated_frame = frame;
             self.sync_decoder_for_current_frame(project, true);
+        }
+    }
+
+    /// Seeks the playhead to `target` ticks (clamped to `[0, duration]`) via `zonda-media`'s
+    /// coalesced `pending_seek` mailbox without blocking the 120Hz UI thread.
+    pub(crate) fn seek_to_nonblocking(&mut self, project: &Project, target: Ticks) {
+        self.playing = false;
+        self.scrubbing = false;
+        let clamped = clamp_playhead(target, self.meta.duration);
+        self.playhead = clamped;
+        self.play_anchor_ticks = clamped;
+        self.play_anchor_t = None;
+        if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
+            self.evaluated_frame = frame;
+            self.sync_decoder_for_current_frame_ex(project, true, false);
         }
     }
 

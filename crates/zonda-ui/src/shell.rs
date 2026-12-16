@@ -3753,7 +3753,7 @@ impl TranscriptHost for ShellState {
         let _ = self.transcript_panel.click_word(word_index, seek_tick, false);
         self.transcript_panel.set_notice(None);
         if let (Some(mirror), Some(video)) = (&self.active_mirror, self.video_playback.as_mut()) {
-            let _ = video.scrub_to_coalesced(mirror.project(), seek_tick, true);
+            video.seek_to_nonblocking(mirror.project(), seek_tick);
             self.refresh_video_live_hud();
         }
     }
@@ -4893,8 +4893,9 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                 })
                 .hover_fill(t.bg_surface_hover)
                 .center()
-                .motion(motion::SNAPPY)
-                .on_press(move |s: &mut ShellState| {
+                .motion(Spring::NONE)
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
                     s.layout.selection_mut().active_chat_tab = tab;
                 })
                 .child(
