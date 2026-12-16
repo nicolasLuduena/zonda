@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,10 @@ use crate::chat::{
     BoundedPreviewCache, ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatPreviewWorker,
 };
 use crate::chat_view::{ChatHost, view_acp_chat_body, view_acp_chat_composer};
+use crate::copy_doc_editor::{
+    CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, is_copy_doc_save_shortcut,
+    resolve_active_deliverable_id, view_copy_doc_editor_pane,
+};
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
     DaemonPaths, ReadOnlyMirror, RegistryEntry,
@@ -69,9 +74,7 @@ use crate::time_travel::{
     TIME_TRAVEL_LABEL_INPUT_KEY, TimeTravelState, checkpoint_label_error_key,
     localize_client_error_reason, snapshot_id_error_key,
 };
-use crate::time_travel_view::{
-    is_time_travel_shortcut, view_copy_docs_panel, view_time_travel_drawer,
-};
+use crate::time_travel_view::{is_time_travel_shortcut, view_time_travel_drawer};
 use crate::timeline::{
     SelectedTimelineClip, TimelineLaneKind, build_move_clip_transaction,
     build_ripple_delete_clip_transaction, build_split_clip_transaction, build_timeline_snapshot,
@@ -276,6 +279,17 @@ enum DaemonStatus {
     Disconnected(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingCopyNotice {
+    Saved {
+        path: String,
+        expected_content: String,
+    },
+    TemplateInserted {
+        template_name: String,
+    },
+}
+
 pub(crate) struct ShellState {
     pub(crate) catalog: I18nCatalog,
     pub(crate) theme: DirectionCTheme,
@@ -287,6 +301,13 @@ pub(crate) struct ShellState {
     pub(crate) active_mirror: Option<ReadOnlyMirror>,
     command_registry: Option<CommandRegistryResponse>,
     plugins_catalog: Option<BrandPresetsCatalog>,
+    pub(crate) social_copy_catalog: Option<SocialCopyCatalog>,
+    pub(crate) copy_doc_editor: CopyDocEditorState,
+    pub(crate) copy_doc_edit: TextEdit,
+    pub(crate) copy_doc_edit_pending_sync: bool,
+    pub(crate) copy_doc_metrics_cache: RefCell<CopyDocMetricsCache>,
+    pending_select_copy_doc_id: Option<String>,
+    pending_copy_notice: Option<PendingCopyNotice>,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
@@ -390,9 +411,8 @@ impl ShellState {
         let mut catalog = I18nCatalog::bundled().unwrap_or_else(|_| {
             // Bundled en/es `.ftl` files are statically embedded and verified by unit tests;
             // fall back to a minimal empty en catalog only if corrupted.
-            I18nCatalog::from_sources([("en", "app-brand-name = Zonda\n")]).unwrap_or_else(|_| {
-                std::process::abort()
-            })
+            I18nCatalog::from_sources([("en", "app-brand-name = Zonda\n")])
+                .unwrap_or_else(|_| std::process::abort())
         });
 
         if let Some(tag) = config.locale.as_deref() {
@@ -466,6 +486,13 @@ impl ShellState {
             active_mirror: None,
             command_registry: None,
             plugins_catalog: None,
+            social_copy_catalog: None,
+            copy_doc_editor: CopyDocEditorState::new(),
+            copy_doc_edit: TextEdit::default(),
+            copy_doc_edit_pending_sync: false,
+            copy_doc_metrics_cache: RefCell::new(CopyDocMetricsCache::default()),
+            pending_select_copy_doc_id: None,
+            pending_copy_notice: None,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
@@ -534,6 +561,7 @@ impl ShellState {
         state.bootstrap_chat_state();
         state.chat_bootstrapped = true;
         state.refresh_active_canvas();
+        state.sync_copy_doc_editor(true);
         state.refresh_live_metrics();
         state.refresh_video_live_hud();
         state
@@ -614,6 +642,8 @@ impl ShellState {
             .active_mirror
             .as_ref()
             .map(|m| m.project_dir().to_path_buf());
+        let mut force_copy_sync = false;
+        let mut confirmed_copy_notice: Option<String> = None;
         match event {
             BridgeEvent::Connected {
                 pid,
@@ -623,6 +653,7 @@ impl ShellState {
                 ws_live,
                 command_registry,
                 plugins_catalog,
+                social_copy_catalog,
                 snapshots,
             } => {
                 self.status = DaemonStatus::Connected { pid, port };
@@ -631,6 +662,7 @@ impl ShellState {
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.plugins_catalog = plugins_catalog;
+                self.social_copy_catalog = social_copy_catalog;
                 self.error_banner = None;
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
@@ -641,6 +673,11 @@ impl ShellState {
                     .map(|m| m.project_dir().to_path_buf());
                 if prev_dir != new_dir {
                     self.time_travel.clear_for_project_switch();
+                    self.copy_doc_editor.clear_for_project_switch();
+                    self.copy_doc_edit = TextEdit::default();
+                    self.copy_doc_edit_pending_sync = false;
+                    self.pending_select_copy_doc_id = None;
+                    self.pending_copy_notice = None;
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.chat.reset_for_project();
@@ -658,6 +695,7 @@ impl ShellState {
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
                     self.layers_panel.reset();
+                    force_copy_sync = true;
                 }
                 if self.chat_bootstrapped && new_dir.is_some() {
                     self.bridge.send_async(BridgeCommand::LoadChatState {
@@ -681,10 +719,14 @@ impl ShellState {
                 self.ws_live = false;
                 self.command_registry = None;
                 self.plugins_catalog = None;
+                self.social_copy_catalog = None;
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
                 let _ = self.canvas_manipulation.cancel_drag();
                 self.pending_layer_preview = None;
+                self.pending_select_copy_doc_id = None;
+                self.pending_copy_notice = None;
+                self.copy_doc_edit_pending_sync = false;
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
@@ -692,6 +734,7 @@ impl ShellState {
                 ws_live,
                 command_registry,
                 plugins_catalog,
+                social_copy_catalog,
                 snapshots,
             } => {
                 let prev_dir = self
@@ -731,10 +774,18 @@ impl ShellState {
                 if project_changed || plugins_catalog.is_some() {
                     self.plugins_catalog = plugins_catalog;
                 }
+                if project_changed || social_copy_catalog.is_some() {
+                    self.social_copy_catalog = social_copy_catalog;
+                }
                 self.error_banner = None;
                 self.time_travel.set_error(None);
                 if project_changed {
                     self.time_travel.clear_for_project_switch();
+                    self.copy_doc_editor.clear_for_project_switch();
+                    self.copy_doc_edit = TextEdit::default();
+                    self.copy_doc_edit_pending_sync = false;
+                    self.pending_select_copy_doc_id = None;
+                    self.pending_copy_notice = None;
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
@@ -749,6 +800,7 @@ impl ShellState {
                             preferred_thread_id: None,
                         });
                     }
+                    force_copy_sync = true;
                 }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -763,9 +815,13 @@ impl ShellState {
             }
             BridgeEvent::PluginsLoaded {
                 catalog,
+                social_copy_catalog,
                 command_registry,
             } => {
                 self.plugins_catalog = Some(catalog);
+                if let Some(sc) = social_copy_catalog {
+                    self.social_copy_catalog = Some(sc);
+                }
                 if let Some(reg) = command_registry {
                     self.command_registry = Some(reg);
                 }
@@ -776,11 +832,39 @@ impl ShellState {
                 ws_live,
                 command_registry,
                 snapshots,
+                force_copy_sync: event_force_copy_sync,
             } => {
+                match self.pending_copy_notice.as_ref() {
+                    Some(PendingCopyNotice::Saved {
+                        path,
+                        expected_content,
+                    }) if mirror.copy_docs().get(path).map(String::as_str)
+                        == Some(expected_content.as_str()) =>
+                    {
+                        let mut args = FluentArgs::new();
+                        args.set("path", path.clone());
+                        confirmed_copy_notice =
+                            Some(self.catalog.lookup_args("copy-doc-saved-notice", &args));
+                        self.pending_copy_notice = None;
+                    }
+                    Some(PendingCopyNotice::TemplateInserted { template_name })
+                        if event_force_copy_sync =>
+                    {
+                        let mut args = FluentArgs::new();
+                        args.set("name", template_name.clone());
+                        confirmed_copy_notice = Some(
+                            self.catalog
+                                .lookup_args("copy-doc-template-inserted-notice", &args),
+                        );
+                        self.pending_copy_notice = None;
+                    }
+                    _ => {}
+                }
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.time_travel.set_error(None);
+                force_copy_sync = event_force_copy_sync;
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
@@ -812,7 +896,9 @@ impl ShellState {
                 {
                     let mut args = FluentArgs::new();
                     args.set("label", snapshot.label.clone());
-                    let notice = self.catalog.lookup_args("time-travel-created-notice", &args);
+                    let notice = self
+                        .catalog
+                        .lookup_args("time-travel-created-notice", &args);
                     let snap_id = snapshot.snapshot_id.clone();
                     self.time_travel.insert_newest_snapshot(snapshot);
                     self.time_travel.select_snapshot(snap_id);
@@ -843,6 +929,8 @@ impl ShellState {
                     .catalog
                     .lookup_args("time-travel-restored-notice", &args);
                 self.time_travel.set_notice(Some(notice));
+                self.pending_copy_notice = None;
+                force_copy_sync = true;
             }
             BridgeEvent::ExportJobsLoaded { jobs } => {
                 if let Some(active_dir) = self.active_mirror.as_ref().map(|m| m.project_dir()) {
@@ -1007,6 +1095,7 @@ impl ShellState {
                     BridgeActionErrorKind::FetchPlugins => "plugins-fetch-failed",
                     BridgeActionErrorKind::ApplyBrandKit => "brand-kit-apply-failed",
                     BridgeActionErrorKind::ApplyPlatformPreset => "platform-preset-apply-failed",
+                    BridgeActionErrorKind::InstantiateCopyTemplate => "copy-doc-template-failed",
                     BridgeActionErrorKind::Transaction => "tx-dispatch-failed",
                     BridgeActionErrorKind::FetchSnapshots => "time-travel-fetch-failed",
                     BridgeActionErrorKind::CreateSnapshot => "time-travel-create-failed",
@@ -1025,14 +1114,23 @@ impl ShellState {
                         | BridgeActionErrorKind::Undo
                         | BridgeActionErrorKind::Redo
                 ) {
-                    self.time_travel.set_error(Some(msg));
+                    self.time_travel.set_error(Some(msg.clone()));
+                }
+                if kind == BridgeActionErrorKind::InstantiateCopyTemplate {
+                    self.copy_doc_editor.set_error_message(Some(msg));
                 }
                 self.pending_select_page_id = None;
+                self.pending_select_copy_doc_id = None;
+                self.pending_copy_notice = None;
                 self.pending_layer_preview = None;
                 self.deliverables_panel.clear_pending_select();
             }
         }
         self.refresh_active_canvas();
+        self.sync_copy_doc_editor(force_copy_sync);
+        if let Some(notice) = confirmed_copy_notice {
+            self.copy_doc_editor.set_status_notice(Some(notice));
+        }
         if self.export_drawer.is_open()
             && let Some(mirror) = &self.active_mirror
         {
@@ -1284,8 +1382,10 @@ impl ShellState {
         let frame_idx = video.current_frame_index();
         let mut frame_args = FluentArgs::new();
         frame_args.set("frame", format!("{frame_idx:04}"));
-        self.live_frame_badge
-            .set(self.catalog.lookup_args("video-hud-frame-badge", &frame_args));
+        self.live_frame_badge.set(
+            self.catalog
+                .lookup_args("video-hud-frame-badge", &frame_args),
+        );
 
         let status_key = if video.is_playing() {
             "transport-status-playing"
@@ -1357,9 +1457,12 @@ impl ShellState {
         self.selected_timeline_clip = None;
         self.canvas_manipulation.clear_selection();
         self.pending_layer_preview = None;
+        self.pending_select_copy_doc_id = None;
+        self.pending_copy_notice = None;
         self.layout.selection_mut().selected_layer_id = None;
         self.layers_panel.reset();
         self.refresh_active_canvas();
+        self.sync_copy_doc_editor(false);
     }
 
     pub(crate) fn active_deliverable_item(&self) -> Option<DeliverableListItem> {
@@ -1597,9 +1700,11 @@ impl ShellState {
         };
         let comp_id = video.meta().composition_id.clone();
         let playhead = video.playhead();
-        let Some(sel) =
-            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
-        else {
+        let Some(sel) = resolve_selected_clip(
+            mirror.project(),
+            &comp_id,
+            self.selected_timeline_clip.as_ref(),
+        ) else {
             return;
         };
         if sel.is_audio {
@@ -1625,17 +1730,23 @@ impl ShellState {
         };
         let comp_id = video.meta().composition_id.clone();
         let playhead = video.playhead();
-        let Some(sel) =
-            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
-        else {
+        let Some(sel) = resolve_selected_clip(
+            mirror.project(),
+            &comp_id,
+            self.selected_timeline_clip.as_ref(),
+        ) else {
             return;
         };
         if sel.is_audio {
             return;
         }
-        let Some(target_in) =
-            resolve_trim_in_target(mirror.project(), &comp_id, &sel.track_id, &sel.clip_id, playhead)
-        else {
+        let Some(target_in) = resolve_trim_in_target(
+            mirror.project(),
+            &comp_id,
+            &sel.track_id,
+            &sel.clip_id,
+            playhead,
+        ) else {
             return;
         };
         let tx_label = self.catalog.lookup("timeline-tx-trim-in");
@@ -1657,9 +1768,11 @@ impl ShellState {
         };
         let comp_id = video.meta().composition_id.clone();
         let playhead = video.playhead();
-        let Some(sel) =
-            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
-        else {
+        let Some(sel) = resolve_selected_clip(
+            mirror.project(),
+            &comp_id,
+            self.selected_timeline_clip.as_ref(),
+        ) else {
             return;
         };
         if sel.is_audio {
@@ -1692,9 +1805,11 @@ impl ShellState {
             return;
         };
         let comp_id = video.meta().composition_id.clone();
-        let Some(sel) =
-            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
-        else {
+        let Some(sel) = resolve_selected_clip(
+            mirror.project(),
+            &comp_id,
+            self.selected_timeline_clip.as_ref(),
+        ) else {
             return;
         };
         if sel.is_audio {
@@ -1728,9 +1843,11 @@ impl ShellState {
             return;
         };
         let comp_id = video.meta().composition_id.clone();
-        let Some(sel) =
-            resolve_selected_clip(mirror.project(), &comp_id, self.selected_timeline_clip.as_ref())
-        else {
+        let Some(sel) = resolve_selected_clip(
+            mirror.project(),
+            &comp_id,
+            self.selected_timeline_clip.as_ref(),
+        ) else {
             return;
         };
         if sel.is_audio {
@@ -1754,6 +1871,7 @@ impl ShellState {
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
         self.refresh_active_canvas();
+        self.sync_copy_doc_editor(false);
     }
 
     fn set_static_viewport_rect(&mut self, rect: [f32; 4]) {
@@ -1851,24 +1969,24 @@ impl ShellState {
 
                     // If a Layer is already selected and pointer lands within a corner scale handle,
                     // arm a scale drag; otherwise perform full Z-order hit-testing.
-                    let hit_handle = self
-                        .canvas_manipulation
-                        .selected_layer_id()
-                        .and_then(|sel_id| {
-                            let layer = page.layers.iter().find(|l| l.id == sel_id)?;
-                            if !layer.visible || layer.locked {
-                                return None;
-                            }
-                            let nat = layer_natural_size(proj, layer)?;
-                            let bounds = compute_layer_bounds(nat, layer.transform)?;
-                            let handle = hit_test_scale_handle(
-                                &bounds,
-                                &vp,
-                                [d.start_x, d.start_y],
-                                DEFAULT_HANDLE_HIT_RADIUS,
-                            )?;
-                            Some((sel_id.to_string(), handle))
-                        });
+                    let hit_handle =
+                        self.canvas_manipulation
+                            .selected_layer_id()
+                            .and_then(|sel_id| {
+                                let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+                                if !layer.visible || layer.locked {
+                                    return None;
+                                }
+                                let nat = layer_natural_size(proj, layer)?;
+                                let bounds = compute_layer_bounds(nat, layer.transform)?;
+                                let handle = hit_test_scale_handle(
+                                    &bounds,
+                                    &vp,
+                                    [d.start_x, d.start_y],
+                                    DEFAULT_HANDLE_HIT_RADIUS,
+                                )?;
+                                Some((sel_id.to_string(), handle))
+                            });
 
                     if let Some((sel_id, handle)) = hit_handle {
                         let _ = self.canvas_manipulation.begin_scale_handle_drag(
@@ -1925,9 +2043,9 @@ impl ShellState {
                 let Some(&corner_pt) = bounds.corners.get(handle.corner_index()) else {
                     return;
                 };
-                let _ = self.canvas_manipulation.begin_scale_handle_drag(
-                    proj, comp_id, page, &sel_id, handle, corner_pt,
-                );
+                let _ = self
+                    .canvas_manipulation
+                    .begin_scale_handle_drag(proj, comp_id, page, &sel_id, handle, corner_pt);
             }
             Phase::Move => {
                 self.apply_canvas_drag_delta([d.dx, d.dy]);
@@ -2188,11 +2306,7 @@ impl ShellState {
         if self.time_travel.is_open() {
             self.time_travel.close();
         }
-        let active_deliv = self
-            .layout
-            .selection()
-            .selected_deliverable_id
-            .clone();
+        let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
             .open(project_ref, active_deliv.as_deref());
@@ -2249,25 +2363,28 @@ impl ShellState {
                 {
                     let mut args = FluentArgs::new();
                     args.set("reason", reason);
-                    self.export_drawer.set_reveal_outcome(Some(RevealStatus::Failed(
-                        self.catalog.lookup_args("export-reveal-failed", &args),
-                    )));
+                    self.export_drawer
+                        .set_reveal_outcome(Some(RevealStatus::Failed(
+                            self.catalog.lookup_args("export-reveal-failed", &args),
+                        )));
                     return;
                 }
                 let shown = display_export_path(project_dir, &canonical_path)
                     .unwrap_or_else(|| "exports/".to_string());
                 let mut args = FluentArgs::new();
                 args.set("path", shown);
-                self.export_drawer.set_reveal_outcome(Some(RevealStatus::Ready(
-                    self.catalog.lookup_args("export-reveal-ready", &args),
-                )));
+                self.export_drawer
+                    .set_reveal_outcome(Some(RevealStatus::Ready(
+                        self.catalog.lookup_args("export-reveal-ready", &args),
+                    )));
             }
             Err(reason) => {
                 let mut args = FluentArgs::new();
                 args.set("reason", reason);
-                self.export_drawer.set_reveal_outcome(Some(RevealStatus::Failed(
-                    self.catalog.lookup_args("export-reveal-failed", &args),
-                )));
+                self.export_drawer
+                    .set_reveal_outcome(Some(RevealStatus::Failed(
+                        self.catalog.lookup_args("export-reveal-failed", &args),
+                    )));
             }
         }
     }
@@ -2391,9 +2508,7 @@ impl ShellState {
                 self.dispatch_bridge_command(BridgeCommand::FetchSnapshots);
             }
         }
-        if focus_input
-            && let Some(tx) = tx
-        {
+        if focus_input && let Some(tx) = tx {
             tx.focus(TIME_TRAVEL_LABEL_INPUT_KEY, false);
         }
     }
@@ -2436,7 +2551,9 @@ impl ShellState {
             let reason = self.catalog.lookup("time-travel-err-no-active-project");
             let mut args = FluentArgs::new();
             args.set("reason", reason);
-            let msg = self.catalog.lookup_args("time-travel-restore-failed", &args);
+            let msg = self
+                .catalog
+                .lookup_args("time-travel-restore-failed", &args);
             self.error_banner = Some(msg.clone());
             self.time_travel.set_error(Some(msg));
             return;
@@ -2445,7 +2562,9 @@ impl ShellState {
             let reason = self.catalog.lookup(err_key);
             let mut args = FluentArgs::new();
             args.set("reason", reason);
-            let msg = self.catalog.lookup_args("time-travel-restore-failed", &args);
+            let msg = self
+                .catalog
+                .lookup_args("time-travel-restore-failed", &args);
             self.error_banner = Some(msg.clone());
             self.time_travel.set_error(Some(msg));
             return;
@@ -2464,6 +2583,7 @@ impl ShellState {
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
+        self.pending_copy_notice = None;
         self.dispatch_bridge_command(BridgeCommand::Undo);
     }
 
@@ -2475,7 +2595,256 @@ impl ShellState {
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
+        self.pending_copy_notice = None;
         self.dispatch_bridge_command(BridgeCommand::Redo);
+    }
+
+    fn set_copy_doc_edit_text(&mut self, text: String) {
+        let end = text.len();
+        self.copy_doc_edit.text = text;
+        self.copy_doc_edit.anchor = end;
+        self.copy_doc_edit.focus = end;
+        self.copy_doc_edit_pending_sync = false;
+    }
+
+    fn sync_copy_doc_editor(&mut self, force_replace_draft: bool) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            self.copy_doc_editor.clear_for_project_switch();
+            self.copy_doc_edit = TextEdit::default();
+            self.copy_doc_edit_pending_sync = false;
+            return;
+        };
+        let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
+        if let Some(pending_id) = self.pending_select_copy_doc_id.clone() {
+            if self.copy_doc_editor.active_copy_doc_id() == Some(pending_id.as_str()) {
+                self.pending_select_copy_doc_id = None;
+            } else if let Some(new_text) = self.copy_doc_editor.select_copy_doc(
+                mirror,
+                selected_deliv.as_deref(),
+                &pending_id,
+            ) {
+                self.pending_select_copy_doc_id = None;
+                self.set_copy_doc_edit_text(new_text);
+                return;
+            }
+        }
+        if let Some(new_text) = self.copy_doc_editor.sync_with_mirror(
+            mirror,
+            selected_deliv.as_deref(),
+            force_replace_draft,
+        ) {
+            self.set_copy_doc_edit_text(new_text);
+        }
+    }
+
+    /// Reconciles pending `on_edit` text mutations into `CopyDocEditorState`.
+    ///
+    /// Runs in O(1) on idle 120Hz frames when no edit occurred, and avoids triggering a redundant
+    /// second `view()` rebuild on normal keystrokes (since `view_copy_doc_editor_pane` reads
+    /// `s.copy_doc_edit.text` live during Rune's immediate edit rebuild) unless syncing clears a
+    /// visible transient banner.
+    pub(crate) fn sync_copy_doc_draft_from_input(&mut self) -> bool {
+        if !self.copy_doc_edit_pending_sync {
+            return false;
+        }
+        self.copy_doc_edit_pending_sync = false;
+        let had_banner = self.copy_doc_editor.error_message().is_some()
+            || self.copy_doc_editor.status_notice().is_some()
+            || self.copy_doc_editor.has_external_update();
+        if self.copy_doc_editor.draft_content() != self.copy_doc_edit.text {
+            self.copy_doc_editor
+                .set_draft_content(self.copy_doc_edit.text.clone());
+            self.pending_copy_notice = None;
+            return had_banner;
+        }
+        false
+    }
+
+    fn force_sync_copy_doc_draft_from_input(&mut self) {
+        self.copy_doc_edit_pending_sync = false;
+        if self.copy_doc_editor.draft_content() != self.copy_doc_edit.text {
+            self.copy_doc_editor
+                .set_draft_content(self.copy_doc_edit.text.clone());
+            self.pending_copy_notice = None;
+        }
+    }
+
+    fn localize_copy_doc_error(&self, err_key_or_reason: &str) -> String {
+        let resolved = self.catalog.lookup(err_key_or_reason);
+        if resolved != err_key_or_reason {
+            return resolved;
+        }
+        let localized_reason = localize_client_error_reason(&self.catalog, err_key_or_reason);
+        let mut args = FluentArgs::new();
+        args.set("reason", localized_reason);
+        self.catalog.lookup_args("tx-dispatch-failed", &args)
+    }
+
+    pub(crate) fn select_copy_doc_tab(&mut self, copy_doc_id: String) {
+        self.pending_select_copy_doc_id = None;
+        self.pending_copy_notice = None;
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
+        if let Some(content) =
+            self.copy_doc_editor
+                .select_copy_doc(mirror, selected_deliv.as_deref(), &copy_doc_id)
+        {
+            self.set_copy_doc_edit_text(content);
+        }
+    }
+
+    pub(crate) fn trigger_save_copy_doc(&mut self) {
+        self.force_sync_copy_doc_draft_from_input();
+        if !self.copy_doc_editor.is_dirty() {
+            return;
+        }
+        let tx_label = self.catalog.lookup("copy-doc-tx-update");
+        match self.copy_doc_editor.build_save_transaction(tx_label) {
+            Ok(tx) => {
+                self.error_banner = None;
+                self.copy_doc_editor.set_error_message(None);
+                self.copy_doc_editor.set_status_notice(None);
+                let saved_path = self
+                    .copy_doc_editor
+                    .active_copy_doc_path()
+                    .map(str::to_string);
+                let expected_content = self.copy_doc_editor.draft_content().to_string();
+                self.pending_copy_notice = saved_path.map(|path| PendingCopyNotice::Saved {
+                    path,
+                    expected_content,
+                });
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(err_key) => {
+                self.pending_copy_notice = None;
+                let localized = self.localize_copy_doc_error(&err_key);
+                self.copy_doc_editor.set_error_message(Some(localized));
+            }
+        }
+    }
+
+    pub(crate) fn revert_copy_doc_draft(&mut self) {
+        self.pending_copy_notice = None;
+        let restored = self.copy_doc_editor.revert_draft();
+        self.set_copy_doc_edit_text(restored);
+    }
+
+    pub(crate) fn accept_external_copy_doc_update(&mut self) {
+        self.pending_copy_notice = None;
+        let latest = self.copy_doc_editor.accept_external_update();
+        self.set_copy_doc_edit_text(latest);
+    }
+
+    pub(crate) fn trigger_copy_doc_undo(&mut self) {
+        self.trigger_undo_action();
+    }
+
+    pub(crate) fn trigger_copy_doc_redo(&mut self) {
+        self.trigger_redo_action();
+    }
+
+    pub(crate) fn trigger_create_copy_doc(&mut self) {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
+        let Some(deliv_id) = resolve_active_deliverable_id(mirror.project(), selected_deliv) else {
+            return;
+        };
+        let next_idx = mirror
+            .project()
+            .deliverables
+            .get(deliv_id)
+            .map_or(1, |d| d.copy_docs.len().saturating_add(1));
+        let mut title_args = FluentArgs::new();
+        title_args.set("index", next_idx as i64);
+        let default_title = self
+            .catalog
+            .lookup_args("copy-doc-default-title", &title_args);
+        let tx_label = self.catalog.lookup("copy-doc-tx-create");
+        let lang = Some(self.catalog.active_locale_tag());
+
+        match CopyDocEditorState::build_create_copy_doc_transaction(
+            mirror.project(),
+            mirror.copy_docs(),
+            deliv_id,
+            &default_title,
+            lang,
+            tx_label,
+        ) {
+            Ok((doc, tx)) => {
+                self.error_banner = None;
+                self.copy_doc_editor.set_error_message(None);
+                self.copy_doc_editor.set_status_notice(None);
+                self.pending_copy_notice = None;
+                self.pending_select_copy_doc_id = Some(doc.id);
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(err_key) => {
+                self.pending_copy_notice = None;
+                let localized = self.localize_copy_doc_error(&err_key);
+                self.copy_doc_editor.set_error_message(Some(localized));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_insert_copy_template(
+        &mut self,
+        deliverable_id: String,
+        template_id: String,
+        platform_id: String,
+        template_name: String,
+    ) {
+        let active_doc_id = self
+            .copy_doc_editor
+            .active_copy_doc_id()
+            .map(str::to_string);
+        let language = Some(self.catalog.active_locale_tag());
+        self.copy_doc_editor.select_platform(platform_id);
+        self.copy_doc_editor.set_error_message(None);
+        self.copy_doc_editor.set_status_notice(None);
+        self.error_banner = None;
+        self.pending_copy_notice = Some(PendingCopyNotice::TemplateInserted { template_name });
+        self.dispatch_bridge_command(BridgeCommand::InstantiateCopyTemplate {
+            deliverable_id,
+            template_id,
+            copy_doc_id: active_doc_id,
+            language,
+        });
+    }
+
+    pub(crate) fn handle_global_copy_doc_save_shortcut(&mut self, ev: &KeyEvent) -> bool {
+        if !self.palette.is_open()
+            && !self.time_travel.is_open()
+            && !self.export_drawer.is_open()
+            && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
+            && is_copy_doc_save_shortcut(ev)
+        {
+            self.trigger_save_copy_doc();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_copy_doc_editor_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if is_command_palette_shortcut(ev) {
+            tx.instant();
+            self.open_palette(tx);
+            return true;
+        }
+        if is_time_travel_shortcut(ev) && self.active_mirror.is_some() {
+            tx.instant();
+            self.toggle_time_travel_drawer(tx);
+            return true;
+        }
+        if is_copy_doc_save_shortcut(ev) {
+            tx.instant();
+            self.trigger_save_copy_doc();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn handle_time_travel_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2683,6 +3052,10 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.restore_committed_canvas_scene();
         return true;
     }
+    if s.handle_global_copy_doc_save_shortcut(ev) {
+        tx.instant();
+        return true;
+    }
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
@@ -2840,6 +3213,9 @@ fn setup(s: &mut ShellState, waker: Waker) {
 
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.sync_palette_query();
+    if s.sync_copy_doc_draft_from_input() {
+        changed = true;
+    }
     if s.drain_timeline_cache_results() {
         changed = true;
     }
@@ -2912,7 +3288,10 @@ fn view_mode_toggle(s: &ShellState) -> El {
             })
             .child(
                 text(label)
-                    .font(DirectionCTheme::sans(12.0, if is_active { 600.0 } else { 500.0 }))
+                    .font(DirectionCTheme::sans(
+                        12.0,
+                        if is_active { 600.0 } else { 500.0 },
+                    ))
                     .color(if is_active {
                         t.accent_amber
                     } else {
@@ -2932,7 +3311,10 @@ fn view_mode_toggle(s: &ShellState) -> El {
         .border(1.0, t.border_subtle)
         .items_center()
         .gap(3.0)
-        .child(make_mode_btn(WorkspaceMode::ChatFirst, "mode-btn-chat-first"))
+        .child(make_mode_btn(
+            WorkspaceMode::ChatFirst,
+            "mode-btn-chat-first",
+        ))
         .child(make_mode_btn(
             WorkspaceMode::EditorFirst,
             "mode-btn-editor-first",
@@ -3182,7 +3564,9 @@ fn view_projects_switcher(s: &ShellState) -> El {
     let projects_heading = s.catalog.lookup("switcher-projects-heading");
     let mut count_args = FluentArgs::new();
     count_args.set("count", s.recent_projects.len() as i64);
-    let count_badge = s.catalog.lookup_args("switcher-projects-count", &count_args);
+    let count_badge = s
+        .catalog
+        .lookup_args("switcher-projects-count", &count_args);
 
     let new_project_label = s.catalog.lookup("switcher-new-project");
     let new_project_placeholder = s.catalog.lookup("switcher-new-project-placeholder");
@@ -3282,18 +3666,21 @@ fn view_projects_switcher(s: &ShellState) -> El {
         .border(1.0, t.border_subtle)
         .items_center()
         .child(
-            text_input(&s.open_folder_input, DirectionCTheme::mono_tabular(11.0, 400.0))
-                .key("open-folder-path-input")
-                .label(open_folder_placeholder.clone())
-                .single_line()
-                .w_full()
-                .min_w(0.0)
-                .color(t.text_primary)
-                .placeholder(open_folder_placeholder, t.text_muted)
-                .on_edit(|s: &mut ShellState| &mut s.open_folder_input)
-                .chain_on_submit(|s: &mut ShellState, _tx| {
-                    s.trigger_open_folder();
-                }),
+            text_input(
+                &s.open_folder_input,
+                DirectionCTheme::mono_tabular(11.0, 400.0),
+            )
+            .key("open-folder-path-input")
+            .label(open_folder_placeholder.clone())
+            .single_line()
+            .w_full()
+            .min_w(0.0)
+            .color(t.text_primary)
+            .placeholder(open_folder_placeholder, t.text_muted)
+            .on_edit(|s: &mut ShellState| &mut s.open_folder_input)
+            .chain_on_submit(|s: &mut ShellState, _tx| {
+                s.trigger_open_folder();
+            }),
         );
 
     let btn_open = el()
@@ -3634,7 +4021,9 @@ fn view_resource_sections(s: &ShellState) -> El {
 
 fn view_resources_pane(s: &ShellState, width: f32) -> El {
     let t = s.theme;
-    let title = s.catalog.lookup(PaneSlot::Resources.title_key(s.layout.mode()));
+    let title = s
+        .catalog
+        .lookup(PaneSlot::Resources.title_key(s.layout.mode()));
 
     let header = row()
         .key("pane-resources-header")
@@ -3977,123 +4366,149 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                         ),
                 );
 
-            let card_top = col()
-                .key("active-project-header")
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .child(
-                    text(proj.title.clone())
-                        .key("active-project-title")
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(16.0, 600.0))
-                        .color(t.text_primary),
-                )
-                .child(header_badges);
+            if active_tab == ChatPaneTab::CopyDoc {
+                let compact_project_bar = row()
+                    .key("active-project-card")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(t.bg_surface)
+                    .border(1.0, t.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(proj.title.clone())
+                            .key("active-project-title")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(13.0, 600.0))
+                            .color(t.text_primary),
+                    )
+                    .child(header_badges);
+                content = content.child(compact_project_bar);
+            } else {
+                let card_top = col()
+                    .key("active-project-header")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text(proj.title.clone())
+                            .key("active-project-title")
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(16.0, 600.0))
+                            .color(t.text_primary),
+                    )
+                    .child(header_badges);
 
-            let path_box = col()
-                .key("active-project-path-box")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(7.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
-                .gap(3.0)
-                .child(
-                    text(path_heading)
-                        .font(DirectionCTheme::sans(9.5, 600.0).tracking(0.8))
-                        .color(t.text_muted),
-                )
-                .child(
-                    text(display_project_path(mirror.project_dir(), s.headless))
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(11.0, 400.0))
-                        .color(t.text_secondary),
-                );
+                let path_box = col()
+                    .key("active-project-path-box")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(7.0)
+                    .fill(t.bg_canvas)
+                    .border(1.0, t.border_subtle)
+                    .gap(3.0)
+                    .child(
+                        text(path_heading)
+                            .font(DirectionCTheme::sans(9.5, 600.0).tracking(0.8))
+                            .color(t.text_muted),
+                    )
+                    .child(
+                        text(display_project_path(mirror.project_dir(), s.headless))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::mono_tabular(11.0, 400.0))
+                            .color(t.text_secondary),
+                    );
 
-            let stats_row = row()
-                .key("active-mirror-stats")
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(
-                    col()
-                        .key("mirror-deliverables-tile")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(7.0)
-                        .fill(t.bg_canvas)
-                        .border(1.0, t.border_subtle)
-                        .gap(3.0)
-                        .child(
-                            text(mirror_heading.clone())
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::sans(9.0, 600.0).tracking(0.7))
-                                .color(t.text_muted),
-                        )
-                        .child(
-                            text(deliv_label)
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::mono_tabular(12.0, 600.0))
-                                .color(t.text_primary),
-                        ),
-                )
-                .child(
-                    col()
-                        .key("mirror-compositions-tile")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(7.0)
-                        .fill(t.bg_canvas)
-                        .border(1.0, t.border_subtle)
-                        .gap(3.0)
-                        .child(
-                            text(mirror_heading)
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::sans(9.0, 600.0).tracking(0.7))
-                                .color(t.text_muted),
-                        )
-                        .child(
-                            text(comp_label)
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::mono_tabular(12.0, 600.0))
-                                .color(t.text_primary),
-                        ),
-                );
+                let stats_row = row()
+                    .key("active-mirror-stats")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .key("mirror-deliverables-tile")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(10.0)
+                            .py(8.0)
+                            .radius(7.0)
+                            .fill(t.bg_canvas)
+                            .border(1.0, t.border_subtle)
+                            .gap(3.0)
+                            .child(
+                                text(mirror_heading.clone())
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .font(DirectionCTheme::sans(9.0, 600.0).tracking(0.7))
+                                    .color(t.text_muted),
+                            )
+                            .child(
+                                text(deliv_label)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .font(DirectionCTheme::mono_tabular(12.0, 600.0))
+                                    .color(t.text_primary),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("mirror-compositions-tile")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(10.0)
+                            .py(8.0)
+                            .radius(7.0)
+                            .fill(t.bg_canvas)
+                            .border(1.0, t.border_subtle)
+                            .gap(3.0)
+                            .child(
+                                text(mirror_heading)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .font(DirectionCTheme::sans(9.0, 600.0).tracking(0.7))
+                                    .color(t.text_muted),
+                            )
+                            .child(
+                                text(comp_label)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .font(DirectionCTheme::mono_tabular(12.0, 600.0))
+                                    .color(t.text_primary),
+                            ),
+                    );
 
-            let project_card = col()
-                .key("active-project-card")
-                .w_full()
-                .min_w(0.0)
-                .px(14.0)
-                .py(12.0)
-                .radius(9.0)
-                .fill(t.bg_surface)
-                .border(1.0, t.border_subtle)
-                .gap(10.0)
-                .child(card_top)
-                .child(path_box)
-                .child(stats_row);
+                let project_card = col()
+                    .key("active-project-card")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .radius(9.0)
+                    .fill(t.bg_surface)
+                    .border(1.0, t.border_subtle)
+                    .gap(10.0)
+                    .child(card_top)
+                    .child(path_box)
+                    .child(stats_row);
 
-            content = content.child(project_card);
+                content = content.child(project_card);
+            }
         } else {
             let empty_title = s.catalog.lookup("stage-empty-title");
             let empty_subtitle = s.catalog.lookup("stage-empty-subtitle");
@@ -4138,12 +4553,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         let slot_card = if active_tab == ChatPaneTab::CopyDoc
             && let Some(mirror) = &s.active_mirror
         {
-            view_copy_docs_panel(
-                &s.catalog,
-                t,
-                mirror,
-                view_active_deliverable_badge(s, "chat-active-deliverable-badge"),
-            )
+            view_copy_doc_editor_pane(s, mirror)
         } else {
             let active_tab_title = s.catalog.lookup(active_tab.label_key());
             let slot_hint = s.catalog.lookup("chat-slot-ready-hint");
@@ -4242,8 +4652,11 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         .fill(t.bg_canvas)
         .clip_x()
         .child(header)
-        .child(content)
-        .child(composer_dock);
+        .child(content);
+
+    if active_tab != ChatPaneTab::CopyDoc || s.active_mirror.is_none() {
+        pane = pane.child(composer_dock);
+    }
 
     pane = match fixed_width {
         Some(w) => pane.w(w),
@@ -4359,28 +4772,23 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     // Place `El::effect(CANVAS_VIEWPORT_SLOT)` inside `.clip_rounded(10.0)` with 12pt inset
     // padding so Rune exercises its isolated layer path (`origin`, `size`, `format`, `scissor`,
     // `srgb_blend`) while keeping the aspect-fitted artwork completely unobstructed.
-    let mut viewport_layer = col()
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(116.0)
-        .child(
-            effect(CANVAS_VIEWPORT_SLOT)
-                .key("canvas-gpu-viewport")
-                .label(aria_label)
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(116.0)
-                .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
-                    s.set_static_viewport_rect(rect);
-                    tx.live_only();
-                })
-                .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
-                    s.handle_canvas_viewport_drag(d);
-                    tx.instant();
-                }),
-        );
+    let mut viewport_layer = col().w_full().grow(1.0).min_w(0.0).min_h(116.0).child(
+        effect(CANVAS_VIEWPORT_SLOT)
+            .key("canvas-gpu-viewport")
+            .label(aria_label)
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(116.0)
+            .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
+                s.set_static_viewport_rect(rect);
+                tx.live_only();
+            })
+            .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
+                s.handle_canvas_viewport_drag(d);
+                tx.instant();
+            }),
+    );
 
     if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
         && let Some((proj, _, page)) = s.active_static_page()
@@ -4503,9 +4911,7 @@ fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page])
     let heading = s.catalog.lookup("slide-strip-heading");
     let mut count_args = FluentArgs::new();
     count_args.set("count", pages.len() as i64);
-    let count_label = s
-        .catalog
-        .lookup_args("slide-strip-page-count", &count_args);
+    let count_label = s.catalog.lookup_args("slide-strip-page-count", &count_args);
 
     let move_left_label = s.catalog.lookup("slide-strip-move-left");
     let move_left_tip = s.catalog.lookup("slide-strip-move-left-tooltip");
@@ -4695,9 +5101,7 @@ fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page])
         tip_args.set("name", page.name.clone());
         tip_args.set("width", i64::from(page.width));
         tip_args.set("height", i64::from(page.height));
-        let card_tip = s
-            .catalog
-            .lookup_args("slide-strip-card-tooltip", &tip_args);
+        let card_tip = s.catalog.lookup_args("slide-strip-card-tooltip", &tip_args);
 
         let card_top = row()
             .key(format!("slide-card-top-{}", page.id))
@@ -5145,7 +5549,9 @@ fn view_video_transport_dock(
     let avail = s
         .active_mirror
         .as_ref()
-        .map(|m| compute_edit_availability(m.project(), comp_id, active_sel.as_ref(), video.playhead()))
+        .map(|m| {
+            compute_edit_availability(m.project(), comp_id, active_sel.as_ref(), video.playhead())
+        })
         .unwrap_or_default();
 
     let btn_play_pause = el()
@@ -5955,9 +6361,21 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
 
     if is_editor_first {
         let track_keys = [
-            ("timeline-lane-video", "timeline-track-video", t.accent_amber.alpha(0.24)),
-            ("timeline-lane-audio", "timeline-track-audio", t.status_emerald_soft),
-            ("timeline-lane-captions", "timeline-track-captions", t.bg_surface_raised),
+            (
+                "timeline-lane-video",
+                "timeline-track-video",
+                t.accent_amber.alpha(0.24),
+            ),
+            (
+                "timeline-lane-audio",
+                "timeline-track-audio",
+                t.status_emerald_soft,
+            ),
+            (
+                "timeline-lane-captions",
+                "timeline-track-captions",
+                t.bg_surface_raised,
+            ),
         ];
         for (lane_key, label_key, clip_fill) in track_keys {
             let lane_label = s.catalog.lookup(label_key);
@@ -6076,12 +6494,10 @@ fn view_splitter(s: &ShellState, handle: SplitterHandle, width: f32) -> El {
                     s.dragging_splitter = Some(handle);
                 }
                 Phase::Move => {
-                    s.layout
-                        .resize_splitter_from_start(handle, d.data, d.dx);
+                    s.layout.resize_splitter_from_start(handle, d.data, d.dx);
                 }
                 Phase::Up => {
-                    s.layout
-                        .resize_splitter_from_start(handle, d.data, d.dx);
+                    s.layout.resize_splitter_from_start(handle, d.data, d.dx);
                     s.dragging_splitter = None;
                 }
             }
@@ -6207,11 +6623,12 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
         );
     } else {
         let total = matches.len();
-        let window_start = if total <= MAX_VISIBLE_PALETTE_ITEMS || selected < MAX_VISIBLE_PALETTE_ITEMS {
-            0
-        } else {
-            selected + 1 - MAX_VISIBLE_PALETTE_ITEMS
-        };
+        let window_start =
+            if total <= MAX_VISIBLE_PALETTE_ITEMS || selected < MAX_VISIBLE_PALETTE_ITEMS {
+                0
+            } else {
+                selected + 1 - MAX_VISIBLE_PALETTE_ITEMS
+            };
         let window_end = (window_start + MAX_VISIBLE_PALETTE_ITEMS).min(total);
 
         for (slot_idx, item_idx) in (window_start..window_end).enumerate() {
@@ -6453,7 +6870,11 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
             }
         })
         .child(view_slot_pane(s, left_slot, Some(widths.left)))
-        .child(view_splitter(s, SplitterHandle::LeftCenter, widths.splitter))
+        .child(view_splitter(
+            s,
+            SplitterHandle::LeftCenter,
+            widths.splitter,
+        ))
         .child(view_slot_pane(s, center_slot, None))
         .child(view_splitter(
             s,
@@ -6564,12 +6985,15 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                     s.export_drawer.select_all_deliverables(mirror.project());
                 }
             },
-            on_select_profile: |s: &mut ShellState, id: String, prof: ExportProfile, tx: &mut Tx| {
+            on_select_profile: |s: &mut ShellState,
+                                id: String,
+                                prof: ExportProfile,
+                                tx: &mut Tx| {
                 tx.instant();
                 if let Some(mirror) = &s.active_mirror {
-                    let _ = s
-                        .export_drawer
-                        .set_profile_for_deliverable(&id, prof, mirror.project());
+                    let _ =
+                        s.export_drawer
+                            .set_profile_for_deliverable(&id, prof, mirror.project());
                 }
             },
             on_start_export: |s: &mut ShellState, tx: &mut Tx| {
@@ -6624,12 +7048,16 @@ pub fn run_shell() {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use rune::Mods;
+
     use super::*;
     use crate::chat::{ChatThread, ChatTurnStatus};
-    use crate::daemon::ChatPromptAck;
+    use crate::daemon::{ChatPromptAck, TestBridgeRecorder};
     use zonda_doc::{
-        ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind, Page,
-        Project, TextAlignment, TextStyle, Timeline, Track, TrackKind,
+        ColorRgba, Composition, CompositionKind, CopyDoc, Deliverable, ExportFormat, Layer,
+        LayerKind, Page, Project, TextAlignment, TextStyle, Timeline, Track, TrackKind,
     };
     use zonda_time::FrameRate;
 
@@ -6680,6 +7108,7 @@ mod tests {
             ws_live: true,
             command_registry: None,
             plugins_catalog: None,
+            social_copy_catalog: None,
             snapshots: None,
         });
         assert_eq!(state.chat.preferred_thread_id(), Some("thread-cli"));
@@ -6735,6 +7164,7 @@ mod tests {
             ws_live: true,
             command_registry: None,
             plugins_catalog: None,
+            social_copy_catalog: None,
             snapshots: None,
         });
         assert_eq!(state.chat_preview_cache.pixel_len(), 0);
@@ -6818,6 +7248,7 @@ mod tests {
             ws_live: true,
             command_registry: None,
             plugins_catalog: None,
+            social_copy_catalog: None,
             snapshots: None,
         });
         assert_eq!(state.chat_preview_cache.pixel_len(), 0);
@@ -6954,6 +7385,7 @@ mod tests {
             ws_live: true,
             command_registry: None,
             plugins_catalog: None,
+            social_copy_catalog: None,
             snapshots: None,
         });
         assert!(
@@ -7065,5 +7497,281 @@ mod tests {
             *state.base_static_scene.as_ref().expect("base"),
             "select_layer_from_tree during same-page drag must restore committed scene"
         );
+    }
+
+    fn build_test_mirror(
+        rev: u64,
+        caption_body: &str,
+        script_body: &str,
+        extra_deliverable: bool,
+    ) -> ReadOnlyMirror {
+        let mut project = Project::new("Shell Copy Test", "en").expect("project");
+        let deliv = Deliverable {
+            id: "deliv-social".to_string(),
+            name: "Campaign Post".to_string(),
+            composition_id: "comp-social".to_string(),
+            format: ExportFormat::Png,
+            width: 1080,
+            height: 1350,
+            copy_docs: vec![
+                CopyDoc {
+                    id: "copy-caption".to_string(),
+                    title: "Launch Caption".to_string(),
+                    path: "docs/caption.md".to_string(),
+                    language: Some("en".to_string()),
+                },
+                CopyDoc {
+                    id: "copy-script".to_string(),
+                    title: "Voiceover Script".to_string(),
+                    path: "docs/script.md".to_string(),
+                    language: Some("en".to_string()),
+                },
+            ],
+        };
+        project.deliverables.insert(deliv.id.clone(), deliv);
+
+        let mut docs = BTreeMap::new();
+        docs.insert("docs/caption.md".to_string(), caption_body.to_string());
+        docs.insert("docs/script.md".to_string(), script_body.to_string());
+
+        if extra_deliverable {
+            let deliv2 = Deliverable {
+                id: "deliv-zz-other".to_string(),
+                name: "Second Deliverable".to_string(),
+                composition_id: "comp-social".to_string(),
+                format: ExportFormat::Png,
+                width: 1080,
+                height: 1350,
+                copy_docs: vec![CopyDoc {
+                    id: "copy-other".to_string(),
+                    title: "Other Copy".to_string(),
+                    path: "docs/other.md".to_string(),
+                    language: Some("en".to_string()),
+                }],
+            };
+            project.deliverables.insert(deliv2.id.clone(), deliv2);
+            docs.insert("docs/other.md".to_string(), "Other body".to_string());
+        }
+
+        ReadOnlyMirror::from_parts_with_copy_docs(
+            PathBuf::from("/tmp/zonda-shell-unit-test"),
+            rev,
+            project,
+            docs,
+        )
+    }
+
+    fn build_test_shell(locale_tag: &str, mirror: ReadOnlyMirror) -> (ShellState, TestBridgeRecorder) {
+        let (bridge, recorder) = DaemonBridge::mock_for_test();
+        let mut catalog = I18nCatalog::bundled().expect("bundled");
+        catalog.set_locale(locale_tag).expect("set locale");
+        let mut state = make_disconnected_shell(None);
+        state.catalog = catalog;
+        state.bridge = bridge;
+        state.status = DaemonStatus::Connected { pid: 1, port: 7777 };
+        state.ws_live = true;
+        state.active_mirror = Some(mirror);
+        state.sync_copy_doc_editor(true);
+        (state, recorder)
+    }
+
+    #[test]
+    fn localize_copy_doc_error_translates_keys_and_unexpected_reasons_in_spanish() {
+        let mirror = build_test_mirror(1, "Hola", "Guion", false);
+        let (state, _rec) = build_test_shell("es", mirror);
+
+        let known = state.localize_copy_doc_error("copy-doc-err-deliverable-not-found");
+        assert_ne!(known, "copy-doc-err-deliverable-not-found");
+        assert!(
+            known.contains("entregable"),
+            "expected Spanish localized error, got: {known}"
+        );
+
+        let fallback = state.localize_copy_doc_error("no active project");
+        assert!(
+            !fallback.contains("no active project"),
+            "client reason must be localized in Spanish, got: {fallback}"
+        );
+        assert!(
+            fallback.contains("transacción") || fallback.contains("proyecto"),
+            "unexpected reason must wrap in localized tx-dispatch-failed, got: {fallback}"
+        );
+    }
+
+    #[test]
+    fn sync_copy_doc_draft_from_input_is_idle_noop_and_avoids_redundant_rebuild_on_typing() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // Idle frames without `on_edit` do O(1) bool check and request no rebuild.
+        assert!(!state.sync_copy_doc_draft_from_input());
+
+        // Normal keystroke via `on_edit` syncs draft state without requesting a second view rebuild.
+        state.copy_doc_edit.text = "Initial + typed".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        assert!(!state.sync_copy_doc_draft_from_input());
+        assert_eq!(state.copy_doc_editor.draft_content(), "Initial + typed");
+        assert!(state.copy_doc_editor.is_dirty());
+
+        // Typing when a transient notice/error banner is visible requests a rebuild so it clears.
+        state
+            .copy_doc_editor
+            .set_status_notice(Some("Saved docs/caption.md".to_string()));
+        state.copy_doc_edit.text = "Initial + typed again".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        assert!(state.sync_copy_doc_draft_from_input());
+        assert_eq!(state.copy_doc_editor.status_notice(), None);
+    }
+
+    #[test]
+    fn global_mod_s_saves_on_copy_doc_tab_even_when_input_unfocused_and_respects_modals() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        state.copy_doc_edit.text = "Edited draft".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        let mod_s = KeyEvent {
+            key: Key::Text("s".to_string()),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                shift: false,
+                alt: false,
+                logo: false,
+            },
+        };
+
+        // Ignored on Chat tab
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::Chat;
+        assert!(!state.handle_global_copy_doc_save_shortcut(&mod_s));
+        assert!(rec.drain_commands().is_empty());
+
+        // Ignored while a modal/drawer is open even on CopyDoc tab
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::CopyDoc;
+        state.time_travel.open();
+        assert!(!state.handle_global_copy_doc_save_shortcut(&mod_s));
+        assert!(rec.drain_commands().is_empty());
+        state.time_travel.close();
+
+        // Handled on CopyDoc tab with no modal open, even when editor input is not focused
+        state.copy_doc_edit.focused = false;
+        assert!(state.handle_global_copy_doc_save_shortcut(&mod_s));
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], BridgeCommand::DispatchTx { .. }));
+    }
+
+    #[test]
+    fn concurrent_ws_diff_and_post_save_typing_never_overwrite_unsaved_drafts() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // User edits and clicks Save (no optimistic status_notice yet!)
+        state.copy_doc_edit.text = "Saved v1".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        state.trigger_save_copy_doc();
+        assert_eq!(
+            state.copy_doc_editor.status_notice(),
+            None,
+            "Save must not set status_notice optimistically before daemon confirmation"
+        );
+        assert_eq!(rec.drain_commands().len(), 1);
+
+        // Case A: User continues typing ("Saved v1 + more") BEFORE the Save reply arrives.
+        state.copy_doc_edit.text = "Saved v1 + more".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        let _ = state.sync_copy_doc_draft_from_input();
+
+        // Save's MirrorSynced arrives with `force_copy_sync: false` and committed "Saved v1".
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: build_test_mirror(2, "Saved v1", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+        });
+        assert_eq!(
+            state.copy_doc_edit.text, "Saved v1 + more",
+            "post-Save typing must NOT be overwritten when Save MirrorSynced returns"
+        );
+        assert!(state.copy_doc_editor.is_dirty());
+        assert_eq!(state.copy_doc_editor.status_notice(), None);
+
+        // Case B: An external ACP agent updates docs/caption.md over WS while dirty.
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: build_test_mirror(3, "External Agent Edit", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+        });
+        assert_eq!(
+            state.copy_doc_edit.text, "Saved v1 + more",
+            "concurrent external WS diff must NOT overwrite unsaved draft"
+        );
+        assert!(state.copy_doc_editor.has_external_update());
+
+        // Case C: Explicit `force_copy_sync: true` (Undo/Redo/TemplateInsert) DOES replace draft
+        // and confirms template insertion notice when pending.
+        state.trigger_insert_copy_template(
+            "deliv-social".to_string(),
+            "tiktok-hook-caption".to_string(),
+            "tiktok".to_string(),
+            "TikTok Hook & Caption".to_string(),
+        );
+        assert_eq!(rec.drain_commands().len(), 1);
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: build_test_mirror(4, "# TikTok Template Body", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: true,
+        });
+        assert_eq!(state.copy_doc_edit.text, "# TikTok Template Body");
+        assert!(!state.copy_doc_editor.is_dirty());
+        assert_eq!(
+            state.copy_doc_editor.status_notice(),
+            Some("Inserted template: TikTok Hook & Caption")
+        );
+
+        // Case D: Confirmed clean Save sets status_notice after MirrorSynced matches saved content.
+        state.copy_doc_edit.text = "# Confirmed Saved Body".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        state.trigger_save_copy_doc();
+        assert_eq!(state.copy_doc_editor.status_notice(), None);
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: build_test_mirror(5, "# Confirmed Saved Body", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+        });
+        assert!(!state.copy_doc_editor.is_dirty());
+        assert_eq!(
+            state.copy_doc_editor.status_notice(),
+            Some("Saved docs/caption.md")
+        );
+    }
+
+    #[test]
+    fn stale_pending_select_copy_doc_id_clears_on_disconnect_tab_and_deliverable_switch() {
+        let mirror = build_test_mirror(1, "Initial", "Script", true);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        state.pending_select_copy_doc_id = Some("copy-doc-1".to_string());
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "connection reset".to_string(),
+        });
+        assert_eq!(state.pending_select_copy_doc_id, None);
+
+        state.pending_select_copy_doc_id = Some("copy-doc-2".to_string());
+        state.select_copy_doc_tab("copy-script".to_string());
+        assert_eq!(state.pending_select_copy_doc_id, None);
+        assert_eq!(state.copy_doc_editor.active_copy_doc_id(), Some("copy-script"));
+
+        state.pending_select_copy_doc_id = Some("copy-doc-3".to_string());
+        state.select_deliverable("deliv-zz-other".to_string());
+        assert_eq!(state.pending_select_copy_doc_id, None);
+        assert_eq!(state.copy_doc_editor.active_copy_doc_id(), Some("copy-other"));
     }
 }

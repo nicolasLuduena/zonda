@@ -2,13 +2,11 @@ use rune::tok::motion;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Spring, Tx, col, el, row, text, text_input};
 
 use crate::daemon::{ReadOnlyMirror, TimeTravelSnapshot, TimeTravelSnapshotKind};
-use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::i18n::FluentArgs;
 use crate::palette::format_shortcut_display;
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
-use crate::time_travel::{
-    SnapshotFilter, TIME_TRAVEL_LABEL_INPUT_KEY, build_snapshot_summary,
-};
+use crate::time_travel::{SnapshotFilter, TIME_TRAVEL_LABEL_INPUT_KEY, build_snapshot_summary};
 
 const DRAWER_WIDTH: f32 = 392.0;
 
@@ -685,113 +683,4 @@ fn view_snapshot_card(
                 .color(t.text_primary),
         )
         .child(meta_line)
-}
-
-/// Renders the live attached Copy Docs (`docs/*.md`) preview inside the Chat pane's Copy Doc tab
-/// so Time Travel Snapshot restores and Undo/Redo update attached Markdown copy live.
-pub(crate) fn view_copy_docs_panel(
-    catalog: &I18nCatalog,
-    theme: DirectionCTheme,
-    mirror: &ReadOnlyMirror,
-    active_deliverable_badge: El,
-) -> El {
-    let t = theme;
-    let tab_title = catalog.lookup("chat-tab-copy");
-    let empty_hint = catalog.lookup("copy-doc-empty-hint");
-
-    let mut docs_list: Vec<(&str, &str, String)> = Vec::new();
-    for deliverable in mirror.project().deliverables.values() {
-        for doc in &deliverable.copy_docs {
-            let content = mirror
-                .copy_docs()
-                .get(&doc.path)
-                .cloned()
-                .unwrap_or_default();
-            docs_list.push((doc.title.as_str(), doc.path.as_str(), content));
-        }
-    }
-
-    let header = row()
-        .key("slot-copy-doc-active-header")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .justify_between()
-        .gap(8.0)
-        .child(
-            text(tab_title)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(12.5, 600.0))
-                .color(t.text_primary),
-        )
-        .child(active_deliverable_badge);
-
-    let mut container = col()
-        .key("copy-doc-preview-list")
-        .w_full()
-        .min_w(0.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(9.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(8.0)
-        .child(header);
-
-    if docs_list.is_empty() {
-        container = container.child(
-            text(empty_hint)
-                .w_full()
-                .min_w(0.0)
-                .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
-                .color(t.text_secondary),
-        );
-        return container;
-    }
-
-    for (idx, (title, path, body)) in docs_list.into_iter().enumerate() {
-        let card = col()
-            .key(format!("copy-doc-card-{idx}"))
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(9.0)
-            .radius(7.0)
-            .fill(t.bg_canvas)
-            .border(1.0, t.border_subtle)
-            .gap(4.0)
-            .child(
-                text(title.to_string())
-                    .key(format!("copy-doc-title-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .truncate()
-                    .font(DirectionCTheme::sans(12.0, 600.0))
-                    .color(t.text_primary),
-            )
-            .child(
-                text(path.to_string())
-                    .key(format!("copy-doc-path-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .truncate()
-                    .font(DirectionCTheme::mono_tabular(10.0, 400.0))
-                    .color(t.accent_amber),
-            )
-            .child(
-                text(body)
-                    .key(format!("copy-doc-body-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap()
-                    .font(DirectionCTheme::sans(11.5, 400.0).lh(16.5))
-                    .color(t.text_secondary),
-            );
-        container = container.child(card);
-    }
-
-    container
 }

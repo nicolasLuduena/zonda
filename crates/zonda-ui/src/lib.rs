@@ -12,6 +12,7 @@ pub mod brand_presets;
 pub mod canvas_transform;
 pub mod chat;
 mod chat_view;
+pub mod copy_doc_editor;
 pub mod daemon;
 pub mod deliverables;
 mod deliverables_view;

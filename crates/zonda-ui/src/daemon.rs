@@ -23,8 +23,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
     CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES, Page, ParseLimits, Project,
-    Timeline, read_bounded_file, validate_json_depth, validate_no_traversal,
-    verify_existing_child_within_root,
+    Timeline, read_bounded_file, validate_bcp47_language_tag, validate_identifier,
+    validate_json_depth, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_media::ExportJobProgress;
 use zonda_proto::{
@@ -36,6 +36,7 @@ use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
 use crate::chat::{
     ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatThread, ChatThreadSummary,
 };
+use crate::copy_doc_editor::SocialCopyCatalog;
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
@@ -74,7 +75,9 @@ pub enum DaemonError {
     #[error("expected regular file at `{path}`")]
     NotAFile { path: PathBuf },
 
-    #[error("discovery file `{path}` has insecure permissions {mode:04o} (must be owner-only 0600)")]
+    #[error(
+        "discovery file `{path}` has insecure permissions {mode:04o} (must be owner-only 0600)"
+    )]
     InsecureDiscoveryPermissions { path: PathBuf, mode: u32 },
 
     #[error("invalid discovery metadata field `{field}`: {reason}")]
@@ -208,16 +211,11 @@ impl DiscoveryRecord {
             }));
         }
 
-        let discovery_path =
-            verify_existing_child_within_root(&canonical_rt, DISCOVERY_FILE_NAME)?.ok_or_else(
-                || DaemonError::Io {
-                    path: canonical_rt.join(DISCOVERY_FILE_NAME),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "daemon.json not found",
-                    ),
-                },
-            )?;
+        let discovery_path = verify_existing_child_within_root(&canonical_rt, DISCOVERY_FILE_NAME)?
+            .ok_or_else(|| DaemonError::Io {
+                path: canonical_rt.join(DISCOVERY_FILE_NAME),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "daemon.json not found"),
+            })?;
         if !discovery_path.is_file() {
             return Err(DaemonError::NotAFile {
                 path: discovery_path,
@@ -662,6 +660,20 @@ struct ApplyPlatformPresetBody {
 }
 
 #[derive(Debug, Serialize)]
+struct InstantiateCopyTemplateBody {
+    project_dir: String,
+    deliverable_id: String,
+    template_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_doc_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    overwrite_existing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 struct SnapshotCreateBody {
     project_dir: String,
     label: String,
@@ -979,9 +991,11 @@ impl DaemonConnection {
         transaction: &Transaction,
     ) -> Result<TxResponse, DaemonError> {
         validate_no_traversal(project_dir)?;
-        transaction.validate().map_err(|err| DaemonError::MirrorApply {
-            reason: err.to_string(),
-        })?;
+        transaction
+            .validate()
+            .map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
         let body = TxDispatchBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
             transaction,
@@ -990,12 +1004,11 @@ impl DaemonConnection {
             .await
     }
 
-    /// Discovers built-in, global, and project-local Brand Kits and Platform Presets via `GET /v1/plugins`.
-    pub async fn list_plugins(
+    async fn fetch_plugins_raw(
         &self,
         project_dir: Option<&Path>,
         config_dir: Option<&Path>,
-    ) -> Result<BrandPresetsCatalog, DaemonError> {
+    ) -> Result<serde_json::Value, DaemonError> {
         let mut params = Vec::new();
         if let Some(dir) = project_dir {
             validate_no_traversal(dir)?;
@@ -1016,17 +1029,14 @@ impl DaemonConnection {
         } else {
             format!("/v1/plugins?{}", params.join("&"))
         };
-        let raw: serde_json::Value = self.request_no_body(Method::GET, &uri).await?;
-        BrandPresetsCatalog::from_plugins_json(&raw)
-            .map_err(|reason| DaemonError::MirrorApply { reason })
+        self.request_no_body(Method::GET, &uri).await
     }
 
-    /// Explicitly reloads declarative plugins in `zondad` via `POST /v1/plugins/reload`.
-    pub async fn reload_plugins(
+    async fn reload_plugins_raw(
         &self,
         project_dir: Option<&Path>,
         config_dir: Option<&Path>,
-    ) -> Result<BrandPresetsCatalog, DaemonError> {
+    ) -> Result<serde_json::Value, DaemonError> {
         if let Some(dir) = project_dir {
             validate_no_traversal(dir)?;
         }
@@ -1037,11 +1047,108 @@ impl DaemonConnection {
             project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
         };
-        let raw: serde_json::Value = self
-            .request_json(Method::POST, "/v1/plugins/reload", &body)
-            .await?;
+        self.request_json(Method::POST, "/v1/plugins/reload", &body)
+            .await
+    }
+
+    async fn list_plugins_bundle(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<(BrandPresetsCatalog, SocialCopyCatalog), DaemonError> {
+        let raw = self.fetch_plugins_raw(project_dir, config_dir).await?;
+        let brand_presets = BrandPresetsCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })?;
+        let social_copy = SocialCopyCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })?;
+        Ok((brand_presets, social_copy))
+    }
+
+    async fn reload_plugins_bundle(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<(BrandPresetsCatalog, SocialCopyCatalog), DaemonError> {
+        let raw = self.reload_plugins_raw(project_dir, config_dir).await?;
+        let brand_presets = BrandPresetsCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })?;
+        let social_copy = SocialCopyCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })?;
+        Ok((brand_presets, social_copy))
+    }
+
+    /// Discovers built-in, global, and project-local Brand Kits and Platform Presets via `GET /v1/plugins`.
+    pub async fn list_plugins(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<BrandPresetsCatalog, DaemonError> {
+        let raw = self.fetch_plugins_raw(project_dir, config_dir).await?;
         BrandPresetsCatalog::from_plugins_json(&raw)
             .map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Discovers built-in, global, and project-local Social Copy Helper guides and starter
+    /// templates via `GET /v1/plugins`.
+    pub async fn list_social_copy_catalog(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<SocialCopyCatalog, DaemonError> {
+        let raw = self.fetch_plugins_raw(project_dir, config_dir).await?;
+        SocialCopyCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Explicitly reloads declarative plugins in `zondad` via `POST /v1/plugins/reload`.
+    pub async fn reload_plugins(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<BrandPresetsCatalog, DaemonError> {
+        let raw = self.reload_plugins_raw(project_dir, config_dir).await?;
+        BrandPresetsCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Instantiates a discovered Social Copy starter template onto `deliverable_id` via
+    /// `POST /v1/plugins/social-copy/instantiate` as an atomic undoable Transaction.
+    pub async fn instantiate_copy_template(
+        &self,
+        project_dir: &Path,
+        deliverable_id: &str,
+        template_id: &str,
+        copy_doc_id: Option<&str>,
+        language: Option<&str>,
+        config_dir: Option<&Path>,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        validate_identifier(deliverable_id, "deliverable_id")?;
+        validate_pack_id(template_id).map_err(|reason| DaemonError::MirrorApply { reason })?;
+        if let Some(doc_id) = copy_doc_id {
+            validate_identifier(doc_id, "copy_doc_id")?;
+        }
+        let sanitized_lang = match language.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tag) => {
+                validate_bcp47_language_tag(tag)?;
+                Some(tag.to_string())
+            }
+            None => None,
+        };
+        let body = InstantiateCopyTemplateBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            deliverable_id: deliverable_id.to_string(),
+            template_id: template_id.to_string(),
+            copy_doc_id: copy_doc_id.map(str::to_string),
+            language: sanitized_lang,
+            overwrite_existing: true,
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/plugins/social-copy/instantiate", &body)
+            .await
     }
 
     /// Applies a discovered Brand Kit via `POST /v1/plugins/brand-kits/apply` as an atomic undoable Transaction.
@@ -1535,7 +1642,10 @@ impl ReadOnlyMirror {
         conn: &DaemonConnection,
         event: &WsEvent,
     ) -> Result<bool, DaemonError> {
-        Ok(self.reconcile_ws_event_detailed(conn, event).await?.is_some())
+        Ok(self
+            .reconcile_ws_event_detailed(conn, event)
+            .await?
+            .is_some())
     }
 
     /// Reconciles an incoming [`WsEvent`], distinguishing incremental diff application from
@@ -1546,9 +1656,9 @@ impl ReadOnlyMirror {
         event: &WsEvent,
     ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
         match event {
-            WsEvent::Hello { .. }
-            | WsEvent::AgentEvent { .. }
-            | WsEvent::ExportJobEvent { .. } => Ok(None),
+            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } | WsEvent::ExportJobEvent { .. } => {
+                Ok(None)
+            }
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -1612,13 +1722,12 @@ fn find_static_pages_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Vec<Page>, DaemonError> {
-    let comp =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| DaemonError::MirrorApply {
-                reason: format!("composition `{composition_id}` not found"),
-            })?;
+    let comp = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("composition `{composition_id}` not found"),
+        })?;
     match &mut comp.body {
         CompositionKind::Static { pages } => Ok(pages),
         CompositionKind::Timed { timeline: _ } => Err(DaemonError::MirrorApply {
@@ -1645,13 +1754,12 @@ fn find_timeline_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Timeline, DaemonError> {
-    let comp =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| DaemonError::MirrorApply {
-                reason: format!("composition `{composition_id}` not found"),
-            })?;
+    let comp = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("composition `{composition_id}` not found"),
+        })?;
     match &mut comp.body {
         CompositionKind::Timed { timeline } => Ok(timeline),
         CompositionKind::Static { pages: _ } => Err(DaemonError::MirrorApply {
@@ -1700,13 +1808,12 @@ fn apply_diff_ops(
                 old_name: _,
                 new_name,
             } => {
-                let deliv =
-                    project
-                        .deliverables
-                        .get_mut(deliverable_id)
-                        .ok_or_else(|| DaemonError::MirrorApply {
-                            reason: format!("deliverable `{deliverable_id}` not found"),
-                        })?;
+                let deliv = project
+                    .deliverables
+                    .get_mut(deliverable_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("deliverable `{deliverable_id}` not found"),
+                    })?;
                 deliv.name = new_name.clone();
             }
             DiffOp::PageRenamed {
@@ -1903,9 +2010,7 @@ fn apply_diff_ops(
                 for (path, expected_old) in previous_copy_docs {
                     if copy_docs.get(path) != Some(expected_old) {
                         return Err(DaemonError::MirrorApply {
-                            reason: format!(
-                                "copy doc `{path}` diverged before DocumentReplaced"
-                            ),
+                            reason: format!("copy doc `{path}` diverged before DocumentReplaced"),
                         });
                     }
                 }
@@ -1993,7 +2098,9 @@ fn apply_diff_ops(
                 let _ = deliv.copy_docs.remove(pos);
                 if copy_docs.remove(path).is_none() {
                     return Err(DaemonError::MirrorApply {
-                        reason: format!("copy doc `{path}` content missing in mirror during removal"),
+                        reason: format!(
+                            "copy doc `{path}` content missing in mirror during removal"
+                        ),
                     });
                 }
             }
@@ -2002,13 +2109,12 @@ fn apply_diff_ops(
                 old_dimensions: _,
                 new_dimensions,
             } => {
-                let comp =
-                    project
-                        .compositions
-                        .get_mut(composition_id)
-                        .ok_or_else(|| DaemonError::MirrorApply {
-                            reason: format!("composition `{composition_id}` not found"),
-                        })?;
+                let comp = project
+                    .compositions
+                    .get_mut(composition_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("composition `{composition_id}` not found"),
+                    })?;
                 match (&mut comp.body, new_dimensions) {
                     (
                         CompositionKind::Static { pages },
@@ -2241,11 +2347,13 @@ fn apply_diff_ops(
                     .ok_or_else(|| DaemonError::MirrorApply {
                         reason: format!("track `{track_id}` not found"),
                     })?;
-                let clip = track.clips.get_mut(*clip_index).ok_or_else(|| {
-                    DaemonError::MirrorApply {
-                        reason: format!("clip split index {clip_index} out of bounds"),
-                    }
-                })?;
+                let clip =
+                    track
+                        .clips
+                        .get_mut(*clip_index)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!("clip split index {clip_index} out of bounds"),
+                        })?;
                 if clip.id != *clip_id || clip.duration != *old_duration {
                     return Err(DaemonError::MirrorApply {
                         reason: format!("clip `{clip_id}` diverged in mirror during split"),
@@ -2320,13 +2428,11 @@ fn apply_diff_ops(
                         reason: format!("target track `{to_track_id}` not found"),
                     })?;
                 let target_len_after_remove = {
-                    let to_track =
-                        timeline
-                            .tracks
-                            .get(to_track_idx)
-                            .ok_or_else(|| DaemonError::MirrorApply {
-                                reason: format!("target track `{to_track_id}` not found"),
-                            })?;
+                    let to_track = timeline.tracks.get(to_track_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!("target track `{to_track_id}` not found"),
+                        }
+                    })?;
                     if from_track_idx == to_track_idx {
                         to_track.clips.len().saturating_sub(1)
                     } else {
@@ -2382,13 +2488,11 @@ fn apply_diff_ops(
                             .ok_or_else(|| DaemonError::MirrorApply {
                                 reason: format!("track `{}` not found", transition.track_id),
                             })?;
-                        let track =
-                            timeline
-                                .tracks
-                                .get(track_idx)
-                                .ok_or_else(|| DaemonError::MirrorApply {
-                                    reason: format!("track `{}` not found", transition.track_id),
-                                })?;
+                        let track = timeline.tracks.get(track_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", transition.track_id),
+                            }
+                        })?;
                         if track.clips != transition.old_clips {
                             return Err(DaemonError::MirrorApply {
                                 reason: format!(
@@ -2403,33 +2507,25 @@ fn apply_diff_ops(
 
                 let mut audio_track_indices = Vec::with_capacity(audio_track_transitions.len());
                 if !audio_track_transitions.is_empty() {
-                    let audio_tracks =
-                        project.audio_tracks.get(composition_id).ok_or_else(|| {
-                            DaemonError::MirrorApply {
-                                reason: format!(
-                                    "composition `{composition_id}` audio tracks not found in mirror"
-                                ),
-                            }
-                        })?;
+                    let audio_tracks = project.audio_tracks.get(composition_id).ok_or_else(
+                        || DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` audio tracks not found in mirror"
+                            ),
+                        },
+                    )?;
                     for transition in audio_track_transitions {
                         let audio_idx = audio_tracks
                             .iter()
                             .position(|t| t.id == transition.track_id)
                             .ok_or_else(|| DaemonError::MirrorApply {
-                                reason: format!(
-                                    "audio track `{}` not found",
-                                    transition.track_id
-                                ),
+                                reason: format!("audio track `{}` not found", transition.track_id),
                             })?;
-                        let audio_track =
-                            audio_tracks
-                                .get(audio_idx)
-                                .ok_or_else(|| DaemonError::MirrorApply {
-                                    reason: format!(
-                                        "audio track `{}` not found",
-                                        transition.track_id
-                                    ),
-                                })?;
+                        let audio_track = audio_tracks.get(audio_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("audio track `{}` not found", transition.track_id),
+                            }
+                        })?;
                         if audio_track.clips != transition.old_clips {
                             return Err(DaemonError::MirrorApply {
                                 reason: format!(
@@ -2457,14 +2553,13 @@ fn apply_diff_ops(
                 }
 
                 if !audio_track_transitions.is_empty() {
-                    let audio_tracks =
-                        project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
-                            DaemonError::MirrorApply {
-                                reason: format!(
-                                    "composition `{composition_id}` audio tracks not found in mirror"
-                                ),
-                            }
-                        })?;
+                    let audio_tracks = project.audio_tracks.get_mut(composition_id).ok_or_else(
+                        || DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` audio tracks not found in mirror"
+                            ),
+                        },
+                    )?;
                     for (audio_idx, transition) in audio_track_indices
                         .into_iter()
                         .zip(audio_track_transitions.iter())
@@ -2524,13 +2619,11 @@ fn apply_diff_ops(
                             .ok_or_else(|| DaemonError::MirrorApply {
                                 reason: format!("track `{}` not found", delta.track_id),
                             })?;
-                        let track =
-                            timeline
-                                .tracks
-                                .get(track_idx)
-                                .ok_or_else(|| DaemonError::MirrorApply {
-                                    reason: format!("track `{}` not found", delta.track_id),
-                                })?;
+                        let track = timeline.tracks.get(track_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("track `{}` not found", delta.track_id),
+                            }
+                        })?;
                         let next_clips = apply_track_clips_delta(
                             &track.clips,
                             track.kind,
@@ -2552,14 +2645,13 @@ fn apply_diff_ops(
 
                 let mut staged_audio_tracks = Vec::with_capacity(audio_track_deltas.len());
                 if !audio_track_deltas.is_empty() {
-                    let audio_tracks =
-                        project.audio_tracks.get(composition_id).ok_or_else(|| {
-                            DaemonError::MirrorApply {
-                                reason: format!(
-                                    "composition `{composition_id}` audio tracks not found in mirror"
-                                ),
-                            }
-                        })?;
+                    let audio_tracks = project.audio_tracks.get(composition_id).ok_or_else(
+                        || DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` audio tracks not found in mirror"
+                            ),
+                        },
+                    )?;
                     for delta in audio_track_deltas {
                         let audio_idx = audio_tracks
                             .iter()
@@ -2567,15 +2659,11 @@ fn apply_diff_ops(
                             .ok_or_else(|| DaemonError::MirrorApply {
                                 reason: format!("audio track `{}` not found", delta.track_id),
                             })?;
-                        let audio_track =
-                            audio_tracks
-                                .get(audio_idx)
-                                .ok_or_else(|| DaemonError::MirrorApply {
-                                    reason: format!(
-                                        "audio track `{}` not found",
-                                        delta.track_id
-                                    ),
-                                })?;
+                        let audio_track = audio_tracks.get(audio_idx).ok_or_else(|| {
+                            DaemonError::MirrorApply {
+                                reason: format!("audio track `{}` not found", delta.track_id),
+                            }
+                        })?;
                         let next_clips = apply_audio_track_clips_delta(
                             &audio_track.clips,
                             removed_ranges,
@@ -2607,14 +2695,13 @@ fn apply_diff_ops(
                 }
 
                 if !staged_audio_tracks.is_empty() {
-                    let audio_tracks =
-                        project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
-                            DaemonError::MirrorApply {
-                                reason: format!(
-                                    "composition `{composition_id}` audio tracks not found in mirror"
-                                ),
-                            }
-                        })?;
+                    let audio_tracks = project.audio_tracks.get_mut(composition_id).ok_or_else(
+                        || DaemonError::MirrorApply {
+                            reason: format!(
+                                "composition `{composition_id}` audio tracks not found in mirror"
+                            ),
+                        },
+                    )?;
                     for (audio_idx, next_clips) in staged_audio_tracks {
                         let audio_track = audio_tracks.get_mut(audio_idx).ok_or_else(|| {
                             DaemonError::MirrorApply {
@@ -2657,20 +2744,43 @@ fn apply_diff_ops(
 /// Commands dispatched from the UI shell to the background `zondad` bridge thread.
 #[derive(Debug)]
 pub enum BridgeCommand {
-    NewDefaultProject { name: String },
-    OpenFolder { path: PathBuf },
-    SwitchProject { path: PathBuf },
+    NewDefaultProject {
+        name: String,
+    },
+    OpenFolder {
+        path: PathBuf,
+    },
+    SwitchProject {
+        path: PathBuf,
+    },
     RefreshProjects,
     FetchCommands,
     ReloadPlugins,
-    ApplyBrandKit { brand_kit_id: String },
-    ApplyPlatformPreset { composition_id: String, preset_id: String },
+    ApplyBrandKit {
+        brand_kit_id: String,
+    },
+    ApplyPlatformPreset {
+        composition_id: String,
+        preset_id: String,
+    },
+    InstantiateCopyTemplate {
+        deliverable_id: String,
+        template_id: String,
+        copy_doc_id: Option<String>,
+        language: Option<String>,
+    },
     Undo,
     Redo,
-    DispatchTx { transaction: Transaction },
+    DispatchTx {
+        transaction: Transaction,
+    },
     FetchSnapshots,
-    CreateSnapshot { label: String },
-    RestoreSnapshot { snapshot_id: String },
+    CreateSnapshot {
+        label: String,
+    },
+    RestoreSnapshot {
+        snapshot_id: String,
+    },
     StartExportJob {
         deliverable_id: String,
         format: ExportFormat,
@@ -2711,6 +2821,7 @@ pub enum BridgeEvent {
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
         plugins_catalog: Option<BrandPresetsCatalog>,
+        social_copy_catalog: Option<SocialCopyCatalog>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
     },
     Disconnected {
@@ -2722,6 +2833,7 @@ pub enum BridgeEvent {
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
         plugins_catalog: Option<BrandPresetsCatalog>,
+        social_copy_catalog: Option<SocialCopyCatalog>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
     },
     CommandsLoaded {
@@ -2729,6 +2841,7 @@ pub enum BridgeEvent {
     },
     PluginsLoaded {
         catalog: BrandPresetsCatalog,
+        social_copy_catalog: Option<SocialCopyCatalog>,
         command_registry: Option<CommandRegistryResponse>,
     },
     MirrorSynced {
@@ -2736,6 +2849,7 @@ pub enum BridgeEvent {
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
+        force_copy_sync: bool,
     },
     SnapshotsLoaded {
         project_dir: PathBuf,
@@ -2806,6 +2920,7 @@ pub enum BridgeActionErrorKind {
     FetchPlugins,
     ApplyBrandKit,
     ApplyPlatformPreset,
+    InstantiateCopyTemplate,
     Transaction,
     FetchSnapshots,
     CreateSnapshot,
@@ -2817,6 +2932,22 @@ pub enum BridgeActionErrorKind {
 struct BridgeRequest {
     cmd: BridgeCommand,
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestBridgeRecorder {
+    rx: tokio_mpsc::UnboundedReceiver<BridgeRequest>,
+}
+
+#[cfg(test)]
+impl TestBridgeRecorder {
+    pub(crate) fn drain_commands(&mut self) -> Vec<BridgeCommand> {
+        let mut out = Vec::new();
+        while let Ok(req) = self.rx.try_recv() {
+            out.push(req.cmd);
+        }
+        out
+    }
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -2839,6 +2970,19 @@ impl DaemonBridge {
             inbox: Arc::new(Mutex::new(Vec::new())),
             waker: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test() -> (Self, TestBridgeRecorder) {
+        let (tx, rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        (
+            Self {
+                tx,
+                inbox: Arc::new(Mutex::new(Vec::new())),
+                waker: Arc::new(Mutex::new(None)),
+            },
+            TestBridgeRecorder { rx },
+        )
     }
 
     /// Starts the background `zondad` bridge thread.
@@ -2935,13 +3079,16 @@ impl DaemonBridge {
                             .list_commands(active_dir, Some(&paths.config_dir))
                             .await
                             .ok();
-                        let plugins_catalog = c
-                            .list_plugins(
+                        let (plugins_catalog, social_copy_catalog) = match c
+                            .list_plugins_bundle(
                                 active_mirror.as_ref().map(|m| m.project_dir()),
                                 Some(&paths.config_dir),
                             )
                             .await
-                            .ok();
+                        {
+                            Ok((bp, sc)) => (Some(bp), Some(sc)),
+                            Err(_) => (None, None),
+                        };
                         let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
 
                         let disc = c.discovery();
@@ -2953,6 +3100,7 @@ impl DaemonBridge {
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog,
+                            social_copy_catalog,
                             snapshots,
                         };
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
@@ -2979,10 +3127,13 @@ impl DaemonBridge {
                                         .list_commands(ws_target, Some(&paths.config_dir))
                                         .await
                                         .ok();
-                                    let plugins_catalog = reconnected
-                                        .list_plugins(ws_target, Some(&paths.config_dir))
+                                    let (plugins_catalog, social_copy_catalog) = match reconnected
+                                        .list_plugins_bundle(ws_target, Some(&paths.config_dir))
                                         .await
-                                        .ok();
+                                    {
+                                        Ok((bp, sc)) => (Some(bp), Some(sc)),
+                                        Err(_) => (None, None),
+                                    };
                                     let snapshots =
                                         fetch_snapshots_best_effort(&reconnected, ws_target).await;
                                     let disc = reconnected.discovery();
@@ -2997,6 +3148,7 @@ impl DaemonBridge {
                                             ws_live: ws_stream.is_some(),
                                             command_registry,
                                             plugins_catalog,
+                                            social_copy_catalog,
                                             snapshots,
                                         },
                                     );
@@ -3104,6 +3256,7 @@ impl DaemonBridge {
                                                             ws_live: true,
                                                             command_registry,
                                                             snapshots,
+                                                            force_copy_sync: false,
                                                         },
                                                     );
                                                 }
@@ -3253,8 +3406,7 @@ async fn handle_ws_disconnect(
                     .list_commands(Some(fresh.project_dir()), Some(&paths.config_dir))
                     .await
                     .ok();
-                let snapshots =
-                    fetch_snapshots_best_effort(c, Some(fresh.project_dir())).await;
+                let snapshots = fetch_snapshots_best_effort(c, Some(fresh.project_dir())).await;
                 *active_mirror = Some(fresh.clone());
                 push_event(
                     inbox,
@@ -3264,6 +3416,7 @@ async fn handle_ws_disconnect(
                         ws_live,
                         command_registry,
                         snapshots,
+                        force_copy_sync: false,
                     },
                 );
             }
@@ -3287,6 +3440,7 @@ async fn handle_ws_disconnect(
                         ws_live,
                         command_registry: None,
                         snapshots: None,
+                        force_copy_sync: false,
                     },
                 );
             }
@@ -3297,14 +3451,12 @@ async fn handle_ws_disconnect(
             .await
             .map(|r| r.projects)
             .unwrap_or_default();
-        let command_registry = c
-            .list_commands(None, Some(&paths.config_dir))
-            .await
-            .ok();
-        let plugins_catalog = c
-            .list_plugins(None, Some(&paths.config_dir))
-            .await
-            .ok();
+        let command_registry = c.list_commands(None, Some(&paths.config_dir)).await.ok();
+        let (plugins_catalog, social_copy_catalog) =
+            match c.list_plugins_bundle(None, Some(&paths.config_dir)).await {
+                Ok((bp, sc)) => (Some(bp), Some(sc)),
+                Err(_) => (None, None),
+            };
         push_event(
             inbox,
             waker,
@@ -3314,6 +3466,7 @@ async fn handle_ws_disconnect(
                 ws_live,
                 command_registry,
                 plugins_catalog,
+                social_copy_catalog,
                 snapshots: None,
             },
         );
@@ -3358,9 +3511,7 @@ async fn baseline_or_fallback(c: &DaemonConnection, info: ProjectInfo) -> ReadOn
     let canonical_dir = PathBuf::from(&info.project_dir);
     ReadOnlyMirror::baseline(c, &canonical_dir)
         .await
-        .unwrap_or_else(|_| {
-            ReadOnlyMirror::from_parts(canonical_dir, info.revision, info.project)
-        })
+        .unwrap_or_else(|_| ReadOnlyMirror::from_parts(canonical_dir, info.revision, info.project))
 }
 
 async fn fetch_snapshots_best_effort(
@@ -3413,7 +3564,12 @@ async fn handle_bridge_command(
     match cmd {
         BridgeCommand::NewDefaultProject { name } => {
             match c
-                .new_project(&name, None, Some(&paths.config_dir), Some(&paths.projects_dir))
+                .new_project(
+                    &name,
+                    None,
+                    Some(&paths.config_dir),
+                    Some(&paths.projects_dir),
+                )
                 .await
             {
                 Ok(info) => {
@@ -3432,13 +3588,16 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
-                    let plugins_catalog = c
-                        .list_plugins(
+                    let (plugins_catalog, social_copy_catalog) = match c
+                        .list_plugins_bundle(
                             active_mirror.as_ref().map(|m| m.project_dir()),
                             Some(&paths.config_dir),
                         )
                         .await
-                        .ok();
+                    {
+                        Ok((bp, sc)) => (Some(bp), Some(sc)),
+                        Err(_) => (None, None),
+                    };
                     let snapshots =
                         fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
                     (
@@ -3448,17 +3607,15 @@ async fn handle_bridge_command(
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog,
+                            social_copy_catalog,
                             snapshots,
                         },
                         None,
                     )
                 }
-                Err(err) => bridge_action_error(
-                    conn,
-                    ws_stream,
-                    BridgeActionErrorKind::CreateProject,
-                    err,
-                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::CreateProject, err)
+                }
             }
         }
         BridgeCommand::OpenFolder { path } | BridgeCommand::SwitchProject { path } => {
@@ -3479,13 +3636,16 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
-                    let plugins_catalog = c
-                        .list_plugins(
+                    let (plugins_catalog, social_copy_catalog) = match c
+                        .list_plugins_bundle(
                             active_mirror.as_ref().map(|m| m.project_dir()),
                             Some(&paths.config_dir),
                         )
                         .await
-                        .ok();
+                    {
+                        Ok((bp, sc)) => (Some(bp), Some(sc)),
+                        Err(_) => (None, None),
+                    };
                     let snapshots =
                         fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
                     (
@@ -3495,6 +3655,7 @@ async fn handle_bridge_command(
                             ws_live: ws_stream.is_some(),
                             command_registry,
                             plugins_catalog,
+                            social_copy_catalog,
                             snapshots,
                         },
                         None,
@@ -3512,13 +3673,16 @@ async fn handle_bridge_command(
                     .list_commands(active_dir, Some(&paths.config_dir))
                     .await
                     .ok();
-                let plugins_catalog = c
-                    .list_plugins(
+                let (plugins_catalog, social_copy_catalog) = match c
+                    .list_plugins_bundle(
                         active_mirror.as_ref().map(|m| m.project_dir()),
                         Some(&paths.config_dir),
                     )
                     .await
-                    .ok();
+                {
+                    Ok((bp, sc)) => (Some(bp), Some(sc)),
+                    Err(_) => (None, None),
+                };
                 let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
                 (
                     BridgeEvent::ProjectsUpdated {
@@ -3527,6 +3691,7 @@ async fn handle_bridge_command(
                         ws_live: ws_stream.is_some(),
                         command_registry,
                         plugins_catalog,
+                        social_copy_catalog,
                         snapshots,
                     },
                     None,
@@ -3556,8 +3721,11 @@ async fn handle_bridge_command(
         }
         BridgeCommand::ReloadPlugins => {
             let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
-            match c.reload_plugins(active_dir, Some(&paths.config_dir)).await {
-                Ok(catalog) => {
+            match c
+                .reload_plugins_bundle(active_dir, Some(&paths.config_dir))
+                .await
+            {
+                Ok((catalog, social_copy_catalog)) => {
                     let command_registry = c
                         .list_commands(active_dir, Some(&paths.config_dir))
                         .await
@@ -3565,6 +3733,7 @@ async fn handle_bridge_command(
                     (
                         BridgeEvent::PluginsLoaded {
                             catalog,
+                            social_copy_catalog: Some(social_copy_catalog),
                             command_registry,
                         },
                         None,
@@ -3590,7 +3759,9 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::ApplyBrandKit { brand_kit_id } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3610,6 +3781,7 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::ApplyBrandKit,
+                false,
                 tx_res,
             )
             .await
@@ -3618,7 +3790,9 @@ async fn handle_bridge_command(
             composition_id,
             preset_id,
         } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3643,6 +3817,47 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::ApplyPlatformPreset,
+                false,
+                tx_res,
+            )
+            .await
+        }
+        BridgeCommand::InstantiateCopyTemplate {
+            deliverable_id,
+            template_id,
+            copy_doc_id,
+            language,
+        } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::InstantiateCopyTemplate,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            let tx_res = c
+                .instantiate_copy_template(
+                    &project_dir,
+                    &deliverable_id,
+                    &template_id,
+                    copy_doc_id.as_deref(),
+                    language.as_deref(),
+                    Some(&paths.config_dir),
+                )
+                .await;
+            reconcile_local_tx_result(
+                conn,
+                paths,
+                active_mirror,
+                ws_stream,
+                recent_local_tx_echoes,
+                BridgeActionErrorKind::InstantiateCopyTemplate,
+                true,
                 tx_res,
             )
             .await
@@ -3654,7 +3869,9 @@ async fn handle_bridge_command(
             } else {
                 BridgeActionErrorKind::Redo
             };
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3673,39 +3890,29 @@ async fn handle_bridge_command(
 
             match res {
                 Ok(tx) => {
-                    let fresh_mirror =
-                        match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
-                            Ok(m) => Some(m),
-                            Err(baseline_err) => {
-                                return bridge_action_error(
-                                    conn,
-                                    ws_stream,
-                                    err_kind,
-                                    baseline_err,
-                                );
-                            }
-                        };
+                    let fresh_mirror = match reconcile_local_tx(c, active_mirror, &project_dir, &tx)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(baseline_err) => {
+                            return bridge_action_error(conn, ws_stream, err_kind, baseline_err);
+                        }
+                    };
                     record_local_tx_echo(
                         recent_local_tx_echoes,
                         (project_dir.clone(), tx.base_revision, tx.revision),
                     );
-                    let recent_projects = c
-                        .list_projects(Some(&paths.config_dir))
-                        .await
-                        .map(|r| r.projects)
-                        .unwrap_or_default();
                     let command_registry = c
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
                     (
-                        BridgeEvent::ProjectsUpdated {
-                            recent_projects,
-                            active_mirror: fresh_mirror,
+                        BridgeEvent::MirrorSynced {
+                            mirror: fresh_mirror,
                             ws_live: ws_stream.is_some(),
                             command_registry,
-                            plugins_catalog: None,
                             snapshots: None,
+                            force_copy_sync: true,
                         },
                         None,
                     )
@@ -3714,7 +3921,9 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::DispatchTx { transaction } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3732,12 +3941,15 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::Transaction,
+                false,
                 tx_res,
             )
             .await
         }
         BridgeCommand::FetchSnapshots => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3761,7 +3973,9 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::CreateSnapshot { label } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3779,16 +3993,15 @@ async fn handle_bridge_command(
                     },
                     None,
                 ),
-                Err(err) => bridge_action_error(
-                    conn,
-                    ws_stream,
-                    BridgeActionErrorKind::CreateSnapshot,
-                    err,
-                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::CreateSnapshot, err)
+                }
             }
         }
         BridgeCommand::RestoreSnapshot { snapshot_id } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3846,7 +4059,9 @@ async fn handle_bridge_command(
             format,
             output_name,
         } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3872,7 +4087,9 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::CancelExportJob { job_id } => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -3890,7 +4107,9 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::ListExportJobs => {
-            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
             else {
                 return (
                     BridgeEvent::ActionError {
@@ -4199,6 +4418,7 @@ async fn handle_bridge_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_local_tx_result(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
@@ -4206,6 +4426,7 @@ async fn reconcile_local_tx_result(
     ws_stream: &mut Option<WsEventStream>,
     recent_local_tx_echoes: &mut VecDeque<LocalTxEcho>,
     error_kind: BridgeActionErrorKind,
+    force_copy_sync: bool,
     tx_res: Result<TxResponse, DaemonError>,
 ) -> (BridgeEvent, Option<String>) {
     let Some(c) = conn.as_ref() else {
@@ -4236,10 +4457,7 @@ async fn reconcile_local_tx_result(
                             ),
                         );
                         let command_registry = c
-                            .list_commands(
-                                Some(mirror.project_dir()),
-                                Some(&paths.config_dir),
-                            )
+                            .list_commands(Some(mirror.project_dir()), Some(&paths.config_dir))
                             .await
                             .ok();
                         (
@@ -4248,6 +4466,7 @@ async fn reconcile_local_tx_result(
                                 ws_live: ws_stream.is_some(),
                                 command_registry,
                                 snapshots: None,
+                                force_copy_sync,
                             },
                             None,
                         )
@@ -4357,10 +4576,9 @@ fn spawn_detached_zondad(paths: &DaemonPaths) -> Result<(), DaemonError> {
         cmd.process_group(0);
     }
 
-    let _child = cmd.spawn().map_err(|source| DaemonError::Io {
-        path: bin,
-        source,
-    })?;
+    let _child = cmd
+        .spawn()
+        .map_err(|source| DaemonError::Io { path: bin, source })?;
     Ok(())
 }
 
@@ -4499,8 +4717,7 @@ fn percent_encode_query_value(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
-        let is_unreserved =
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
         if is_unreserved {
             out.push(char::from(b));
         } else {
