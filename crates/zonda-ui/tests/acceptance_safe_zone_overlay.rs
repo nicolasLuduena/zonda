@@ -477,11 +477,16 @@ fn crop_live_viewport_from_snapshot(
     canvas_h: u32,
 ) -> (RgbaImageBuffer, u32, u32) {
     let logical_rect = element_rect(tree, "canvas-gpu-viewport");
+    let s = f64::from(scale);
+    let dev_x0 = (logical_rect[0] * s).round() as f32;
+    let dev_y0 = (logical_rect[1] * s).round() as f32;
+    let dev_x1 = ((logical_rect[0] + logical_rect[2]) * s).round() as f32;
+    let dev_y1 = ((logical_rect[1] + logical_rect[3]) * s).round() as f32;
     let dev_slot_rect = [
-        (logical_rect[0] as f32) * scale,
-        (logical_rect[1] as f32) * scale,
-        (logical_rect[2] as f32) * scale,
-        (logical_rect[3] as f32) * scale,
+        dev_x0,
+        dev_y0,
+        (dev_x1 - dev_x0).max(0.0),
+        (dev_y1 - dev_y0).max(0.0),
     ];
     let fitted = fit_canvas_rect_in_slot(dev_slot_rect, canvas_w, canvas_h)
         .expect("fit canvas rect in viewport slot");
@@ -990,7 +995,7 @@ fn command_palette_includes_localized_toggle_safe_zones_action_in_en_and_es() {
     );
 
     let mut state = PaletteState::new();
-    state.open(en_items);
+    state.open(en_items.clone());
     state.set_query("safe zone");
     assert_eq!(
         state.confirm_selected(),
