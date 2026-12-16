@@ -1142,19 +1142,19 @@ async fn daemon_connection_and_mirror_reconcile_time_travel_snapshots_and_copy_d
         Some(notes_content)
     );
 
-    let remove_notes_tx = Transaction::single(
-        "Remove notes copy doc",
-        ProtoCommand::RemoveCopyDoc {
-            deliverable_id: "deliv-carousel".to_string(),
-            copy_doc_id: "copy-notes".to_string(),
-        },
-    )
-    .expect("remove notes tx");
     let rm_resp = conn
-        .dispatch_tx(&canonical_proj, &remove_notes_tx)
+        .undo(&canonical_proj)
         .await
-        .expect("dispatch remove notes");
+        .expect("undo create notes copy doc");
     assert_eq!(rm_resp.revision, 3);
+    assert!(
+        rm_resp
+            .diff
+            .ops
+            .iter()
+            .any(|op| matches!(op, DiffOp::CopyDocRemoved { .. })),
+        "undoing CreateCopyDoc must emit CopyDocRemoved diff op"
+    );
 
     let ws_remove_doc = timeout(Duration::from_secs(5), ws.next_event())
         .await
