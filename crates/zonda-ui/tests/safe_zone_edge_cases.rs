@@ -15,14 +15,17 @@ use zonda_render::{
 };
 use zonda_time::{FrameRate, Rational, Ticks};
 use zonda_ui::daemon::DaemonConnection;
+use zonda_ui::i18n::I18nCatalog;
 use zonda_ui::playback::{VideoPlaybackController, WakeupSlot};
 use zonda_ui::safe_zones::{
     PLATFORM_PRESET_EXT_NAMESPACE, SAFE_ZONE_INDICATOR_KEY, SAFE_ZONE_TOGGLE_BTN_KEY,
     SafeZoneRects, SafeZoneSource, build_guide_overlay_config, compute_scaled_safe_zones,
-    parse_applied_preset_metadata, resolve_composition_safe_zones,
+    format_safe_zone_indicator_label, parse_applied_preset_metadata,
+    resolve_composition_safe_zones,
 };
 use zonda_ui::viewport::{
-    ViewportCompositor, build_viewport_draw_params_with_zoom, fit_canvas_rect_in_slot_with_zoom,
+    MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, ViewportCompositor,
+    build_viewport_draw_params_with_zoom, fit_canvas_rect_in_slot_with_zoom,
 };
 
 fn repo_root() -> PathBuf {
@@ -108,6 +111,14 @@ fn shutdown_test_daemon(runtime_dir: &Path) {
     });
 }
 
+struct DaemonGuard(PathBuf);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        shutdown_test_daemon(&self.0);
+    }
+}
+
 fn pixel_at(img: &RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y as usize) * (img.width as usize) + (x as usize)) * 4;
     [
@@ -118,14 +129,14 @@ fn pixel_at(img: &RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
-fn valid_preset_ext_json() -> Value {
+fn valid_preset_ext_json_for(width: u32, height: u32, aspect_ratio: &str) -> Value {
     json!({
         "preset_id": "16:9",
         "plugin_id": "zonda.builtin.platform-presets",
         "name": "Widescreen (16:9)",
-        "aspect_ratio": "16:9",
-        "width": 1920,
-        "height": 1080,
+        "aspect_ratio": aspect_ratio,
+        "width": width,
+        "height": height,
         "platforms": ["YouTube"],
         "export_defaults": {
             "format": "mp4",
@@ -136,6 +147,10 @@ fn valid_preset_ext_json() -> Value {
             "title_safe": { "x": 0.10, "y": 0.10, "width": 0.80, "height": 0.80 }
         }
     })
+}
+
+fn valid_preset_ext_json() -> Value {
+    valid_preset_ext_json_for(1920, 1080, "16:9")
 }
 
 fn create_timed_video_project(project_dir: &Path) -> (PathBuf, Project) {
@@ -212,7 +227,7 @@ fn create_timed_video_project(project_dir: &Path) -> (PathBuf, Project) {
     );
     project.ext.insert(
         format!("{PLATFORM_PRESET_EXT_NAMESPACE}.comp-timed"),
-        valid_preset_ext_json(),
+        valid_preset_ext_json_for(width, height, "16:9"),
     );
     save_project_dir(&canonical_dir, &project).expect("save timed project");
     (canonical_dir, project)
@@ -235,18 +250,30 @@ fn adversarial_oversized_deep_and_schema_tampered_preset_ext_rejected_without_pa
         "oversized > 64 KiB preset ext payload must be rejected"
     );
 
-    // 2. Deeply nested JSON (> DEFAULT_MAX_JSON_DEPTH = 64) must be rejected before deserializing.
-    let mut nested = json!({"leaf": 1});
-    for _ in 0..80 {
+    // 2. Shallow wide array (~200k elements) must be rejected immediately by the pre-traversal
+    // node budget without amplifying stack memory.
+    let wide_array = Value::Array(vec![Value::from(0); 200_000]);
+    let mut wide_obj = valid_preset_ext_json();
+    wide_obj["wide"] = wide_array;
+    project.ext.insert(ext_key.clone(), wide_obj);
+    assert!(
+        parse_applied_preset_metadata(&project, "comp-bounds").is_err(),
+        "shallow wide array preset ext payload must be rejected by node budget"
+    );
+
+    // 3. Deeply nested JSON (> DEFAULT_MAX_JSON_DEPTH = 64) must be rejected before deserializing.
+    // Exact boundary: 65 nested containers exceeds DEFAULT_MAX_JSON_DEPTH (64).
+    let mut nested = json!(1);
+    for _ in 0..65 {
         nested = json!({"next": nested});
     }
     project.ext.insert(ext_key.clone(), nested);
     assert!(
         parse_applied_preset_metadata(&project, "comp-bounds").is_err(),
-        "deeply nested preset ext payload must be rejected"
+        "depth-65 preset ext payload must be rejected"
     );
 
-    // 3. Unknown extra fields must be rejected (matches P1 deny_unknown_fields).
+    // 4. Unknown extra fields must be rejected (matches P1 deny_unknown_fields).
     let mut extra_field = valid_preset_ext_json();
     extra_field["unexpected"] = json!(true);
     project.ext.insert(ext_key.clone(), extra_field);
@@ -255,7 +282,7 @@ fn adversarial_oversized_deep_and_schema_tampered_preset_ext_rejected_without_pa
         "unknown extra field in preset ext payload must be rejected"
     );
 
-    // 4. Empty platforms list and zero frame_rate denominator must be rejected.
+    // 5. Empty platforms list and zero frame_rate denominator must be rejected.
     let mut empty_platforms = valid_preset_ext_json();
     empty_platforms["platforms"] = json!([]);
     project.ext.insert(ext_key.clone(), empty_platforms);
@@ -266,6 +293,67 @@ fn adversarial_oversized_deep_and_schema_tampered_preset_ext_rejected_without_pa
     project.ext.insert(ext_key.clone(), zero_fps);
     assert!(parse_applied_preset_metadata(&project, "comp-bounds").is_err());
 
+    // 6. Relative "." identifier, control characters (C0/DEL/C1), and Unicode Bidi overrides
+    // must be rejected in preset identifiers and display text fields.
+    for bad_id in [".", "..", "a/b", "a\tb", "bad\u{007F}", "bad\u{202E}"] {
+        let mut bad_preset = valid_preset_ext_json();
+        bad_preset["preset_id"] = json!(bad_id);
+        project.ext.insert(ext_key.clone(), bad_preset);
+        assert!(
+            parse_applied_preset_metadata(&project, "comp-bounds").is_err(),
+            "preset_id `{bad_id:?}` must be rejected"
+        );
+
+        let mut bad_plugin = valid_preset_ext_json();
+        bad_plugin["plugin_id"] = json!(bad_id);
+        project.ext.insert(ext_key.clone(), bad_plugin);
+        assert!(
+            parse_applied_preset_metadata(&project, "comp-bounds").is_err(),
+            "plugin_id `{bad_id:?}` must be rejected"
+        );
+    }
+
+    for bad_text in [
+        "16:9\tspoof",
+        "16:9\u{007F}",
+        "16:9\u{0085}",
+        "16:9\u{202E}9:61",
+        "16:9\u{2066}rtl\u{2069}",
+        "16:9\u{200E}",
+        "16:9\u{200F}",
+    ] {
+        let mut bad_name = valid_preset_ext_json();
+        bad_name["name"] = json!(bad_text);
+        project.ext.insert(ext_key.clone(), bad_name);
+        assert!(
+            parse_applied_preset_metadata(&project, "comp-bounds").is_err(),
+            "name `{bad_text:?}` must be rejected"
+        );
+
+        let mut bad_aspect = valid_preset_ext_json();
+        bad_aspect["aspect_ratio"] = json!(bad_text);
+        project.ext.insert(ext_key.clone(), bad_aspect);
+        assert!(
+            parse_applied_preset_metadata(&project, "comp-bounds").is_err(),
+            "aspect_ratio `{bad_text:?}` must be rejected"
+        );
+    }
+
+    // 7. Localized HUD indicator label when preset is None must never hardcode "16:9".
+    let mut catalog = I18nCatalog::bundled().expect("bundled catalog");
+    let en_none_label = format_safe_zone_indicator_label(&catalog, None);
+    assert!(
+        !en_none_label.contains("16:9") && !en_none_label.is_empty(),
+        "en None preset label must not hardcode 16:9, got: {en_none_label:?}"
+    );
+    catalog.set_locale("es").expect("switch to es");
+    let es_none_label = format_safe_zone_indicator_label(&catalog, None);
+    assert!(
+        !es_none_label.contains("16:9") && !es_none_label.is_empty(),
+        "es None preset label must not hardcode 16:9, got: {es_none_label:?}"
+    );
+    assert_ne!(en_none_label, es_none_label);
+
     // Safe UI resolver falls back cleanly on all invalid payloads.
     let fallback = resolve_composition_safe_zones(&project, "comp-bounds", 1920, 1080)
         .expect("safe aspect fallback");
@@ -274,44 +362,94 @@ fn adversarial_oversized_deep_and_schema_tampered_preset_ext_rejected_without_pa
 }
 
 #[test]
+fn stale_applied_preset_metadata_falls_back_after_canvas_resize() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_, mut project) =
+        init_project_in_dir(&tmp.path().join("proj_resize"), "Resize Test", "2026-12-15T00:00:00Z")
+            .expect("init project");
+    let ext_key = format!("{PLATFORM_PRESET_EXT_NAMESPACE}.comp-resize");
+    project.ext.insert(
+        ext_key,
+        valid_preset_ext_json_for(1080, 1920, "9:16"),
+    );
+
+    // Matching canvas dimensions honor the applied preset metadata.
+    let matching = resolve_composition_safe_zones(&project, "comp-resize", 1080, 1920)
+        .expect("resolve matching preset");
+    assert_eq!(matching.source, SafeZoneSource::AppliedPreset);
+    assert_eq!(matching.aspect_ratio, "9:16");
+    assert_eq!((matching.width, matching.height), (1080, 1920));
+
+    // After resizing canvas (e.g. via Command::ResizeComposition), stale ext metadata must not
+    // override the composition's actual canvas dimensions.
+    let resized_16_9 = resolve_composition_safe_zones(&project, "comp-resize", 1920, 1080)
+        .expect("fallback on resized 16:9 canvas");
+    assert_eq!(resized_16_9.source, SafeZoneSource::InferredCanvasAspect);
+    assert_eq!(resized_16_9.aspect_ratio, "16:9");
+    assert_eq!((resized_16_9.width, resized_16_9.height), (1920, 1080));
+
+    let resized_square = resolve_composition_safe_zones(&project, "comp-resize", 1080, 1080)
+        .expect("fallback on resized 1:1 canvas");
+    assert_eq!(resized_square.source, SafeZoneSource::InferredCanvasAspect);
+    assert_eq!(resized_square.aspect_ratio, "1:1");
+    assert_eq!((resized_square.width, resized_square.height), (1080, 1080));
+}
+
+#[test]
 fn adversarial_extreme_finite_zoom_and_rect_overflow_never_emit_non_finite_f32() {
     let slot = [0.0f32, 0.0, 400.0, 400.0];
     let zones = SafeZoneRects::standard_90_80();
+    let expected_max =
+        fit_canvas_rect_in_slot_with_zoom(slot, 1080, 1920, MAX_VIEWPORT_ZOOM).expect("max zoom");
+    let expected_min =
+        fit_canvas_rect_in_slot_with_zoom(slot, 1080, 1920, MIN_VIEWPORT_ZOOM).expect("min zoom");
 
-    for extreme_zoom in [f32::MAX, 1e38_f32, 1e37_f32] {
-        assert!(
-            fit_canvas_rect_in_slot_with_zoom(slot, 1080, 1920, extreme_zoom).is_none(),
-            "extreme zoom {extreme_zoom} must return None rather than infinite f32 coords"
-        );
-        assert!(
-            compute_scaled_safe_zones(slot, 1080, 1920, extreme_zoom, &zones).is_none(),
-            "compute_scaled_safe_zones must reject overflowing zoom {extreme_zoom}"
-        );
-        assert!(
-            build_viewport_draw_params_with_zoom(
-                slot,
-                [0.0, 0.0],
-                [400, 400],
-                [0, 0, 400, 400],
-                wgpu::TextureFormat::Rgba8Unorm,
-                true,
-                1.0,
-                1080,
-                1920,
-                extreme_zoom,
-            )
-            .is_none(),
-            "build_viewport_draw_params_with_zoom must reject overflowing zoom {extreme_zoom}"
-        );
+    // Extreme large finite zoom values clamp to MAX_VIEWPORT_ZOOM so GPU NDC uniforms stay finite.
+    for huge_zoom in [100.0_f32, 1e12_f32, 1e35_f32, 1e38_f32, f32::MAX] {
+        let fit = fit_canvas_rect_in_slot_with_zoom(slot, 1080, 1920, huge_zoom)
+            .expect("huge finite zoom clamps cleanly");
+        assert_eq!(fit, expected_max, "zoom {huge_zoom} must clamp to MAX_VIEWPORT_ZOOM");
+        assert!(fit.iter().all(|v| v.is_finite()));
+
+        let scaled = compute_scaled_safe_zones(slot, 1080, 1920, huge_zoom, &zones)
+            .expect("clamped zoom safe zones remain finite");
+        assert!(scaled.action_safe_px.iter().all(|v| v.is_finite()));
+        assert!(scaled.title_safe_px.iter().all(|v| v.is_finite()));
+
+        let params = build_viewport_draw_params_with_zoom(
+            slot,
+            [0.0, 0.0],
+            [400, 400],
+            [0, 0, 400, 400],
+            wgpu::TextureFormat::Rgba8Unorm,
+            true,
+            1.0,
+            1080,
+            1920,
+            huge_zoom,
+        )
+        .expect("clamped zoom draw params remain finite");
+        assert_eq!(params.rect, expected_max);
+        // Verify NDC projection arithmetic (mirroring zonda-render) stays strictly finite.
+        let ndc_max = ((f64::from(params.rect[0]) + f64::from(params.rect[2])) / 400.0) * 2.0 - 1.0;
+        assert!((ndc_max as f32).is_finite());
     }
 
-    assert!(
-        zones
-            .action_safe
-            .to_pixel_rect([f32::MAX, 0.0, f32::MAX, 100.0])
-            .is_none(),
-        "overflowing fitted_canvas_rect must return None"
-    );
+    // Tiny positive finite zoom values clamp to MIN_VIEWPORT_ZOOM.
+    for tiny_zoom in [1e-30_f32, 1e-6_f32, 0.01_f32] {
+        let fit = fit_canvas_rect_in_slot_with_zoom(slot, 1080, 1920, tiny_zoom)
+            .expect("tiny positive zoom clamps cleanly");
+        assert_eq!(fit, expected_min, "zoom {tiny_zoom} must clamp to MIN_VIEWPORT_ZOOM");
+    }
+
+    // Extreme finite slot coordinates that would overflow f32/NDC still return None.
+    for huge_slot in [
+        [f32::MAX, 0.0, f32::MAX, 100.0],
+        [1e38_f32, 0.0, 1e38_f32, 100.0],
+    ] {
+        assert!(fit_canvas_rect_in_slot_with_zoom(huge_slot, 1080, 1920, 1.0).is_none());
+        assert!(zones.action_safe.to_pixel_rect(huge_slot).is_none());
+    }
 }
 
 #[test]
@@ -495,9 +633,19 @@ fn headless_video_viewport_safe_zones_have_zero_warnings_in_chat_first_and_edito
 
     let tmp = TempDir::new().expect("tempdir");
     let runtime_dir = tmp.path().join("runtime");
+    let _daemon_guard = DaemonGuard(runtime_dir.clone());
     let config_dir = tmp.path().join("config");
     let projects_dir = tmp.path().join("ZondaProjects");
-    let (canonical_proj, _) = create_timed_video_project(&projects_dir.join("TimedCut"));
+    let (canonical_proj, mut proj) = create_timed_video_project(&projects_dir.join("TimedCut"));
+    // Exercise a maximum-length 32-byte aspect_ratio label in narrow chat-first panes to verify
+    // `.truncate()` prevents overflow warnings.
+    if let Some(ext) = proj
+        .ext
+        .get_mut(&format!("{PLATFORM_PRESET_EXT_NAMESPACE}.comp-timed"))
+    {
+        ext["aspect_ratio"] = json!("12345678901234567890123456789012");
+        save_project_dir(&canonical_proj, &proj).expect("save long aspect project");
+    }
 
     let script_path = tmp.path().join("toggle_video_safe_zones.json");
     fs::write(
@@ -568,7 +716,14 @@ fn headless_video_viewport_safe_zones_have_zero_warnings_in_chat_first_and_edito
             find_element(&tree, SAFE_ZONE_INDICATOR_KEY).is_some(),
             "video safe-zone indicator must be visible ({layout}/{locale})"
         );
+        let label_w = find_element(&tree, "viewport-safe-zone-preset-label")
+            .and_then(|e| e.get("rect"))
+            .and_then(|r| r.get(2))
+            .and_then(Value::as_f64)
+            .expect("preset label width");
+        assert!(
+            label_w <= 200.0,
+            "32-byte aspect_ratio label must be width-capped in {layout}/{locale}, got {label_w}"
+        );
     }
-
-    shutdown_test_daemon(&runtime_dir);
 }

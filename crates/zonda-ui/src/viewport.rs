@@ -18,6 +18,13 @@ use crate::playback::{ActiveVideoViewportSnapshot, VideoStreamSource};
 /// Stable `El::effect` slot mark reserving the main static GPU canvas viewport inside `zonda-ui`.
 pub const CANVAS_VIEWPORT_SLOT: u32 = 1;
 
+/// Minimum finite viewport zoom multiplier permitted for GPU canvas/guide projection.
+pub const MIN_VIEWPORT_ZOOM: f32 = 0.05;
+
+/// Maximum finite viewport zoom multiplier permitted for GPU canvas/guide projection.
+pub const MAX_VIEWPORT_ZOOM: f32 = 64.0;
+
+const MAX_FITTED_RECT_COORD: f32 = 1e18;
 const DEFAULT_NEW_PAGE_WIDTH: u32 = 1080;
 const DEFAULT_NEW_PAGE_HEIGHT: u32 = 1080;
 
@@ -159,16 +166,18 @@ pub fn fit_canvas_rect_in_slot_with_zoom(
         return None;
     }
 
+    let clamped_zoom = zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
+
     let cw = f64::from(canvas_width);
     let ch = f64::from(canvas_height);
     let sw = f64::from(slot_w);
     let sh = f64::from(slot_h);
     let base_scale = (sw / cw).min(sh / ch);
-    let is_unit_zoom = (zoom - 1.0).abs() <= f32::EPSILON;
+    let is_unit_zoom = (clamped_zoom - 1.0).abs() <= f32::EPSILON;
     let scale = if is_unit_zoom {
         base_scale
     } else {
-        base_scale * f64::from(zoom)
+        base_scale * f64::from(clamped_zoom)
     };
     if !scale.is_finite() || scale <= 0.0 {
         return None;
@@ -184,7 +193,12 @@ pub fn fit_canvas_rect_in_slot_with_zoom(
     let fit_y = (f64::from(slot_y) + (sh - fit_h) * 0.5).floor();
 
     let out = [fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32];
-    if !out.iter().all(|v| v.is_finite()) || out[2] <= 0.0 || out[3] <= 0.0 {
+    if !out
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= MAX_FITTED_RECT_COORD)
+        || out[2] <= 0.0
+        || out[3] <= 0.0
+    {
         return None;
     }
     Some(out)

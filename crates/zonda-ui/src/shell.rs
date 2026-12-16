@@ -77,7 +77,7 @@ const PLAYHEAD_NEEDLE_W: f32 = 3.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const PALETTE_INPUT_KEY: &str = "command-palette-input";
 const PALETTE_DIALOG_W: f32 = 580.0;
-const MAX_VISIBLE_PALETTE_ITEMS: usize = 6;
+const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1459,7 +1459,9 @@ impl ShellState {
                 }
             }
             PaletteAction::ToggleSafeZones => {
-                self.toggle_safe_zones();
+                if self.active_mirror.is_some() {
+                    self.toggle_safe_zones();
+                }
             }
             PaletteAction::DaemonCommand { id: _ } => {
                 // Extensibility hook for commands registered by later slices.
@@ -4891,12 +4893,8 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                 );
 
             if let Some(sub) = &item.subtitle {
-                let sub_display = match &item.action {
-                    PaletteAction::SwitchProject { .. } => display_recent_path(sub, s.headless),
-                    _ => sub.clone(),
-                };
                 label_col = label_col.child(
-                    text(sub_display)
+                    text(sub.clone())
                         .w(312.0)
                         .truncate()
                         .font(DirectionCTheme::mono_tabular(10.0, 400.0))

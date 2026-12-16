@@ -1200,6 +1200,7 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("safe_zones::ScaledSafeZoneOverlay")
         impl.symbol("safe_zones::build_guide_overlay_config")
         impl.symbol("safe_zones::compute_scaled_safe_zones")
+        impl.symbol("safe_zones::format_safe_zone_indicator_label")
         impl.symbol("safe_zones::infer_preset_from_dimensions")
         impl.symbol("safe_zones::parse_applied_preset_metadata")
         impl.symbol("safe_zones::preset_ext_key")

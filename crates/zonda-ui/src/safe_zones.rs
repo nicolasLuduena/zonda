@@ -4,6 +4,7 @@ use rune::{Color, El, Spring, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     DEFAULT_MAX_JSON_DEPTH, ExportFormat, MAX_CANVAS_DIMENSION, Project, validate_identifier,
+    validate_json_value_depth,
 };
 use zonda_render::GuideOverlayConfig;
 use zonda_time::FrameRate;
@@ -31,6 +32,7 @@ const MAX_LABEL_BYTES: usize = 256;
 const MAX_ASPECT_RATIO_BYTES: usize = 32;
 const MAX_PLATFORMS_PER_PRESET: usize = 32;
 const MAX_EXT_METADATA_JSON_BYTES: usize = 64 * 1024;
+const MAX_EXT_METADATA_NODES: usize = 4096;
 
 /// Action-safe guide stroke color matching `zonda_render::GuideOverlayConfig::safe_zones` (`#00E5FF`).
 const ACTION_SAFE_SWATCH_HEX: u32 = 0x00E5FF;
@@ -125,7 +127,10 @@ impl NormalizedSafeRect {
         let pw = f64::from(self.width) * f64::from(rw);
         let ph = f64::from(self.height) * f64::from(rh);
         let out = [px as f32, py as f32, pw as f32, ph as f32];
-        if !out.iter().all(|v| v.is_finite()) || out[2] <= 0.0 || out[3] <= 0.0 {
+        if !out.iter().all(|v| v.is_finite() && v.abs() <= 1e18_f32)
+            || out[2] <= 0.0
+            || out[3] <= 0.0
+        {
             return None;
         }
         Some(out)
@@ -253,22 +258,30 @@ impl io::Write for BoundedJsonBuffer {
     }
 }
 
-fn validate_json_value_depth(value: &serde_json::Value, max_depth: usize) -> bool {
-    let mut stack = vec![(value, 0usize)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > max_depth {
-            return false;
-        }
+fn ensure_json_value_within_node_budget(
+    value: &serde_json::Value,
+    max_nodes: usize,
+) -> Result<(), &'static str> {
+    if max_nodes == 0 {
+        return Err("preset metadata exceeds maximum JSON node budget");
+    }
+    let mut budget = max_nodes - 1;
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
         match node {
             serde_json::Value::Array(items) => {
-                for item in items {
-                    stack.push((item, depth + 1));
+                if items.len() > budget {
+                    return Err("preset metadata exceeds maximum JSON node budget");
                 }
+                budget -= items.len();
+                stack.extend(items.iter());
             }
             serde_json::Value::Object(map) => {
-                for child in map.values() {
-                    stack.push((child, depth + 1));
+                if map.len() > budget {
+                    return Err("preset metadata exceeds maximum JSON node budget");
                 }
+                budget -= map.len();
+                stack.extend(map.values());
             }
             serde_json::Value::Null
             | serde_json::Value::Bool(_)
@@ -276,7 +289,15 @@ fn validate_json_value_depth(value: &serde_json::Value, max_depth: usize) -> boo
             | serde_json::Value::String(_) => {}
         }
     }
-    true
+    Ok(())
+}
+
+fn is_forbidden_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn validate_safe_text(
@@ -290,10 +311,10 @@ fn validate_safe_text(
             reason: "field must be non-empty and within length bounds",
         });
     }
-    if value.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')) {
+    if value.chars().any(is_forbidden_text_char) {
         return Err(SafeZoneError::InvalidField {
             field,
-            reason: "field cannot contain NUL or control characters",
+            reason: "field cannot contain control or Unicode bidirectional override characters",
         });
     }
     Ok(())
@@ -301,14 +322,13 @@ fn validate_safe_text(
 
 fn validate_preset_id(value: &str, field: &'static str) -> Result<(), SafeZoneError> {
     validate_safe_text(value, field, MAX_PRESET_ID_BYTES)?;
-    if value.chars().any(char::is_whitespace)
+    if validate_identifier(value, field).is_err()
+        || value.chars().any(char::is_whitespace)
         || value.contains("..")
-        || value.contains('/')
-        || value.contains('\\')
     {
         return Err(SafeZoneError::InvalidField {
             field,
-            reason: "identifier cannot contain whitespace, path separators, or traversal segments",
+            reason: "identifier failed validation or contains whitespace, path separators, or traversal segments",
         });
     }
     Ok(())
@@ -362,10 +382,16 @@ pub fn parse_applied_preset_metadata(
             reason: "preset metadata must be a JSON object".to_string(),
         });
     }
-    if !validate_json_value_depth(value, DEFAULT_MAX_JSON_DEPTH) {
+    if let Err(reason) = ensure_json_value_within_node_budget(value, MAX_EXT_METADATA_NODES) {
         return Err(SafeZoneError::MalformedMetadata {
             key,
-            reason: "preset metadata exceeds maximum JSON nesting depth".to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    if let Err(err) = validate_json_value_depth(value, DEFAULT_MAX_JSON_DEPTH) {
+        return Err(SafeZoneError::MalformedMetadata {
+            key,
+            reason: err.to_string(),
         });
     }
 
@@ -481,15 +507,19 @@ pub fn infer_preset_from_dimensions(
 }
 
 /// Resolves the active safe-zone preset for `composition_id`, preferring validated
-/// `Project.ext["zonda.platform_preset.<composition_id>"]` metadata and falling back safely to
-/// aspect-inferred standard 90% / 80% safe zones when absent or tampered.
+/// `Project.ext["zonda.platform_preset.<composition_id>"]` metadata when its dimensions match
+/// the active canvas and falling back safely to aspect-inferred standard 90% / 80% safe zones when
+/// absent, tampered, or stale after a canvas resize.
 pub fn resolve_composition_safe_zones(
     project: &Project,
     composition_id: &str,
     canvas_width: u32,
     canvas_height: u32,
 ) -> Option<ResolvedSafeZonePreset> {
-    if let Ok(Some(applied)) = parse_applied_preset_metadata(project, composition_id) {
+    if let Ok(Some(applied)) = parse_applied_preset_metadata(project, composition_id)
+        && applied.width == canvas_width
+        && applied.height == canvas_height
+    {
         return Some(applied);
     }
     infer_preset_from_dimensions(canvas_width, canvas_height)
@@ -598,6 +628,22 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
         )
 }
 
+/// Formats the localized HUD heading for the active safe-zone preset, falling back to the
+/// localized generic safe-zones label rather than a hardcoded aspect ratio when `preset` is `None`.
+pub fn format_safe_zone_indicator_label(
+    catalog: &I18nCatalog,
+    preset: Option<&ResolvedSafeZonePreset>,
+) -> String {
+    match preset {
+        Some(p) => {
+            let mut preset_args = FluentArgs::new();
+            preset_args.set("preset", p.aspect_ratio.as_str());
+            catalog.lookup_args("viewport-safe-zones-indicator", &preset_args)
+        }
+        None => catalog.lookup("viewport-safe-zones-toggle"),
+    }
+}
+
 /// Renders the compact localized HUD indicator badge shown while safe-zone guides are enabled.
 pub fn view_safe_zone_indicator(
     theme: DirectionCTheme,
@@ -606,12 +652,7 @@ pub fn view_safe_zone_indicator(
 ) -> El {
     let action_label = catalog.lookup("viewport-safe-zones-action-label");
     let title_label = catalog.lookup("viewport-safe-zones-title-label");
-    let preset_tag = preset
-        .map(|p| p.aspect_ratio.as_str())
-        .unwrap_or("16:9");
-    let mut preset_args = FluentArgs::new();
-    preset_args.set("preset", preset_tag);
-    let indicator_label = catalog.lookup_args("viewport-safe-zones-indicator", &preset_args);
+    let indicator_label = format_safe_zone_indicator_label(catalog, preset);
 
     let action_color = Color::srgb(ACTION_SAFE_SWATCH_HEX);
     let title_color = Color::srgb(TITLE_SAFE_SWATCH_HEX);
@@ -619,6 +660,7 @@ pub fn view_safe_zone_indicator(
     col()
         .key(SAFE_ZONE_INDICATOR_KEY)
         .min_w(0.0)
+        .max_w(210.0)
         .px(8.0)
         .py(5.0)
         .radius(6.0)
@@ -628,6 +670,8 @@ pub fn view_safe_zone_indicator(
         .child(
             text(indicator_label)
                 .key("viewport-safe-zone-preset-label")
+                .max_w(194.0)
+                .truncate()
                 .font(DirectionCTheme::mono_tabular(9.5, 700.0))
                 .color(theme.text_primary),
         )
