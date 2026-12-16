@@ -308,7 +308,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
         .min_w(0.0)
         .gap(5.0);
 
-    for (skill, seg) in skills.iter().zip(segments.into_iter()) {
+    for (skill, seg) in skills.iter().zip(segments) {
         let display_name = skill.localized_name(&active_locale).to_string();
         let is_pending = s.skills_panel.is_toggle_pending(&skill.id);
         let can_toggle = is_connected && !reloading && !is_pending;
