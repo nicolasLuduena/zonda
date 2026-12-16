@@ -366,6 +366,7 @@ fn adversarial_oversized_deep_and_schema_tampered_preset_ext_rejected_without_pa
 fn command_palette_gates_safe_zone_toggle_on_active_project_when_connected() {
     let catalog = I18nCatalog::bundled().expect("bundled catalog");
     let no_project_registry = CommandRegistryResponse {
+        schema_version: 1,
         commands: Vec::new(),
         projects: Vec::new(),
         active_project: None,
