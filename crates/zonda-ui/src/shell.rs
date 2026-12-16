@@ -1189,7 +1189,7 @@ impl ShellState {
             slot_rect,
             active.scene.canvas_width,
             active.scene.canvas_height,
-            1.0,
+            self.viewport_zoom(),
             [0.0, 0.0],
             pass_origin,
             scale,
@@ -1859,6 +1859,10 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_undo_action(&mut self) {
+        if self.canvas_manipulation.is_dragging() {
+            let _ = self.canvas_manipulation.cancel_drag();
+            self.restore_committed_canvas_scene();
+        }
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
@@ -1866,6 +1870,10 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_redo_action(&mut self) {
+        if self.canvas_manipulation.is_dragging() {
+            let _ = self.canvas_manipulation.cancel_drag();
+            self.restore_committed_canvas_scene();
+        }
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
@@ -2068,6 +2076,13 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_export_shortcut(ev) {
         tx.instant();
         s.toggle_export_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && s.canvas_manipulation.is_dragging() && matches!(&ev.key, Key::Escape)
+    {
+        tx.instant();
+        let _ = s.canvas_manipulation.cancel_drag();
+        s.restore_committed_canvas_scene();
         return true;
     }
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
@@ -3719,9 +3734,10 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
             .catalog
             .lookup_args("canvas-selection-readout", &readout_args);
         let max_readout_w = (vp.slot_rect[2] - 28.0).max(120.0);
+        let readout_y = if s.safe_zones_enabled { 42.0 } else { 6.0 };
         viewport_layer = viewport_layer.child(
             el().key(SELECTION_READOUT_KEY)
-                .absolute(6.0, 6.0)
+                .absolute(6.0, readout_y)
                 .px(8.0)
                 .py(3.0)
                 .radius(5.0)
