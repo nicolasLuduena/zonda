@@ -727,7 +727,16 @@ pub fn resolve_project_export_path(
         });
     }
 
-    // Verify `<project>/exports` does not symlink outside `<project>` without creating directories yet.
+    // Reject symlinked `<project>/exports` (including intra-project targets like `.` or `assets`)
+    // without creating directories yet.
+    let exports_candidate = canonical_project.join(EXPORTS_DIR_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&exports_candidate)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DocError::PathTraversal {
+            path: exports_candidate,
+        });
+    }
     let exports_root = match verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
     {
         Some(existing) => {
@@ -736,10 +745,122 @@ pub fn resolve_project_export_path(
             }
             existing
         }
-        None => canonical_project.join(EXPORTS_DIR_NAME),
+        None => exports_candidate,
     };
 
     resolve_segments_within_root(&exports_root, &segments, Path::new(export_rel_path))
+}
+
+/// Ensures `parent_dir` exists strictly inside `<project_dir>/exports/`, creating missing
+/// directories component by component while rejecting symlinks (including intra-project symlinks
+/// such as `<project>/exports -> .` or `assets`).
+pub fn ensure_project_export_parent_dirs(
+    project_dir: &Path,
+    parent_dir: &Path,
+) -> Result<(), DocError> {
+    validate_no_traversal(project_dir)?;
+    validate_no_traversal(parent_dir)?;
+
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(DocError::NotADirectory {
+            path: canonical_project,
+        });
+    }
+
+    let exports_candidate = canonical_project.join(EXPORTS_DIR_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&exports_candidate)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DocError::PathTraversal {
+            path: exports_candidate,
+        });
+    }
+
+    let exports_root = match verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
+    {
+        Some(existing) => {
+            if !existing.is_dir() {
+                return Err(DocError::NotADirectory { path: existing });
+            }
+            existing
+        }
+        None => {
+            fs::create_dir(&exports_candidate).map_err(|source| DocError::Io {
+                path: exports_candidate.clone(),
+                source,
+            })?;
+            if let Ok(meta) = fs::symlink_metadata(&exports_candidate)
+                && meta.file_type().is_symlink()
+            {
+                return Err(DocError::PathTraversal {
+                    path: exports_candidate,
+                });
+            }
+            verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)?
+                .ok_or(DocError::PathTraversal {
+                    path: exports_candidate,
+                })?
+        }
+    };
+
+    let Ok(rel_parent) = parent_dir.strip_prefix(&exports_root) else {
+        return Err(DocError::PathTraversal {
+            path: parent_dir.to_path_buf(),
+        });
+    };
+
+    let mut current = exports_root;
+    for comp in rel_parent.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(DocError::PathTraversal {
+                path: parent_dir.to_path_buf(),
+            });
+        };
+        let Some(seg_str) = seg.to_str() else {
+            return Err(DocError::PathTraversal {
+                path: parent_dir.to_path_buf(),
+            });
+        };
+        let child_candidate = current.join(seg_str);
+        if let Ok(meta) = fs::symlink_metadata(&child_candidate)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DocError::PathTraversal {
+                path: child_candidate,
+            });
+        }
+        match verify_existing_child_within_root(&current, seg_str)? {
+            Some(existing) => {
+                if !existing.is_dir() {
+                    return Err(DocError::NotADirectory { path: existing });
+                }
+                current = existing;
+            }
+            None => {
+                fs::create_dir(&child_candidate).map_err(|source| DocError::Io {
+                    path: child_candidate.clone(),
+                    source,
+                })?;
+                if let Ok(meta) = fs::symlink_metadata(&child_candidate)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(DocError::PathTraversal {
+                        path: child_candidate,
+                    });
+                }
+                current = verify_existing_child_within_root(&current, seg_str)?
+                    .ok_or(DocError::PathTraversal {
+                        path: child_candidate,
+                    })?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Validates and resolves a relative export output path strictly inside an explicit validated

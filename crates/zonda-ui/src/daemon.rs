@@ -22,10 +22,11 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
-    CompositionKind, DocError, MAX_STATIC_PAGES, Page, ParseLimits, Project, Timeline,
-    read_bounded_file, validate_json_depth, validate_no_traversal,
+    CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES, Page, ParseLimits, Project,
+    Timeline, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
+use zonda_media::ExportJobProgress;
 use zonda_proto::{
     CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
     apply_audio_track_clips_delta, apply_track_clips_delta,
@@ -449,6 +450,72 @@ pub enum WsEvent {
         sequence: u64,
         event: serde_json::Value,
     },
+    ExportJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: ExportJobRecord,
+    },
+}
+
+/// Wire snapshot of a tracked Export Job streamed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportJobRecord {
+    pub job_id: String,
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub deliverable_name: String,
+    pub composition_id: String,
+    pub format: ExportFormat,
+    pub progress: ExportJobProgress,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_paths: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportStartBody {
+    project_dir: String,
+    deliverable_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<ExportFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportJobRefBody {
+    project_dir: String,
+    job_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportJobEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: ExportJobRecord,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportJobListEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    jobs: Vec<ExportJobRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportCancelEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    job_id: String,
+    #[allow(dead_code)]
+    cancelled: bool,
+    job: ExportJobRecord,
 }
 
 #[derive(Debug, Deserialize)]
@@ -938,6 +1005,75 @@ impl DaemonConnection {
             .await
     }
 
+    pub async fn start_export(
+        &self,
+        project_dir: &Path,
+        deliverable_id: &str,
+        format: Option<ExportFormat>,
+        output_name: Option<&str>,
+    ) -> Result<ExportJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(out) = output_name {
+            validate_no_traversal(Path::new(out))?;
+        }
+        let body = ExportStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            deliverable_id: deliverable_id.to_string(),
+            format,
+            output_name: output_name.map(str::to_string),
+        };
+        let env: ExportJobEnvelope = self
+            .request_json(Method::POST, "/v1/exports/start", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    pub async fn list_exports(
+        &self,
+        project_dir: &Path,
+    ) -> Result<Vec<ExportJobRecord>, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        let env: ExportJobListEnvelope = self
+            .request_json(Method::POST, "/v1/exports/list", &body)
+            .await?;
+        Ok(env.jobs)
+    }
+
+    pub async fn get_export(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<ExportJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ExportJobRefBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        let env: ExportJobEnvelope = self
+            .request_json(Method::POST, "/v1/exports/get", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    pub async fn cancel_export(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<ExportJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ExportJobRefBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        let env: ExportCancelEnvelope = self
+            .request_json(Method::POST, "/v1/exports/cancel", &body)
+            .await?;
+        Ok(env.job)
+    }
+
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
         let _: ShutdownAck = self.request_no_body(Method::POST, "/v1/shutdown").await?;
         Ok(())
@@ -1198,7 +1334,9 @@ impl ReadOnlyMirror {
         event: &WsEvent,
     ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
         match event {
-            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } => Ok(None),
+            WsEvent::Hello { .. }
+            | WsEvent::AgentEvent { .. }
+            | WsEvent::ExportJobEvent { .. } => Ok(None),
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -2301,6 +2439,15 @@ pub enum BridgeCommand {
     FetchSnapshots,
     CreateSnapshot { label: String },
     RestoreSnapshot { snapshot_id: String },
+    StartExportJob {
+        deliverable_id: String,
+        format: ExportFormat,
+        output_name: Option<String>,
+    },
+    CancelExportJob {
+        job_id: String,
+    },
+    ListExportJobs,
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -2354,6 +2501,12 @@ pub enum BridgeEvent {
         command_registry: Option<CommandRegistryResponse>,
         snapshot_id: String,
     },
+    ExportJobsLoaded {
+        jobs: Vec<ExportJobRecord>,
+    },
+    ExportJobUpdated {
+        job: ExportJobRecord,
+    },
     ActionError {
         kind: BridgeActionErrorKind,
         reason: String,
@@ -2374,6 +2527,7 @@ pub enum BridgeActionErrorKind {
     FetchSnapshots,
     CreateSnapshot,
     RestoreSnapshot,
+    ExportJob,
 }
 
 struct BridgeRequest {
@@ -2600,6 +2754,24 @@ impl DaemonBridge {
                                         if consume_local_tx_echo(&mut recent_local_tx_echoes, &ws_ev)
                                         {
                                             // Already applied locally by the originating HTTP call.
+                                        } else if let WsEvent::ExportJobEvent {
+                                            project_dir,
+                                            sequence: _,
+                                            job,
+                                        } = ws_ev
+                                        {
+                                            let matches_active = active_mirror.as_ref().is_some_and(
+                                                |mirror| {
+                                                    Path::new(&project_dir) == mirror.project_dir()
+                                                },
+                                            );
+                                            if matches_active {
+                                                push_event(
+                                                    &inbox_bg,
+                                                    &waker_bg,
+                                                    BridgeEvent::ExportJobUpdated { job },
+                                                );
+                                            }
                                         } else if let (Some(c), Some(mirror)) =
                                             (conn.as_ref(), active_mirror.as_mut())
                                         {
@@ -3360,6 +3532,72 @@ async fn handle_bridge_command(
                     BridgeActionErrorKind::RestoreSnapshot,
                     err,
                 ),
+            }
+        }
+        BridgeCommand::StartExportJob {
+            deliverable_id,
+            format,
+            output_name,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ExportJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_export(
+                    &project_dir,
+                    &deliverable_id,
+                    Some(format),
+                    output_name.as_deref(),
+                )
+                .await
+            {
+                Ok(job) => (BridgeEvent::ExportJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExportJob, err)
+                }
+            }
+        }
+        BridgeCommand::CancelExportJob { job_id } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ExportJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.cancel_export(&project_dir, &job_id).await {
+                Ok(job) => (BridgeEvent::ExportJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExportJob, err)
+                }
+            }
+        }
+        BridgeCommand::ListExportJobs => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ExportJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.list_exports(&project_dir).await {
+                Ok(jobs) => (BridgeEvent::ExportJobsLoaded { jobs }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExportJob, err)
+                }
             }
         }
     }

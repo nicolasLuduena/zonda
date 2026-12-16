@@ -946,6 +946,7 @@ impl.Bind(ref.component("zonda_doc")) {
         impl.symbol("media::inspect_missing_media")
         impl.symbol("media::MissingMedia")
         impl.symbol("media::probe_image_file")
+        impl.symbol("media::ensure_project_export_parent_dirs")
         impl.symbol("media::resolve_smart_media_path")
         impl.symbol("bounds::validate_json_depth")
         impl.symbol("paths::validate_no_traversal")
@@ -1107,6 +1108,10 @@ impl.Bind(ref.component("zondad")) {
     code = [
         impl.symbol("chat::ChatManager")
         impl.symbol("commands::CommandRegistry")
+        impl.symbol("export::ExportJobManager")
+        impl.symbol("export::TimedMp4ExportOutcome")
+        impl.symbol("export::TimedMp4ExportRequest")
+        impl.symbol("export::run_timed_mp4_export")
         impl.symbol("media_tool::run_media_tool_subprocess")
         impl.symbol("discovery::DiscoveryInfo")
         impl.symbol("mcp::DaemonAgentHost")
@@ -1143,6 +1148,21 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("brand_presets::sanitize_key_segment")
         impl.symbol("brand_presets::validate_pack_id")
         impl.symbol("brand_presets::view_brand_presets_panel")
+        impl.symbol("export::ExportDrawerCallbacks")
+        impl.symbol("export::ExportDrawerState")
+        impl.symbol("export::ExportDrawerViewModel")
+        impl.symbol("export::ExportProfile")
+        impl.symbol("export::ExportTargetKind")
+        impl.symbol("export::RevealStatus")
+        impl.symbol("export::deliverable_check_key")
+        impl.symbol("export::deliverable_item_key")
+        impl.symbol("export::display_export_path")
+        impl.symbol("export::export_job_state_key")
+        impl.symbol("export::profiles_for_composition")
+        impl.symbol("export::progress_percent")
+        impl.symbol("export::validate_reveal_export_path")
+        impl.symbol("export::view_export_drawer")
+        impl.symbol("export::view_export_trigger_button")
         impl.symbol("i18n::I18nCatalog")
         impl.symbol("layout::WorkspaceLayout")
         impl.symbol("layout::WorkspaceMode")
@@ -1232,6 +1252,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
     ]
 }
 
@@ -1273,6 +1294,8 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
+        impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
     ]
 }
 
@@ -1330,6 +1353,8 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zondad/tests/acceptance_command_registry_brand_presets.rs")
+        impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
     ]
 }
 
@@ -1429,6 +1454,8 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
         impl.file("crates/zondad/tests/acceptance_time_travel_command_registry.rs")
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
+        impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
     ]
 }
 
@@ -1445,6 +1472,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_time_travel_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
     ]
 }
 

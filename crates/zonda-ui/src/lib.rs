@@ -10,6 +10,7 @@
 
 pub mod brand_presets;
 pub mod daemon;
+pub mod export;
 pub mod i18n;
 pub mod layout;
 pub mod palette;

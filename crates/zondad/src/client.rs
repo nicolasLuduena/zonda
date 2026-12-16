@@ -28,7 +28,9 @@ use crate::protocol::{
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    HealthResponse,
     InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
@@ -684,6 +686,58 @@ impl DaemonClient {
             thread_id: thread_id.to_string(),
         };
         self.request_json(Method::POST, "/v1/chats/close", &req)
+            .await
+    }
+
+    pub async fn start_export(
+        &self,
+        req: &ExportStartRequest,
+    ) -> Result<ExportJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(out) = req.output_name.as_deref() {
+            validate_no_traversal(Path::new(out))?;
+        }
+        self.request_json(Method::POST, "/v1/exports/start", req)
+            .await
+    }
+
+    pub async fn list_exports(
+        &self,
+        project_dir: &Path,
+    ) -> Result<ExportJobListResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/exports/list", &req)
+            .await
+    }
+
+    pub async fn get_export(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<ExportJobResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ExportJobRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/exports/get", &req)
+            .await
+    }
+
+    pub async fn cancel_export(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<ExportCancelResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ExportJobRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/exports/cancel", &req)
             .await
     }
 

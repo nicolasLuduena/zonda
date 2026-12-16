@@ -14,6 +14,7 @@ pub mod commands;
 pub mod context;
 pub mod discovery;
 pub mod error;
+pub mod export;
 pub mod mcp;
 pub mod media_tool;
 pub mod mirror;
@@ -39,6 +40,9 @@ pub use discovery::{
     resolve_runtime_dir,
 };
 pub use error::DaemonError;
+pub use export::{
+    ExportJobManager, TimedMp4ExportOutcome, TimedMp4ExportRequest, run_timed_mp4_export,
+};
 pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
 pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
@@ -47,7 +51,9 @@ pub use protocol::{
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, HealthResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRecord, ExportJobRefRequest, ExportJobResponse,
+    ExportStartRequest, HealthResponse,
     InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
     RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
