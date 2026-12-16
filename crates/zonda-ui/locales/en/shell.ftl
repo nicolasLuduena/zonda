@@ -263,3 +263,13 @@ time-travel-err-id-traversal = Snapshot ID cannot contain path traversal segment
 time-travel-err-id-charset = Snapshot ID contains invalid characters.
 time-travel-show-more = Show more ({ $count } remaining)
 copy-doc-empty-hint = No Copy Docs attached to this project yet.
+
+# Viewport Safe-Zone Overlay Guides (U4e)
+cmd-category-view = View
+cmd-view-toggle-safe-zones-title = Toggle Safe-Zone Guides
+viewport-safe-zones-toggle = Safe Zones
+viewport-safe-zones-toggle-tooltip = Toggle Platform Preset 90% action-safe and 80% title-safe viewport guides
+viewport-safe-zones-toggle-aria = Toggle safe-zone overlay guides
+viewport-safe-zones-indicator = { $preset } Safe Zones
+viewport-safe-zones-action-label = Action 90%
+viewport-safe-zones-title-label = Title 80%

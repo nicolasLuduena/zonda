@@ -263,3 +263,13 @@ time-travel-err-id-traversal = El ID de la instantánea no puede contener rutas 
 time-travel-err-id-charset = El ID de la instantánea contiene caracteres no válidos.
 time-travel-show-more = Mostrar más ({ $count } restantes)
 copy-doc-empty-hint = Aún no hay documentos de texto adjuntos en este proyecto.
+
+# Guías de zonas seguras en el visor (U4e)
+cmd-category-view = Vista
+cmd-view-toggle-safe-zones-title = Alternar guías de zonas seguras
+viewport-safe-zones-toggle = Zonas seguras
+viewport-safe-zones-toggle-tooltip = Alternar guías de zona segura de acción (90%) y título (80%) del preajuste
+viewport-safe-zones-toggle-aria = Alternar guías de zonas seguras
+viewport-safe-zones-indicator = Zonas seguras { $preset }
+viewport-safe-zones-action-label = Acción 90%
+viewport-safe-zones-title-label = Título 80%

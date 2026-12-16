@@ -6,6 +6,7 @@ use crate::daemon::{
     TimeTravelSnapshotKind,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
 
 /// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
 /// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
@@ -24,7 +25,8 @@ pub enum PaletteAction {
     SwitchLocale { tag: String },
     ApplyBrandKit { brand_kit_id: String },
     ApplyPlatformPreset { preset_id: String },
-    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`).
+    ToggleSafeZones,
+    /// Extensible hook for daemon commands registered by later slices (`U3e`).
     DaemonCommand { id: String },
 }
 
@@ -73,6 +75,7 @@ pub fn build_palette_items_with_snapshots(
 
     // 1. Daemon-advertised commands (falling back cleanly to offline-disabled defaults if zondad
     // has not yet responded so the palette remains usable for local actions like locale switch).
+    let mut pack_items = Vec::new();
     if let Some(reg) = registry {
         let has_active_project = active_project_dir.is_some() || reg.active_project.is_some();
         for desc in &reg.commands {
@@ -102,7 +105,7 @@ pub fn build_palette_items_with_snapshots(
                 let category = catalog.lookup(&desc.category_key);
                 let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
 
-                items.push(PaletteItem {
+                pack_items.push(PaletteItem {
                     id: desc.id.clone(),
                     title,
                     category,
@@ -131,7 +134,7 @@ pub fn build_palette_items_with_snapshots(
                 let category = catalog.lookup(&desc.category_key);
                 let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
 
-                items.push(PaletteItem {
+                pack_items.push(PaletteItem {
                     id: desc.id.clone(),
                     title,
                     category,
@@ -152,6 +155,7 @@ pub fn build_palette_items_with_snapshots(
                 "edit.redo" => PaletteAction::Redo,
                 "snapshot.open" => PaletteAction::OpenTimeTravel,
                 "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
+                PALETTE_CMD_TOGGLE_SAFE_ZONES_ID => PaletteAction::ToggleSafeZones,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
                 },
@@ -251,6 +255,49 @@ pub fn build_palette_items_with_snapshots(
             action: PaletteAction::CreateTimeTravelSnapshot,
         });
     }
+
+    // Core local UI viewport overlay action: Toggle Platform Preset Safe-Zone Guides (U4e).
+    // Placed with core studio commands before dynamic per-pack rows; omitted when connected to
+    // zondad with no active project so the empty-workspace palette stays clean.
+    let include_safe_zone_toggle = match registry {
+        Some(reg) => active_project_dir.is_some() || reg.active_project.is_some(),
+        None => true,
+    };
+    if include_safe_zone_toggle
+        && !items
+            .iter()
+            .any(|item| item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID)
+    {
+        items.push(PaletteItem {
+            id: PALETTE_CMD_TOGGLE_SAFE_ZONES_ID.to_string(),
+            title: catalog.lookup("cmd-view-toggle-safe-zones-title"),
+            category: catalog.lookup("cmd-category-view"),
+            subtitle: None,
+            shortcut: None,
+            keywords: vec![
+                "safe".to_string(),
+                "zone".to_string(),
+                "zones".to_string(),
+                "guides".to_string(),
+                "overlay".to_string(),
+                "action".to_string(),
+                "title".to_string(),
+                "preset".to_string(),
+                "viewport".to_string(),
+                "zona".to_string(),
+                "zonas".to_string(),
+                "segura".to_string(),
+                "seguras".to_string(),
+                "guias".to_string(),
+                "guías".to_string(),
+            ],
+            enabled: true,
+            action: PaletteAction::ToggleSafeZones,
+        });
+    }
+
+    // Dynamic per-pack Brand Kit and Platform Preset actions follow core commands.
+    items.extend(pack_items);
 
     // 2. Searchable Projects advertised by `zondad` (or recent_projects fallback).
     let searchable_projects: Vec<SearchableProject> = if let Some(reg) = registry {

@@ -9,6 +9,7 @@ use rune::{
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
 use zonda_doc::{CompositionKind, Page};
+use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
 use crate::brand_presets::{
@@ -30,6 +31,10 @@ use crate::palette::{
 use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
+};
+use crate::safe_zones::{
+    ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
+    view_safe_zone_indicator, view_safe_zone_toggle_button,
 };
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::time_travel::{
@@ -262,6 +267,8 @@ pub(crate) struct ShellState {
     timeline_clip_keys: HashMap<String, TimelineCacheContentKey>,
     timeline_pixel_cache: HashMap<TimelineCacheContentKey, Pixels>,
     timeline_cache_in_flight: HashSet<TimelineCacheContentKey>,
+    safe_zones_enabled: bool,
+    active_safe_zone_preset: Option<ResolvedSafeZonePreset>,
 }
 
 impl ViewportHost for ShellState {
@@ -273,6 +280,13 @@ impl ViewportHost for ShellState {
         self.video_playback
             .as_ref()
             .map(VideoPlaybackController::viewport_snapshot)
+    }
+
+    fn active_guide_overlay(&self) -> Option<GuideOverlayConfig> {
+        if !self.safe_zones_enabled {
+            return None;
+        }
+        build_guide_overlay_config(true, self.active_safe_zone_preset.as_ref())
     }
 }
 
@@ -382,6 +396,8 @@ impl ShellState {
             timeline_clip_keys: HashMap::new(),
             timeline_pixel_cache: HashMap::new(),
             timeline_cache_in_flight: HashSet::new(),
+            safe_zones_enabled: false,
+            active_safe_zone_preset: None,
         };
 
         if let Some(ev) = initial_event {
@@ -471,6 +487,10 @@ impl ShellState {
             }
             BridgeEvent::CommandsLoaded { registry } => {
                 self.command_registry = Some(registry);
+                if self.palette.is_open() {
+                    self.refresh_palette_items();
+                }
+                return;
             }
             BridgeEvent::PluginsLoaded {
                 catalog,
@@ -507,6 +527,10 @@ impl ShellState {
                 {
                     self.time_travel.set_snapshots(snapshots);
                 }
+                if self.palette.is_open() {
+                    self.refresh_palette_items();
+                }
+                return;
             }
             BridgeEvent::SnapshotCreated {
                 project_dir,
@@ -598,6 +622,7 @@ impl ShellState {
             self.video_playback = None;
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
+            self.active_safe_zone_preset = None;
             return;
         };
         let proj = mirror.project();
@@ -629,6 +654,7 @@ impl ShellState {
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
             self.active_static_canvas = evaluated;
+            self.refresh_active_safe_zone_preset();
             return;
         }
         self.active_static_canvas = None;
@@ -696,6 +722,7 @@ impl ShellState {
             self.timeline_clip_keys.clear();
         }
 
+        self.refresh_active_safe_zone_preset();
         self.refresh_video_live_hud();
     }
 
@@ -1153,6 +1180,38 @@ impl ShellState {
         self.layout.set_mode(mode);
     }
 
+    fn toggle_safe_zones(&mut self) {
+        self.safe_zones_enabled = !self.safe_zones_enabled;
+    }
+
+    fn refresh_active_safe_zone_preset(&mut self) {
+        self.active_safe_zone_preset = self.compute_active_safe_zone_preset();
+    }
+
+    fn compute_active_safe_zone_preset(&self) -> Option<ResolvedSafeZonePreset> {
+        let project = self.active_mirror.as_ref()?.project();
+        if let Some(video) = &self.video_playback {
+            let meta = video.meta();
+            return resolve_composition_safe_zones(
+                project,
+                &meta.composition_id,
+                meta.canvas_width,
+                meta.canvas_height,
+            );
+        }
+        let active = self.active_static_canvas.as_ref()?;
+        resolve_composition_safe_zones(
+            project,
+            &active.composition_id,
+            active.scene.canvas_width,
+            active.scene.canvas_height,
+        )
+    }
+
+    fn active_safe_zone_preset(&self) -> Option<&ResolvedSafeZonePreset> {
+        self.active_safe_zone_preset.as_ref()
+    }
+
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
         build_palette_items_with_snapshots(
@@ -1180,6 +1239,8 @@ impl ShellState {
     fn open_palette(&mut self, tx: &mut Tx) {
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
+                // Keep opening the Command Palette non-blocking on the 120Hz frame thread when
+                // the mirror-synced registry is already populated, refreshing asynchronously.
                 self.bridge.send_async(BridgeCommand::FetchCommands);
             } else {
                 self.dispatch_bridge_command(BridgeCommand::FetchCommands);
@@ -1399,6 +1460,11 @@ impl ShellState {
             PaletteAction::ApplyPlatformPreset { preset_id } => {
                 if let Some(composition_id) = self.active_composition_id() {
                     self.trigger_apply_platform_preset(composition_id, preset_id);
+                }
+            }
+            PaletteAction::ToggleSafeZones => {
+                if self.active_mirror.is_some() {
+                    self.toggle_safe_zones();
                 }
             }
             PaletteAction::DaemonCommand { id: _ } => {
@@ -2963,6 +3029,17 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     pos_args.set("total", active.page_count as i64);
     let page_pos_label = s.catalog.lookup_args("viewport-page-position", &pos_args);
 
+    let preset = s.active_safe_zone_preset();
+    let safe_zone_btn = view_safe_zone_toggle_button(
+        t,
+        &s.catalog,
+        s.safe_zones_enabled,
+        |s: &mut ShellState, tx: &mut Tx| {
+            s.toggle_safe_zones();
+            tx.instant();
+        },
+    );
+
     let info_bar = row()
         .key("canvas-viewport-bar")
         .w_full()
@@ -3010,6 +3087,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
                 .key("canvas-viewport-bar-right")
                 .items_center()
                 .gap(6.0)
+                .child(safe_zone_btn)
                 .child(
                     el().key("canvas-dimensions-pill")
                         .px(6.0)
@@ -3041,7 +3119,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     // Place `El::effect(CANVAS_VIEWPORT_SLOT)` inside `.clip_rounded(10.0)` with 12pt inset
     // padding so Rune exercises its isolated layer path (`origin`, `size`, `format`, `scissor`,
     // `srgb_blend`) while keeping the aspect-fitted artwork completely unobstructed.
-    let gpu_stage = col()
+    let mut gpu_stage = col()
         .key("slot-canvas-viewport-surface")
         .w_full()
         .grow(1.0)
@@ -3062,6 +3140,14 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
                 .min_w(0.0)
                 .min_h(116.0),
         );
+
+    if s.safe_zones_enabled {
+        gpu_stage = gpu_stage.child(
+            el().key("canvas-safe-zone-overlay")
+                .absolute(10.0, 10.0)
+                .child(view_safe_zone_indicator(t, &s.catalog, preset)),
+        );
+    }
 
     col()
         .key("slot-canvas-viewport")
@@ -3414,6 +3500,17 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
     let tc_initial = format_timecode(video.playhead());
     let dur_label = format_timecode(meta.duration);
 
+    let preset = s.active_safe_zone_preset();
+    let safe_zone_btn = view_safe_zone_toggle_button(
+        t,
+        &s.catalog,
+        s.safe_zones_enabled,
+        |s: &mut ShellState, tx: &mut Tx| {
+            s.toggle_safe_zones();
+            tx.instant();
+        },
+    );
+
     let info_bar = row()
         .key("video-viewport-bar")
         .w_full()
@@ -3461,6 +3558,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .key("video-viewport-bar-right")
                 .items_center()
                 .gap(6.0)
+                .child(safe_zone_btn)
                 .child(
                     el().key("video-dimensions-pill")
                         .px(6.0)
@@ -3579,6 +3677,35 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .live_text(&s.live_video_telemetry),
         );
 
+    let hud_bottom_row = row()
+        .key("video-hud-bottom-row")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_end()
+        .child(hud_bottom_pill);
+
+    // Stack the safe-zone indicator on its own row above the bottom telemetry pill so both
+    // badges stay non-overlapping even in narrow Chat-First panes down to MIN_RIGHT_WIDTH.
+    let hud_bottom_stack = if s.safe_zones_enabled {
+        col()
+            .key("video-hud-bottom-stack")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .key("video-hud-safe-zone-row")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .child(view_safe_zone_indicator(t, &s.catalog, preset)),
+            )
+            .child(hud_bottom_row)
+    } else {
+        hud_bottom_row
+    };
+
     let hud_overlay = col()
         .key("video-hud-overlay")
         .absolute(0.0, 0.0)
@@ -3595,15 +3722,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
                 .items_center()
                 .child(hud_top_pill),
         )
-        .child(
-            row()
-                .key("video-hud-bottom-row")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .justify_end()
-                .child(hud_bottom_pill),
-        );
+        .child(hud_bottom_stack);
 
     // Reserve `El::effect(CANVAS_VIEWPORT_SLOT)` before the HUD overlay inside `.clip_rounded(10.0)`
     // so Rune renders HUD badges cleanly on top of the custom wgpu planar YUV420P video pass.
@@ -5000,9 +5119,64 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         .description(ViewRebuildCounter::format_tree_marker(rebuilds))
         .w_full()
         .h_full()
-        .fill(t.bg_canvas)
-        .child(view_top_bar(s))
-        .child(body);
+        .fill(t.bg_canvas);
+
+    // Pre-warm the Command Palette's cold font sizes into Rune's glyph atlas during the initial
+    // startup frame (placed underneath workspace chrome in z-order so it never intercepts clicks),
+    // keeping the first Ctrl+Shift+P keypress comfortably inside the 8.33 ms 120Hz frame budget.
+    if !s.palette.is_open() {
+        const WARMUP_GLYPHS: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:.-+()…↑↓·↵";
+        root = root.child(
+            col()
+                .key("palette-glyph-warmup")
+                .absolute(0.0, 0.0)
+                .w(420.0)
+                .a11y_hidden()
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.0, 500.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.0, 600.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(14.0, 500.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.0, 400.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(WARMUP_GLYPHS)
+                        .w(420.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    root = root.child(view_top_bar(s)).child(body);
 
     if s.time_travel.is_open() {
         root = root.child(view_time_travel_drawer(s));
