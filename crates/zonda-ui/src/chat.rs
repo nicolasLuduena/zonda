@@ -690,6 +690,7 @@ impl ChatPreviewWorker {
                     let result = decode_preview_job(&job);
                     let failed = result.failed;
                     let _ = result_tx.send(result);
+                    wakeup();
 
                     {
                         let (lock, cvar) = &*worker_shared;
@@ -706,8 +707,6 @@ impl ChatPreviewWorker {
                             cvar.notify_all();
                         }
                     }
-
-                    wakeup();
                 }
             })
             .ok();

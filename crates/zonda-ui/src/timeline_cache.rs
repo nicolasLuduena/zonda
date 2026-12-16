@@ -430,6 +430,7 @@ fn run_cache_worker_loop(
         stats.completed_jobs.fetch_add(1, Ordering::SeqCst);
 
         let _ = results_tx.send(result);
+        wakeup();
 
         {
             let (lock, cvar) = &*queue;
@@ -439,8 +440,6 @@ fn run_cache_worker_loop(
             guard.in_flight = guard.in_flight.saturating_sub(1);
             cvar.notify_all();
         }
-
-        wakeup();
     }
 }
 
