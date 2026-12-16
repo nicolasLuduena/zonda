@@ -7894,13 +7894,13 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
     if !s.glyph_warmup_done {
         root = root.child(rune::memo("palette-glyph-warmup", 0u8, || {
             const WARMUP_SANS: &str =
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:.-+/()áéíóúñ¿¡· ";
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789:.-+/() áéíóúñ¿¡ÁÉÍÓÚÑ…↑↓↵×·";
             const WARMUP_MONO: &str =
-                "0123456789:.-+/()#_·ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789:.-+/()#_· áéíóúñ×↑↓↵… ";
             let mut warmup = el()
                 .key("palette-glyph-warmup")
                 .absolute(0.0, 0.0)
-                .size(720.0, 24.0)
+                .size(720.0, 56.0)
                 .a11y_hidden();
             for (idx, font) in [
                 DirectionCTheme::sans(11.0, 400.0),
@@ -7923,7 +7923,7 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                         .key(format!("glyph-warmup-s-{idx}"))
                         .absolute(0.0, 0.0)
                         .w(720.0)
-                        .truncate()
+                        .wrap()
                         .font(font)
                         .color(Color::TRANSPARENT)
                         .a11y_hidden(),
@@ -7935,6 +7935,8 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                 DirectionCTheme::mono_tabular(10.0, 400.0),
                 DirectionCTheme::mono_tabular(10.0, 500.0),
                 DirectionCTheme::mono_tabular(10.0, 600.0),
+                DirectionCTheme::mono_tabular(10.5, 500.0),
+                DirectionCTheme::mono_tabular(10.5, 600.0),
                 DirectionCTheme::mono_tabular(11.0, 600.0),
                 DirectionCTheme::mono_tabular(14.0, 600.0),
             ]
@@ -7946,7 +7948,7 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                         .key(format!("glyph-warmup-m-{idx}"))
                         .absolute(0.0, 0.0)
                         .w(720.0)
-                        .truncate()
+                        .wrap()
                         .font(font)
                         .color(Color::TRANSPARENT)
                         .a11y_hidden(),
@@ -7957,7 +7959,6 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                     .key("glyph-warmup-prompt")
                     .absolute(0.0, 0.0)
                     .w(24.0)
-                    .truncate()
                     .font(DirectionCTheme::mono_tabular(15.0, 700.0))
                     .color(Color::TRANSPARENT)
                     .a11y_hidden(),
