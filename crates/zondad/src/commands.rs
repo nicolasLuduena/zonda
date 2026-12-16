@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use zonda_plugin::PluginRegistry;
 
 use crate::error::DaemonError;
 
@@ -141,8 +142,9 @@ pub struct CommandRegistryResponse {
 /// Extensible daemon command registry holding validated [`CommandDescriptor`] entries.
 ///
 /// Ships only actions that exist on `main` today (`project.create`, `project.switch`, `edit.undo`,
-/// `edit.redo`); later slices (`U2a`, `U3d`, `U3e`, `U4e`, `U5d`) register additional descriptors
-/// via [`CommandRegistry::register`] without stubbing unbuilt features.
+/// `edit.redo`, `brand_kit.apply`, `platform_preset.apply`); later slices (`U3e`, `U4e`, `U5d`)
+/// register additional descriptors via [`CommandRegistry::register`] without stubbing unbuilt
+/// features.
 #[derive(Debug, Clone, Default)]
 pub struct CommandRegistry {
     commands: BTreeMap<String, CommandDescriptor>,
@@ -155,7 +157,7 @@ impl CommandRegistry {
         }
     }
 
-    /// Populates the baseline first-use commands that already exist on `main`.
+    /// Populates the baseline built-in commands that are implemented on `main`.
     pub fn with_builtin_commands() -> Self {
         let mut reg = Self::new();
         let builtins = [
@@ -239,6 +241,67 @@ impl CommandRegistry {
                 requires_project: true,
                 args: Vec::new(),
             },
+            CommandDescriptor {
+                id: "brand_kit.apply".to_string(),
+                title_key: "cmd-brand-kit-apply-title".to_string(),
+                category_key: "cmd-category-brand-kit".to_string(),
+                keywords: vec![
+                    "brand".to_string(),
+                    "kit".to_string(),
+                    "apply".to_string(),
+                    "palette".to_string(),
+                    "color".to_string(),
+                    "marca".to_string(),
+                    "aplicar".to_string(),
+                    "paleta".to_string(),
+                ],
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: vec![CommandArgSpec {
+                    name: "brand_kit_id".to_string(),
+                    label_key: "cmd-arg-brand-kit-id".to_string(),
+                    kind: CommandArgKind::String,
+                    required: true,
+                    default_value: None,
+                }],
+            },
+            CommandDescriptor {
+                id: "platform_preset.apply".to_string(),
+                title_key: "cmd-platform-preset-apply-title".to_string(),
+                category_key: "cmd-category-platform-preset".to_string(),
+                keywords: vec![
+                    "platform".to_string(),
+                    "preset".to_string(),
+                    "apply".to_string(),
+                    "aspect".to_string(),
+                    "ratio".to_string(),
+                    "resize".to_string(),
+                    "preajuste".to_string(),
+                    "plataforma".to_string(),
+                    "aplicar".to_string(),
+                    "formato".to_string(),
+                ],
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: vec![
+                    CommandArgSpec {
+                        name: "preset_id".to_string(),
+                        label_key: "cmd-arg-preset-id".to_string(),
+                        kind: CommandArgKind::String,
+                        required: true,
+                        default_value: None,
+                    },
+                    CommandArgSpec {
+                        name: "composition_id".to_string(),
+                        label_key: "cmd-arg-composition-id".to_string(),
+                        kind: CommandArgKind::String,
+                        required: false,
+                        default_value: None,
+                    },
+                ],
+            },
         ];
 
         for desc in builtins {
@@ -274,31 +337,226 @@ impl CommandRegistry {
         can_redo: bool,
         projects: Vec<SearchableProject>,
     ) -> CommandRegistryResponse {
+        let has_composition = active_project.is_some();
+        self.snapshot_with_plugins(
+            active_project,
+            has_composition,
+            can_undo,
+            can_redo,
+            projects,
+            None,
+        )
+    }
+
+    /// Produces a dynamic [`CommandRegistryResponse`] reflecting active project/composition state,
+    /// Undo/Redo availability, searchable Projects, and concrete per-pack Brand Kit and Platform
+    /// Preset commands discovered in `plugin_registry`.
+    pub fn snapshot_with_plugins(
+        &self,
+        active_project: Option<String>,
+        has_composition: bool,
+        can_undo: bool,
+        can_redo: bool,
+        projects: Vec<SearchableProject>,
+        plugin_registry: Option<&PluginRegistry>,
+    ) -> CommandRegistryResponse {
         let has_active = active_project.is_some();
         let has_projects = !projects.is_empty();
 
-        let commands = self
-            .commands
-            .values()
-            .cloned()
-            .map(|mut desc| {
-                desc.enabled = match desc.id.as_str() {
-                    "edit.undo" => has_active && can_undo,
-                    "edit.redo" => has_active && can_redo,
-                    "project.switch" => has_projects,
-                    _ => desc.enabled && (!desc.requires_project || has_active),
+        let mut merged: BTreeMap<String, CommandDescriptor> = BTreeMap::new();
+        for desc in self.commands.values().cloned() {
+            let mut desc = desc;
+            desc.enabled = match desc.id.as_str() {
+                "edit.undo" => has_active && can_undo,
+                "edit.redo" => has_active && can_redo,
+                "project.switch" => has_projects,
+                "brand_kit.apply" => has_active,
+                "platform_preset.apply" => has_active && has_composition,
+                _ => desc.enabled && (!desc.requires_project || has_active),
+            };
+            merged.insert(desc.id.clone(), desc);
+        }
+
+        if let Some(plugins) = plugin_registry {
+            for kit in plugins.brand_kits() {
+                let raw_id = &kit.brand_kit.id;
+                let cmd_id = allocate_unique_command_id(&merged, "brand_kit.apply.", raw_id);
+                let keywords = dedup_non_empty_keywords([
+                    "brand",
+                    "kit",
+                    "apply",
+                    "palette",
+                    "color",
+                    "marca",
+                    "aplicar",
+                    "paleta",
+                    raw_id.as_str(),
+                    kit.brand_kit.name.as_str(),
+                ]);
+                let desc = CommandDescriptor {
+                    id: cmd_id.clone(),
+                    title_key: "cmd-brand-kit-apply-item".to_string(),
+                    category_key: "cmd-category-brand-kit".to_string(),
+                    keywords,
+                    shortcut: None,
+                    enabled: has_active,
+                    requires_project: true,
+                    args: vec![
+                        CommandArgSpec {
+                            name: "brand_kit_id".to_string(),
+                            label_key: "cmd-arg-brand-kit-id".to_string(),
+                            kind: CommandArgKind::String,
+                            required: true,
+                            default_value: Some(raw_id.clone()),
+                        },
+                        CommandArgSpec {
+                            name: "brand_kit_name".to_string(),
+                            label_key: "cmd-arg-brand-kit-name".to_string(),
+                            kind: CommandArgKind::String,
+                            required: false,
+                            default_value: Some(kit.brand_kit.name.clone()),
+                        },
+                    ],
                 };
-                desc
-            })
-            .collect();
+                if desc.validate().is_ok() {
+                    merged.insert(cmd_id, desc);
+                }
+            }
+
+            for resolved in plugins.platform_presets() {
+                let preset = &resolved.preset;
+                let cmd_id =
+                    allocate_unique_command_id(&merged, "platform_preset.apply.", &preset.id);
+                let dims = format!("{}x{}", preset.width, preset.height);
+                let mut kw_owned: Vec<String> = vec![
+                    "platform".to_string(),
+                    "preset".to_string(),
+                    "apply".to_string(),
+                    "aspect".to_string(),
+                    "ratio".to_string(),
+                    "resize".to_string(),
+                    "preajuste".to_string(),
+                    "plataforma".to_string(),
+                    "aplicar".to_string(),
+                    preset.id.clone(),
+                    preset.aspect_ratio.clone(),
+                    preset.name.clone(),
+                    dims.clone(),
+                ];
+                kw_owned.extend(preset.platforms.iter().cloned());
+                let keywords = dedup_non_empty_keywords(kw_owned.iter().map(String::as_str));
+
+                let desc = CommandDescriptor {
+                    id: cmd_id.clone(),
+                    title_key: "cmd-platform-preset-apply-item".to_string(),
+                    category_key: "cmd-category-platform-preset".to_string(),
+                    keywords,
+                    shortcut: None,
+                    enabled: has_active && has_composition,
+                    requires_project: true,
+                    args: vec![
+                        CommandArgSpec {
+                            name: "preset_id".to_string(),
+                            label_key: "cmd-arg-preset-id".to_string(),
+                            kind: CommandArgKind::String,
+                            required: true,
+                            default_value: Some(preset.id.clone()),
+                        },
+                        CommandArgSpec {
+                            name: "preset_name".to_string(),
+                            label_key: "cmd-arg-preset-name".to_string(),
+                            kind: CommandArgKind::String,
+                            required: false,
+                            default_value: Some(preset.name.clone()),
+                        },
+                        CommandArgSpec {
+                            name: "dimensions".to_string(),
+                            label_key: "cmd-arg-preset-dimensions".to_string(),
+                            kind: CommandArgKind::String,
+                            required: false,
+                            default_value: Some(dims),
+                        },
+                    ],
+                };
+                if desc.validate().is_ok() {
+                    merged.insert(cmd_id, desc);
+                }
+            }
+        }
 
         CommandRegistryResponse {
             schema_version: COMMAND_REGISTRY_SCHEMA_VERSION,
             active_project,
-            commands,
+            commands: merged.into_values().collect(),
             projects,
         }
     }
+}
+
+fn sanitize_command_id_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '_' | '-') {
+            out.push(lower);
+            prev_dot = false;
+        } else if lower == '.' {
+            if !prev_dot {
+                out.push('.');
+                prev_dot = true;
+            }
+        } else {
+            out.push('-');
+            prev_dot = false;
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "pack".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn allocate_unique_command_id(
+    existing: &BTreeMap<String, CommandDescriptor>,
+    prefix: &str,
+    raw_id: &str,
+) -> String {
+    let seg = sanitize_command_id_segment(raw_id);
+    let max_seg_len = MAX_COMMAND_KEY_LEN.saturating_sub(prefix.len());
+    let base_seg: String = seg.chars().take(max_seg_len).collect();
+    let candidate = format!("{prefix}{base_seg}");
+    if !existing.contains_key(&candidate) {
+        return candidate;
+    }
+    for suffix_idx in 2u32..=999 {
+        let suffix = format!("-{suffix_idx}");
+        let trunc_len = MAX_COMMAND_KEY_LEN.saturating_sub(prefix.len() + suffix.len());
+        let trunc: String = base_seg.chars().take(trunc_len).collect();
+        let next = format!("{prefix}{trunc}{suffix}");
+        if !existing.contains_key(&next) {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn dedup_non_empty_keywords<'a>(iter: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in iter {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if seen.insert(lower) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 fn is_valid_command_id(id: &str) -> bool {

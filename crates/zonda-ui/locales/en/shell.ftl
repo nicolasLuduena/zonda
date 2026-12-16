@@ -194,3 +194,33 @@ timeline-scrub-tooltip = Drag to scrub playhead at 120Hz
 deliverable-kind-timed = Timed
 deliverable-kind-static = Static
 deliverable-switch-tooltip = Switch active deliverable to { $name }
+
+# Brand Kits & Platform Presets (U3d)
+cmd-category-brand-kit = Brand Kit
+cmd-category-platform-preset = Preset
+cmd-brand-kit-apply-title = Apply Brand Kit
+cmd-brand-kit-apply-item = Apply Brand Kit: { $name }
+cmd-platform-preset-apply-title = Apply Platform Preset
+cmd-platform-preset-apply-item = Apply Platform Preset: { $name }
+cmd-arg-brand-kit-id = Brand Kit ID
+cmd-arg-brand-kit-name = Brand Kit name
+cmd-arg-preset-id = Platform Preset ID
+cmd-arg-preset-name = Platform Preset name
+cmd-arg-preset-dimensions = Canvas dimensions
+cmd-arg-composition-id = Composition ID
+
+brand-presets-brand-kits-heading = BRAND KITS
+brand-presets-platform-presets-heading = PLATFORM PRESETS
+brand-presets-active-badge = Active
+brand-presets-reload = Reload
+brand-presets-reload-tooltip = Reload discovered plugin packs from zondad
+brand-presets-no-project = Open a project to apply Brand Kits and Platform Presets.
+brand-presets-no-composition = Add a composition to apply Platform Presets.
+brand-presets-empty-kits = No Brand Kits discovered.
+brand-presets-empty-presets = No Platform Presets discovered.
+brand-presets-dimensions-label = { $width } × { $height }
+brand-kit-apply-tooltip = Apply Brand Kit { $name } via undoable transaction
+platform-preset-apply-tooltip = Resize active composition to { $name } ({ $width } × { $height })
+brand-kit-apply-failed = Could not apply Brand Kit: { $reason }
+platform-preset-apply-failed = Could not apply Platform Preset: { $reason }
+plugins-fetch-failed = Could not load plugins: { $reason }

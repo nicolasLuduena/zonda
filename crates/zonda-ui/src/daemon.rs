@@ -30,6 +30,8 @@ use zonda_proto::{
     apply_audio_track_clips_delta, apply_track_clips_delta,
 };
 
+use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
+
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
 
@@ -448,6 +450,27 @@ struct TxDispatchBody<'a> {
     transaction: &'a Transaction,
 }
 
+#[derive(Debug, Serialize)]
+struct PluginReloadBody {
+    project_dir: Option<String>,
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApplyBrandKitBody {
+    project_dir: String,
+    brand_kit_id: String,
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApplyPlatformPresetBody {
+    project_dir: String,
+    composition_id: String,
+    preset_id: String,
+    config_dir: Option<String>,
+}
+
 /// Authenticated WebSocket stream receiving [`WsEvent`] frames from `zondad`.
 pub struct WsEventStream {
     inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -708,6 +731,105 @@ impl DaemonConnection {
             transaction,
         };
         self.request_json(Method::POST, "/v1/projects/tx", &body)
+            .await
+    }
+
+    /// Discovers built-in, global, and project-local Brand Kits and Platform Presets via `GET /v1/plugins`.
+    pub async fn list_plugins(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<BrandPresetsCatalog, DaemonError> {
+        let mut params = Vec::new();
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        let uri = if params.is_empty() {
+            "/v1/plugins".to_string()
+        } else {
+            format!("/v1/plugins?{}", params.join("&"))
+        };
+        let raw: serde_json::Value = self.request_no_body(Method::GET, &uri).await?;
+        BrandPresetsCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Explicitly reloads declarative plugins in `zondad` via `POST /v1/plugins/reload`.
+    pub async fn reload_plugins(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<BrandPresetsCatalog, DaemonError> {
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = PluginReloadBody {
+            project_dir: project_dir.map(|p| p.to_string_lossy().into_owned()),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let raw: serde_json::Value = self
+            .request_json(Method::POST, "/v1/plugins/reload", &body)
+            .await?;
+        BrandPresetsCatalog::from_plugins_json(&raw)
+            .map_err(|reason| DaemonError::MirrorApply { reason })
+    }
+
+    /// Applies a discovered Brand Kit via `POST /v1/plugins/brand-kits/apply` as an atomic undoable Transaction.
+    pub async fn apply_brand_kit(
+        &self,
+        project_dir: &Path,
+        brand_kit_id: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        validate_pack_id(brand_kit_id).map_err(|reason| DaemonError::MirrorApply { reason })?;
+        let body = ApplyBrandKitBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            brand_kit_id: brand_kit_id.to_string(),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/plugins/brand-kits/apply", &body)
+            .await
+    }
+
+    /// Applies a discovered Platform Preset to `composition_id` via `POST /v1/plugins/presets/apply`.
+    pub async fn apply_platform_preset(
+        &self,
+        project_dir: &Path,
+        composition_id: &str,
+        preset_id: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        validate_pack_id(composition_id).map_err(|reason| DaemonError::MirrorApply { reason })?;
+        validate_pack_id(preset_id).map_err(|reason| DaemonError::MirrorApply { reason })?;
+        let body = ApplyPlatformPresetBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            composition_id: composition_id.to_string(),
+            preset_id: preset_id.to_string(),
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/plugins/presets/apply", &body)
             .await
     }
 
@@ -1975,6 +2097,10 @@ pub enum BridgeCommand {
     SwitchProject { path: PathBuf },
     RefreshProjects,
     FetchCommands,
+    FetchPlugins,
+    ReloadPlugins,
+    ApplyBrandKit { brand_kit_id: String },
+    ApplyPlatformPreset { composition_id: String, preset_id: String },
     Undo,
     Redo,
     DispatchTx { transaction: Transaction },
@@ -1990,6 +2116,7 @@ pub enum BridgeEvent {
         active_mirror: Option<ReadOnlyMirror>,
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
+        plugins_catalog: Option<BrandPresetsCatalog>,
     },
     Disconnected {
         reason: String,
@@ -1999,9 +2126,14 @@ pub enum BridgeEvent {
         active_mirror: Option<ReadOnlyMirror>,
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
+        plugins_catalog: Option<BrandPresetsCatalog>,
     },
     CommandsLoaded {
         registry: CommandRegistryResponse,
+    },
+    PluginsLoaded {
+        catalog: BrandPresetsCatalog,
+        command_registry: Option<CommandRegistryResponse>,
     },
     MirrorSynced {
         mirror: ReadOnlyMirror,
@@ -2021,6 +2153,9 @@ pub enum BridgeActionErrorKind {
     Undo,
     Redo,
     FetchCommands,
+    FetchPlugins,
+    ApplyBrandKit,
+    ApplyPlatformPreset,
     Transaction,
 }
 
@@ -2148,6 +2283,13 @@ impl DaemonBridge {
                             )
                             .await
                             .ok();
+                        let plugins_catalog = c
+                            .list_plugins(
+                                active_mirror.as_ref().map(|m| m.project_dir()),
+                                Some(&paths.config_dir),
+                            )
+                            .await
+                            .ok();
 
                         let disc = c.discovery();
                         let boot_ev = BridgeEvent::Connected {
@@ -2157,6 +2299,7 @@ impl DaemonBridge {
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
                             command_registry,
+                            plugins_catalog,
                         };
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
@@ -2182,6 +2325,10 @@ impl DaemonBridge {
                                         .list_commands(ws_target, Some(&paths.config_dir))
                                         .await
                                         .ok();
+                                    let plugins_catalog = reconnected
+                                        .list_plugins(ws_target, Some(&paths.config_dir))
+                                        .await
+                                        .ok();
                                     let disc = reconnected.discovery();
                                     push_event(
                                         &inbox_bg,
@@ -2193,6 +2340,7 @@ impl DaemonBridge {
                                             active_mirror: active_mirror.clone(),
                                             ws_live: ws_stream.is_some(),
                                             command_registry,
+                                            plugins_catalog,
                                         },
                                     );
                                     conn = Some(reconnected);
@@ -2460,6 +2608,10 @@ async fn handle_ws_disconnect(
             .list_commands(None, Some(&paths.config_dir))
             .await
             .ok();
+        let plugins_catalog = c
+            .list_plugins(None, Some(&paths.config_dir))
+            .await
+            .ok();
         push_event(
             inbox,
             waker,
@@ -2468,6 +2620,7 @@ async fn handle_ws_disconnect(
                 active_mirror: None,
                 ws_live,
                 command_registry,
+                plugins_catalog,
             },
         );
     }
@@ -2516,12 +2669,20 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
+                    let plugins_catalog = c
+                        .list_plugins(
+                            active_mirror.as_ref().map(|m| m.project_dir()),
+                            Some(&paths.config_dir),
+                        )
+                        .await
+                        .ok();
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
                             command_registry,
+                            plugins_catalog,
                         },
                         None,
                     )
@@ -2567,12 +2728,20 @@ async fn handle_bridge_command(
                         )
                         .await
                         .ok();
+                    let plugins_catalog = c
+                        .list_plugins(
+                            active_mirror.as_ref().map(|m| m.project_dir()),
+                            Some(&paths.config_dir),
+                        )
+                        .await
+                        .ok();
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
                             active_mirror: active_mirror.clone(),
                             ws_live: ws_stream.is_some(),
                             command_registry,
+                            plugins_catalog,
                         },
                         None,
                     )
@@ -2605,12 +2774,20 @@ async fn handle_bridge_command(
                     )
                     .await
                     .ok();
+                let plugins_catalog = c
+                    .list_plugins(
+                        active_mirror.as_ref().map(|m| m.project_dir()),
+                        Some(&paths.config_dir),
+                    )
+                    .await
+                    .ok();
                 (
                     BridgeEvent::ProjectsUpdated {
                         recent_projects: reg.projects,
                         active_mirror: active_mirror.clone(),
                         ws_live: ws_stream.is_some(),
                         command_registry,
+                        plugins_catalog,
                     },
                     None,
                 )
@@ -2650,6 +2827,104 @@ async fn handle_bridge_command(
                     )
                 }
             }
+        }
+        BridgeCommand::FetchPlugins | BridgeCommand::ReloadPlugins => {
+            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let res = if matches!(cmd, BridgeCommand::ReloadPlugins) {
+                c.reload_plugins(active_dir, Some(&paths.config_dir)).await
+            } else {
+                c.list_plugins(active_dir, Some(&paths.config_dir)).await
+            };
+            match res {
+                Ok(catalog) => {
+                    let command_registry = c
+                        .list_commands(active_dir, Some(&paths.config_dir))
+                        .await
+                        .ok();
+                    (
+                        BridgeEvent::PluginsLoaded {
+                            catalog,
+                            command_registry,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::FetchPlugins,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::ApplyBrandKit { brand_kit_id } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ApplyBrandKit,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            let tx_res = c
+                .apply_brand_kit(&project_dir, &brand_kit_id, Some(&paths.config_dir))
+                .await;
+            reconcile_local_tx_result(
+                conn,
+                paths,
+                active_mirror,
+                ws_stream,
+                last_local_tx_echo,
+                BridgeActionErrorKind::ApplyBrandKit,
+                tx_res,
+            )
+            .await
+        }
+        BridgeCommand::ApplyPlatformPreset {
+            composition_id,
+            preset_id,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ApplyPlatformPreset,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            let tx_res = c
+                .apply_platform_preset(
+                    &project_dir,
+                    &composition_id,
+                    &preset_id,
+                    Some(&paths.config_dir),
+                )
+                .await;
+            reconcile_local_tx_result(
+                conn,
+                paths,
+                active_mirror,
+                ws_stream,
+                last_local_tx_echo,
+                BridgeActionErrorKind::ApplyPlatformPreset,
+                tx_res,
+            )
+            .await
         }
         BridgeCommand::Undo | BridgeCommand::Redo => {
             let is_undo = matches!(cmd, BridgeCommand::Undo);
@@ -2716,12 +2991,17 @@ async fn handle_bridge_command(
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
+                    let plugins_catalog = c
+                        .list_plugins(Some(&project_dir), Some(&paths.config_dir))
+                        .await
+                        .ok();
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
                             active_mirror: fresh_mirror,
                             ws_live: ws_stream.is_some(),
                             command_registry,
+                            plugins_catalog,
                         },
                         None,
                     )
@@ -2756,85 +3036,114 @@ async fn handle_bridge_command(
                     None,
                 );
             };
-            match c.dispatch_tx(&project_dir, &transaction).await {
-                Ok(tx_resp) => {
-                    let ws_ev = WsEvent::Diff {
-                        project_dir: tx_resp.project_dir.clone(),
-                        base_revision: tx_resp.base_revision,
-                        revision: tx_resp.revision,
-                        diff: tx_resp.diff,
-                    };
-                    if let Some(mirror) = active_mirror.as_mut() {
-                        match mirror.reconcile_ws_event(c, &ws_ev).await {
-                            Ok(_) => {
-                                *last_local_tx_echo = Some((
-                                    mirror.project_dir().to_path_buf(),
-                                    tx_resp.base_revision,
-                                    tx_resp.revision,
-                                ));
-                                let command_registry = c
-                                    .list_commands(
-                                        Some(mirror.project_dir()),
-                                        Some(&paths.config_dir),
-                                    )
-                                    .await
-                                    .ok();
-                                (
-                                    BridgeEvent::MirrorSynced {
-                                        mirror: mirror.clone(),
-                                        ws_live: ws_stream.is_some(),
-                                        command_registry,
-                                    },
-                                    None,
-                                )
-                            }
-                            Err(err) => {
-                                let reason = err.to_string();
-                                let transport_lost = if matches!(err, DaemonError::Transport { .. })
-                                {
-                                    *conn = None;
-                                    *ws_stream = None;
-                                    Some(reason.clone())
-                                } else {
-                                    None
-                                };
-                                (
-                                    BridgeEvent::ActionError {
-                                        kind: BridgeActionErrorKind::Transaction,
-                                        reason,
-                                    },
-                                    transport_lost,
-                                )
-                            }
-                        }
-                    } else {
+            let tx_res = c.dispatch_tx(&project_dir, &transaction).await;
+            reconcile_local_tx_result(
+                conn,
+                paths,
+                active_mirror,
+                ws_stream,
+                last_local_tx_echo,
+                BridgeActionErrorKind::Transaction,
+                tx_res,
+            )
+            .await
+        }
+    }
+}
+
+async fn reconcile_local_tx_result(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+    last_local_tx_echo: &mut Option<(PathBuf, u64, u64)>,
+    error_kind: BridgeActionErrorKind,
+    tx_res: Result<TxResponse, DaemonError>,
+) -> (BridgeEvent, Option<String>) {
+    let Some(c) = conn.as_ref() else {
+        return (
+            BridgeEvent::Disconnected {
+                reason: "zondad is not connected".to_string(),
+            },
+            None,
+        );
+    };
+    match tx_res {
+        Ok(tx_resp) => {
+            let ws_ev = WsEvent::Diff {
+                project_dir: tx_resp.project_dir.clone(),
+                base_revision: tx_resp.base_revision,
+                revision: tx_resp.revision,
+                diff: tx_resp.diff,
+            };
+            if let Some(mirror) = active_mirror.as_mut() {
+                match mirror.reconcile_ws_event(c, &ws_ev).await {
+                    Ok(_) => {
+                        *last_local_tx_echo = Some((
+                            mirror.project_dir().to_path_buf(),
+                            tx_resp.base_revision,
+                            tx_resp.revision,
+                        ));
+                        let command_registry = c
+                            .list_commands(
+                                Some(mirror.project_dir()),
+                                Some(&paths.config_dir),
+                            )
+                            .await
+                            .ok();
                         (
-                            BridgeEvent::ActionError {
-                                kind: BridgeActionErrorKind::Transaction,
-                                reason: "no active project mirror".to_string(),
+                            BridgeEvent::MirrorSynced {
+                                mirror: mirror.clone(),
+                                ws_live: ws_stream.is_some(),
+                                command_registry,
                             },
                             None,
                         )
                     }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                            *conn = None;
+                            *ws_stream = None;
+                            Some(reason.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            BridgeEvent::ActionError {
+                                kind: error_kind,
+                                reason,
+                            },
+                            transport_lost,
+                        )
+                    }
                 }
-                Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
-                    (
-                        BridgeEvent::ActionError {
-                            kind: BridgeActionErrorKind::Transaction,
-                            reason,
-                        },
-                        transport_lost,
-                    )
-                }
+            } else {
+                (
+                    BridgeEvent::ActionError {
+                        kind: error_kind,
+                        reason: "no active project mirror".to_string(),
+                    },
+                    None,
+                )
             }
+        }
+        Err(err) => {
+            let reason = err.to_string();
+            let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                *conn = None;
+                *ws_stream = None;
+                Some(reason.clone())
+            } else {
+                None
+            };
+            (
+                BridgeEvent::ActionError {
+                    kind: error_kind,
+                    reason,
+                },
+                transport_lost,
+            )
         }
     }
 }

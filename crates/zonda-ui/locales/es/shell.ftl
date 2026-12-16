@@ -194,3 +194,33 @@ timeline-scrub-tooltip = Arrastra para desplazar el cabezal a 120Hz
 deliverable-kind-timed = Temporal
 deliverable-kind-static = Estática
 deliverable-switch-tooltip = Cambiar entregable activo a { $name }
+
+# Kits de marca y preajustes de plataforma (U3d)
+cmd-category-brand-kit = Kit de marca
+cmd-category-platform-preset = Preajuste
+cmd-brand-kit-apply-title = Aplicar kit de marca
+cmd-brand-kit-apply-item = Aplicar kit de marca: { $name }
+cmd-platform-preset-apply-title = Aplicar preajuste de plataforma
+cmd-platform-preset-apply-item = Aplicar preajuste: { $name }
+cmd-arg-brand-kit-id = ID de kit de marca
+cmd-arg-brand-kit-name = Nombre del kit de marca
+cmd-arg-preset-id = ID de preajuste
+cmd-arg-preset-name = Nombre del preajuste
+cmd-arg-preset-dimensions = Dimensiones del lienzo
+cmd-arg-composition-id = ID de composición
+
+brand-presets-brand-kits-heading = KITS DE MARCA
+brand-presets-platform-presets-heading = PREAJUSTES DE PLATAFORMA
+brand-presets-active-badge = Activo
+brand-presets-reload = Recargar
+brand-presets-reload-tooltip = Recargar paquetes de complementos desde zondad
+brand-presets-no-project = Abre un proyecto para aplicar kits de marca y preajustes.
+brand-presets-no-composition = Añade una composición para aplicar preajustes.
+brand-presets-empty-kits = No se encontraron kits de marca.
+brand-presets-empty-presets = No se encontraron preajustes de plataforma.
+brand-presets-dimensions-label = { $width } × { $height }
+brand-kit-apply-tooltip = Aplicar kit de marca { $name } mediante transacción reversible
+platform-preset-apply-tooltip = Redimensionar composición activa a { $name } ({ $width } × { $height })
+brand-kit-apply-failed = No se pudo aplicar el kit de marca: { $reason }
+platform-preset-apply-failed = No se pudo aplicar el preajuste de plataforma: { $reason }
+plugins-fetch-failed = No se pudieron cargar los complementos: { $reason }

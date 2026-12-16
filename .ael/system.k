@@ -1130,6 +1130,19 @@ impl.Bind(ref.component("zonda_cli")) {
 impl.Bind(ref.component("zonda_ui")) {
     owns = [impl.glob("crates/zonda-ui/src/**")]
     code = [
+        impl.symbol("brand_presets::BrandKitItem")
+        impl.symbol("brand_presets::BrandPresetsCatalog")
+        impl.symbol("brand_presets::BrandPresetsViewModel")
+        impl.symbol("brand_presets::PlatformPresetItem")
+        impl.symbol("brand_presets::PluginPackSource")
+        impl.symbol("brand_presets::active_brand_kit_id")
+        impl.symbol("brand_presets::active_platform_preset_id")
+        impl.symbol("brand_presets::brand_kit_element_key")
+        impl.symbol("brand_presets::platform_preset_element_key")
+        impl.symbol("brand_presets::resolve_active_composition_id")
+        impl.symbol("brand_presets::sanitize_key_segment")
+        impl.symbol("brand_presets::validate_pack_id")
+        impl.symbol("brand_presets::view_brand_presets_panel")
         impl.symbol("i18n::I18nCatalog")
         impl.symbol("layout::WorkspaceLayout")
         impl.symbol("layout::WorkspaceMode")
@@ -1190,6 +1203,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
     ]
 }
 
@@ -1216,6 +1230,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs")
         impl.file("crates/zondad/tests/acceptance_command_registry.rs")
+        impl.file("crates/zondad/tests/acceptance_command_registry_brand_presets.rs")
         impl.file("crates/zondad/tests/acceptance_plugin_reload_and_presets.rs")
         impl.file("crates/zondad/tests/acceptance_social_copy_helpers.rs")
         impl.file("crates/zondad/tests/acceptance_caption_style_reload_and_apply.rs")
@@ -1228,6 +1243,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda/tests/acceptance_cli_and_registry.rs")
         impl.file("crates/zonda/tests/acceptance_snapshot_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
     ]
 }
 
@@ -1283,6 +1299,8 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zonda-ui/tests/acceptance_i18n_and_theme.rs")
         impl.file("crates/zonda-ui/tests/acceptance_daemon_and_switcher.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
+        impl.file("crates/zondad/tests/acceptance_command_registry_brand_presets.rs")
     ]
 }
 
@@ -1363,6 +1381,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs")
         impl.file("crates/zondad/tests/acceptance_daemon_security.rs")
         impl.file("crates/zondad/tests/acceptance_command_registry.rs")
+        impl.file("crates/zondad/tests/acceptance_command_registry_brand_presets.rs")
         impl.file("crates/zondad/tests/acceptance_acp_ws_and_persistence.rs")
         impl.file("crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs")
         impl.file("crates/zondad/tests/acceptance_render_frame_mcp.rs")
@@ -1377,6 +1396,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
     ]
 }
 
@@ -1390,6 +1410,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs")
         impl.file("crates/zonda-ui/tests/acceptance_video_playback_120hz.rs")
         impl.file("crates/zonda-ui/tests/acceptance_timeline_ui.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_brand_presets_sidebar.rs")
     ]
 }
 
