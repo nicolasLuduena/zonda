@@ -34,4 +34,6 @@ pub mod time_travel;
 pub(crate) mod time_travel_view;
 pub mod timeline;
 pub mod timeline_cache;
+pub mod transcript;
+mod transcript_view;
 pub mod viewport;

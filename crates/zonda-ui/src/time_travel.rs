@@ -281,6 +281,9 @@ pub fn localize_client_error_reason(catalog: &I18nCatalog, reason: &str) -> Stri
         "no active project" | "no active project mirror" | "time-travel-err-no-active-project" => {
             Some("time-travel-err-no-active-project")
         }
+        "transcript-err-stale-project" => Some("transcript-err-stale-project"),
+        "transcript cut resolved to zero removable timeline ranges"
+        | "transcript-err-no-removable-ranges" => Some("transcript-err-no-removable-ranges"),
         "checkpoint label cannot contain control characters" | "time-travel-err-label-control" => {
             Some("time-travel-err-label-control")
         }

@@ -91,6 +91,7 @@ resource-slot-ready-hint = Workspace slot ready for project resources.
 # Chat & Inspector sub-tabs (U5a–U5e)
 chat-tab-chat = Chat
 chat-tab-copy = Copy Doc
+chat-tab-transcript = Transcript
 chat-tab-inspector = Inspector
 chat-slot-ready-hint = Select a project or send an ACP prompt to drive non-destructive transactions.
 chat-composer-placeholder = Ask Zonda to edit, arrange, or caption…
@@ -570,3 +571,50 @@ skills-err-id-traversal = Skill identifier cannot contain path traversal segment
 skills-err-id-charset = Skill identifier contains invalid characters.
 skills-err-no-active-project = Open a project to persist per-project skill overrides.
 skills-err-disconnected = Daemon is disconnected.
+
+# Clickable Whisper Transcript Viewer (U5c)
+transcript-panel-title = Whisper Transcript
+transcript-word-count = { $count ->
+    [one] { $count } word
+   *[other] { $count } words
+}
+transcript-lang-badge = Lang: { $lang }
+transcript-playhead-label = Playhead
+transcript-selector-label = TRANSCRIPT
+transcript-empty-static-title = Timed composition required
+transcript-empty-static-body = Switch to a timed Deliverable to browse word-level Whisper timestamps, click words to seek, and cut word spans.
+transcript-empty-none-title = No transcript loaded
+transcript-empty-none-body = Run Whisper transcription on this timed composition to view clickable word timestamps and dispatch transcript cuts.
+transcript-selection-hint = Click a word to seek. Use Span to mark a range, then Cut.
+transcript-selection-summary = { $count ->
+    [one] Selected #{ $start } ({ $count } word · { $from }–{ $to })
+   *[other] Selected #{ $start }–#{ $end } ({ $count } words · { $from }–{ $to })
+}
+transcript-extend-span-btn = Span
+transcript-extend-span-armed = Pick end…
+transcript-extend-span-tooltip = Arm multi-word selection: click another word to select the span between them
+transcript-mode-delete = Delete
+transcript-mode-keep = Keep
+transcript-btn-cut = Cut
+transcript-btn-cut-pending = Cutting…
+transcript-btn-cut-tooltip = Dispatch an undoable transcript-to-cut transaction for the selected word span
+transcript-btn-clear = Clear
+transcript-btn-undo = Undo
+transcript-btn-undo-tooltip = Undo the most recent transaction
+transcript-word-seek-tooltip = Click to seek viewport to { $time }
+transcript-truncated-notice = Showing first { $shown } of { $total } words
+transcript-cut-tx-label = Transcript cut ({ $transcript }: #{ $start }–#{ $end })
+transcript-cut-applied-notice = Transcript cut applied — reversible via Undo
+transcript-cut-failed = Transcript cut failed: { $reason }
+transcript-err-comp-not-found = Composition { $id } was not found in the project.
+transcript-err-comp-not-timed = Composition { $id } is static and has no timeline.
+transcript-err-not-found = Transcript { $id } was not found in the project.
+transcript-err-doc-not-loaded = Transcript document { $id } is not loaded yet.
+transcript-err-no-selection = Select at least one word before cutting.
+transcript-err-word-out-of-range = Word #{ $index } is out of range ({ $count } words available).
+transcript-err-cannot-delete-all = Cannot delete all { $count } words; at least one word must remain.
+transcript-err-no-removable-ranges = Kept word span already covers the entire timeline; nothing to cut.
+transcript-err-exceeds-duration = Transcript span exceeds the composition timeline duration.
+transcript-err-shared-across-compositions = Transcript { $transcript } is also used by composition { $other }.
+transcript-err-protocol = Could not construct valid transcript cut transaction: { $reason }
+transcript-err-stale-project = Active project changed before transcript cut could be dispatched.

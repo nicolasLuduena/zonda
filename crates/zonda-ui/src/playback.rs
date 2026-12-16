@@ -353,7 +353,7 @@ impl VideoPlaybackController {
         self.playhead = clamp_playhead(self.playhead, self.meta.duration);
         if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
             self.evaluated_frame = frame;
-            self.sync_decoder_for_current_frame_ex(project, revision_changed, true);
+            self.sync_decoder_for_current_frame_ex(project, revision_changed, false);
         }
         true
     }
@@ -462,6 +462,21 @@ impl VideoPlaybackController {
         if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
             self.evaluated_frame = frame;
             self.sync_decoder_for_current_frame(project, true);
+        }
+    }
+
+    /// Seeks the playhead to `target` ticks (clamped to `[0, duration]`) via `zonda-media`'s
+    /// coalesced `pending_seek` mailbox without blocking the 120Hz UI thread.
+    pub(crate) fn seek_to_nonblocking(&mut self, project: &Project, target: Ticks) {
+        self.playing = false;
+        self.scrubbing = false;
+        let clamped = clamp_playhead(target, self.meta.duration);
+        self.playhead = clamped;
+        self.play_anchor_ticks = clamped;
+        self.play_anchor_t = None;
+        if let Ok(frame) = eval(project, &self.meta.composition_id, self.playhead) {
+            self.evaluated_frame = frame;
+            self.sync_decoder_for_current_frame_ex(project, true, false);
         }
     }
 
@@ -614,8 +629,8 @@ impl VideoPlaybackController {
 
         let cache_key = yuv_layer_cache_key(&vid.track_id, &vid.clip_id);
         let needs_reopen = self.decoder.is_none()
-            || self.active_source_path.as_deref() != Some(resolved_path.as_path())
-            || self.active_cache_key.as_deref() != Some(cache_key.as_str());
+            || self.active_source_path.as_deref() != Some(resolved_path.as_path());
+        let cache_key_changed = self.active_cache_key.as_deref() != Some(cache_key.as_str());
 
         if needs_reopen {
             if let Some(mut old) = self.decoder.take() {
@@ -639,6 +654,14 @@ impl VideoPlaybackController {
                     return;
                 }
             }
+        } else if cache_key_changed {
+            // Same underlying source file (e.g., clip split or transcript cut): reuse the running
+            // decoder and preserve stream_generation so the compositor keeps its monotonic
+            // uploaded_video_seq (rejecting stale pre-seek frames) and retains the previous GPU
+            // frame until the strictly newer post-seek frame lands under the new clip key.
+            self.active_cache_key = Some(cache_key.clone());
+            self.active_clip_id = Some(vid.clip_id.clone());
+            self.last_requested_source_frame = None;
         }
 
         let Some(decoder) = self.decoder.as_ref() else {
@@ -652,7 +675,7 @@ impl VideoPlaybackController {
             .unwrap_or(0);
         let request_key = (cache_key, source_frame_idx);
 
-        if force_seek || needs_reopen {
+        if force_seek || needs_reopen || cache_key_changed {
             self.last_requested_source_frame = Some(request_key);
             decoder.request_seek(vid.source_time);
             if self.headless && settle_headless {

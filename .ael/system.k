@@ -1332,6 +1332,21 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("skills::skill_source_badge_element_key")
         impl.symbol("skills::skill_toggle_element_key")
         impl.symbol("skills::validate_skill_id")
+        impl.symbol("transcript::ActiveTranscriptView")
+        impl.symbol("transcript::AvailableTranscriptOption")
+        impl.symbol("transcript::MAX_VISIBLE_TRANSCRIPT_WORDS")
+        impl.symbol("transcript::TranscriptActionError")
+        impl.symbol("transcript::TranscriptPanelState")
+        impl.symbol("transcript::TranscriptWordRow")
+        impl.symbol("transcript::WordSpanSelection")
+        impl.symbol("transcript::build_transcript_cut_transaction")
+        impl.symbol("transcript::format_transcript_timestamp")
+        impl.symbol("transcript::format_transcript_tree_marker")
+        impl.symbol("transcript::localize_transcript_action_error")
+        impl.symbol("transcript::resolve_active_transcript_view")
+        impl.symbol("transcript::transcript_selector_key")
+        impl.symbol("transcript::transcript_word_key")
+        impl.symbol("transcript::word_seek_target_tick")
         impl.symbol("shell::run_shell")
     ]
 }
@@ -1362,6 +1377,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
         impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_skills_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
     ]
 }
 
@@ -1552,6 +1568,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
         impl.file("crates/zondad/tests/acceptance_media_import_ws.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
     ]
 }
 
@@ -1592,6 +1609,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_skills_sidebar.rs")
         impl.file("crates/zondad/tests/acceptance_command_registry_skills_reload.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
     ]
 }
 
@@ -1616,6 +1634,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
         impl.file("crates/zonda-ui/tests/acceptance_smart_media_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_skills_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_transcript_viewer.rs")
     ]
 }
 

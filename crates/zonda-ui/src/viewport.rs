@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -400,14 +401,41 @@ fn frame_without_video_layers(frame: &EvaluatedFrame) -> EvaluatedFrame {
     copy
 }
 
+fn split_yuv_layer_cache_key(cache_key: &str) -> Option<(String, String)> {
+    let (track_id, clip_id) = cache_key.split_once('/')?;
+    if track_id.is_empty() || clip_id.is_empty() {
+        return None;
+    }
+    Some((track_id.to_string(), clip_id.to_string()))
+}
+
+fn frame_with_aliased_primary_video_key(
+    frame: &EvaluatedFrame,
+    target_cache_key: &str,
+    prev_track_id: &str,
+    prev_clip_id: &str,
+) -> EvaluatedFrame {
+    let mut copy = frame.clone();
+    for layer in &mut copy.layers {
+        if let EvaluatedLayer::Video(vid) = layer
+            && zonda_render::yuv_layer_cache_key(&vid.track_id, &vid.clip_id) == target_cache_key
+        {
+            vid.track_id = prev_track_id.to_string();
+            vid.clip_id = prev_clip_id.to_string();
+            break;
+        }
+    }
+    copy
+}
+
 /// Rune [`Compositor`] bridging `El::effect(CANVAS_VIEWPORT_SLOT)` into `zonda-render`'s
-/// Rune-free [`SceneRenderer`] for both static canvases and 120Hz planar `YUV420P` video
-/// playback (ADR-0001, P0-1).
+/// [`SceneRenderer`] for both static canvases and 120Hz planar `YUV420P` video playback.
 pub struct ViewportCompositor {
     renderer: SceneRenderer,
     prepared: Option<PreparedSceneKey>,
     uploaded_video_stream: Option<u64>,
     uploaded_video_seq: u64,
+    uploaded_video_key: Option<(String, String)>,
     has_uploaded_video_frame: bool,
     is_playing: bool,
     last_drew_own: bool,
@@ -427,6 +455,7 @@ impl ViewportCompositor {
             prepared: None,
             uploaded_video_stream: None,
             uploaded_video_seq: 0,
+            uploaded_video_key: None,
             has_uploaded_video_frame: false,
             is_playing: false,
             last_drew_own: false,
@@ -471,6 +500,7 @@ impl ViewportCompositor {
             self.prepared = None;
             self.uploaded_video_stream = None;
             self.uploaded_video_seq = 0;
+            self.uploaded_video_key = None;
             self.has_uploaded_video_frame = false;
         }
         rebuilt
@@ -482,6 +512,7 @@ impl ViewportCompositor {
         self.prepared = None;
         self.uploaded_video_stream = None;
         self.uploaded_video_seq = 0;
+        self.uploaded_video_key = None;
         self.has_uploaded_video_frame = false;
         self.is_playing = false;
         self.last_drew_own = false;
@@ -510,6 +541,7 @@ impl ViewportCompositor {
         if self.uploaded_video_stream != Some(source.stream_generation) {
             self.uploaded_video_stream = Some(source.stream_generation);
             self.uploaded_video_seq = 0;
+            self.uploaded_video_key = None;
             self.has_uploaded_video_frame = false;
         }
 
@@ -533,9 +565,31 @@ impl ViewportCompositor {
 
         upload_res?;
         self.uploaded_video_seq = seq;
+        self.uploaded_video_key = split_yuv_layer_cache_key(&source.cache_key);
         self.has_uploaded_video_frame = true;
         source.telemetry.record_upload(seq, pts, width, height);
         Ok(true)
+    }
+
+    fn effective_video_frame_for_draw<'a>(
+        &self,
+        video: &'a ActiveVideoViewportSnapshot,
+    ) -> Cow<'a, EvaluatedFrame> {
+        if video.video_source.is_some() && !self.has_uploaded_video_frame {
+            return Cow::Owned(frame_without_video_layers(&video.frame));
+        }
+        if let (Some(source), Some((prev_track, prev_clip))) =
+            (&video.video_source, &self.uploaded_video_key)
+            && zonda_render::yuv_layer_cache_key(prev_track, prev_clip) != source.cache_key
+        {
+            return Cow::Owned(frame_with_aliased_primary_video_key(
+                &video.frame,
+                &source.cache_key,
+                prev_track,
+                prev_clip,
+            ));
+        }
+        Cow::Borrowed(&video.frame)
     }
 
     /// Renders an active timed video viewport snapshot into an open `wgpu::RenderPass`
@@ -588,16 +642,15 @@ impl ViewportCompositor {
             )?;
         }
 
-        let draw_frame_owned;
-        let draw_frame = if video.video_source.is_some() && !self.has_uploaded_video_frame {
-            draw_frame_owned = frame_without_video_layers(&video.frame);
-            &draw_frame_owned
-        } else {
-            &video.frame
-        };
+        let draw_frame = self.effective_video_frame_for_draw(video);
 
         self.renderer.render_frame_into_pass_with_guides(
-            device, queue, pass, draw_frame, params, guides,
+            device,
+            queue,
+            pass,
+            draw_frame.as_ref(),
+            params,
+            guides,
         )?;
         Ok(uploaded_now)
     }
@@ -707,13 +760,8 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 return;
             }
 
-            let draw_frame_owned;
-            let draw_frame = if video.video_source.is_some() && !self.has_uploaded_video_frame {
-                draw_frame_owned = frame_without_video_layers(&video.frame);
-                &draw_frame_owned
-            } else {
-                &video.frame
-            };
+            let draw_frame = self.effective_video_frame_for_draw(&video);
+            let draw_frame_ref = draw_frame.as_ref();
 
             let renderer = &mut self.renderer;
             let guides_ref = active_guides.as_ref();
@@ -729,14 +777,19 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                     site.format,
                     site.srgb_blend,
                     site.opacity,
-                    draw_frame.canvas_width,
-                    draw_frame.canvas_height,
+                    draw_frame_ref.canvas_width,
+                    draw_frame_ref.canvas_height,
                     zoom,
                 ) else {
                     return;
                 };
                 let _ = renderer.render_frame_into_pass_with_guides(
-                    device, queue, pass, draw_frame, &params, guides_ref,
+                    device,
+                    queue,
+                    pass,
+                    draw_frame_ref,
+                    &params,
+                    guides_ref,
                 );
             });
             return;
@@ -883,5 +936,159 @@ mod tests {
         assert!(!comp.is_animating());
         assert!(!comp.has_gpu_resources());
         assert_eq!(comp.device_key(), None);
+    }
+
+    #[test]
+    fn reused_decoder_cache_key_change_preserves_previous_gpu_frame_and_rejects_stale_seq() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use zonda_doc::{ColorRgba, EvaluatedVideoLayer, Transform2D};
+        use zonda_media::AsyncVideoDecoder;
+        use zonda_render::OffscreenGpu;
+        use zonda_time::Ticks;
+
+        use crate::playback::VideoUploadTelemetry;
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root")
+            .join("tests")
+            .join("fixtures")
+            .join("v1_bt709_quads.mp4");
+
+        let gpu = OffscreenGpu::new().expect("init offscreen wgpu");
+        let dev_key = RenderDeviceKey(77);
+        let mut comp = ViewportCompositor::new();
+        let telemetry = Arc::new(VideoUploadTelemetry::new());
+
+        let mut dec1 = AsyncVideoDecoder::open(&fixture, Box::new(|| {})).expect("open decoder 1");
+        dec1.request_seek(Ticks::ZERO);
+        assert!(dec1.wait_until_settled(Duration::from_secs(3)));
+        let handoff1 = dec1.handoff();
+
+        let make_snapshot = |clip_id: &str, stream_generation: u64, h: &Arc<zonda_media::FrameHandoff>| {
+            let cache_key = zonda_render::yuv_layer_cache_key("track-v1", clip_id);
+            ActiveVideoViewportSnapshot {
+                project_dir: PathBuf::from("/tmp/reuse-test"),
+                composition_id: "comp-1".to_string(),
+                revision: 1,
+                is_playing: false,
+                is_scrubbing: false,
+                frame: EvaluatedFrame {
+                    composition_id: "comp-1".to_string(),
+                    page_id: None,
+                    time: Ticks::ZERO,
+                    canvas_width: 128,
+                    canvas_height: 96,
+                    output_width: 128,
+                    output_height: 96,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    layers: vec![EvaluatedLayer::Video(EvaluatedVideoLayer {
+                        track_id: "track-v1".to_string(),
+                        clip_id: clip_id.to_string(),
+                        media_id: "media-v1".to_string(),
+                        asset_path: "assets/reel.mp4".to_string(),
+                        source_width: 128,
+                        source_height: 96,
+                        source_time: Ticks::ZERO,
+                        opacity: 1.0,
+                        transform: Transform2D::identity(),
+                        storage: zonda_doc::MediaStorage::CopiedAsset,
+                    })],
+                },
+                video_source: Some(VideoStreamSource {
+                    cache_key,
+                    stream_generation,
+                    handoff: Arc::clone(h),
+                    telemetry: Arc::clone(&telemetry),
+                }),
+            }
+        };
+
+        // 1. Initial upload on clip-v1 (stream_generation = 1)
+        let snap1 = make_snapshot("clip-v1", 1, &handoff1);
+        assert!(
+            comp.upload_video_if_newer(
+                dev_key,
+                gpu.device(),
+                gpu.queue(),
+                snap1.video_source.as_ref().expect("src1"),
+            )
+            .expect("upload initial frame")
+        );
+        let initial_seq = comp.uploaded_video_seq();
+        assert!(initial_seq >= 1);
+        assert!(comp.has_uploaded_video_frame);
+
+        // 2. Clip splits into clip-v1-r on the SAME reused decoder (stream_generation = 1):
+        //    Before the post-seek frame arrives, the stale pre-seek sequence is rejected,
+        //    has_uploaded_video_frame stays true (no blank flicker), and effective_video_frame_for_draw
+        //    aliases clip-v1-r to the already-uploaded clip-v1 GPU texture.
+        let snap_split = make_snapshot("clip-v1-r", 1, &handoff1);
+        assert!(
+            !comp
+                .upload_video_if_newer(
+                    dev_key,
+                    gpu.device(),
+                    gpu.queue(),
+                    snap_split.video_source.as_ref().expect("src split"),
+                )
+                .expect("stale pre-seek seq must be rejected")
+        );
+        assert_eq!(comp.uploaded_video_seq(), initial_seq);
+        assert!(
+            comp.has_uploaded_video_frame,
+            "reused-decoder cache_key change must never reset has_uploaded_video_frame to false"
+        );
+        let aliased = comp.effective_video_frame_for_draw(&snap_split);
+        let aliased_video = aliased
+            .video_layers()
+            .into_iter()
+            .next()
+            .expect("video layer must remain present without blanking");
+        assert_eq!(aliased_video.clip_id, "clip-v1");
+
+        // 3. Strictly newer post-seek frame arrives -> uploads under clip-v1-r and
+        //    effective_video_frame_for_draw resolves directly to clip-v1-r without aliasing.
+        dec1.request_seek(Ticks::from_millis(500).expect("500ms"));
+        assert!(dec1.wait_until_settled(Duration::from_secs(3)));
+        assert!(
+            comp.upload_video_if_newer(
+                dev_key,
+                gpu.device(),
+                gpu.queue(),
+                snap_split.video_source.as_ref().expect("src split 2"),
+            )
+            .expect("upload newer post-seek frame under clip-v1-r")
+        );
+        assert!(comp.uploaded_video_seq() > initial_seq);
+        let direct = comp.effective_video_frame_for_draw(&snap_split);
+        let direct_video = direct
+            .video_layers()
+            .into_iter()
+            .next()
+            .expect("direct video layer");
+        assert_eq!(direct_video.clip_id, "clip-v1-r");
+        dec1.stop();
+
+        // 4. Genuine decoder reopen (stream_generation = 2, fresh FrameHandoff starting at seq = 1)
+        //    DOES reset uploaded_video_seq so the new handoff's seq = 1 uploads cleanly.
+        let mut dec2 = AsyncVideoDecoder::open(&fixture, Box::new(|| {})).expect("open decoder 2");
+        dec2.request_seek(Ticks::ZERO);
+        assert!(dec2.wait_until_settled(Duration::from_secs(3)));
+        let handoff2 = dec2.handoff();
+        let snap_reopen = make_snapshot("clip-v2", 2, &handoff2);
+        assert!(
+            comp.upload_video_if_newer(
+                dev_key,
+                gpu.device(),
+                gpu.queue(),
+                snap_reopen.video_source.as_ref().expect("src reopen"),
+            )
+            .expect("upload seq1 from newly reopened decoder")
+        );
+        assert!(comp.uploaded_video_seq() >= 1);
+        dec2.stop();
     }
 }
