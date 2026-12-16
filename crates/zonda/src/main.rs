@@ -12,7 +12,6 @@ mod cli;
 mod registry;
 mod time;
 
-use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,17 +19,15 @@ use std::process::ExitCode;
 use clap::Parser;
 use serde::Serialize;
 use zonda_doc::{
-    CompositionKind, DocError, ExportFormat, ParseLimits, eval, eval_audio_plan,
-    eval_deliverable_at, eval_deliverable_pages, eval_static_composition_pages,
-    format_export_page_rel_path, load_project_dir, read_bounded_file, resolve_export_path_in_dir,
-    resolve_project_export_path, resolve_smart_media_path, save_project_dir, validate_no_traversal,
+    CompositionKind, DocError, ExportFormat, ParseLimits, eval, eval_deliverable_at,
+    eval_deliverable_pages, eval_static_composition_pages, format_export_page_rel_path,
+    load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
+    resolve_smart_media_path, save_project_dir, validate_no_traversal,
 };
 use zonda_engine::{ProjectEngine, SnapshotMetadata};
 use zonda_media::{
-    AudioEncodeConfig, ColorRange, ColorSpace, ExportJobProgress, ImportOptions, Mp4EncodeConfig,
-    TARGET_AUDIO_SAMPLE_RATE, VideoDecoderSession, decode_frame_at, mix_audio_plan,
-    open_h264_mp4_encoder_in_dir, open_project_h264_mp4_encoder, smart_media_import,
-    ticks_to_sample_ceil, ticks_to_sample_floor,
+    ColorRange, ColorSpace, ExportJobProgress, ImportOptions, MediaError, decode_frame_at,
+    smart_media_import,
 };
 use zonda_proto::{
     DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction, TranscriptCutMode,
@@ -42,8 +39,9 @@ use zonda_render::{
 };
 use zonda_time::Ticks;
 use zondad::{
-    ConsolidateMediaRequest, DaemonClient, RelinkMediaRequest, TranscriptCutRequest,
-    resolve_config_dir, resolve_projects_dir, resolve_runtime_dir,
+    ConsolidateMediaRequest, DaemonClient, RelinkMediaRequest, TimedMp4ExportOutcome,
+    TimedMp4ExportRequest, TranscriptCutRequest, resolve_config_dir, resolve_projects_dir,
+    resolve_runtime_dir, run_timed_mp4_export,
 };
 
 use crate::cli::{
@@ -1031,17 +1029,10 @@ fn run_mp4_export(
 
     let (output_width, output_height) =
         output_override.unwrap_or((timeline.width, timeline.height));
-    let total_frames = timeline.frame_count()?;
-    let audio_plan = eval_audio_plan(doc, &composition_id)?;
-
-    let mut encode_config =
-        Mp4EncodeConfig::new(output_width, output_height, timeline.frame_rate, total_frames);
-    encode_config.validate()?;
-
     let base_rel_out = out.unwrap_or_else(|| format!("{target_id}.mp4"));
     let rel_out = format_export_page_rel_path(&base_rel_out, ExportFormat::Mp4, 0, 1)?;
 
-    // Pre-validate output path strictly before creating directories or initializing GPU/FFmpeg.
+    // Pre-validate output path strictly before initializing GPU/FFmpeg.
     match out_dir {
         Some(dir) => {
             let _ = resolve_export_path_in_dir(dir, &rel_out)?;
@@ -1051,118 +1042,22 @@ fn run_mp4_export(
         }
     }
 
-    let mut mixed_audio = mix_audio_plan(canonical_dir, doc, &audio_plan)?;
-    if let Some(pcm) = mixed_audio.as_mut() {
-        let video_duration = timeline.frame_tick(total_frames)?;
-        let target_frames =
-            usize::try_from(ticks_to_sample_ceil(video_duration, TARGET_AUDIO_SAMPLE_RATE)?)
-                .unwrap_or(pcm.frame_count());
-        let target_samples = target_frames.saturating_mul(2);
-        if pcm.samples.len() < target_samples {
-            pcm.samples.resize(target_samples, 0.0);
-        }
-        encode_config = encode_config.with_audio(AudioEncodeConfig::stereo_48khz());
-        encode_config.validate()?;
-    }
-
     let gpu = OffscreenGpu::new()?;
-    let mut renderer = SceneRenderer::new();
-    renderer.ensure_device(gpu.device_key(), gpu.device());
-
-    let mut encoder = match out_dir {
-        Some(dir) => open_h264_mp4_encoder_in_dir(dir, &rel_out, encode_config, None)?,
-        None => open_project_h264_mp4_encoder(canonical_dir, &rel_out, encode_config, None)?,
+    let req = TimedMp4ExportRequest {
+        canonical_dir,
+        project: doc,
+        deliverable_id: deliv_id_opt.as_deref(),
+        composition_id: &composition_id,
+        output_width,
+        output_height,
+        rel_out: &rel_out,
+        out_dir,
+        cancel_flag: None,
     };
-
-    const MAX_CACHED_VIDEO_DECODERS: usize = 16;
-    let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
-    let mut audio_frames_fed: usize = 0;
-
-    for frame_idx in 0..total_frames {
-        let ticks = timeline.frame_tick(frame_idx)?;
-        let frame = match deliv_id_opt.as_deref() {
-            Some(deliv_id) => eval_deliverable_at(doc, deliv_id, ticks)?,
-            None => eval(doc, &composition_id, ticks)?,
-        };
-
-        for vlayer in frame.video_layers() {
-            let media = doc
-                .media
-                .get(&vlayer.media_id)
-                .ok_or_else(|| DocError::MissingReference {
-                    kind: "smart_media",
-                    id: vlayer.media_id.clone(),
-                })?;
-            let source_path = resolve_smart_media_path(canonical_dir, media)?;
-            if !video_decoders.contains_key(&source_path)
-                && video_decoders.len() >= MAX_CACHED_VIDEO_DECODERS
-            {
-                video_decoders.clear();
-            }
-            let session = match video_decoders.entry(source_path.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(VideoDecoderSession::open(&source_path)?)
-                }
-            };
-            let decoded = session.decode_at(vlayer.source_time)?;
-            let color_space = match decoded.color_space {
-                ColorSpace::Bt709 => YuvColorSpace::Bt709,
-                ColorSpace::Bt601 => YuvColorSpace::Bt601,
-            };
-            let color_range = match decoded.color_range {
-                ColorRange::Limited => YuvColorRange::Limited,
-                ColorRange::Full => YuvColorRange::Full,
-            };
-            let yuv_key = yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
-            renderer.upload_yuv420p(
-                gpu.device(),
-                gpu.queue(),
-                &yuv_key,
-                Yuv420pPlaneData {
-                    width: decoded.width,
-                    height: decoded.height,
-                    y_plane: &decoded.y_plane,
-                    u_plane: &decoded.u_plane,
-                    v_plane: &decoded.v_plane,
-                    y_stride: decoded.y_stride,
-                    uv_stride: decoded.uv_stride,
-                    color_space,
-                    color_range,
-                },
-            )?;
-        }
-
-        let rendered = gpu.render_frame_rgba(&mut renderer, canonical_dir, &frame)?;
-        encoder.encode_rgba_frame(&rendered.pixels, frame_idx)?;
-
-        if let Some(pcm) = mixed_audio.as_ref() {
-            let next_ticks = timeline.frame_tick(frame_idx.saturating_add(1))?;
-            let target_audio_frames =
-                usize::try_from(ticks_to_sample_floor(next_ticks, TARGET_AUDIO_SAMPLE_RATE)?)
-                    .unwrap_or(pcm.frame_count())
-                    .min(pcm.frame_count());
-            if target_audio_frames > audio_frames_fed {
-                let start_idx = audio_frames_fed.saturating_mul(2);
-                let end_idx = target_audio_frames.saturating_mul(2);
-                if let Some(chunk) = pcm.samples.get(start_idx..end_idx) {
-                    encoder.encode_audio_pcm_f32(chunk)?;
-                }
-                audio_frames_fed = target_audio_frames;
-            }
-        }
-    }
-
-    if let Some(pcm) = mixed_audio.as_ref()
-        && audio_frames_fed < pcm.frame_count()
-    {
-        let start_idx = audio_frames_fed.saturating_mul(2);
-        if let Some(tail) = pcm.samples.get(start_idx..) {
-            encoder.encode_audio_pcm_f32(tail)?;
-        }
-    }
-
-    let report = encoder.finish()?;
+    let report = match run_timed_mp4_export(&gpu, &req, &mut |_, _| {})? {
+        TimedMp4ExportOutcome::Completed(report) => report,
+        TimedMp4ExportOutcome::Cancelled { .. } => return Err(CliError::Media(MediaError::ExportCancelled)),
+    };
 
     if json {
         let payload = Mp4ExportCliOutput {

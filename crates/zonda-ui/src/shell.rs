@@ -21,7 +21,7 @@ use crate::daemon::{
     DaemonPaths, ReadOnlyMirror, RegistryEntry,
 };
 use crate::export::{
-    ExportDrawerCallbacks, ExportDrawerState, ExportDrawerViewModel, ExportProfile,
+    ExportDrawerCallbacks, ExportDrawerState, ExportDrawerViewModel, ExportProfile, RevealStatus,
     display_export_path, reveal_export_path_in_os, validate_reveal_export_path, view_export_drawer,
     view_export_trigger_button,
 };
@@ -244,7 +244,7 @@ pub(crate) struct ShellState {
     pub(crate) time_travel: TimeTravelState,
     pub(crate) time_travel_label_input: TextEdit,
     export_drawer: ExportDrawerState,
-    export_start_pending: bool,
+    export_starts_pending: usize,
     next_untitled_index: u32,
     error_banner: Option<String>,
     pub(crate) headless: bool,
@@ -375,7 +375,7 @@ impl ShellState {
             time_travel: TimeTravelState::new(),
             time_travel_label_input: TextEdit::default(),
             export_drawer: ExportDrawerState::new(),
-            export_start_pending: false,
+            export_starts_pending: 0,
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -447,6 +447,14 @@ impl ShellState {
                     .map(|m| m.project_dir().to_path_buf());
                 if prev_dir != new_dir {
                     self.time_travel.clear_for_project_switch();
+                    self.export_drawer.clear_for_project_switch();
+                    self.export_starts_pending = 0;
+                    if self.export_drawer.is_open()
+                        && let Some(mirror) = &self.active_mirror
+                    {
+                        self.export_drawer.sync_with_project(mirror.project(), None);
+                        self.bridge.send_async(BridgeCommand::ListExportJobs);
+                    }
                 }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -458,6 +466,7 @@ impl ShellState {
                 self.command_registry = None;
                 self.plugins_catalog = None;
                 self.export_drawer.clear_for_project_switch();
+                self.export_starts_pending = 0;
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
@@ -481,6 +490,15 @@ impl ShellState {
                 self.command_registry = command_registry;
                 if project_changed {
                     self.export_drawer.clear_for_project_switch();
+                    self.export_starts_pending = 0;
+                    if self.export_drawer.is_open()
+                        && let Some(mirror) = &self.active_mirror
+                    {
+                        self.export_drawer.sync_with_project(mirror.project(), None);
+                        if matches!(self.status, DaemonStatus::Connected { .. }) {
+                            self.bridge.send_async(BridgeCommand::ListExportJobs);
+                        }
+                    }
                 }
                 if project_changed || plugins_catalog.is_some() {
                     self.plugins_catalog = plugins_catalog;
@@ -589,17 +607,35 @@ impl ShellState {
                 self.time_travel.set_notice(Some(notice));
             }
             BridgeEvent::ExportJobsLoaded { jobs } => {
-                self.export_drawer.replace_jobs(jobs);
+                if let Some(active_dir) = self.active_mirror.as_ref().map(|m| m.project_dir()) {
+                    let has_foreign = jobs.iter().any(|j| Path::new(&j.project_dir) != active_dir);
+                    if !has_foreign {
+                        self.export_drawer.replace_jobs(jobs);
+                    }
+                }
                 return;
             }
             BridgeEvent::ExportJobUpdated { job } => {
-                self.export_start_pending = false;
-                self.export_drawer.upsert_job(job);
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    let is_new_job = !self
+                        .export_drawer
+                        .jobs()
+                        .iter()
+                        .any(|existing| existing.job_id == job.job_id);
+                    if is_new_job {
+                        self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
+                    }
+                    self.export_drawer.upsert_job(job);
+                }
                 return;
             }
             BridgeEvent::ActionError { kind, reason } => {
                 if kind == BridgeActionErrorKind::ExportJob {
-                    self.export_start_pending = false;
+                    self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
                 }
                 let localized_reason = localize_client_error_reason(&self.catalog, &reason);
                 let mut args = FluentArgs::new();
@@ -1250,6 +1286,9 @@ impl ShellState {
         if self.palette.is_open() {
             self.close_palette();
         }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
         let active_deliv = self
             .layout
             .selection()
@@ -1282,9 +1321,7 @@ impl ShellState {
         };
         self.error_banner = None;
         let planned = self.export_drawer.planned_exports(mirror.project());
-        if !planned.is_empty() {
-            self.export_start_pending = true;
-        }
+        self.export_starts_pending = self.export_starts_pending.saturating_add(planned.len());
         for (deliverable_id, profile) in planned {
             // Keep UI thread strictly non-blocking so 120Hz frame budget (<= 8.33 ms) holds.
             self.bridge.send_async(BridgeCommand::StartExportJob {
@@ -1313,25 +1350,25 @@ impl ShellState {
                 {
                     let mut args = FluentArgs::new();
                     args.set("reason", reason);
-                    self.export_drawer.set_reveal_status(Some(
+                    self.export_drawer.set_reveal_outcome(Some(RevealStatus::Failed(
                         self.catalog.lookup_args("export-reveal-failed", &args),
-                    ));
+                    )));
                     return;
                 }
                 let shown = display_export_path(project_dir, &canonical_path)
                     .unwrap_or_else(|| "exports/".to_string());
                 let mut args = FluentArgs::new();
                 args.set("path", shown);
-                self.export_drawer.set_reveal_status(Some(
+                self.export_drawer.set_reveal_outcome(Some(RevealStatus::Ready(
                     self.catalog.lookup_args("export-reveal-ready", &args),
-                ));
+                )));
             }
             Err(reason) => {
                 let mut args = FluentArgs::new();
                 args.set("reason", reason);
-                self.export_drawer.set_reveal_status(Some(
+                self.export_drawer.set_reveal_outcome(Some(RevealStatus::Failed(
                     self.catalog.lookup_args("export-reveal-failed", &args),
-                ));
+                )));
             }
         }
     }
@@ -1361,6 +1398,12 @@ impl ShellState {
     }
 
     fn open_palette(&mut self, tx: &mut Tx) {
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
                 // Keep opening the Command Palette non-blocking on the 120Hz frame thread when
@@ -1431,6 +1474,12 @@ impl ShellState {
     fn open_time_travel_drawer(&mut self, focus_input: bool, tx: Option<&mut Tx>) {
         if self.active_mirror.is_none() {
             return;
+        }
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
         }
         self.time_travel.open();
         self.time_travel.set_notice(None);
@@ -1724,6 +1773,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
     if !s.palette.is_open()
+        && !s.export_drawer.is_open()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -1743,6 +1793,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if !s.palette.is_open()
         && !s.time_travel.is_open()
+        && !s.export_drawer.is_open()
         && s.video_playback.is_some()
         && !ev.mods.cmd
         && !ev.mods.ctrl
@@ -1774,7 +1825,7 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut events = s.bridge.drain_events();
     if events.is_empty()
         && s.headless
-        && (s.export_start_pending || s.export_drawer.has_active_jobs())
+        && (s.export_starts_pending > 0 || s.export_drawer.has_active_jobs())
     {
         // Yield briefly (<= 2 ms, well under the 8.33 ms 120Hz budget) only while an export job is
         // in flight so async zondad progress/completion WS updates land during scripted headless runs.

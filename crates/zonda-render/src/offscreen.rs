@@ -799,44 +799,7 @@ fn validate_export_target_path(
 /// Safely creates `<canonical_project>/exports/...` parent directories right before writing,
 /// verifying the resulting canonical directory remains strictly inside `<canonical_project>/exports`.
 fn ensure_export_parent_dirs(project_dir: &Path, parent_dir: &Path) -> Result<(), RenderError> {
-    let canonical_project = std::fs::canonicalize(project_dir).map_err(|source| {
-        RenderError::Doc(DocError::Io {
-            path: project_dir.to_path_buf(),
-            source,
-        })
-    })?;
-    let expected_exports = canonical_project.join(EXPORTS_DIR_NAME);
-    if !parent_dir.starts_with(&expected_exports) {
-        return Err(RenderError::Doc(DocError::PathTraversal {
-            path: parent_dir.to_path_buf(),
-        }));
-    }
-    std::fs::create_dir_all(parent_dir).map_err(|source| {
-        RenderError::Doc(DocError::Io {
-            path: parent_dir.to_path_buf(),
-            source,
-        })
-    })?;
-    let canonical_parent = std::fs::canonicalize(parent_dir).map_err(|source| {
-        RenderError::Doc(DocError::Io {
-            path: parent_dir.to_path_buf(),
-            source,
-        })
-    })?;
-    let canonical_exports = std::fs::canonicalize(&expected_exports).map_err(|source| {
-        RenderError::Doc(DocError::Io {
-            path: expected_exports,
-            source,
-        })
-    })?;
-    if !canonical_exports.starts_with(&canonical_project)
-        || !canonical_parent.starts_with(&canonical_exports)
-    {
-        return Err(RenderError::Doc(DocError::PathTraversal {
-            path: parent_dir.to_path_buf(),
-        }));
-    }
-    Ok(())
+    zonda_doc::ensure_project_export_parent_dirs(project_dir, parent_dir).map_err(RenderError::Doc)
 }
 
 fn ensure_explicit_export_parent_dirs(

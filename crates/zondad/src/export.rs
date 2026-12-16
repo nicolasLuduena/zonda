@@ -4,17 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast};
+use tokio::task::JoinHandle;
 use zonda_doc::{
-    CompositionKind, DocError, EXPORTS_DIR_NAME, ExportFormat, Project, eval_audio_plan,
-    eval_deliverable_at, eval_deliverable_pages, format_export_page_rel_path,
-    resolve_project_export_path, resolve_smart_media_path, validate_identifier,
-    validate_no_traversal, verify_existing_child_within_root, write_atomic,
+    CompositionKind, DocError, ExportFormat, Project, ensure_project_export_parent_dirs, eval,
+    eval_audio_plan, eval_deliverable_at, eval_deliverable_pages, format_export_page_rel_path,
+    resolve_export_path_in_dir, resolve_project_export_path, resolve_smart_media_path,
+    validate_identifier, write_atomic,
 };
 use zonda_media::{
-    AudioEncodeConfig, ColorRange, ColorSpace, ExportJobProgress, ExportJobState, Mp4EncodeConfig,
-    TARGET_AUDIO_SAMPLE_RATE, VideoDecoderSession, mix_audio_plan, open_project_h264_mp4_encoder,
-    ticks_to_sample_ceil, ticks_to_sample_floor,
+    AudioEncodeConfig, ColorRange, ColorSpace, ExportJobProgress, ExportJobState,
+    MAX_AUDIO_MIX_SAMPLES, MediaError, Mp4EncodeConfig, Mp4EncodeReport, TARGET_AUDIO_SAMPLE_RATE,
+    VideoDecoderSession, mix_audio_plan, open_h264_mp4_encoder_in_dir,
+    open_project_h264_mp4_encoder, ticks_to_sample_ceil, ticks_to_sample_floor,
 };
 use zonda_render::{
     DEFAULT_JPG_QUALITY, OffscreenGpu, RgbaImageBuffer, SceneRenderer, Yuv420pPlaneData,
@@ -29,6 +31,7 @@ use crate::protocol::{
 };
 use crate::time::now_rfc3339;
 
+const MAX_TRACKED_PROJECTS: usize = 64;
 const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
 const MAX_ACTIVE_EXPORT_JOBS: usize = 8;
 const MAX_OUTPUT_NAME_BYTES: usize = 256;
@@ -37,6 +40,7 @@ const MAX_CACHED_VIDEO_DECODERS: usize = 16;
 struct TrackedJobEntry {
     record: ExportJobRecord,
     cancel_flag: Arc<AtomicBool>,
+    task_handle: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -55,6 +59,22 @@ impl ExportStore {
     }
 
     fn insert_job(&mut self, project_dir: PathBuf, entry: TrackedJobEntry) {
+        if !self.by_project.contains_key(&project_dir)
+            && self.by_project.len() >= MAX_TRACKED_PROJECTS
+            && let Some(evict_key) = self
+                .by_project
+                .iter()
+                .filter(|(_, jobs)| jobs.iter().all(|e| e.record.progress.is_terminal()))
+                .min_by_key(|(_, jobs)| {
+                    jobs.last()
+                        .map(|j| j.record.updated_at.as_str())
+                        .unwrap_or("")
+                })
+                .map(|(k, _)| k.clone())
+        {
+            let _ = self.by_project.remove(&evict_key);
+        }
+
         let jobs = self.by_project.entry(project_dir).or_default();
         if jobs.len() >= MAX_TRACKED_JOBS_PER_PROJECT {
             if let Some(evict_idx) = jobs.iter().position(|e| e.record.progress.is_terminal()) {
@@ -81,10 +101,30 @@ impl ExportStore {
     }
 }
 
+/// Parameters for the shared timed H.264/AAC MP4 export pipeline used by `zondad` and `zonda` CLI.
+pub struct TimedMp4ExportRequest<'a> {
+    pub canonical_dir: &'a Path,
+    pub project: &'a Project,
+    pub deliverable_id: Option<&'a str>,
+    pub composition_id: &'a str,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub rel_out: &'a str,
+    pub out_dir: Option<&'a Path>,
+    pub cancel_flag: Option<&'a AtomicBool>,
+}
+
+/// Outcome returned by [`run_timed_mp4_export`].
+pub enum TimedMp4ExportOutcome {
+    Completed(Mp4EncodeReport),
+    Cancelled { current_frame: u64 },
+}
+
 /// Manages asynchronous, tracked Export Jobs for `zondad` and streams progress/terminal updates
 /// over the authenticated WebSocket broadcast channel.
 pub struct ExportJobManager {
     store: Arc<StdMutex<ExportStore>>,
+    worker_permits: Arc<Semaphore>,
     next_job_id: AtomicU64,
     ws_sequence: Arc<AtomicU64>,
 }
@@ -99,6 +139,7 @@ impl ExportJobManager {
     pub fn new() -> Self {
         Self {
             store: Arc::new(StdMutex::new(ExportStore::default())),
+            worker_permits: Arc::new(Semaphore::new(MAX_ACTIVE_EXPORT_JOBS)),
             next_job_id: AtomicU64::new(1),
             ws_sequence: Arc::new(AtomicU64::new(1)),
         }
@@ -209,6 +250,12 @@ impl ExportJobManager {
             ExportExecutionPlan::TimedMp4 { total_frames, .. } => *total_frames,
         };
 
+        let permit = Arc::clone(&self.worker_permits)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::TooManyActiveExports {
+                limit: MAX_ACTIVE_EXPORT_JOBS,
+            })?;
+
         let now = now_rfc3339();
         let project_dir_str = canonical_dir.to_string_lossy().into_owned();
         let job_num = self.next_job_id.fetch_add(1, Ordering::Relaxed);
@@ -227,24 +274,6 @@ impl ExportJobManager {
         };
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        {
-            let mut store = lock_store(&self.store);
-            if store.active_job_count() >= MAX_ACTIVE_EXPORT_JOBS {
-                return Err(DaemonError::TooManyActiveExports {
-                    limit: MAX_ACTIVE_EXPORT_JOBS,
-                });
-            }
-            store.insert_job(
-                canonical_dir.clone(),
-                TrackedJobEntry {
-                    record: record.clone(),
-                    cancel_flag: Arc::clone(&cancel_flag),
-                },
-            );
-        }
-
-        emit_ws_event(&ws_tx, &self.ws_sequence, &record);
-
         let store_bg = Arc::clone(&self.store);
         let ws_seq_bg = Arc::clone(&self.ws_sequence);
         let job_id_bg = job_id;
@@ -252,28 +281,78 @@ impl ExportJobManager {
         let comp_id_bg = deliverable.composition_id.clone();
         let output_dims = (deliverable.width, deliverable.height);
 
-        tokio::spawn(async move {
-            let gpu_guard = offscreen_gpu.lock_owned().await;
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut gpu_slot = gpu_guard;
-                run_export_worker(
-                    &store_bg,
-                    &ws_tx,
-                    &ws_seq_bg,
-                    &canonical_dir,
-                    &project,
-                    &job_id_bg,
-                    &deliv_id_bg,
-                    &comp_id_bg,
-                    output_dims,
-                    format,
-                    plan,
-                    &cancel_flag,
-                    &mut gpu_slot,
-                );
-            })
-            .await;
-        });
+        {
+            let mut store = lock_store(&self.store);
+            if store.active_job_count() >= MAX_ACTIVE_EXPORT_JOBS {
+                return Err(DaemonError::TooManyActiveExports {
+                    limit: MAX_ACTIVE_EXPORT_JOBS,
+                });
+            }
+
+            let ws_tx_bg = ws_tx.clone();
+            let dir_bg = canonical_dir.clone();
+            let cancel_bg = Arc::clone(&cancel_flag);
+            let handle = tokio::spawn(async move {
+                let gpu_guard = offscreen_gpu.lock_owned().await;
+                let store_panic = Arc::clone(&store_bg);
+                let ws_tx_panic = ws_tx_bg.clone();
+                let ws_seq_panic = Arc::clone(&ws_seq_bg);
+                let dir_panic = dir_bg.clone();
+                let job_id_panic = job_id_bg.clone();
+
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut gpu_slot = gpu_guard;
+                    let ctx = ExportJobContext {
+                        store: &store_bg,
+                        ws_tx: &ws_tx_bg,
+                        ws_sequence: &ws_seq_bg,
+                        canonical_dir: &dir_bg,
+                        project: &project,
+                        job_id: &job_id_bg,
+                        cancel_flag: &cancel_bg,
+                    };
+                    run_export_worker(
+                        &ctx,
+                        &deliv_id_bg,
+                        &comp_id_bg,
+                        output_dims,
+                        format,
+                        plan,
+                        &mut gpu_slot,
+                    );
+                })
+                .await;
+
+                if let Err(err) = join_res {
+                    let _ = transition_job(
+                        &store_panic,
+                        &ws_tx_panic,
+                        &ws_seq_panic,
+                        &dir_panic,
+                        &job_id_panic,
+                        |rec| {
+                            rec.progress = ExportJobProgress::failed(
+                                rec.progress.current_frame,
+                                total_frames,
+                                format!("export worker panicked: {err}"),
+                            );
+                            rec.output_paths.clear();
+                        },
+                    );
+                }
+            });
+
+            store.insert_job(
+                canonical_dir,
+                TrackedJobEntry {
+                    record: record.clone(),
+                    cancel_flag,
+                    task_handle: Some(handle),
+                },
+            );
+            emit_ws_event(&ws_tx, &self.ws_sequence, &record);
+        }
 
         Ok(ExportJobResponse {
             project_dir: project_dir_str,
@@ -316,7 +395,8 @@ impl ExportJobManager {
     }
 
     /// Cancels an active (`Queued` or `Running`) Export Job, transitioning queued jobs immediately
-    /// and signaling running workers to halt cleanly at the next page/frame boundary.
+    /// (and aborting their parked task so permits and memory are reclaimed) while signaling running
+    /// workers to halt cleanly at the next page/frame boundary.
     pub fn cancel_export(
         &self,
         canonical_dir: &Path,
@@ -325,7 +405,7 @@ impl ExportJobManager {
     ) -> Result<ExportCancelResponse, DaemonError> {
         validate_job_id(job_id)?;
 
-        let (cancelled, record, emit_now) = {
+        let (cancelled, record) = {
             let mut store = lock_store(&self.store);
             let entry = store
                 .find_mut(canonical_dir, job_id)
@@ -334,26 +414,26 @@ impl ExportJobManager {
                 })?;
 
             if entry.record.progress.is_terminal() {
-                (false, entry.record.clone(), false)
+                (false, entry.record.clone())
             } else {
                 entry.cancel_flag.store(true, Ordering::Release);
                 if entry.record.progress.state == ExportJobState::Queued {
+                    if let Some(handle) = entry.task_handle.take() {
+                        handle.abort();
+                    }
                     entry.record.progress = ExportJobProgress::cancelled(
                         entry.record.progress.current_frame,
                         entry.record.progress.total_frames,
                     );
                     entry.record.output_paths.clear();
                     entry.record.updated_at = now_rfc3339();
-                    (true, entry.record.clone(), true)
+                    emit_ws_event(ws_tx, &self.ws_sequence, &entry.record);
+                    (true, entry.record.clone())
                 } else {
-                    (true, entry.record.clone(), false)
+                    (true, entry.record.clone())
                 }
             }
         };
-
-        if emit_now {
-            emit_ws_event(ws_tx, &self.ws_sequence, &record);
-        }
 
         Ok(ExportCancelResponse {
             project_dir: canonical_dir.to_string_lossy().into_owned(),
@@ -361,6 +441,268 @@ impl ExportJobManager {
             cancelled,
             job: record,
         })
+    }
+
+    /// Cancels all active and queued Export Jobs during graceful daemon shutdown.
+    pub fn cancel_all(&self) {
+        let mut store = lock_store(&self.store);
+        let now = now_rfc3339();
+        for entry in store.by_project.values_mut().flatten() {
+            if entry.record.progress.is_terminal() {
+                continue;
+            }
+            entry.cancel_flag.store(true, Ordering::Release);
+            if entry.record.progress.state == ExportJobState::Queued {
+                if let Some(handle) = entry.task_handle.take() {
+                    handle.abort();
+                }
+                entry.record.progress = ExportJobProgress::cancelled(
+                    entry.record.progress.current_frame,
+                    entry.record.progress.total_frames,
+                );
+                entry.record.output_paths.clear();
+                entry.record.updated_at = now.clone();
+            }
+        }
+    }
+}
+
+/// Executes the timed H.264/AAC MP4 render-and-encode pipeline with bounded audio mixing,
+/// bounded video-decoder caching, optional cancellation polling, and per-frame progress callbacks.
+pub fn run_timed_mp4_export(
+    gpu: &OffscreenGpu,
+    req: &TimedMp4ExportRequest<'_>,
+    on_frame: &mut dyn FnMut(u64, u64),
+) -> Result<TimedMp4ExportOutcome, DaemonError> {
+    let timeline = match req.project.compositions.get(req.composition_id) {
+        Some(comp) => match &comp.body {
+            CompositionKind::Timed { timeline } => timeline,
+            CompositionKind::Static { pages: _ } => {
+                return Err(DaemonError::Doc(DocError::InvalidField {
+                    field: "composition.body",
+                    reason: "MP4 export requires a timed composition",
+                }));
+            }
+        },
+        None => {
+            return Err(DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: req.composition_id.to_string(),
+            }));
+        }
+    };
+
+    let total_frames = timeline.frame_count()?;
+    let mut encode_config = Mp4EncodeConfig::new(
+        req.output_width,
+        req.output_height,
+        timeline.frame_rate,
+        total_frames,
+    );
+    encode_config.validate()?;
+
+    // Pre-validate output path strictly before creating directories or initializing encoders.
+    match req.out_dir {
+        Some(dir) => {
+            let _ = resolve_export_path_in_dir(dir, req.rel_out)?;
+        }
+        None => {
+            let _ = resolve_project_export_path(req.canonical_dir, req.rel_out)?;
+        }
+    }
+
+    if is_cancelled(req.cancel_flag) {
+        return Ok(TimedMp4ExportOutcome::Cancelled { current_frame: 0 });
+    }
+
+    let audio_plan = eval_audio_plan(req.project, req.composition_id)?;
+    let mut mixed_audio = mix_audio_plan(req.canonical_dir, req.project, &audio_plan)?;
+    if let Some(pcm) = mixed_audio.as_mut() {
+        let video_duration = timeline.frame_tick(total_frames)?;
+        let target_frames_u64 = ticks_to_sample_ceil(video_duration, TARGET_AUDIO_SAMPLE_RATE)?;
+        if target_frames_u64 > MAX_AUDIO_MIX_SAMPLES {
+            return Err(DaemonError::Media(MediaError::EncodeFailed {
+                message: format!(
+                    "audio mix sample count {target_frames_u64} exceeds maximum supported limit ({MAX_AUDIO_MIX_SAMPLES})"
+                ),
+            }));
+        }
+        let target_frames = usize::try_from(target_frames_u64).map_err(|_| {
+            DaemonError::Media(MediaError::EncodeFailed {
+                message: "audio mix sample count overflows usize".to_string(),
+            })
+        })?;
+        let target_samples = target_frames.checked_mul(2).ok_or_else(|| {
+            DaemonError::Media(MediaError::EncodeFailed {
+                message: "audio mix buffer length overflow".to_string(),
+            })
+        })?;
+        if pcm.samples.len() < target_samples {
+            pcm.samples.resize(target_samples, 0.0);
+        }
+        encode_config = encode_config.with_audio(AudioEncodeConfig::stereo_48khz());
+        encode_config.validate()?;
+    }
+
+    if is_cancelled(req.cancel_flag) {
+        return Ok(TimedMp4ExportOutcome::Cancelled { current_frame: 0 });
+    }
+
+    let mut encoder = match req.out_dir {
+        Some(dir) => open_h264_mp4_encoder_in_dir(dir, req.rel_out, encode_config, None)?,
+        None => open_project_h264_mp4_encoder(req.canonical_dir, req.rel_out, encode_config, None)?,
+    };
+
+    let mut renderer = SceneRenderer::new();
+    renderer.ensure_device(gpu.device_key(), gpu.device());
+    let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
+    let mut audio_frames_fed: usize = 0;
+
+    for frame_idx in 0..total_frames {
+        if is_cancelled(req.cancel_flag) {
+            drop(encoder);
+            return Ok(TimedMp4ExportOutcome::Cancelled {
+                current_frame: frame_idx,
+            });
+        }
+
+        let ticks = timeline.frame_tick(frame_idx)?;
+        let frame = match req.deliverable_id {
+            Some(deliv_id) => eval_deliverable_at(req.project, deliv_id, ticks)?,
+            None => eval(req.project, req.composition_id, ticks)?,
+        };
+
+        for vlayer in frame.video_layers() {
+            let media = req
+                .project
+                .media
+                .get(&vlayer.media_id)
+                .ok_or_else(|| {
+                    DaemonError::Doc(DocError::MissingReference {
+                        kind: "smart_media",
+                        id: vlayer.media_id.clone(),
+                    })
+                })?;
+            let source_path = resolve_smart_media_path(req.canonical_dir, media)?;
+            if !video_decoders.contains_key(&source_path)
+                && video_decoders.len() >= MAX_CACHED_VIDEO_DECODERS
+            {
+                video_decoders.clear();
+            }
+            let session = match video_decoders.entry(source_path.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(VideoDecoderSession::open(&source_path)?)
+                }
+            };
+            let decoded = session.decode_at(vlayer.source_time)?;
+            let color_space = match decoded.color_space {
+                ColorSpace::Bt709 => YuvColorSpace::Bt709,
+                ColorSpace::Bt601 => YuvColorSpace::Bt601,
+            };
+            let color_range = match decoded.color_range {
+                ColorRange::Limited => YuvColorRange::Limited,
+                ColorRange::Full => YuvColorRange::Full,
+            };
+            let yuv_key = yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
+            renderer.upload_yuv420p(
+                gpu.device(),
+                gpu.queue(),
+                &yuv_key,
+                Yuv420pPlaneData {
+                    width: decoded.width,
+                    height: decoded.height,
+                    y_plane: &decoded.y_plane,
+                    u_plane: &decoded.u_plane,
+                    v_plane: &decoded.v_plane,
+                    y_stride: decoded.y_stride,
+                    uv_stride: decoded.uv_stride,
+                    color_space,
+                    color_range,
+                },
+            )?;
+        }
+
+        let rendered = gpu.render_frame_rgba(&mut renderer, req.canonical_dir, &frame)?;
+        encoder.encode_rgba_frame(&rendered.pixels, frame_idx)?;
+
+        if let Some(pcm) = mixed_audio.as_ref() {
+            let next_ticks = timeline.frame_tick(frame_idx.saturating_add(1))?;
+            let target_audio_frames =
+                usize::try_from(ticks_to_sample_floor(next_ticks, TARGET_AUDIO_SAMPLE_RATE)?)
+                    .unwrap_or(pcm.frame_count())
+                    .min(pcm.frame_count());
+            if target_audio_frames > audio_frames_fed {
+                let start_idx = audio_frames_fed.saturating_mul(2);
+                let end_idx = target_audio_frames.saturating_mul(2);
+                if let Some(chunk) = pcm.samples.get(start_idx..end_idx) {
+                    encoder.encode_audio_pcm_f32(chunk)?;
+                }
+                audio_frames_fed = target_audio_frames;
+            }
+        }
+
+        on_frame(frame_idx.saturating_add(1), total_frames);
+    }
+
+    if is_cancelled(req.cancel_flag) {
+        drop(encoder);
+        return Ok(TimedMp4ExportOutcome::Cancelled {
+            current_frame: total_frames,
+        });
+    }
+
+    if let Some(pcm) = mixed_audio.as_ref()
+        && audio_frames_fed < pcm.frame_count()
+    {
+        let start_idx = audio_frames_fed.saturating_mul(2);
+        if let Some(tail) = pcm.samples.get(start_idx..) {
+            encoder.encode_audio_pcm_f32(tail)?;
+        }
+    }
+
+    if is_cancelled(req.cancel_flag) {
+        drop(encoder);
+        return Ok(TimedMp4ExportOutcome::Cancelled {
+            current_frame: total_frames,
+        });
+    }
+
+    let report = encoder.finish()?;
+    Ok(TimedMp4ExportOutcome::Completed(report))
+}
+
+fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+struct ExportJobContext<'a> {
+    store: &'a StdMutex<ExportStore>,
+    ws_tx: &'a broadcast::Sender<WsServerMessage>,
+    ws_sequence: &'a AtomicU64,
+    canonical_dir: &'a Path,
+    project: &'a Project,
+    job_id: &'a str,
+    cancel_flag: &'a AtomicBool,
+}
+
+impl ExportJobContext<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+
+    fn transition<F>(&self, mutate: F) -> bool
+    where
+        F: FnOnce(&mut ExportJobRecord),
+    {
+        transition_job(
+            self.store,
+            self.ws_tx,
+            self.ws_sequence,
+            self.canonical_dir,
+            self.job_id,
+            mutate,
+        )
     }
 }
 
@@ -466,36 +808,35 @@ fn transition_job<F>(
 where
     F: FnOnce(&mut ExportJobRecord),
 {
-    let updated = {
-        let mut guard = lock_store(store);
-        let Some(entry) = guard.find_mut(canonical_dir, job_id) else {
-            return false;
-        };
-        if entry.record.progress.is_terminal() {
-            return false;
-        }
-        mutate(&mut entry.record);
-        entry.record.updated_at = now_rfc3339();
-        entry.record.clone()
+    let mut guard = lock_store(store);
+    let Some(entry) = guard.find_mut(canonical_dir, job_id) else {
+        return false;
     };
-    emit_ws_event(ws_tx, ws_sequence, &updated);
+    if entry.record.progress.is_terminal() {
+        return false;
+    }
+    mutate(&mut entry.record);
+    entry.record.updated_at = now_rfc3339();
+    if entry.record.progress.is_terminal() {
+        entry.task_handle = None;
+    }
+    emit_ws_event(ws_tx, ws_sequence, &entry.record);
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+fn cleanup_paths(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn run_export_worker(
-    store: &StdMutex<ExportStore>,
-    ws_tx: &broadcast::Sender<WsServerMessage>,
-    ws_sequence: &AtomicU64,
-    canonical_dir: &Path,
-    project: &Project,
-    job_id: &str,
+    ctx: &ExportJobContext<'_>,
     deliverable_id: &str,
     composition_id: &str,
     output_dims: (u32, u32),
     format: ExportFormat,
     plan: ExportExecutionPlan,
-    cancel_flag: &AtomicBool,
     gpu_slot: &mut Option<OffscreenGpu>,
 ) {
     let total_frames = match &plan {
@@ -503,15 +844,15 @@ fn run_export_worker(
         ExportExecutionPlan::TimedMp4 { total_frames, .. } => *total_frames,
     };
 
-    if cancel_flag.load(Ordering::Acquire) {
-        let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+    if ctx.is_cancelled() {
+        let _ = ctx.transition(|rec| {
             rec.progress = ExportJobProgress::cancelled(0, total_frames);
             rec.output_paths.clear();
         });
         return;
     }
 
-    if !transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+    if !ctx.transition(|rec| {
         rec.progress = ExportJobProgress::running(0, total_frames);
     }) {
         return;
@@ -525,27 +866,20 @@ fn run_export_worker(
                 match gpu_slot.as_ref() {
                     Some(g) => g,
                     None => {
-                        let _ = transition_job(
-                            store,
-                            ws_tx,
-                            ws_sequence,
-                            canonical_dir,
-                            job_id,
-                            |rec| {
-                                rec.progress = ExportJobProgress::failed(
-                                    0,
-                                    total_frames,
-                                    "failed to initialize offscreen GPU",
-                                );
-                                rec.output_paths.clear();
-                            },
-                        );
+                        let _ = ctx.transition(|rec| {
+                            rec.progress = ExportJobProgress::failed(
+                                0,
+                                total_frames,
+                                "failed to initialize offscreen GPU",
+                            );
+                            rec.output_paths.clear();
+                        });
                         return;
                     }
                 }
             }
             Err(err) => {
-                let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+                let _ = ctx.transition(|rec| {
                     rec.progress = ExportJobProgress::failed(0, total_frames, err.to_string());
                     rec.output_paths.clear();
                 });
@@ -560,47 +894,35 @@ fn run_export_worker(
             total_pages,
         } => execute_static_export(
             gpu,
-            store,
-            ws_tx,
-            ws_sequence,
-            canonical_dir,
-            project,
-            job_id,
+            ctx,
             deliverable_id,
             format,
             &planned_rel_paths,
             total_pages,
-            cancel_flag,
         ),
         ExportExecutionPlan::TimedMp4 {
             rel_out,
             total_frames,
         } => execute_timed_mp4_export(
             gpu,
-            store,
-            ws_tx,
-            ws_sequence,
-            canonical_dir,
-            project,
-            job_id,
+            ctx,
             deliverable_id,
             composition_id,
             output_dims,
             &rel_out,
             total_frames,
-            cancel_flag,
         ),
     };
 
     match outcome {
         WorkerOutcome::Completed(output_paths) => {
-            let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+            let _ = ctx.transition(|rec| {
                 rec.progress = ExportJobProgress::completed(total_frames);
                 rec.output_paths = output_paths;
             });
         }
         WorkerOutcome::Cancelled(current_frame) => {
-            let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+            let _ = ctx.transition(|rec| {
                 rec.progress = ExportJobProgress::cancelled(current_frame, total_frames);
                 rec.output_paths.clear();
             });
@@ -609,7 +931,7 @@ fn run_export_worker(
             current_frame,
             error,
         } => {
-            let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+            let _ = ctx.transition(|rec| {
                 rec.progress = ExportJobProgress::failed(current_frame, total_frames, error);
                 rec.output_paths.clear();
             });
@@ -623,22 +945,15 @@ enum WorkerOutcome {
     Failed { current_frame: u64, error: String },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_static_export(
     gpu: &OffscreenGpu,
-    store: &StdMutex<ExportStore>,
-    ws_tx: &broadcast::Sender<WsServerMessage>,
-    ws_sequence: &AtomicU64,
-    canonical_dir: &Path,
-    project: &Project,
-    job_id: &str,
+    ctx: &ExportJobContext<'_>,
     deliverable_id: &str,
     format: ExportFormat,
     planned_rel_paths: &[String],
     total_pages: u64,
-    cancel_flag: &AtomicBool,
 ) -> WorkerOutcome {
-    let scenes = match eval_deliverable_pages(project, deliverable_id) {
+    let scenes = match eval_deliverable_pages(ctx.project, deliverable_id) {
         Ok(s) => s,
         Err(err) => {
             return WorkerOutcome::Failed {
@@ -650,7 +965,7 @@ fn execute_static_export(
 
     let mut target_paths = Vec::with_capacity(planned_rel_paths.len());
     for rel in planned_rel_paths {
-        match resolve_project_export_path(canonical_dir, rel) {
+        match resolve_project_export_path(ctx.canonical_dir, rel) {
             Ok(p) => target_paths.push(p),
             Err(err) => {
                 return WorkerOutcome::Failed {
@@ -666,12 +981,12 @@ fn execute_static_export(
 
     for (idx, scene) in scenes.iter().enumerate() {
         let completed_before = idx as u64;
-        if cancel_flag.load(Ordering::Acquire) {
+        if ctx.is_cancelled() {
             return WorkerOutcome::Cancelled(completed_before);
         }
 
         let rendered =
-            match gpu.render_scene_rgba_with_guides(&mut renderer, canonical_dir, scene, None) {
+            match gpu.render_scene_rgba_with_guides(&mut renderer, ctx.canonical_dir, scene, None) {
                 Ok(buf) => buf,
                 Err(err) => {
                     return WorkerOutcome::Failed {
@@ -683,12 +998,12 @@ fn execute_static_export(
         rendered_pages.push(rendered);
 
         let completed_now = (idx as u64).saturating_add(1);
-        let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
+        let _ = ctx.transition(|rec| {
             rec.progress = ExportJobProgress::running(completed_now, total_pages);
         });
     }
 
-    if cancel_flag.load(Ordering::Acquire) {
+    if ctx.is_cancelled() {
         return WorkerOutcome::Cancelled(total_pages);
     }
 
@@ -717,33 +1032,34 @@ fn execute_static_export(
         }
     };
 
-    if cancel_flag.load(Ordering::Acquire) {
+    if ctx.is_cancelled() {
         return WorkerOutcome::Cancelled(total_pages);
     }
 
     let mut written_paths = Vec::with_capacity(target_paths.len());
     for (target_path, bytes) in target_paths.iter().zip(payloads.iter()) {
-        if cancel_flag.load(Ordering::Acquire) {
-            for prev in &written_paths {
-                let _ = fs::remove_file(prev);
-            }
+        if ctx.is_cancelled() {
+            cleanup_paths(&written_paths);
             return WorkerOutcome::Cancelled(total_pages);
         }
 
         let Some(parent_dir) = target_path.parent() else {
+            cleanup_paths(&written_paths);
             return WorkerOutcome::Failed {
                 current_frame: total_pages,
                 error: "invalid export parent directory".to_string(),
             };
         };
         let Some(file_name) = target_path.file_name().and_then(|n| n.to_str()) else {
+            cleanup_paths(&written_paths);
             return WorkerOutcome::Failed {
                 current_frame: total_pages,
                 error: "invalid export output filename".to_string(),
             };
         };
 
-        if let Err(err) = ensure_project_export_parent_dirs(canonical_dir, parent_dir) {
+        if let Err(err) = ensure_project_export_parent_dirs(ctx.canonical_dir, parent_dir) {
+            cleanup_paths(&written_paths);
             return WorkerOutcome::Failed {
                 current_frame: total_pages,
                 error: err.to_string(),
@@ -752,6 +1068,7 @@ fn execute_static_export(
         let written = match write_atomic(parent_dir, file_name, bytes) {
             Ok(p) => p,
             Err(err) => {
+                cleanup_paths(&written_paths);
                 return WorkerOutcome::Failed {
                     current_frame: total_pages,
                     error: err.to_string(),
@@ -770,406 +1087,53 @@ fn execute_static_export(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_timed_mp4_export(
     gpu: &OffscreenGpu,
-    store: &StdMutex<ExportStore>,
-    ws_tx: &broadcast::Sender<WsServerMessage>,
-    ws_sequence: &AtomicU64,
-    canonical_dir: &Path,
-    project: &Project,
-    job_id: &str,
+    ctx: &ExportJobContext<'_>,
     deliverable_id: &str,
     composition_id: &str,
     output_dims: (u32, u32),
     rel_out: &str,
     total_frames: u64,
-    cancel_flag: &AtomicBool,
 ) -> WorkerOutcome {
-    let timeline = match project.compositions.get(composition_id) {
-        Some(comp) => match &comp.body {
-            CompositionKind::Timed { timeline } => timeline,
-            CompositionKind::Static { .. } => {
-                return WorkerOutcome::Failed {
-                    current_frame: 0,
-                    error: "MP4 export requires a timed composition".to_string(),
-                };
-            }
-        },
-        None => {
-            return WorkerOutcome::Failed {
-                current_frame: 0,
-                error: format!("missing composition `{composition_id}`"),
-            };
-        }
-    };
-
     let (output_width, output_height) = output_dims;
-    let mut encode_config =
-        Mp4EncodeConfig::new(output_width, output_height, timeline.frame_rate, total_frames);
-    if let Err(err) = encode_config.validate() {
-        return WorkerOutcome::Failed {
-            current_frame: 0,
-            error: err.to_string(),
-        };
-    }
-
-    if cancel_flag.load(Ordering::Acquire) {
-        return WorkerOutcome::Cancelled(0);
-    }
-
-    let audio_plan = match eval_audio_plan(project, composition_id) {
-        Ok(p) => p,
-        Err(err) => {
-            return WorkerOutcome::Failed {
-                current_frame: 0,
-                error: err.to_string(),
-            };
-        }
-    };
-    let mut mixed_audio = match mix_audio_plan(canonical_dir, project, &audio_plan) {
-        Ok(m) => m,
-        Err(err) => {
-            return WorkerOutcome::Failed {
-                current_frame: 0,
-                error: err.to_string(),
-            };
-        }
-    };
-    if let Some(pcm) = mixed_audio.as_mut() {
-        let video_duration = match timeline.frame_tick(total_frames) {
-            Ok(d) => d,
-            Err(err) => {
-                return WorkerOutcome::Failed {
-                    current_frame: 0,
-                    error: err.to_string(),
-                };
-            }
-        };
-        let target_frames = match ticks_to_sample_ceil(video_duration, TARGET_AUDIO_SAMPLE_RATE) {
-            Ok(n) => usize::try_from(n).unwrap_or(pcm.frame_count()),
-            Err(err) => {
-                return WorkerOutcome::Failed {
-                    current_frame: 0,
-                    error: err.to_string(),
-                };
-            }
-        };
-        let target_samples = target_frames.saturating_mul(2);
-        if pcm.samples.len() < target_samples {
-            pcm.samples.resize(target_samples, 0.0);
-        }
-        encode_config = encode_config.with_audio(AudioEncodeConfig::stereo_48khz());
-        if let Err(err) = encode_config.validate() {
-            return WorkerOutcome::Failed {
-                current_frame: 0,
-                error: err.to_string(),
-            };
-        }
-    }
-
-    if cancel_flag.load(Ordering::Acquire) {
-        return WorkerOutcome::Cancelled(0);
-    }
-
-    let mut encoder = match open_project_h264_mp4_encoder(canonical_dir, rel_out, encode_config, None)
-    {
-        Ok(enc) => enc,
-        Err(err) => {
-            return WorkerOutcome::Failed {
-                current_frame: 0,
-                error: err.to_string(),
-            };
-        }
-    };
-
-    let mut renderer = SceneRenderer::new();
-    renderer.ensure_device(gpu.device_key(), gpu.device());
-    let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
-    let mut audio_frames_fed: usize = 0;
-
-    // Emit progress smoothly without overflowing the WS broadcast ring buffer on long timelines.
     let progress_stride = (total_frames / 100).max(1);
+    let mut last_frame = 0u64;
 
-    for frame_idx in 0..total_frames {
-        if cancel_flag.load(Ordering::Acquire) {
-            drop(encoder);
-            return WorkerOutcome::Cancelled(frame_idx);
-        }
+    let req = TimedMp4ExportRequest {
+        canonical_dir: ctx.canonical_dir,
+        project: ctx.project,
+        deliverable_id: Some(deliverable_id),
+        composition_id,
+        output_width,
+        output_height,
+        rel_out,
+        out_dir: None,
+        cancel_flag: Some(ctx.cancel_flag),
+    };
 
-        let ticks = match timeline.frame_tick(frame_idx) {
-            Ok(t) => t,
-            Err(err) => {
-                drop(encoder);
-                return WorkerOutcome::Failed {
-                    current_frame: frame_idx,
-                    error: err.to_string(),
-                };
-            }
-        };
-        let frame = match eval_deliverable_at(project, deliverable_id, ticks) {
-            Ok(f) => f,
-            Err(err) => {
-                drop(encoder);
-                return WorkerOutcome::Failed {
-                    current_frame: frame_idx,
-                    error: err.to_string(),
-                };
-            }
-        };
-
-        for vlayer in frame.video_layers() {
-            let Some(media) = project.media.get(&vlayer.media_id) else {
-                drop(encoder);
-                return WorkerOutcome::Failed {
-                    current_frame: frame_idx,
-                    error: format!("missing smart_media `{}`", vlayer.media_id),
-                };
-            };
-            let source_path = match resolve_smart_media_path(canonical_dir, media) {
-                Ok(p) => p,
-                Err(err) => {
-                    drop(encoder);
-                    return WorkerOutcome::Failed {
-                        current_frame: frame_idx,
-                        error: err.to_string(),
-                    };
-                }
-            };
-            if !video_decoders.contains_key(&source_path)
-                && video_decoders.len() >= MAX_CACHED_VIDEO_DECODERS
-            {
-                video_decoders.clear();
-            }
-            let session = match video_decoders.entry(source_path.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    match VideoDecoderSession::open(&source_path) {
-                        Ok(s) => entry.insert(s),
-                        Err(err) => {
-                            drop(encoder);
-                            return WorkerOutcome::Failed {
-                                current_frame: frame_idx,
-                                error: err.to_string(),
-                            };
-                        }
-                    }
-                }
-            };
-            let decoded = match session.decode_at(vlayer.source_time) {
-                Ok(d) => d,
-                Err(err) => {
-                    drop(encoder);
-                    return WorkerOutcome::Failed {
-                        current_frame: frame_idx,
-                        error: err.to_string(),
-                    };
-                }
-            };
-            let color_space = match decoded.color_space {
-                ColorSpace::Bt709 => YuvColorSpace::Bt709,
-                ColorSpace::Bt601 => YuvColorSpace::Bt601,
-            };
-            let color_range = match decoded.color_range {
-                ColorRange::Limited => YuvColorRange::Limited,
-                ColorRange::Full => YuvColorRange::Full,
-            };
-            let yuv_key = yuv_layer_cache_key(&vlayer.track_id, &vlayer.clip_id);
-            if let Err(err) = renderer.upload_yuv420p(
-                gpu.device(),
-                gpu.queue(),
-                &yuv_key,
-                Yuv420pPlaneData {
-                    width: decoded.width,
-                    height: decoded.height,
-                    y_plane: &decoded.y_plane,
-                    u_plane: &decoded.u_plane,
-                    v_plane: &decoded.v_plane,
-                    y_stride: decoded.y_stride,
-                    uv_stride: decoded.uv_stride,
-                    color_space,
-                    color_range,
-                },
-            ) {
-                drop(encoder);
-                return WorkerOutcome::Failed {
-                    current_frame: frame_idx,
-                    error: err.to_string(),
-                };
-            }
-        }
-
-        let rendered = match gpu.render_frame_rgba(&mut renderer, canonical_dir, &frame) {
-            Ok(r) => r,
-            Err(err) => {
-                drop(encoder);
-                return WorkerOutcome::Failed {
-                    current_frame: frame_idx,
-                    error: err.to_string(),
-                };
-            }
-        };
-
-        if let Err(err) = encoder.encode_rgba_frame(&rendered.pixels, frame_idx) {
-            drop(encoder);
-            return WorkerOutcome::Failed {
-                current_frame: frame_idx,
-                error: err.to_string(),
-            };
-        }
-
-        if let Some(pcm) = mixed_audio.as_ref() {
-            let next_ticks = match timeline.frame_tick(frame_idx.saturating_add(1)) {
-                Ok(t) => t,
-                Err(err) => {
-                    drop(encoder);
-                    return WorkerOutcome::Failed {
-                        current_frame: frame_idx,
-                        error: err.to_string(),
-                    };
-                }
-            };
-            let target_audio_frames =
-                match ticks_to_sample_floor(next_ticks, TARGET_AUDIO_SAMPLE_RATE) {
-                    Ok(n) => usize::try_from(n)
-                        .unwrap_or(pcm.frame_count())
-                        .min(pcm.frame_count()),
-                    Err(err) => {
-                        drop(encoder);
-                        return WorkerOutcome::Failed {
-                            current_frame: frame_idx,
-                            error: err.to_string(),
-                        };
-                    }
-                };
-            if target_audio_frames > audio_frames_fed {
-                let start_idx = audio_frames_fed.saturating_mul(2);
-                let end_idx = target_audio_frames.saturating_mul(2);
-                if let Some(chunk) = pcm.samples.get(start_idx..end_idx)
-                    && let Err(err) = encoder.encode_audio_pcm_f32(chunk)
-                {
-                    drop(encoder);
-                    return WorkerOutcome::Failed {
-                        current_frame: frame_idx,
-                        error: err.to_string(),
-                    };
-                }
-                audio_frames_fed = target_audio_frames;
-            }
-        }
-
-        let completed_now = frame_idx.saturating_add(1);
-        if completed_now == 1
-            || completed_now == total_frames
-            || completed_now % progress_stride == 0
-        {
-            let _ = transition_job(store, ws_tx, ws_sequence, canonical_dir, job_id, |rec| {
-                rec.progress = ExportJobProgress::running(completed_now, total_frames);
+    let outcome = run_timed_mp4_export(gpu, &req, &mut |completed_now, total| {
+        last_frame = completed_now;
+        if completed_now == 1 || completed_now == total || completed_now % progress_stride == 0 {
+            let _ = ctx.transition(|rec| {
+                rec.progress = ExportJobProgress::running(completed_now, total);
             });
         }
-    }
+    });
 
-    if cancel_flag.load(Ordering::Acquire) {
-        drop(encoder);
-        return WorkerOutcome::Cancelled(total_frames);
-    }
-
-    if let Some(pcm) = mixed_audio.as_ref()
-        && audio_frames_fed < pcm.frame_count()
-    {
-        let start_idx = audio_frames_fed.saturating_mul(2);
-        if let Some(tail) = pcm.samples.get(start_idx..)
-            && let Err(err) = encoder.encode_audio_pcm_f32(tail)
-        {
-            drop(encoder);
-            return WorkerOutcome::Failed {
-                current_frame: total_frames,
-                error: err.to_string(),
-            };
+    match outcome {
+        Ok(TimedMp4ExportOutcome::Completed(report)) => {
+            let canonical_out = fs::canonicalize(&report.output_path).unwrap_or(report.output_path);
+            WorkerOutcome::Completed(vec![canonical_out.to_string_lossy().into_owned()])
         }
+        Ok(TimedMp4ExportOutcome::Cancelled { current_frame }) => {
+            WorkerOutcome::Cancelled(current_frame)
+        }
+        Err(err) => WorkerOutcome::Failed {
+            current_frame: last_frame,
+            error: err.to_string(),
+        },
     }
-
-    if cancel_flag.load(Ordering::Acquire) {
-        drop(encoder);
-        return WorkerOutcome::Cancelled(total_frames);
-    }
-
-    let report = match encoder.finish() {
-        Ok(r) => r,
-        Err(err) => {
-            return WorkerOutcome::Failed {
-                current_frame: total_frames,
-                error: err.to_string(),
-            };
-        }
-    };
-
-    let canonical_out = fs::canonicalize(&report.output_path).unwrap_or(report.output_path);
-    WorkerOutcome::Completed(vec![canonical_out.to_string_lossy().into_owned()])
-}
-
-fn ensure_project_export_parent_dirs(
-    canonical_project: &Path,
-    parent_dir: &Path,
-) -> Result<(), DaemonError> {
-    validate_no_traversal(parent_dir)?;
-    let exports_root = match verify_existing_child_within_root(canonical_project, EXPORTS_DIR_NAME)?
-    {
-        Some(existing) => {
-            if !existing.is_dir() {
-                return Err(DaemonError::Doc(DocError::NotADirectory { path: existing }));
-            }
-            existing
-        }
-        None => {
-            let target = canonical_project.join(EXPORTS_DIR_NAME);
-            fs::create_dir(&target).map_err(|source| DaemonError::Io {
-                path: target.clone(),
-                source,
-            })?;
-            verify_existing_child_within_root(canonical_project, EXPORTS_DIR_NAME)?
-                .ok_or_else(|| DaemonError::Doc(DocError::PathTraversal { path: target }))?
-        }
-    };
-
-    let Ok(rel_parent) = parent_dir.strip_prefix(&exports_root) else {
-        return Err(DaemonError::Doc(DocError::PathTraversal {
-            path: parent_dir.to_path_buf(),
-        }));
-    };
-
-    let mut current = exports_root;
-    for comp in rel_parent.components() {
-        let std::path::Component::Normal(seg) = comp else {
-            return Err(DaemonError::Doc(DocError::PathTraversal {
-                path: parent_dir.to_path_buf(),
-            }));
-        };
-        let Some(seg_str) = seg.to_str() else {
-            return Err(DaemonError::Doc(DocError::PathTraversal {
-                path: parent_dir.to_path_buf(),
-            }));
-        };
-        match verify_existing_child_within_root(&current, seg_str)? {
-            Some(existing) => {
-                if !existing.is_dir() {
-                    return Err(DaemonError::Doc(DocError::NotADirectory { path: existing }));
-                }
-                current = existing;
-            }
-            None => {
-                let next = current.join(seg_str);
-                fs::create_dir(&next).map_err(|source| DaemonError::Io {
-                    path: next.clone(),
-                    source,
-                })?;
-                current = verify_existing_child_within_root(&current, seg_str)?
-                    .ok_or_else(|| DaemonError::Doc(DocError::PathTraversal { path: next }))?;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1198,8 +1162,8 @@ mod tests {
         }
         assert_eq!(validate_output_name("hero.png").ok(), Some("hero.png"));
         assert_eq!(
-            validate_output_name("social/hero-01.webp").ok(),
-            Some("social/hero-01.webp")
+            validate_output_name("social/instagram-story.png").ok(),
+            Some("social/instagram-story.png")
         );
     }
 }

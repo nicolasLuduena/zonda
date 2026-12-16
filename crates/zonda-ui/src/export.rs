@@ -31,8 +31,8 @@ pub enum ExportTargetKind {
 impl ExportTargetKind {
     pub fn from_composition_kind(kind: &CompositionKind) -> Self {
         match kind {
-            CompositionKind::Static { .. } => Self::Static,
-            CompositionKind::Timed { .. } => Self::Timed,
+            CompositionKind::Static { pages: _ } => Self::Static,
+            CompositionKind::Timed { timeline: _ } => Self::Timed,
         }
     }
 }
@@ -236,6 +236,15 @@ pub fn validate_reveal_export_path(project_dir: &Path, output_path: &Path) -> Re
         return Err("project path is not a directory".to_string());
     }
 
+    // Reject `<project>/exports` itself when it is a symlink (blocks intra-project symlinks such
+    // as `exports -> .` or `exports -> assets` that would otherwise pass `starts_with`).
+    let exports_entry = canonical_project.join(EXPORTS_DIR_NAME);
+    let exports_meta = fs::symlink_metadata(&exports_entry)
+        .map_err(|e| format!("project exports/ directory unavailable: {e}"))?;
+    if exports_meta.file_type().is_symlink() {
+        return Err("symlink exports/ directory rejected".to_string());
+    }
+
     let canonical_exports = verify_existing_child_within_root(&canonical_project, EXPORTS_DIR_NAME)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "project exports/ directory does not exist".to_string())?;
@@ -258,21 +267,23 @@ pub fn validate_reveal_export_path(project_dir: &Path, output_path: &Path) -> Re
         return Err("export target escapes <project>/exports/".to_string());
     }
 
-    // Verify no intermediate path segment under `<project>/exports/` is a symlink.
-    if let Ok(rel_under_exports) = output_path.strip_prefix(&canonical_exports).or_else(|_| {
-        output_path.strip_prefix(project_dir.join(EXPORTS_DIR_NAME))
-    }) {
-        let mut cursor = canonical_exports.clone();
-        for comp in rel_under_exports.components() {
-            let Component::Normal(seg) = comp else {
-                return Err("export target contains forbidden path component".to_string());
-            };
-            cursor.push(seg);
-            let seg_meta = fs::symlink_metadata(&cursor)
-                .map_err(|e| format!("failed to inspect export path segment: {e}"))?;
-            if seg_meta.file_type().is_symlink() {
-                return Err("symlink segment inside exports/ rejected".to_string());
-            }
+    // Fail closed unless `output_path` is lexically anchored under `<project>/exports/`, then
+    // verify no intermediate path segment under `<project>/exports/` is a symlink.
+    let rel_under_exports = output_path
+        .strip_prefix(&canonical_exports)
+        .or_else(|_| output_path.strip_prefix(project_dir.join(EXPORTS_DIR_NAME)))
+        .map_err(|_| "export target must be anchored under <project>/exports/".to_string())?;
+
+    let mut cursor = canonical_exports.clone();
+    for comp in rel_under_exports.components() {
+        let Component::Normal(seg) = comp else {
+            return Err("export target contains forbidden path component".to_string());
+        };
+        cursor.push(seg);
+        let seg_meta = fs::symlink_metadata(&cursor)
+            .map_err(|e| format!("failed to inspect export path segment: {e}"))?;
+        if seg_meta.file_type().is_symlink() {
+            return Err("symlink segment inside exports/ rejected".to_string());
         }
     }
 
@@ -329,6 +340,25 @@ fn default_profile_for_deliverable(project: &Project, deliverable_id: &str) -> O
     }
 }
 
+/// Outcome banner shown after attempting to reveal an exported output file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealStatus {
+    Ready(String),
+    Failed(String),
+}
+
+impl RevealStatus {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Ready(msg) | Self::Failed(msg) => msg,
+        }
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
 /// Stateful controller for the Studio Export drawer (deliverable selection, per-deliverable format
 /// profile overrides, tracked jobs streamed over WebSocket, and reveal feedback).
 #[derive(Debug, Clone, Default)]
@@ -338,7 +368,7 @@ pub struct ExportDrawerState {
     selected_deliverables: BTreeSet<String>,
     selected_profiles: BTreeMap<String, ExportProfile>,
     jobs: Vec<ExportJobRecord>,
-    reveal_status: Option<String>,
+    reveal_status: Option<RevealStatus>,
 }
 
 impl ExportDrawerState {
@@ -569,10 +599,18 @@ impl ExportDrawerState {
     }
 
     pub fn reveal_status(&self) -> Option<&str> {
-        self.reveal_status.as_deref()
+        self.reveal_status.as_ref().map(RevealStatus::message)
     }
 
     pub fn set_reveal_status(&mut self, status: Option<String>) {
+        self.reveal_status = status.map(RevealStatus::Ready);
+    }
+
+    pub fn reveal_outcome(&self) -> Option<&RevealStatus> {
+        self.reveal_status.as_ref()
+    }
+
+    pub fn set_reveal_outcome(&mut self, status: Option<RevealStatus>) {
         self.reveal_status = status;
     }
 }
@@ -735,7 +773,31 @@ pub fn view_export_drawer<S: 'static>(
         .child(view_profile_section(vm, &cb))
         .child(view_start_export_bar(vm, &cb));
 
-    if let Some(status_msg) = vm.state.reveal_status() {
+    if let Some(outcome) = vm.state.reveal_outcome() {
+        let (fill, border, fg, is_failed) = match outcome {
+            RevealStatus::Ready(_) => (
+                t.status_emerald_soft,
+                t.status_emerald.alpha(0.38),
+                t.status_emerald,
+                false,
+            ),
+            RevealStatus::Failed(_) => (
+                t.status_error_soft,
+                t.status_error.alpha(0.42),
+                t.status_error,
+                true,
+            ),
+        };
+        let mut status_text = text(outcome.message().to_string())
+            .w_full()
+            .min_w(0.0)
+            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+            .color(fg);
+        status_text = if is_failed {
+            status_text.wrap()
+        } else {
+            status_text.truncate()
+        };
         scroll_body = scroll_body.child(
             el().key("export-reveal-status")
                 .w_full()
@@ -743,16 +805,9 @@ pub fn view_export_drawer<S: 'static>(
                 .px(10.0)
                 .py(7.0)
                 .radius(7.0)
-                .fill(t.status_emerald_soft)
-                .border(1.0, t.status_emerald.alpha(0.38))
-                .child(
-                    text(status_msg.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                        .color(t.status_emerald),
-                ),
+                .fill(fill)
+                .border(1.0, border)
+                .child(status_text),
         );
     }
 
@@ -1416,55 +1471,67 @@ fn view_jobs_section<S: 'static>(
             );
         }
 
-        if job.progress.state == ExportJobState::Completed
-            && let Some(first_raw) = job.output_paths.first()
-        {
-            let display_path = vm
-                .active_project_dir
-                .and_then(|pdir| display_export_path(pdir, Path::new(first_raw)))
-                .unwrap_or_else(|| format!("{EXPORTS_DIR_NAME}/output"));
-            let raw_target = first_raw.clone();
-            let on_reveal = cb.on_reveal_path;
+        if job.progress.state == ExportJobState::Completed {
+            for (path_idx, raw_output) in job.output_paths.iter().enumerate() {
+                let Some(display_path) = vm
+                    .active_project_dir
+                    .and_then(|pdir| display_export_path(pdir, Path::new(raw_output)))
+                else {
+                    continue;
+                };
+                let raw_target = raw_output.clone();
+                let on_reveal = cb.on_reveal_path;
+                let path_key = if path_idx == 0 {
+                    format!("export-job-output-path-{idx}")
+                } else {
+                    format!("export-job-output-path-{idx}-{path_idx}")
+                };
+                let btn_key = if path_idx == 0 {
+                    format!("btn-reveal-export-output-{idx}")
+                } else {
+                    format!("btn-reveal-export-output-{idx}-{path_idx}")
+                };
 
-            card = card.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(
-                        text(display_path)
-                            .key(format!("export-job-output-path-{idx}"))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                            .color(t.status_emerald),
-                    )
-                    .child(
-                        el().key(format!("btn-reveal-export-output-{idx}"))
-                            .role("button")
-                            .label(reveal_label.clone())
-                            .focusable(true)
-                            .h(24.0)
-                            .px(9.0)
-                            .radius(5.0)
-                            .fill(t.bg_surface_raised)
-                            .hover_fill(t.bg_surface_hover)
-                            .border(1.0, t.border_strong)
-                            .center()
-                            .motion(Spring::NONE)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                on_reveal(s, raw_target.clone(), tx);
-                            })
-                            .child(
-                                text(reveal_label.clone())
-                                    .font(DirectionCTheme::sans(11.0, 400.0))
-                                    .color(t.text_primary),
-                            ),
-                    ),
-            );
+                card = card.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text(display_path)
+                                .key(path_key)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                                .color(t.status_emerald),
+                        )
+                        .child(
+                            el().key(btn_key)
+                                .role("button")
+                                .label(reveal_label.clone())
+                                .focusable(true)
+                                .h(24.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .fill(t.bg_surface_raised)
+                                .hover_fill(t.bg_surface_hover)
+                                .border(1.0, t.border_strong)
+                                .center()
+                                .motion(Spring::NONE)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    on_reveal(s, raw_target.clone(), tx);
+                                })
+                                .child(
+                                    text(reveal_label.clone())
+                                        .font(DirectionCTheme::sans(11.0, 400.0))
+                                        .color(t.text_primary),
+                                ),
+                        ),
+                );
+            }
         }
 
         if job.progress.state == ExportJobState::Failed

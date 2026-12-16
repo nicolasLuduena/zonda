@@ -40,7 +40,9 @@ pub use discovery::{
     resolve_runtime_dir,
 };
 pub use error::DaemonError;
-pub use export::ExportJobManager;
+pub use export::{
+    ExportJobManager, TimedMp4ExportOutcome, TimedMp4ExportRequest, run_timed_mp4_export,
+};
 pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
 pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};

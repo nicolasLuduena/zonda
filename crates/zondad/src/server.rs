@@ -678,6 +678,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
 
                 let chats = Arc::new(ChatManager::with_mcp_security(security.clone()));
                 let chats_for_shutdown = Arc::clone(&chats);
+                let exports = Arc::new(ExportJobManager::new());
+                let exports_for_shutdown = Arc::clone(&exports);
                 let state = AppState {
                     pid,
                     default_config_dir: thread_cfg_dir,
@@ -691,7 +693,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
                     chats,
-                    exports: Arc::new(ExportJobManager::new()),
+                    exports,
                     command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
@@ -829,6 +831,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     }
                 });
                 let _ = server.await;
+                exports_for_shutdown.cancel_all();
                 chats_for_shutdown.shutdown_all().await;
                 watchdog_task.abort();
                 let _ = watchdog_task.await;
@@ -2652,7 +2655,7 @@ async fn handle_export_start(
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let project = {
         let mut session = session_lock.lock().await;
-        let _ = state.reload_session_and_notify(&canonical_dir, &mut session);
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
         session.engine.project().clone()
     };
     let resp = state.exports.start_export(

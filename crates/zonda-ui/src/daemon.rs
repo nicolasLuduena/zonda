@@ -3585,7 +3585,13 @@ async fn handle_bridge_command(
         BridgeCommand::ListExportJobs => {
             let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
             else {
-                return (BridgeEvent::ExportJobsLoaded { jobs: Vec::new() }, None);
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ExportJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
             };
             match c.list_exports(&project_dir).await {
                 Ok(jobs) => (BridgeEvent::ExportJobsLoaded { jobs }, None),
