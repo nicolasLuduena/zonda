@@ -377,6 +377,12 @@ fn should_enforce_120hz_frame_budget() -> bool {
     !skip_gate && !is_ci_tier && !cfg!(debug_assertions)
 }
 
+fn should_update_goldens() -> bool {
+    std::env::var("ZONDA_UPDATE_GOLDENS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 fn shutdown_test_daemon(runtime_dir: &Path) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1254,8 +1260,15 @@ async fn daemon_create_rename_undo_redo_and_live_ws_mirror_sync() {
         "Director Cut"
     );
 
-    // Verify zonda.json on disk matches live mirror
-    let (_, persisted) = load_project_dir(&canonical_proj).expect("reload persisted zonda.json");
+    // Verify zonda.json on disk matches live mirror (ignoring wall-clock `updated_at`, which
+    // advances on disk during daemon commits across a 1-second boundary and is not in DocumentDiff)
+    let (_, mut persisted) =
+        load_project_dir(&canonical_proj).expect("reload persisted zonda.json");
+    assert!(
+        persisted.updated_at >= mirror.project().updated_at,
+        "persisted updated_at must not regress"
+    );
+    persisted.updated_at = mirror.project().updated_at.clone();
     assert_eq!(persisted, *mirror.project());
 
     let _ = ws.close().await;
@@ -1399,11 +1412,12 @@ fn headless_rune_deliverables_sidebar_list_create_rename_switch_en_es_and_golden
             .and_then(Value::as_bool),
         Some(true)
     );
-    assert_eq!(
+    // Rune emits `itemSelected: true` only when selected and omits the field when false (tree.rs:109-111).
+    assert_ne!(
         find_element(&en_tree, "deliverable-item-deliv-timed")
             .and_then(|e| e.get("itemSelected"))
             .and_then(Value::as_bool),
-        Some(false)
+        Some(true)
     );
     assert!(
         element_visible_text(&en_tree, "chat-active-deliverable-badge").contains("Carousel Deck"),
@@ -1573,11 +1587,12 @@ fn headless_rune_deliverables_sidebar_list_create_rename_switch_en_es_and_golden
             .and_then(Value::as_bool),
         Some(true)
     );
-    assert_eq!(
+    // Rune emits `itemSelected: true` only when selected and omits the field when false (tree.rs:109-111).
+    assert_ne!(
         find_element(&step0_switched_timed, "deliverable-item-deliv-static")
             .and_then(|e| e.get("itemSelected"))
             .and_then(Value::as_bool),
-        Some(false)
+        Some(true)
     );
     assert!(
         element_visible_text(&step0_switched_timed, "chat-active-deliverable-badge")
@@ -1788,14 +1803,21 @@ fn headless_rune_deliverables_sidebar_list_create_rename_switch_en_es_and_golden
     assert_eq!(empty_persisted.deliverables.len(), 1);
     assert_eq!(empty_persisted.compositions.len(), 1);
 
-    // --- Verify all 3 U3a snapshot goldens ---
+    // --- Verify (or generate when ZONDA_UPDATE_GOLDENS=1) all 3 U3a snapshot goldens ---
     let golden_checks = [
-        ("u3a_deliverables_sidebar_en_golden.png", &en_img),
-        ("u3a_deliverables_sidebar_es_golden.png", &es_img),
-        ("u3a_deliverables_after_ops_en_golden.png", &ops_img),
+        ("u3a_deliverables_sidebar_en_golden.png", &en_snap, &en_img),
+        ("u3a_deliverables_sidebar_es_golden.png", &es_snap, &es_img),
+        (
+            "u3a_deliverables_after_ops_en_golden.png",
+            &ops_snap,
+            &ops_img,
+        ),
     ];
-    for (golden_name, actual_img) in golden_checks {
+    for (golden_name, actual_path, actual_img) in golden_checks {
         let golden_path = root.join("tests").join("snapshots").join(golden_name);
+        if should_update_goldens() {
+            fs::copy(actual_path, &golden_path).expect("write U3a snapshot golden");
+        }
         assert!(
             golden_path.is_file(),
             "missing U3a snapshot golden at {}",
