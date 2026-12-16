@@ -88,10 +88,9 @@ pub enum DragMode {
     Scale(ScaleHandle),
 }
 
-/// Snapshot of Rune's live `EffectSite` geometry captured during GPU compositing.
+/// Snapshot of Rune's live `EffectSite` pass origin and scale captured during GPU compositing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewportEffectSiteMetrics {
-    pub slot_rect: [f32; 4],
     pub pass_origin: [f32; 2],
     pub scale: f32,
 }
@@ -632,32 +631,37 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             let char_advance = font_size * 0.6;
             let line_height = font_size * 1.25;
 
-            let explicit_lines: Vec<&str> = if text.is_empty() {
-                vec![""]
-            } else {
-                text.lines().collect()
+            let chars_per_line = match style.max_width {
+                Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
+                    Some((max_w / char_advance).floor().max(1.0) as usize)
+                }
+                _ => None,
             };
-            let max_chars = explicit_lines
-                .iter()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let raw_width = (max_chars as f32 * char_advance).max(font_size);
 
+            let mut max_chars: usize = 1;
+            let mut explicit_line_count: usize = 0;
+            let mut wrapped_lines: usize = 0;
+            for line in text.lines() {
+                let char_count = line.chars().count();
+                max_chars = max_chars.max(char_count);
+                explicit_line_count += 1;
+                if let Some(cpl) = chars_per_line {
+                    wrapped_lines += char_count.max(1).div_ceil(cpl).max(1);
+                }
+            }
+            if explicit_line_count == 0 {
+                explicit_line_count = 1;
+                if chars_per_line.is_some() {
+                    wrapped_lines = 1;
+                }
+            }
+
+            let raw_width = (max_chars as f32 * char_advance).max(font_size);
             let (width, total_lines) = match style.max_width {
                 Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
-                    let chars_per_line = (max_w / char_advance).floor().max(1.0) as usize;
-                    let wrapped_lines: usize = explicit_lines
-                        .iter()
-                        .map(|line| {
-                            let len = line.chars().count().max(1);
-                            len.div_ceil(chars_per_line).max(1)
-                        })
-                        .sum();
                     (raw_width.min(max_w).max(font_size), wrapped_lines.max(1))
                 }
-                _ => (raw_width, explicit_lines.len().max(1)),
+                _ => (raw_width, explicit_line_count),
             };
             let height = (total_lines as f32 * line_height).max(font_size);
             if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
@@ -711,14 +715,16 @@ pub fn compute_layer_bounds(natural_size: [f32; 2], transform: Transform2D) -> O
     for (dst, (lx, ly)) in corners.iter_mut().zip(local_corners) {
         let px = cx + (lx * cos_t - ly * sin_t);
         let py = cy + (lx * sin_t + ly * cos_t);
-        if !px.is_finite() || !py.is_finite() {
+        let px_f32 = px as f32;
+        let py_f32 = py as f32;
+        if !px.is_finite() || !py.is_finite() || !px_f32.is_finite() || !py_f32.is_finite() {
             return None;
         }
         min_x = min_x.min(px);
         min_y = min_y.min(py);
         max_x = max_x.max(px);
         max_y = max_y.max(py);
-        *dst = [px as f32, py as f32];
+        *dst = [px_f32, py_f32];
     }
 
     let aabb = [
@@ -1004,6 +1010,18 @@ mod tests {
         // Opposite corner (TopLeft, index 0) remains anchored after 90-degree rotated scale
         assert!((new_bounds.corners[0][0] - initial_bounds.corners[0][0]).abs() < 1e-3);
         assert!((new_bounds.corners[0][1] - initial_bounds.corners[0][1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn compute_layer_bounds_rejects_f32_narrowing_overflow() {
+        let overflow_transform = Transform2D {
+            x: 3.4e38,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        };
+        assert!(compute_layer_bounds([1e38, 100.0], overflow_transform).is_none());
     }
 
     #[test]

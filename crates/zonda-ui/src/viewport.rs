@@ -784,7 +784,6 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 && let Ok(mut guard) = slot.lock()
             {
                 *guard = Some(ViewportEffectSiteMetrics {
-                    slot_rect: site.instance.rect,
                     pass_origin: site.origin,
                     scale: site.scale,
                 });

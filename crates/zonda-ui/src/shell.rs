@@ -312,6 +312,22 @@ impl ViewportHost for ShellState {
     }
 }
 
+fn resolve_active_static_page<'a>(
+    mirror: Option<&'a ReadOnlyMirror>,
+    active: Option<&'a ActiveStaticCanvas>,
+    selected_deliverable_id: Option<&str>,
+) -> Option<(&'a zonda_doc::Project, &'a ActiveStaticCanvas, &'a Page)> {
+    let mirror = mirror?;
+    let active = active?;
+    let (_, _, pages) = resolve_active_static_composition(
+        mirror.project(),
+        selected_deliverable_id,
+        Some(active.composition_id.as_str()),
+    )?;
+    let page = pages.get(active.page_index)?;
+    Some((mirror.project(), active, page))
+}
+
 impl ShellState {
     fn new(config: LaunchConfig, headless: bool) -> Self {
         let mut catalog = I18nCatalog::bundled().unwrap_or_else(|_| {
@@ -475,6 +491,9 @@ impl ShellState {
                         self.export_drawer.sync_with_project(mirror.project(), None);
                         self.bridge.send_async(BridgeCommand::ListExportJobs);
                     }
+                    self.canvas_manipulation.clear_selection();
+                    self.pending_layer_preview = None;
+                    self.layout.selection_mut().selected_layer_id = None;
                 }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -487,6 +506,8 @@ impl ShellState {
                 self.plugins_catalog = None;
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                let _ = self.canvas_manipulation.cancel_drag();
+                self.pending_layer_preview = None;
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
@@ -531,6 +552,9 @@ impl ShellState {
                     .map(|m| m.project_dir().to_path_buf());
                 if prev_dir != new_dir {
                     self.time_travel.clear_for_project_switch();
+                    self.canvas_manipulation.clear_selection();
+                    self.pending_layer_preview = None;
+                    self.layout.selection_mut().selected_layer_id = None;
                 }
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -743,6 +767,9 @@ impl ShellState {
             self.selected_page_id.as_deref(),
         );
         if let Some(mut canvas) = evaluated {
+            let canvas_target_changed = self.active_static_canvas.as_ref().is_some_and(|prev| {
+                prev.composition_id != canvas.composition_id || prev.page_id != canvas.page_id
+            });
             self.selected_composition_id = Some(canvas.composition_id.clone());
             self.selected_page_id = Some(canvas.page_id.clone());
             self.video_playback = None;
@@ -750,6 +777,9 @@ impl ShellState {
             self.timeline_clip_keys.clear();
             self.pending_layer_preview = None;
 
+            if canvas_target_changed {
+                self.canvas_manipulation.clear_selection();
+            }
             if let Some((_, _, pages)) = resolve_active_static_composition(
                 proj,
                 selected_deliv.as_deref(),
@@ -981,6 +1011,9 @@ impl ShellState {
         self.selected_composition_id = None;
         self.selected_page_id = None;
         self.selected_timeline_clip = None;
+        self.canvas_manipulation.clear_selection();
+        self.pending_layer_preview = None;
+        self.layout.selection_mut().selected_layer_id = None;
         self.refresh_active_canvas();
     }
 
@@ -1164,16 +1197,11 @@ impl ShellState {
     }
 
     fn active_static_page(&self) -> Option<(&zonda_doc::Project, &ActiveStaticCanvas, &Page)> {
-        let mirror = self.active_mirror.as_ref()?;
-        let active = self.active_static_canvas.as_ref()?;
-        let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
-        let (_, _, pages) = resolve_active_static_composition(
-            mirror.project(),
-            selected_deliv,
-            Some(active.composition_id.as_str()),
-        )?;
-        let page = pages.get(active.page_index)?;
-        Some((mirror.project(), active, page))
+        resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        )
     }
 
     fn static_viewport_transform(&self) -> Option<CanvasViewportTransform> {
@@ -1236,56 +1264,55 @@ impl ShellState {
         }
         match d.phase {
             Phase::Down => {
+                if self.pending_layer_preview.is_some() {
+                    return;
+                }
                 let Some(vp) = self.static_viewport_transform() else {
                     return;
                 };
                 let Some(canvas_pt) = vp.slot_local_to_canvas([d.start_x, d.start_y]) else {
                     return;
                 };
-                let Some((proj, active, page)) = self.active_static_page() else {
-                    return;
-                };
-                let comp_id = active.composition_id.clone();
-                let page_clone = page.clone();
-                let proj_clone = proj.clone();
+                {
+                    let Some((proj, active, page)) = resolve_active_static_page(
+                        self.active_mirror.as_ref(),
+                        self.active_static_canvas.as_ref(),
+                        self.layout.selection().selected_deliverable_id.as_deref(),
+                    ) else {
+                        return;
+                    };
+                    let comp_id = active.composition_id.as_str();
 
-                // If a Layer is already selected and pointer lands within a corner scale handle,
-                // arm a scale drag; otherwise perform full Z-order hit-testing.
-                let hit_handle = self
-                    .canvas_manipulation
-                    .selected_layer_id()
-                    .and_then(|sel_id| {
-                        let layer = page_clone.layers.iter().find(|l| l.id == sel_id)?;
-                        if !layer.visible || layer.locked {
-                            return None;
-                        }
-                        let nat = layer_natural_size(&proj_clone, layer)?;
-                        let bounds = compute_layer_bounds(nat, layer.transform)?;
-                        let handle = hit_test_scale_handle(
-                            &bounds,
-                            &vp,
-                            [d.start_x, d.start_y],
-                            DEFAULT_HANDLE_HIT_RADIUS,
-                        )?;
-                        Some((sel_id.to_string(), handle))
-                    });
+                    // If a Layer is already selected and pointer lands within a corner scale handle,
+                    // arm a scale drag; otherwise perform full Z-order hit-testing.
+                    let hit_handle = self
+                        .canvas_manipulation
+                        .selected_layer_id()
+                        .and_then(|sel_id| {
+                            let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+                            if !layer.visible || layer.locked {
+                                return None;
+                            }
+                            let nat = layer_natural_size(proj, layer)?;
+                            let bounds = compute_layer_bounds(nat, layer.transform)?;
+                            let handle = hit_test_scale_handle(
+                                &bounds,
+                                &vp,
+                                [d.start_x, d.start_y],
+                                DEFAULT_HANDLE_HIT_RADIUS,
+                            )?;
+                            Some((sel_id.to_string(), handle))
+                        });
 
-                if let Some((sel_id, handle)) = hit_handle {
-                    let _ = self.canvas_manipulation.begin_scale_handle_drag(
-                        &proj_clone,
-                        &comp_id,
-                        &page_clone,
-                        &sel_id,
-                        handle,
-                        canvas_pt,
-                    );
-                } else {
-                    let _ = self.canvas_manipulation.pointer_down(
-                        &proj_clone,
-                        &comp_id,
-                        &page_clone,
-                        canvas_pt,
-                    );
+                    if let Some((sel_id, handle)) = hit_handle {
+                        let _ = self.canvas_manipulation.begin_scale_handle_drag(
+                            proj, comp_id, page, &sel_id, handle, canvas_pt,
+                        );
+                    } else {
+                        let _ = self
+                            .canvas_manipulation
+                            .pointer_down(proj, comp_id, page, canvas_pt);
+                    }
                 }
                 self.layout.selection_mut().selected_layer_id =
                     self.canvas_manipulation.selected_layer_id.clone();
@@ -1302,6 +1329,9 @@ impl ShellState {
     fn handle_canvas_scale_handle_drag(&mut self, handle: ScaleHandle, d: &Drag) {
         match d.phase {
             Phase::Down => {
+                if self.pending_layer_preview.is_some() {
+                    return;
+                }
                 let Some(sel_id) = self
                     .canvas_manipulation
                     .selected_layer_id()
@@ -1309,16 +1339,18 @@ impl ShellState {
                 else {
                     return;
                 };
-                let Some((proj, active, page)) = self.active_static_page() else {
+                let Some((proj, active, page)) = resolve_active_static_page(
+                    self.active_mirror.as_ref(),
+                    self.active_static_canvas.as_ref(),
+                    self.layout.selection().selected_deliverable_id.as_deref(),
+                ) else {
                     return;
                 };
-                let comp_id = active.composition_id.clone();
-                let page_clone = page.clone();
-                let proj_clone = proj.clone();
-                let Some(layer) = page_clone.layers.iter().find(|l| l.id == sel_id) else {
+                let comp_id = active.composition_id.as_str();
+                let Some(layer) = page.layers.iter().find(|l| l.id == sel_id) else {
                     return;
                 };
-                let Some(nat) = layer_natural_size(&proj_clone, layer) else {
+                let Some(nat) = layer_natural_size(proj, layer) else {
                     return;
                 };
                 let Some(bounds) = compute_layer_bounds(nat, layer.transform) else {
@@ -1328,12 +1360,7 @@ impl ShellState {
                     return;
                 };
                 let _ = self.canvas_manipulation.begin_scale_handle_drag(
-                    &proj_clone,
-                    &comp_id,
-                    &page_clone,
-                    &sel_id,
-                    handle,
-                    corner_pt,
+                    proj, comp_id, page, &sel_id, handle, corner_pt,
                 );
             }
             Phase::Move => {
