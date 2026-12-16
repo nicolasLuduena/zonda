@@ -1566,6 +1566,21 @@ fn apply_command(
             spans,
             timeline_offset,
         ),
+        Command::AddSmartMedia { media } => {
+            media.validate()?;
+            if project.media.contains_key(&media.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "smart_media",
+                    id: media.id,
+                });
+            }
+            let media_id = media.id.clone();
+            project.media.insert(media_id.clone(), media.clone());
+            Ok((
+                DiffOp::SmartMediaAdded { media },
+                DiffOp::SmartMediaRemoved { media_id },
+            ))
+        }
         Command::UpdateSmartMedia { media } => {
             media.validate()?;
             let existing = project
@@ -2484,6 +2499,24 @@ fn apply_diff_op(
                 reverted: *reverted,
             },
         ),
+        DiffOp::SmartMediaAdded { media } => {
+            media.validate()?;
+            if project.media.contains_key(&media.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay SmartMediaAdded: smart media id already exists",
+                });
+            }
+            project.media.insert(media.id.clone(), media.clone());
+            Ok(())
+        }
+        DiffOp::SmartMediaRemoved { media_id } => {
+            if project.media.remove(media_id).is_none() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay SmartMediaRemoved: smart media record not found",
+                });
+            }
+            Ok(())
+        }
         DiffOp::SmartMediaUpdated {
             old_media,
             new_media,

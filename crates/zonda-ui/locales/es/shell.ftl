@@ -486,3 +486,51 @@ copy-template-name-reels-caption = Descripción Instagram Reels
 copy-template-name-shorts-post = Copy YouTube Shorts
 copy-template-name-linkedin-post = Publicación de LinkedIn
 copy-template-name-carousel-slides = Copy de carrusel
+
+# Medios inteligentes en barra lateral, alerta de medios faltantes, revincular y consolidar (U3c)
+media-storage-copied = Copiado
+media-storage-reflinked = Reflink
+media-storage-linked = Enlazado
+media-kind-image = Imagen
+media-kind-video = Vídeo
+media-kind-audio = Audio
+media-missing-reason-not-found = Archivo fuente no encontrado
+media-missing-reason-unsafe-path = Ruta de origen no segura
+media-missing-reason-not-a-file = La ruta no es un archivo
+media-missing-reason-unreadable = Archivo fuente ilegible
+media-import-path-placeholder = Ruta local de archivo multimedia…
+media-import-button = + Importar medios
+media-import-tooltip = Importar imagen, audio o vídeo local sin modificar el archivo original
+media-empty-hint = Aún no hay medios inteligentes importados. Importa una imagen, audio o vídeo arriba.
+media-missing-banner-title = Medios faltantes
+media-missing-banner-count = { $count ->
+    [one] 1 faltante
+   *[other] { $count } faltantes
+}
+media-missing-banner-subtitle = Uno o más archivos enlazados se movieron o desaparecieron. Revincula desde una carpeta o consolida en el proyecto.
+media-missing-pill-badge = ! { $count } falt.
+media-missing-item-badge = Faltante
+media-relink-path-placeholder = Carpeta o archivo para revincular…
+media-relink-button = Revincular medios
+media-relink-tooltip = Buscar en una carpeta o archivo para revincular medios faltantes sin modificar el origen
+media-consolidate-button = Consolidar en proyecto
+media-consolidate-tooltip = Copiar o clonar por reflink los medios enlazados dentro de assets/
+media-import-success-notice = Importado { $name }
+media-relink-success-notice = { $count ->
+    [one] Se revinculó 1 archivo multimedia
+   *[other] Se revincularon { $count } archivos multimedia
+}
+media-relink-none-notice = No se encontraron medios faltantes coincidentes en esa ubicación.
+media-consolidate-success-notice = { $count ->
+    [one] Se consolidó 1 archivo multimedia en assets/
+   *[other] Se consolidaron { $count } archivos multimedia en assets/
+}
+media-consolidate-already-local-notice = Todos los medios del proyecto ya están en assets/.
+media-import-failed = No se pudo importar el medio: { $reason }
+media-relink-failed = No se pudieron revincular los medios faltantes: { $reason }
+media-consolidate-failed = No se pudieron consolidar los medios: { $reason }
+media-status-failed = No se pudo comprobar el estado de los medios: { $reason }
+media-err-empty-path = Introduce primero una ruta local absoluta de archivo o carpeta.
+media-err-nul-byte = La ruta del medio no puede contener caracteres NUL.
+media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
+media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.

@@ -1406,6 +1406,29 @@ fn apply_single_op(
             }
             Ok(())
         }
+        DiffOp::SmartMediaAdded { media } => {
+            op.validate().map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+            if project.media.contains_key(&media.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("smart media `{}` already exists in mirror", media.id),
+                });
+            }
+            project.media.insert(media.id.clone(), media.clone());
+            Ok(())
+        }
+        DiffOp::SmartMediaRemoved { media_id } => {
+            op.validate().map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+            if project.media.remove(media_id).is_none() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("smart media `{media_id}` not found in mirror"),
+                });
+            }
+            Ok(())
+        }
         DiffOp::SmartMediaUpdated {
             old_media,
             new_media,

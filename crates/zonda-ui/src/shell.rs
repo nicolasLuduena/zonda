@@ -58,6 +58,8 @@ use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
+use crate::media::{SmartMediaPanelState, validate_media_input_path};
+use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
     PaletteAction, PaletteState, build_palette_items_with_snapshots, format_shortcut_display,
 };
@@ -135,6 +137,8 @@ pub struct LaunchConfig {
     pub chat_profile: Option<ChatAgentProfile>,
     pub chat_thread: Option<String>,
     pub chat_prompt: Option<String>,
+    pub media_import_path: Option<PathBuf>,
+    pub media_relink_path: Option<PathBuf>,
 }
 
 impl LaunchConfig {
@@ -264,6 +268,20 @@ impl LaunchConfig {
                         continue;
                     }
                 }
+                "--media-import-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        cfg.media_import_path = Some(PathBuf::from(val));
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--media-relink-path" => {
+                    if let Some(val) = args.get(i + 1) {
+                        cfg.media_relink_path = Some(PathBuf::from(val));
+                        i += 2;
+                        continue;
+                    }
+                }
                 _ => {}
             }
             i += 1;
@@ -315,6 +333,11 @@ pub(crate) struct ShellState {
     pub(crate) deliverables_create_input: TextEdit,
     pub(crate) deliverables_rename_input: TextEdit,
     pub(crate) layers_panel: LayersPanelState,
+    pub(crate) smart_media_panel: SmartMediaPanelState,
+    pub(crate) media_import_input: TextEdit,
+    pub(crate) media_relink_input: TextEdit,
+    default_media_import_path: Option<PathBuf>,
+    default_media_relink_path: Option<PathBuf>,
     palette: PaletteState,
     palette_input: TextEdit,
     pub(crate) time_travel: TimeTravelState,
@@ -500,6 +523,11 @@ impl ShellState {
             deliverables_create_input: TextEdit::default(),
             deliverables_rename_input: TextEdit::default(),
             layers_panel: LayersPanelState::new(),
+            smart_media_panel: SmartMediaPanelState::new(),
+            media_import_input: TextEdit::default(),
+            media_relink_input: TextEdit::default(),
+            default_media_import_path: config.media_import_path,
+            default_media_relink_path: config.media_relink_path,
             palette: PaletteState::new(),
             palette_input: TextEdit::default(),
             time_travel: TimeTravelState::new(),
@@ -722,6 +750,7 @@ impl ShellState {
                 self.social_copy_catalog = None;
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                self.smart_media_panel.reset();
                 let _ = self.canvas_manipulation.cancel_drag();
                 self.pending_layer_preview = None;
                 self.pending_select_copy_doc_id = None;
@@ -750,6 +779,9 @@ impl ShellState {
                     self.deliverables_create_input = TextEdit::default();
                     self.deliverables_rename_input = TextEdit::default();
                     self.layers_panel.reset();
+                    self.smart_media_panel.reset();
+                    self.media_import_input = TextEdit::default();
+                    self.media_relink_input = TextEdit::default();
                     self.layout.selection_mut().selected_deliverable_id = None;
                     self.selected_composition_id = None;
                     self.selected_page_id = None;
@@ -1066,9 +1098,104 @@ impl ShellState {
                 self.chat.set_active_skills(active_skills);
                 return;
             }
+            BridgeEvent::MediaStatusLoaded {
+                project_dir,
+                missing_media,
+            } => {
+                self.smart_media_panel.set_busy(false);
+                if let Some(mirror) = self.active_mirror.as_mut()
+                    && mirror.project_dir() == project_dir.as_path()
+                {
+                    mirror.set_missing_media(missing_media);
+                }
+                return;
+            }
+            BridgeEvent::MediaImported {
+                mirror,
+                ws_live,
+                command_registry,
+                media,
+            } => {
+                self.active_mirror = Some(mirror);
+                self.ws_live = ws_live;
+                self.command_registry = command_registry;
+                self.error_banner = None;
+                self.media_import_input = TextEdit::default();
+                self.smart_media_panel.set_busy(false);
+                self.smart_media_panel.set_error(None);
+                let display_name = Path::new(&media.asset_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(media.id.as_str())
+                    .to_string();
+                let mut args = FluentArgs::new();
+                args.set("name", display_name);
+                let notice = self
+                    .catalog
+                    .lookup_args("media-import-success-notice", &args);
+                self.smart_media_panel.set_notice(Some(notice));
+            }
+            BridgeEvent::MediaRelinked {
+                mirror,
+                ws_live,
+                command_registry,
+                relinked_count,
+                remaining_missing_count: _,
+            } => {
+                self.active_mirror = Some(mirror);
+                self.ws_live = ws_live;
+                self.command_registry = command_registry;
+                self.error_banner = None;
+                self.media_relink_input = TextEdit::default();
+                self.smart_media_panel.set_busy(false);
+                self.smart_media_panel.set_error(None);
+                let notice = if relinked_count > 0 {
+                    let mut args = FluentArgs::new();
+                    args.set("count", relinked_count as i64);
+                    self.catalog
+                        .lookup_args("media-relink-success-notice", &args)
+                } else {
+                    self.catalog.lookup("media-relink-none-notice")
+                };
+                self.smart_media_panel.set_notice(Some(notice));
+            }
+            BridgeEvent::MediaConsolidated {
+                mirror,
+                ws_live,
+                command_registry,
+                consolidated_count,
+                already_local_count: _,
+            } => {
+                self.active_mirror = Some(mirror);
+                self.ws_live = ws_live;
+                self.command_registry = command_registry;
+                self.error_banner = None;
+                self.smart_media_panel.set_busy(false);
+                self.smart_media_panel.set_error(None);
+                let notice = if consolidated_count > 0 {
+                    let mut args = FluentArgs::new();
+                    args.set("count", consolidated_count as i64);
+                    self.catalog
+                        .lookup_args("media-consolidate-success-notice", &args)
+                } else {
+                    self.catalog
+                        .lookup("media-consolidate-already-local-notice")
+                };
+                self.smart_media_panel.set_notice(Some(notice));
+            }
             BridgeEvent::ActionError { kind, reason } => {
                 if kind == BridgeActionErrorKind::ExportJob {
                     self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
+                }
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::ImportMedia
+                        | BridgeActionErrorKind::RelinkMedia
+                        | BridgeActionErrorKind::ConsolidateMedia
+                        | BridgeActionErrorKind::MediaStatus
+                ) {
+                    self.smart_media_panel.set_busy(false);
                 }
                 let localized_reason = localize_client_error_reason(&self.catalog, &reason);
                 let mut args = FluentArgs::new();
@@ -1102,10 +1229,24 @@ impl ShellState {
                     BridgeActionErrorKind::RestoreSnapshot => "time-travel-restore-failed",
                     BridgeActionErrorKind::ExportJob => "export-action-failed",
                     BridgeActionErrorKind::Chat => "chat-action-failed",
+                    BridgeActionErrorKind::ImportMedia => "media-import-failed",
+                    BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
+                    BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
+                    BridgeActionErrorKind::MediaStatus => "media-status-failed",
                 };
                 let msg = self.catalog.lookup_args(key, &args);
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::ImportMedia
+                        | BridgeActionErrorKind::RelinkMedia
+                        | BridgeActionErrorKind::ConsolidateMedia
+                        | BridgeActionErrorKind::MediaStatus
+                ) {
+                    self.smart_media_panel.set_notice(None);
+                    self.smart_media_panel.set_error(Some(msg.clone()));
+                }
                 if matches!(
                     kind,
                     BridgeActionErrorKind::FetchSnapshots
@@ -2244,6 +2385,81 @@ impl ShellState {
         }
     }
 
+    fn dispatch_media_bridge_command(&mut self, cmd: BridgeCommand) {
+        self.error_banner = None;
+        self.smart_media_panel.set_error(None);
+        self.smart_media_panel.set_notice(None);
+        if cfg!(debug_assertions) && self.headless {
+            if let Some(ev) = self.bridge.send_blocking(cmd, Duration::from_secs(5)) {
+                self.apply_bridge_event(ev);
+            }
+        } else {
+            self.smart_media_panel.set_busy(true);
+            // Keep release 120Hz UI frames strictly non-blocking during media I/O.
+            self.bridge.send_async(cmd);
+        }
+    }
+
+    pub(crate) fn trigger_import_media(&mut self) {
+        if self.active_mirror.is_none() {
+            return;
+        }
+        let raw_input = self.media_import_input.text.trim();
+        let candidate_raw = if !raw_input.is_empty() {
+            raw_input.to_string()
+        } else if let Some(default_path) = &self.default_media_import_path {
+            default_path.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+        match validate_media_input_path(&candidate_raw) {
+            Ok(source_path) => {
+                self.dispatch_media_bridge_command(BridgeCommand::ImportMedia { source_path });
+            }
+            Err(err) => {
+                self.smart_media_panel.set_notice(None);
+                self.smart_media_panel
+                    .set_error(Some(self.catalog.lookup(err.label_key())));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_relink_missing_media(&mut self) {
+        if self.active_mirror.is_none() {
+            return;
+        }
+        let raw_input = self.media_relink_input.text.trim();
+        let candidate_raw = if !raw_input.is_empty() {
+            raw_input.to_string()
+        } else if let Some(default_path) = &self.default_media_relink_path {
+            default_path.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+        match validate_media_input_path(&candidate_raw) {
+            Ok(search_dir) => {
+                self.dispatch_media_bridge_command(BridgeCommand::RelinkMissingMedia {
+                    search_dir,
+                    require_checksum_match: false,
+                });
+            }
+            Err(err) => {
+                self.smart_media_panel.set_notice(None);
+                self.smart_media_panel
+                    .set_error(Some(self.catalog.lookup(err.label_key())));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_consolidate_media(&mut self) {
+        if self.active_mirror.is_none() {
+            return;
+        }
+        self.dispatch_media_bridge_command(BridgeCommand::ConsolidateMedia {
+            media_ids: Vec::new(),
+        });
+    }
+
     fn trigger_switch_project(&mut self, path: PathBuf) {
         self.dispatch_bridge_command(BridgeCommand::SwitchProject { path });
     }
@@ -3223,14 +3439,18 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let mut events = s.bridge.drain_events();
-    if events.is_empty()
-        && s.headless
-        && (s.export_starts_pending > 0 || s.export_drawer.has_active_jobs())
-    {
-        // Yield briefly (<= 2 ms, well under the 8.33 ms 120Hz budget) only while an export job is
-        // in flight so async zondad progress/completion WS updates land during scripted headless runs.
-        std::thread::sleep(Duration::from_millis(2));
-        events = s.bridge.drain_events();
+    if events.is_empty() && s.headless {
+        if s.smart_media_panel.busy() {
+            // Yield briefly (<= 3 ms, well under the 8.33 ms 120Hz budget) only while a background
+            // media import/relink/consolidate request is in flight during scripted headless runs.
+            std::thread::sleep(Duration::from_millis(3));
+            events = s.bridge.drain_events();
+        } else if s.export_starts_pending > 0 || s.export_drawer.has_active_jobs() {
+            // Yield briefly (<= 2 ms, well under the 8.33 ms 120Hz budget) only while an export job is
+            // in flight so async zondad progress/completion WS updates land during scripted headless runs.
+            std::thread::sleep(Duration::from_millis(2));
+            events = s.bridge.drain_events();
+        }
     }
     if !events.is_empty() {
         for ev in events {
@@ -3973,6 +4193,31 @@ fn view_resource_sections(s: &ShellState) -> El {
             );
         }
 
+        if section == ResourceSection::Media
+            && let Some(missing_count) = s
+                .active_mirror
+                .as_ref()
+                .map(|m| m.missing_media().len())
+                .filter(|&n| n > 0)
+        {
+            let mut pill_args = FluentArgs::new();
+            pill_args.set("count", missing_count as i64);
+            let pill_text = s.catalog.lookup_args("media-missing-pill-badge", &pill_args);
+            row_el = row_el.child(
+                el().key("resource-slot-media-missing-pill")
+                    .px(5.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(t.status_error_soft)
+                    .border(1.0, t.status_error.alpha(0.55))
+                    .child(
+                        text(pill_text)
+                            .font(DirectionCTheme::mono_tabular(9.0, 700.0))
+                            .color(t.status_error),
+                    ),
+            );
+        }
+
         sections = sections.child(row_el);
 
         if section == ResourceSection::Deliverables
@@ -3984,6 +4229,10 @@ fn view_resource_sections(s: &ShellState) -> El {
 
         if section == ResourceSection::Layers && is_selected {
             sections = sections.child(view_layers_sidebar_panel(s));
+        }
+
+        if section == ResourceSection::Media && is_selected && s.active_mirror.is_some() {
+            sections = sections.child(view_smart_media_sidebar_panel(s));
         }
 
         if section == ResourceSection::BrandPresets && is_selected {

@@ -359,6 +359,9 @@ pub enum Command {
         timeline_offset: Option<Ticks>,
     },
 
+    /// Registers a newly imported [`SmartMedia`] record in `Project.media`.
+    AddSmartMedia { media: SmartMedia },
+
     /// Updates an existing [`SmartMedia`] record in `Project.media` (preserving its `id` and
     /// `MediaKind`) — used by Relink Missing Media and Consolidate Media Into Project workflows.
     UpdateSmartMedia { media: SmartMedia },
@@ -715,7 +718,7 @@ impl Command {
                 }
                 Ok(())
             }
-            Self::UpdateSmartMedia { media } => {
+            Self::AddSmartMedia { media } | Self::UpdateSmartMedia { media } => {
                 media.validate()?;
                 Ok(())
             }
