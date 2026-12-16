@@ -85,6 +85,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs`
 - `crates/zonda-ui/tests/acceptance_acp_chat_pane.rs`
 - `crates/zonda-ui/tests/acceptance_layers_sidebar.rs`
+- `crates/zonda-ui/tests/acceptance_copy_doc_editor.rs`
 
 ## Threat model and adversarial checks
 
