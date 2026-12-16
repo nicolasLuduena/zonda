@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-use crate::daemon::{CommandRegistryResponse, RegistryEntry, SearchableProject};
+use crate::daemon::{
+    CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject,
+};
 use crate::i18n::{FluentArgs, I18nCatalog};
 
 /// Executable action represented by a Command Palette item.
@@ -12,7 +14,9 @@ pub enum PaletteAction {
     Undo,
     Redo,
     SwitchLocale { tag: String },
-    /// Extensible hook for daemon commands registered by later slices (`U2a`, `U3d`, `U3e`, `U4e`, `U5d`).
+    ApplyBrandKit { brand_kit_id: String },
+    ApplyPlatformPreset { preset_id: String },
+    /// Extensible hook for daemon commands registered by later slices (`U3e`, `U4e`, `U5d`).
     DaemonCommand { id: String },
 }
 
@@ -50,11 +54,73 @@ pub fn build_palette_items(
     // 1. Daemon-advertised commands (falling back cleanly to offline-disabled defaults if zondad
     // has not yet responded so the palette remains usable for local actions like locale switch).
     if let Some(reg) = registry {
+        let has_active_project = active_project_dir.is_some() || reg.active_project.is_some();
         for desc in &reg.commands {
-            if desc.id == "project.switch" {
-                // Expanded below into concrete searchable project rows.
+            if matches!(
+                desc.id.as_str(),
+                "project.switch" | "brand_kit.apply" | "platform_preset.apply"
+            ) {
+                // Expanded below into concrete searchable project or per-pack rows.
                 continue;
             }
+
+            if desc.id.starts_with("brand_kit.apply.") {
+                if !has_active_project {
+                    continue;
+                }
+                let Some(brand_kit_id) = arg_default(&desc.args, "brand_kit_id") else {
+                    continue;
+                };
+                let display_name = arg_default(&desc.args, "brand_kit_name")
+                    .unwrap_or_else(|| brand_kit_id.clone());
+                let mut args = FluentArgs::new();
+                args.set("name", display_name);
+                let title = catalog.lookup_args(&desc.title_key, &args);
+                let category = catalog.lookup(&desc.category_key);
+                let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
+
+                items.push(PaletteItem {
+                    id: desc.id.clone(),
+                    title,
+                    category,
+                    subtitle: Some(brand_kit_id.clone()),
+                    shortcut,
+                    keywords: desc.keywords.clone(),
+                    enabled: desc.enabled,
+                    action: PaletteAction::ApplyBrandKit { brand_kit_id },
+                });
+                continue;
+            }
+
+            if desc.id.starts_with("platform_preset.apply.") {
+                if !has_active_project {
+                    continue;
+                }
+                let Some(preset_id) = arg_default(&desc.args, "preset_id") else {
+                    continue;
+                };
+                let display_name =
+                    arg_default(&desc.args, "preset_name").unwrap_or_else(|| preset_id.clone());
+                let dims = arg_default(&desc.args, "dimensions");
+                let mut args = FluentArgs::new();
+                args.set("name", display_name);
+                let title = catalog.lookup_args(&desc.title_key, &args);
+                let category = catalog.lookup(&desc.category_key);
+                let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
+
+                items.push(PaletteItem {
+                    id: desc.id.clone(),
+                    title,
+                    category,
+                    subtitle: dims.or_else(|| Some(preset_id.clone())),
+                    shortcut,
+                    keywords: desc.keywords.clone(),
+                    enabled: desc.enabled,
+                    action: PaletteAction::ApplyPlatformPreset { preset_id },
+                });
+                continue;
+            }
+
             let action = match desc.id.as_str() {
                 "project.create" => PaletteAction::CreateProject {
                     suggested_name: None,
@@ -201,6 +267,12 @@ pub fn build_palette_items(
     }
 
     items
+}
+
+fn arg_default(args: &[CommandArgSpec], name: &str) -> Option<String> {
+    args.iter()
+        .find(|a| a.name == name)
+        .and_then(|a| a.default_value.clone())
 }
 
 /// Formats a platform-agnostic shortcut string (e.g. `"Mod+Z"`) for display.

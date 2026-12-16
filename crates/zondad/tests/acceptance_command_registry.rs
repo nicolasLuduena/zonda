@@ -64,13 +64,12 @@ async fn command_registry_endpoint_returns_first_use_commands_dynamic_state_and_
             "command registry must include first-use command `{required_id}`, got {ids:?}"
         );
     }
-    // No unbuilt stubs from later slices (U2a, U3d, U3e, U4e, U5d)
+    // No unbuilt stubs from later slices (U2a, U3e, U4e, U5d)
     for forbidden_stub in [
         "export.mp4",
         "export.campaign",
         "timeline.trim",
         "caption.whisper",
-        "brand_kit.apply",
     ] {
         assert!(
             !ids.contains(&forbidden_stub),

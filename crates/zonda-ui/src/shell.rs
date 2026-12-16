@@ -8,9 +8,13 @@ use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
-use zonda_doc::{ColorRgba, CompositionKind, Page};
+use zonda_doc::{CompositionKind, Page};
 use zonda_time::Ticks;
 
+use crate::brand_presets::{
+    BrandPresetsCatalog, BrandPresetsViewModel, resolve_active_composition_id,
+    view_brand_presets_panel,
+};
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
     DaemonPaths, ReadOnlyMirror, RegistryEntry,
@@ -25,7 +29,7 @@ use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
-use crate::theme::DirectionCTheme;
+use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::timeline::{
     SelectedTimelineClip, TimelineLaneKind, build_move_clip_transaction,
     build_ripple_delete_clip_transaction, build_split_clip_transaction, build_timeline_snapshot,
@@ -212,6 +216,7 @@ struct ShellState {
     recent_projects: Vec<RegistryEntry>,
     active_mirror: Option<ReadOnlyMirror>,
     command_registry: Option<CommandRegistryResponse>,
+    plugins_catalog: Option<BrandPresetsCatalog>,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
@@ -329,6 +334,7 @@ impl ShellState {
             recent_projects: Vec::new(),
             active_mirror: None,
             command_registry: None,
+            plugins_catalog: None,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
@@ -383,33 +389,58 @@ impl ShellState {
                 active_mirror,
                 ws_live,
                 command_registry,
+                plugins_catalog,
             } => {
                 self.status = DaemonStatus::Connected { pid, port };
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
+                self.plugins_catalog = plugins_catalog;
                 self.error_banner = None;
             }
             BridgeEvent::Disconnected { reason } => {
                 self.status = DaemonStatus::Disconnected(reason);
                 self.ws_live = false;
                 self.command_registry = None;
+                self.plugins_catalog = None;
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
                 active_mirror,
                 ws_live,
                 command_registry,
+                plugins_catalog,
             } => {
+                let prev_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let next_dir = active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let project_changed = prev_dir != next_dir;
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
+                if project_changed || plugins_catalog.is_some() {
+                    self.plugins_catalog = plugins_catalog;
+                }
                 self.error_banner = None;
             }
             BridgeEvent::CommandsLoaded { registry } => {
                 self.command_registry = Some(registry);
+            }
+            BridgeEvent::PluginsLoaded {
+                catalog,
+                command_registry,
+            } => {
+                self.plugins_catalog = Some(catalog);
+                if let Some(reg) = command_registry {
+                    self.command_registry = Some(reg);
+                }
+                self.error_banner = None;
             }
             BridgeEvent::MirrorSynced {
                 mirror,
@@ -429,6 +460,9 @@ impl ShellState {
                     BridgeActionErrorKind::Undo => "palette-undo-failed",
                     BridgeActionErrorKind::Redo => "palette-redo-failed",
                     BridgeActionErrorKind::FetchCommands => "palette-commands-failed",
+                    BridgeActionErrorKind::FetchPlugins => "plugins-fetch-failed",
+                    BridgeActionErrorKind::ApplyBrandKit => "brand-kit-apply-failed",
+                    BridgeActionErrorKind::ApplyPlatformPreset => "platform-preset-apply-failed",
                     BridgeActionErrorKind::Transaction => "tx-dispatch-failed",
                 };
                 self.error_banner = Some(self.catalog.lookup_args(key, &args));
@@ -1061,6 +1095,30 @@ impl ShellState {
             .is_some_and(|desc| desc.enabled)
     }
 
+    fn active_composition_id(&self) -> Option<String> {
+        let mirror = self.active_mirror.as_ref()?;
+        resolve_active_composition_id(
+            mirror.project(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+            self.selected_composition_id.as_deref(),
+        )
+    }
+
+    fn trigger_apply_brand_kit(&mut self, brand_kit_id: String) {
+        self.dispatch_bridge_command(BridgeCommand::ApplyBrandKit { brand_kit_id });
+    }
+
+    fn trigger_apply_platform_preset(&mut self, composition_id: String, preset_id: String) {
+        self.dispatch_bridge_command(BridgeCommand::ApplyPlatformPreset {
+            composition_id,
+            preset_id,
+        });
+    }
+
+    fn trigger_reload_plugins(&mut self) {
+        self.dispatch_bridge_command(BridgeCommand::ReloadPlugins);
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::CreateProject { suggested_name } => {
@@ -1083,6 +1141,14 @@ impl ShellState {
             }
             PaletteAction::SwitchLocale { tag } => {
                 self.set_locale(&tag);
+            }
+            PaletteAction::ApplyBrandKit { brand_kit_id } => {
+                self.trigger_apply_brand_kit(brand_kit_id);
+            }
+            PaletteAction::ApplyPlatformPreset { preset_id } => {
+                if let Some(composition_id) = self.active_composition_id() {
+                    self.trigger_apply_platform_preset(composition_id, preset_id);
+                }
             }
             PaletteAction::DaemonCommand { id: _ } => {
                 // Extensibility hook for commands registered by later slices.
@@ -1897,8 +1963,9 @@ fn view_resource_sections(s: &ShellState) -> El {
             .justify_between()
             .gap(6.0)
             .motion(motion::SNAPPY)
-            .on_press(move |s: &mut ShellState| {
+            .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                 s.layout.selection_mut().active_resource_section = section;
+                tx.instant();
             })
             .child(
                 row()
@@ -2073,6 +2140,25 @@ fn view_resource_sections(s: &ShellState) -> El {
             }
 
             sections = sections.child(deliv_list);
+        }
+
+        if section == ResourceSection::BrandPresets && is_selected {
+            let active_comp_id = s.active_composition_id();
+            let vm = BrandPresetsViewModel {
+                catalog: &s.catalog,
+                theme: s.theme,
+                plugins_catalog: s.plugins_catalog.as_ref(),
+                active_project: s.active_mirror.as_ref().map(ReadOnlyMirror::project),
+                active_composition_id: active_comp_id.as_deref(),
+            };
+            sections = sections.child(view_brand_presets_panel(
+                &vm,
+                |s: &mut ShellState, kit_id| s.trigger_apply_brand_kit(kit_id),
+                |s: &mut ShellState, comp_id, preset_id| {
+                    s.trigger_apply_platform_preset(comp_id, preset_id);
+                },
+                |s: &mut ShellState| s.trigger_reload_plugins(),
+            ));
         }
     }
 
@@ -2571,13 +2657,6 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         None => pane.grow(1.0).min_w(0.0),
     };
     pane
-}
-
-fn doc_color_to_rune(c: ColorRgba) -> Color {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    Color::srgb((r << 16) | (g << 8) | b).alpha(c.a.clamp(0.0, 1.0))
 }
 
 fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {

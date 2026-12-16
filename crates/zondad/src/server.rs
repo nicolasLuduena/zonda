@@ -955,22 +955,31 @@ async fn handle_list_commands(
     let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
     let project_registry = ProjectRegistry::load(&cfg_dir)?;
 
-    let (active_project, can_undo, can_redo) = match query.project.as_deref() {
-        Some(raw) => {
-            let (canonical_dir, session_lock) = state.get_or_open_session(raw).await?;
-            let mut session = session_lock.lock().await;
-            state.reload_session_and_notify(&canonical_dir, &mut session)?;
-            let can_undo = session.engine.can_undo();
-            let can_redo = session.engine.can_redo();
-            drop(session);
-            (
-                Some(canonical_dir.to_string_lossy().into_owned()),
-                can_undo,
-                can_redo,
-            )
-        }
-        None => (None, false, false),
-    };
+    let (active_project_path, active_project, has_composition, can_undo, can_redo) =
+        match query.project.as_deref() {
+            Some(raw) => {
+                let (canonical_dir, session_lock) = state.get_or_open_session(raw).await?;
+                let mut session = session_lock.lock().await;
+                state.reload_session_and_notify(&canonical_dir, &mut session)?;
+                let has_composition = !session.engine.project().compositions.is_empty();
+                let can_undo = session.engine.can_undo();
+                let can_redo = session.engine.can_redo();
+                drop(session);
+                let active_str = canonical_dir.to_string_lossy().into_owned();
+                (
+                    Some(canonical_dir),
+                    Some(active_str),
+                    has_composition,
+                    can_undo,
+                    can_redo,
+                )
+            }
+            None => (None, None, false, false, false),
+        };
+
+    let plugin_registry = state
+        .get_or_load_plugins(&cfg_dir, active_project_path.as_deref())
+        .await?;
 
     let projects = project_registry
         .projects
@@ -986,11 +995,13 @@ async fn handle_list_commands(
         })
         .collect();
 
-    Ok(Json(state.command_registry.snapshot(
+    Ok(Json(state.command_registry.snapshot_with_plugins(
         active_project,
+        has_composition,
         can_undo,
         can_redo,
         projects,
+        Some(&plugin_registry),
     )))
 }
 
