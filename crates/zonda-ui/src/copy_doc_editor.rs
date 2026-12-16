@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rune::tok::motion;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text, text_input};
@@ -351,6 +351,9 @@ impl CopyDocEditorState {
     }
 
     pub fn set_error_message(&mut self, error: Option<String>) {
+        if error.is_some() {
+            self.status_notice = None;
+        }
         self.error_message = error;
     }
 
@@ -385,6 +388,7 @@ impl CopyDocEditorState {
         if !self.dirty {
             self.external_update = false;
         }
+        self.status_notice = None;
         self.error_message = None;
     }
 
@@ -393,6 +397,7 @@ impl CopyDocEditorState {
         self.draft_content = self.committed_content.clone();
         self.dirty = false;
         self.external_update = false;
+        self.status_notice = None;
         self.error_message = None;
         self.draft_content.clone()
     }
@@ -500,7 +505,8 @@ impl CopyDocEditorState {
     }
 
     /// Switches the active attached Copy Doc tab on the active Deliverable, returning its
-    /// committed content when found.
+    /// committed content when switching to a different Copy Doc. Returns `None` when
+    /// `copy_doc_id` is already active on the active Deliverable so unsaved drafts are preserved.
     pub fn select_copy_doc(
         &mut self,
         mirror: &ReadOnlyMirror,
@@ -511,6 +517,12 @@ impl CopyDocEditorState {
         let deliverable_id = resolve_active_deliverable_id(project, selected_deliverable_id)?;
         let deliverable = project.deliverables.get(deliverable_id)?;
         let doc = deliverable.copy_docs.iter().find(|d| d.id == copy_doc_id)?;
+
+        if self.active_deliverable_id.as_deref() == Some(deliverable_id)
+            && self.active_copy_doc_id.as_deref() == Some(doc.id.as_str())
+        {
+            return None;
+        }
 
         let committed = mirror
             .copy_docs()
@@ -525,6 +537,7 @@ impl CopyDocEditorState {
         self.draft_content = committed.clone();
         self.dirty = false;
         self.external_update = false;
+        self.status_notice = None;
         self.error_message = None;
         Some(committed)
     }
@@ -544,7 +557,8 @@ impl CopyDocEditorState {
         if self.draft_content.contains('\0') {
             return Err("copy-doc-err-content-nul".to_string());
         }
-        validate_copy_doc_content(&self.draft_content).map_err(|err| err.to_string())?;
+        validate_copy_doc_content(&self.draft_content)
+            .map_err(|_| "copy-doc-err-invalid-content".to_string())?;
 
         let label = if tx_label.trim().is_empty() {
             "Update Copy Doc".to_string()
@@ -560,7 +574,7 @@ impl CopyDocEditorState {
                 content: self.draft_content.clone(),
             },
         )
-        .map_err(|err| err.to_string())
+        .map_err(|_| "copy-doc-err-invalid-tx".to_string())
     }
 
     /// Derives a collision-free `CopyDoc` ID and `docs/*.md` path on `deliverable_id` and
@@ -573,9 +587,10 @@ impl CopyDocEditorState {
         language: Option<String>,
         tx_label: String,
     ) -> Result<(CopyDoc, Transaction), String> {
-        validate_identifier(deliverable_id, "deliverable_id").map_err(|err| err.to_string())?;
+        validate_identifier(deliverable_id, "deliverable_id")
+            .map_err(|_| "copy-doc-err-invalid-deliverable".to_string())?;
         let Some(deliverable) = project.deliverables.get(deliverable_id) else {
-            return Err(format!("deliverable `{deliverable_id}` not found"));
+            return Err("copy-doc-err-deliverable-not-found".to_string());
         };
 
         let sanitized_lang = match language {
@@ -584,7 +599,8 @@ impl CopyDocEditorState {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    validate_bcp47_language_tag(trimmed).map_err(|err| err.to_string())?;
+                    validate_bcp47_language_tag(trimmed)
+                        .map_err(|_| "copy-doc-err-invalid-language".to_string())?;
                     Some(trimmed.to_string())
                 }
             }
@@ -615,15 +631,15 @@ impl CopyDocEditorState {
             if !existing_ids.contains(candidate_id.as_str())
                 && !occupied_paths.contains(candidate_path.as_str())
             {
-                let validated_path =
-                    validate_copy_doc_path(&candidate_path).map_err(|err| err.to_string())?;
+                let validated_path = validate_copy_doc_path(&candidate_path)
+                    .map_err(|_| "copy-doc-err-path-allocation-failed".to_string())?;
                 chosen = Some((candidate_id, validated_path));
                 break;
             }
         }
 
         let Some((id, path)) = chosen else {
-            return Err("unable to allocate unique Copy Doc path".to_string());
+            return Err("copy-doc-err-path-allocation-failed".to_string());
         };
 
         let title = if default_title.trim().is_empty() {
@@ -638,7 +654,9 @@ impl CopyDocEditorState {
             path,
             language: sanitized_lang,
         };
-        copy_doc.validate().map_err(|err| err.to_string())?;
+        copy_doc
+            .validate()
+            .map_err(|_| "copy-doc-err-invalid-tx".to_string())?;
 
         let initial_body = format!("# {title}\n\n");
         let label = if tx_label.trim().is_empty() {
@@ -655,7 +673,7 @@ impl CopyDocEditorState {
                 content: initial_body,
             },
         )
-        .map_err(|err| err.to_string())?;
+        .map_err(|_| "copy-doc-err-invalid-tx".to_string())?;
 
         Ok((copy_doc, tx))
     }
@@ -721,28 +739,6 @@ pub fn measure_hook_graphemes(content: &str) -> usize {
 /// Detects whether a Copy Doc contains a Call-To-Action (CTA) heading, link, or prompt cue
 /// across English and Spanish copy conventions.
 pub fn detect_cta(content: &str) -> bool {
-    for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(heading_text) = strip_markdown_heading(trimmed) {
-            let lower_heading = heading_text.to_lowercase();
-            if lower_heading == "cta"
-                || lower_heading.contains("call to action")
-                || lower_heading.contains("call-to-action")
-                || lower_heading.contains("llamada a la acción")
-                || lower_heading.contains("llamado a la acción")
-                || lower_heading.contains("llamada a la accion")
-                || lower_heading.contains("llamado a la accion")
-            {
-                return true;
-            }
-        }
-    }
-
-    let lower = content.to_lowercase();
-    if lower.contains("](http://") || lower.contains("](https://") {
-        return true;
-    }
-
     const CTA_CUES: &[&str] = &[
         "cta:",
         "link in bio",
@@ -790,7 +786,38 @@ pub fn detect_cta(content: &str) -> bool {
         "unete",
     ];
 
-    CTA_CUES.iter().any(|cue| lower.contains(cue))
+    let mut line_lower = String::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        line_lower.clear();
+        for ch in trimmed.chars() {
+            for lc in ch.to_lowercase() {
+                line_lower.push(lc);
+            }
+        }
+        if let Some(heading_text) = strip_markdown_heading(&line_lower)
+            && (heading_text == "cta"
+                || heading_text.contains("call to action")
+                || heading_text.contains("call-to-action")
+                || heading_text.contains("llamada a la acción")
+                || heading_text.contains("llamado a la acción")
+                || heading_text.contains("llamada a la accion")
+                || heading_text.contains("llamado a la accion"))
+        {
+            return true;
+        }
+        if line_lower.contains("](http://") || line_lower.contains("](https://") {
+            return true;
+        }
+        if CTA_CUES.iter().any(|cue| line_lower.contains(cue)) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Evaluates `content` live against `guide` using exact UAX #29 extended grapheme clusters.
@@ -896,6 +923,91 @@ pub fn localized_template_name(catalog: &I18nCatalog, template: &CopyTemplateIte
     } else {
         resolved
     }
+}
+
+const MAX_COPY_DOC_PREVIEW_CHARS: usize = 256;
+
+/// Per-frame memoization cache for live Social Copy Helper metrics so repeated `view()` rebuilds
+/// on unchanged drafts or large Copy Docs avoid redundant grapheme/CTA re-scans.
+#[derive(Debug, Default)]
+pub(crate) struct CopyDocMetricsCache {
+    draft: String,
+    platform_id: String,
+    guide_name: String,
+    max_graphemes: usize,
+    warn_at_graphemes: usize,
+    hook_max_graphemes: Option<usize>,
+    max_hashtags: Option<usize>,
+    recommend_cta: bool,
+    metrics: Option<LiveCopyGuideMetrics>,
+    compute_count: usize,
+}
+
+impl CopyDocMetricsCache {
+    pub(crate) fn get_or_compute(
+        &mut self,
+        draft: &str,
+        guide: &CopyGuideItem,
+    ) -> LiveCopyGuideMetrics {
+        if let Some(cached) = self.metrics.as_ref()
+            && self.draft == draft
+            && self.platform_id == guide.platform_id
+            && self.guide_name == guide.name
+            && self.max_graphemes == guide.max_graphemes
+            && self.warn_at_graphemes == guide.warn_at_graphemes
+            && self.hook_max_graphemes == guide.hook_max_graphemes
+            && self.max_hashtags == guide.max_hashtags
+            && self.recommend_cta == guide.recommend_cta
+        {
+            return cached.clone();
+        }
+        self.draft.clear();
+        self.draft.push_str(draft);
+        self.platform_id.clear();
+        self.platform_id.push_str(&guide.platform_id);
+        self.guide_name.clear();
+        self.guide_name.push_str(&guide.name);
+        self.max_graphemes = guide.max_graphemes;
+        self.warn_at_graphemes = guide.warn_at_graphemes;
+        self.hook_max_graphemes = guide.hook_max_graphemes;
+        self.max_hashtags = guide.max_hashtags;
+        self.recommend_cta = guide.recommend_cta;
+        let computed = evaluate_copy_guide_live(guide, draft);
+        self.metrics = Some(computed.clone());
+        self.compute_count = self.compute_count.saturating_add(1);
+        computed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compute_count(&self) -> usize {
+        self.compute_count
+    }
+}
+
+fn allocate_unique_key_segment(seen: &mut HashSet<String>, raw_id: &str) -> String {
+    let base = sanitize_key_segment(raw_id);
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for suffix in 2u32..=999 {
+        let candidate = format!("{base}-{suffix}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", seen.len().saturating_add(1))
+}
+
+fn copy_doc_preview_snippet(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    for ch in raw.chars().take(max_chars) {
+        if ch == '\n' || ch == '\r' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Returns true when `ev` is the platform primary save shortcut (`Cmd+S` / `Ctrl+S`).
@@ -1071,9 +1183,10 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
         );
     };
 
-    // 2. Attached Copy Doc tabs strip (preserves copy-doc-preview-list / copy-doc-card-{idx} /
-    //    copy-doc-title-{idx} / copy-doc-path-{idx} / copy-doc-body-{idx} keys)
-    let mut tabs_strip = row()
+    // 2. Attached Copy Doc tabs grid (2 cards per row so 3+ attached docs wrap cleanly instead of
+    //    crushing, while preserving copy-doc-preview-list / copy-doc-card-{idx} / copy-doc-title-{idx}
+    //    / copy-doc-path-{idx} / copy-doc-body-{idx} keys)
+    let mut tabs_strip = col()
         .key("copy-doc-preview-list")
         .w_full()
         .min_w(0.0)
@@ -1091,85 +1204,90 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
         );
     } else {
         let active_doc_id = editor.active_copy_doc_id();
-        for (idx, doc) in deliverable.copy_docs.iter().enumerate() {
-            let is_selected = active_doc_id == Some(doc.id.as_str());
-            let doc_id_owned = doc.id.clone();
-            let committed_body = mirror
-                .copy_docs()
-                .get(&doc.path)
-                .cloned()
-                .unwrap_or_default();
+        for (chunk_idx, chunk) in deliverable.copy_docs.chunks(2).enumerate() {
+            let mut card_row = row().w_full().min_w(0.0).gap(6.0);
+            for (offset, doc) in chunk.iter().enumerate() {
+                let idx = chunk_idx * 2 + offset;
+                let is_selected = active_doc_id == Some(doc.id.as_str());
+                let doc_id_owned = doc.id.clone();
+                let raw_body = mirror
+                    .copy_docs()
+                    .get(&doc.path)
+                    .map_or("", String::as_str);
+                let preview_body = copy_doc_preview_snippet(raw_body, MAX_COPY_DOC_PREVIEW_CHARS);
 
-            let card = col()
-                .key(format!("copy-doc-card-{idx}"))
-                .role("button")
-                .label(doc.title.clone())
-                .focusable(true)
-                .focus_selected(is_selected)
-                .grow(1.0)
-                .min_w(0.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(if is_selected {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_canvas
-                })
-                .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if is_selected {
-                        t.accent_amber.alpha(0.55)
+                let card = col()
+                    .key(format!("copy-doc-card-{idx}"))
+                    .role("button")
+                    .label(doc.title.clone())
+                    .focusable(true)
+                    .focus_selected(is_selected)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(if is_selected {
+                        t.bg_surface_raised
                     } else {
-                        t.border_subtle
-                    },
-                )
-                .gap(2.0)
-                .motion(motion::SNAPPY)
-                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    tx.instant();
-                    s.select_copy_doc_tab(doc_id_owned.clone());
-                })
-                .child(
-                    text(doc.title.clone())
-                        .key(format!("copy-doc-title-{idx}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(
-                            11.5,
-                            if is_selected { 600.0 } else { 400.0 },
-                        ))
-                        .color(if is_selected {
-                            t.text_primary
+                        t.bg_canvas
+                    })
+                    .hover_fill(t.bg_surface_hover)
+                    .border(
+                        1.0,
+                        if is_selected {
+                            t.accent_amber.alpha(0.55)
                         } else {
-                            t.text_secondary
-                        }),
-                )
-                .child(
-                    text(doc.path.clone())
-                        .key(format!("copy-doc-path-{idx}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(11.0, 400.0))
-                        .color(if is_selected {
-                            t.accent_amber
-                        } else {
-                            t.text_muted
-                        }),
-                )
-                .child(
-                    text(committed_body.replace('\n', " "))
-                        .key(format!("copy-doc-body-{idx}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
-                        .color(t.text_muted),
-                );
-            tabs_strip = tabs_strip.child(card);
+                            t.border_subtle
+                        },
+                    )
+                    .gap(2.0)
+                    .motion(motion::SNAPPY)
+                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.select_copy_doc_tab(doc_id_owned.clone());
+                    })
+                    .child(
+                        text(doc.title.clone())
+                            .key(format!("copy-doc-title-{idx}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(
+                                11.5,
+                                if is_selected { 600.0 } else { 400.0 },
+                            ))
+                            .color(if is_selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }),
+                    )
+                    .child(
+                        text(doc.path.clone())
+                            .key(format!("copy-doc-path-{idx}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::mono_tabular(11.0, 400.0))
+                            .color(if is_selected {
+                                t.accent_amber
+                            } else {
+                                t.text_muted
+                            }),
+                    )
+                    .child(
+                        text(preview_body)
+                            .key(format!("copy-doc-body-{idx}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(11.0, 400.0))
+                            .color(t.text_muted),
+                    );
+                card_row = card_row.child(card);
+            }
+            tabs_strip = tabs_strip.child(card_row);
         }
     }
     panel = panel.child(tabs_strip);
@@ -1224,7 +1342,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
         );
     }
 
-    // Inline error or notice feedback
+    // Inline error or confirmed status notice feedback
     if let Some(err) = editor.error_message() {
         panel = panel.child(
             el().key("copy-doc-error-banner")
@@ -1242,6 +1360,25 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .wrap()
                         .font(DirectionCTheme::sans(11.5, 400.0))
                         .color(t.status_error),
+                ),
+        );
+    } else if let Some(notice) = editor.status_notice() {
+        panel = panel.child(
+            el().key("copy-doc-status-notice")
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(t.status_emerald_soft)
+                .border(1.0, t.status_emerald.alpha(0.35))
+                .child(
+                    text(notice.to_string())
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .color(t.status_emerald),
                 ),
         );
     }
@@ -1395,7 +1532,10 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
     .placeholder(editor_placeholder, t.text_muted)
     .caret(t.accent_amber, t.accent_amber.alpha(0.32))
     .return_inserts_newline(true)
-    .on_edit(|s: &mut ShellState| &mut s.copy_doc_edit)
+    .on_edit(|s: &mut ShellState| {
+        s.copy_doc_edit_pending_sync = true;
+        &mut s.copy_doc_edit
+    })
     .on_submit(|s: &mut ShellState, tx: &mut Tx| {
         tx.instant();
         s.trigger_save_copy_doc();
@@ -1517,13 +1657,22 @@ fn view_social_copy_guides_section(
                 .color(t.text_muted),
         );
 
-    // Wrapped platform guide selector chips (up to 3 per row so zero clipping even at 280px!)
-    let live_graphemes = count_graphemes(draft);
+    // Compute cached live metrics once for the selected guide and reuse its grapheme count across
+    // all platform chips so large drafts are never scanned twice per frame.
+    let selected_metrics = selected_guide.map(|guide| {
+        s.copy_doc_metrics_cache
+            .borrow_mut()
+            .get_or_compute(draft, guide)
+    });
+    let live_graphemes = selected_metrics
+        .as_ref()
+        .map_or(0, |metrics| metrics.grapheme_count);
     let mut chip_grid = col()
         .key(COPY_DOC_GUIDE_SELECTOR_KEY)
         .w_full()
         .min_w(0.0)
         .gap(4.0);
+    let mut seen_guide_keys = HashSet::new();
 
     for chunk in guides.chunks(3) {
         let mut chip_row = row().w_full().min_w(0.0).gap(4.0);
@@ -1542,10 +1691,11 @@ fn view_social_copy_guides_section(
             let chip_label = localized_guide_name(catalog, guide);
             let dot_color = limit_status_color(t, chip_status);
             let platform_id_owned = guide.platform_id.clone();
+            let chip_key_seg = allocate_unique_key_segment(&mut seen_guide_keys, &guide.platform_id);
 
             chip_row = chip_row.child(
                 row()
-                    .key(copy_doc_guide_chip_key(&guide.platform_id))
+                    .key(format!("copy-doc-guide-chip-{chip_key_seg}"))
                     .role("button")
                     .label(chip_label.clone())
                     .focusable(true)
@@ -1602,8 +1752,7 @@ fn view_social_copy_guides_section(
     }
     section = section.child(chip_grid);
 
-    if let Some(guide) = selected_guide {
-        let metrics = evaluate_copy_guide_live(guide, draft);
+    if let Some(metrics) = selected_metrics {
         let status_color = limit_status_color(t, metrics.status);
         let status_bg = limit_status_soft_color(t, metrics.status);
 
@@ -1843,6 +1992,7 @@ fn view_social_copy_templates_section(
         );
     }
 
+    let mut seen_template_keys = HashSet::new();
     for chunk in templates.chunks(2) {
         let mut tpl_row = row().w_full().min_w(0.0).gap(5.0);
         for tpl in chunk {
@@ -1853,9 +2003,11 @@ fn view_social_copy_templates_section(
             let deliv_owned = deliverable_id.to_string();
             let tpl_id_owned = tpl.id.clone();
             let platform_owned = tpl.platform_id.clone();
+            let tpl_name_owned = label.clone();
+            let tpl_key_seg = allocate_unique_key_segment(&mut seen_template_keys, &tpl.id);
 
             tpl_row = tpl_row.child(
-                el().key(copy_doc_template_btn_key(&tpl.id))
+                el().key(format!("copy-doc-template-btn-{tpl_key_seg}"))
                     .role("button")
                     .label(label.clone())
                     .help(tooltip)
@@ -1875,6 +2027,7 @@ fn view_social_copy_templates_section(
                             deliv_owned.clone(),
                             tpl_id_owned.clone(),
                             platform_owned.clone(),
+                            tpl_name_owned.clone(),
                         );
                     })
                     .child(
@@ -2088,13 +2241,23 @@ fn strip_markdown_heading(trimmed: &str) -> Option<&str> {
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() < 3 {
-        return false;
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(m) if m != ch => return false,
+            _ => {}
+        }
+        count += 1;
     }
-    compact.chars().all(|c| c == '-')
-        || compact.chars().all(|c| c == '*')
-        || compact.chars().all(|c| c == '_')
+    count >= 3
 }
 
 #[cfg(test)]
@@ -2152,5 +2315,282 @@ mod tests {
         assert_eq!(metrics.overflow_count, 0);
         assert_eq!(metrics.fill_ratio, 0.0);
         assert_eq!(metrics.status, CopyLimitStatusUi::Ok);
+    }
+
+    fn sample_mirror_with_docs(docs: Vec<(CopyDoc, &str)>) -> ReadOnlyMirror {
+        use std::path::PathBuf;
+        use zonda_doc::{Deliverable, ExportFormat};
+
+        let mut project = Project::new("Copy Test", "en").expect("project");
+        let mut copy_docs = Vec::new();
+        let mut map = BTreeMap::new();
+        for (doc, body) in docs {
+            map.insert(doc.path.clone(), body.to_string());
+            copy_docs.push(doc);
+        }
+        let deliverable = Deliverable {
+            id: "deliv-social".to_string(),
+            name: "Campaign Post".to_string(),
+            composition_id: "comp-social".to_string(),
+            format: ExportFormat::Png,
+            width: 1080,
+            height: 1350,
+            copy_docs,
+        };
+        project
+            .deliverables
+            .insert(deliverable.id.clone(), deliverable);
+        ReadOnlyMirror::from_parts_with_copy_docs(
+            PathBuf::from("/tmp/zonda-copy-unit-test"),
+            1,
+            project,
+            map,
+        )
+    }
+
+    #[test]
+    fn selecting_already_active_copy_doc_preserves_unsaved_draft() {
+        let mirror = sample_mirror_with_docs(vec![
+            (
+                CopyDoc {
+                    id: "copy-caption".to_string(),
+                    title: "Launch Caption".to_string(),
+                    path: "docs/caption.md".to_string(),
+                    language: Some("en".to_string()),
+                },
+                "Original caption",
+            ),
+            (
+                CopyDoc {
+                    id: "copy-script".to_string(),
+                    title: "Voiceover Script".to_string(),
+                    path: "docs/script.md".to_string(),
+                    language: Some("en".to_string()),
+                },
+                "Script body",
+            ),
+        ]);
+
+        let mut editor = CopyDocEditorState::new();
+        assert_eq!(
+            editor
+                .sync_with_mirror(&mirror, Some("deliv-social"), false)
+                .as_deref(),
+            Some("Original caption")
+        );
+
+        editor.set_draft_content("Original caption with unsaved edits".to_string());
+        assert!(editor.is_dirty());
+
+        // Clicking the already-selected Copy Doc tab must be a no-op so unsaved edits survive.
+        assert_eq!(
+            editor.select_copy_doc(&mirror, Some("deliv-social"), "copy-caption"),
+            None
+        );
+        assert!(editor.is_dirty());
+        assert_eq!(editor.draft_content(), "Original caption with unsaved edits");
+
+        // Switching to a different Copy Doc tab loads its committed body cleanly.
+        assert_eq!(
+            editor
+                .select_copy_doc(&mirror, Some("deliv-social"), "copy-script")
+                .as_deref(),
+            Some("Script body")
+        );
+        assert!(!editor.is_dirty());
+        assert_eq!(editor.active_copy_doc_id(), Some("copy-script"));
+    }
+
+    #[test]
+    fn copy_doc_transaction_errors_return_localized_fluent_keys_in_en_and_es() {
+        let mut en = I18nCatalog::bundled().expect("bundled en");
+        en.set_locale("en").expect("set en");
+        let mut es = I18nCatalog::bundled().expect("bundled es");
+        es.set_locale("es").expect("set es");
+
+        let mut editor = CopyDocEditorState::new();
+        let no_active = editor.build_save_transaction("Save".to_string()).unwrap_err();
+        assert_eq!(no_active, "copy-doc-err-no-active-doc");
+
+        let mirror = sample_mirror_with_docs(vec![(
+            CopyDoc {
+                id: "copy-caption".to_string(),
+                title: "Caption".to_string(),
+                path: "docs/caption.md".to_string(),
+                language: Some("en".to_string()),
+            },
+            "Hello",
+        )]);
+        editor.sync_with_mirror(&mirror, Some("deliv-social"), false);
+        editor.set_draft_content("x".repeat(MAX_COPY_DOC_BYTES + 1));
+        let too_large = editor.build_save_transaction("Save".to_string()).unwrap_err();
+        assert_eq!(too_large, "copy-doc-err-content-too-large");
+
+        editor.set_draft_content("bad\0body".to_string());
+        let nul_err = editor.build_save_transaction("Save".to_string()).unwrap_err();
+        assert_eq!(nul_err, "copy-doc-err-content-nul");
+
+        let invalid_deliv = CopyDocEditorState::build_create_copy_doc_transaction(
+            mirror.project(),
+            mirror.copy_docs(),
+            "../bad",
+            "Title",
+            None,
+            "Create".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(invalid_deliv, "copy-doc-err-invalid-deliverable");
+
+        let missing_deliv = CopyDocEditorState::build_create_copy_doc_transaction(
+            mirror.project(),
+            mirror.copy_docs(),
+            "missing-deliv",
+            "Title",
+            None,
+            "Create".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(missing_deliv, "copy-doc-err-deliverable-not-found");
+
+        let invalid_lang = CopyDocEditorState::build_create_copy_doc_transaction(
+            mirror.project(),
+            mirror.copy_docs(),
+            "deliv-social",
+            "Title",
+            Some("not a valid tag!!!".to_string()),
+            "Create".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(invalid_lang, "copy-doc-err-invalid-language");
+
+        let mut saturated_docs = mirror.copy_docs().clone();
+        for idx in 1..=MAX_NEW_COPY_DOC_ATTEMPTS {
+            let path = if idx == 1 {
+                "docs/copy.md".to_string()
+            } else {
+                format!("docs/copy-{idx}.md")
+            };
+            saturated_docs.insert(path, "occupied".to_string());
+        }
+        let exhausted = CopyDocEditorState::build_create_copy_doc_transaction(
+            mirror.project(),
+            &saturated_docs,
+            "deliv-social",
+            "Title",
+            None,
+            "Create".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(exhausted, "copy-doc-err-path-allocation-failed");
+
+        for key in [
+            no_active,
+            too_large,
+            nul_err,
+            invalid_deliv,
+            missing_deliv,
+            invalid_lang,
+            exhausted,
+            "copy-doc-err-invalid-content".to_string(),
+            "copy-doc-err-invalid-tx".to_string(),
+        ] {
+            let en_msg = en.lookup(&key);
+            let es_msg = es.lookup(&key);
+            assert_ne!(en_msg, key, "EN catalog must define {key}");
+            assert_ne!(es_msg, key, "ES catalog must define {key}");
+            assert_ne!(en_msg, es_msg, "ES translation for {key} must not fall back to EN");
+        }
+    }
+
+    #[test]
+    fn allocate_unique_key_segment_disambiguates_colliding_plugin_ids() {
+        let mut seen = HashSet::new();
+        assert_eq!(allocate_unique_key_segment(&mut seen, "x:post"), "x-post");
+        assert_eq!(allocate_unique_key_segment(&mut seen, "x-post"), "x-post-2");
+        assert_eq!(allocate_unique_key_segment(&mut seen, "TikTok"), "tiktok");
+        assert_eq!(allocate_unique_key_segment(&mut seen, "tiktok"), "tiktok-2");
+
+        let mut seen_tpl = HashSet::new();
+        assert_eq!(
+            allocate_unique_key_segment(&mut seen_tpl, "promo:v1"),
+            "promo-v1"
+        );
+        assert_eq!(
+            allocate_unique_key_segment(&mut seen_tpl, "promo-v1"),
+            "promo-v1-2"
+        );
+    }
+
+    #[test]
+    fn metrics_cache_preview_snippet_and_horizontal_rule_scale_cleanly_on_large_docs() {
+        // Zero-allocation horizontal rule checks
+        assert!(is_horizontal_rule("---"));
+        assert!(is_horizontal_rule("* * *"));
+        assert!(is_horizontal_rule("___ _"));
+        assert!(!is_horizontal_rule("--"));
+        assert!(!is_horizontal_rule("-*-"));
+        assert!(!is_horizontal_rule("--- hello"));
+
+        // Bounded preview snippet never clones huge body and collapses newlines
+        let huge_line = format!("Line 1\nLine 2\r\n{}", "á".repeat(10_000));
+        let snippet = copy_doc_preview_snippet(&huge_line, MAX_COPY_DOC_PREVIEW_CHARS);
+        assert_eq!(snippet.chars().count(), MAX_COPY_DOC_PREVIEW_CHARS);
+        assert!(!snippet.contains('\n'));
+        assert!(!snippet.contains('\r'));
+        assert!(snippet.starts_with("Line 1 Line 2  ááá"));
+
+        // Line-by-line CTA detection on a large multi-line doc
+        let mut large_doc = String::with_capacity(220_000);
+        large_doc.push_str("# Lanzamiento\n---\nGancho breve en español áéíóúñ.\n");
+        for _ in 0..4_000 {
+            large_doc.push_str("Bloque descriptivo de producción local en Zonda.\n");
+        }
+        assert!(!detect_cta(&large_doc));
+        large_doc.push_str("## Llamada a la Acción\n¡Comenta abajo!\n");
+        assert!(detect_cta(&large_doc));
+
+        let tiktok = CopyGuideItem {
+            platform_id: "tiktok".to_string(),
+            name: "TikTok Caption".to_string(),
+            plugin_id: "builtin".to_string(),
+            max_graphemes: 2200,
+            warn_at_graphemes: 1870,
+            hook_max_graphemes: Some(100),
+            max_hashtags: Some(5),
+            recommend_cta: true,
+            notes: None,
+            source: PluginPackSource::BuiltIn,
+        };
+        let x_post = CopyGuideItem {
+            platform_id: "x-post".to_string(),
+            name: "X Short Post".to_string(),
+            plugin_id: "builtin".to_string(),
+            max_graphemes: 280,
+            warn_at_graphemes: 240,
+            hook_max_graphemes: Some(120),
+            max_hashtags: Some(2),
+            recommend_cta: false,
+            notes: None,
+            source: PluginPackSource::BuiltIn,
+        };
+
+        let mut cache = CopyDocMetricsCache::default();
+        let m1 = cache.get_or_compute(&large_doc, &tiktok);
+        let m2 = cache.get_or_compute(&large_doc, &tiktok);
+        assert_eq!(m1, m2);
+        assert_eq!(
+            cache.compute_count(),
+            1,
+            "unchanged large draft + guide must hit metrics cache"
+        );
+
+        let m3 = cache.get_or_compute(&large_doc, &x_post);
+        assert_eq!(m3.platform_id, "x-post");
+        assert_eq!(cache.compute_count(), 2);
+
+        large_doc.push_str(" #zonda");
+        let m4 = cache.get_or_compute(&large_doc, &x_post);
+        assert_eq!(m4.hashtag_count, 1);
+        assert_eq!(cache.compute_count(), 3);
     }
 }

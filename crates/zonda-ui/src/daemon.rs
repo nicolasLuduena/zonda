@@ -2849,6 +2849,7 @@ pub enum BridgeEvent {
         ws_live: bool,
         command_registry: Option<CommandRegistryResponse>,
         snapshots: Option<Vec<TimeTravelSnapshot>>,
+        force_copy_sync: bool,
     },
     SnapshotsLoaded {
         project_dir: PathBuf,
@@ -2933,6 +2934,22 @@ struct BridgeRequest {
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
 }
 
+#[cfg(test)]
+pub(crate) struct TestBridgeRecorder {
+    rx: tokio_mpsc::UnboundedReceiver<BridgeRequest>,
+}
+
+#[cfg(test)]
+impl TestBridgeRecorder {
+    pub(crate) fn drain_commands(&mut self) -> Vec<BridgeCommand> {
+        let mut out = Vec::new();
+        while let Ok(req) = self.rx.try_recv() {
+            out.push(req.cmd);
+        }
+        out
+    }
+}
+
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 type SharedWaker = Arc<Mutex<Option<WakeCallback>>>;
 
@@ -2953,6 +2970,19 @@ impl DaemonBridge {
             inbox: Arc::new(Mutex::new(Vec::new())),
             waker: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test() -> (Self, TestBridgeRecorder) {
+        let (tx, rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        (
+            Self {
+                tx,
+                inbox: Arc::new(Mutex::new(Vec::new())),
+                waker: Arc::new(Mutex::new(None)),
+            },
+            TestBridgeRecorder { rx },
+        )
     }
 
     /// Starts the background `zondad` bridge thread.
@@ -3226,6 +3256,7 @@ impl DaemonBridge {
                                                             ws_live: true,
                                                             command_registry,
                                                             snapshots,
+                                                            force_copy_sync: false,
                                                         },
                                                     );
                                                 }
@@ -3385,6 +3416,7 @@ async fn handle_ws_disconnect(
                         ws_live,
                         command_registry,
                         snapshots,
+                        force_copy_sync: false,
                     },
                 );
             }
@@ -3408,6 +3440,7 @@ async fn handle_ws_disconnect(
                         ws_live,
                         command_registry: None,
                         snapshots: None,
+                        force_copy_sync: false,
                     },
                 );
             }
@@ -3748,6 +3781,7 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::ApplyBrandKit,
+                false,
                 tx_res,
             )
             .await
@@ -3783,6 +3817,7 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::ApplyPlatformPreset,
+                false,
                 tx_res,
             )
             .await
@@ -3822,6 +3857,7 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::InstantiateCopyTemplate,
+                true,
                 tx_res,
             )
             .await
@@ -3857,7 +3893,7 @@ async fn handle_bridge_command(
                     let fresh_mirror = match reconcile_local_tx(c, active_mirror, &project_dir, &tx)
                         .await
                     {
-                        Ok(m) => Some(m),
+                        Ok(m) => m,
                         Err(baseline_err) => {
                             return bridge_action_error(conn, ws_stream, err_kind, baseline_err);
                         }
@@ -3866,24 +3902,17 @@ async fn handle_bridge_command(
                         recent_local_tx_echoes,
                         (project_dir.clone(), tx.base_revision, tx.revision),
                     );
-                    let recent_projects = c
-                        .list_projects(Some(&paths.config_dir))
-                        .await
-                        .map(|r| r.projects)
-                        .unwrap_or_default();
                     let command_registry = c
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
                     (
-                        BridgeEvent::ProjectsUpdated {
-                            recent_projects,
-                            active_mirror: fresh_mirror,
+                        BridgeEvent::MirrorSynced {
+                            mirror: fresh_mirror,
                             ws_live: ws_stream.is_some(),
                             command_registry,
-                            plugins_catalog: None,
-                            social_copy_catalog: None,
                             snapshots: None,
+                            force_copy_sync: true,
                         },
                         None,
                     )
@@ -3912,6 +3941,7 @@ async fn handle_bridge_command(
                 ws_stream,
                 recent_local_tx_echoes,
                 BridgeActionErrorKind::Transaction,
+                false,
                 tx_res,
             )
             .await
@@ -4388,6 +4418,7 @@ async fn handle_bridge_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_local_tx_result(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
@@ -4395,6 +4426,7 @@ async fn reconcile_local_tx_result(
     ws_stream: &mut Option<WsEventStream>,
     recent_local_tx_echoes: &mut VecDeque<LocalTxEcho>,
     error_kind: BridgeActionErrorKind,
+    force_copy_sync: bool,
     tx_res: Result<TxResponse, DaemonError>,
 ) -> (BridgeEvent, Option<String>) {
     let Some(c) = conn.as_ref() else {
@@ -4434,6 +4466,7 @@ async fn reconcile_local_tx_result(
                                 ws_live: ws_stream.is_some(),
                                 command_registry,
                                 snapshots: None,
+                                force_copy_sync,
                             },
                             None,
                         )
