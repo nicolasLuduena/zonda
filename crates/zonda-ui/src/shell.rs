@@ -8,7 +8,7 @@ use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
     ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, Waker, col, effect, el, row, text, text_input,
 };
-use zonda_doc::{ColorRgba, CompositionKind, Page};
+use zonda_doc::{CompositionKind, Page};
 use zonda_time::Ticks;
 
 use crate::brand_presets::{
@@ -29,7 +29,7 @@ use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
-use crate::theme::DirectionCTheme;
+use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::timeline::{
     SelectedTimelineClip, TimelineLaneKind, build_move_clip_transaction,
     build_ripple_delete_clip_transaction, build_split_clip_transaction, build_timeline_snapshot,
@@ -412,11 +412,19 @@ impl ShellState {
                 command_registry,
                 plugins_catalog,
             } => {
+                let prev_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let next_dir = active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let project_changed = prev_dir != next_dir;
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
-                if plugins_catalog.is_some() {
+                if project_changed || plugins_catalog.is_some() {
                     self.plugins_catalog = plugins_catalog;
                 }
                 self.error_banner = None;
@@ -2649,13 +2657,6 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         None => pane.grow(1.0).min_w(0.0),
     };
     pane
-}
-
-fn doc_color_to_rune(c: ColorRgba) -> Color {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    Color::srgb((r << 16) | (g << 8) | b).alpha(c.a.clamp(0.0, 1.0))
 }
 
 fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {

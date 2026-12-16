@@ -9,6 +9,8 @@ use crate::error::DaemonError;
 pub const COMMAND_REGISTRY_SCHEMA_VERSION: u32 = 1;
 
 const MAX_COMMAND_KEY_LEN: usize = 128;
+const MAX_DYNAMIC_PACK_COMMANDS_PER_KIND: usize = 128;
+const CANONICAL_PRESET_ORDER: [&str; 4] = ["9:16", "4:5", "1:1", "16:9"];
 
 /// Typed argument kinds advertised by [`CommandArgSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,9 +380,17 @@ impl CommandRegistry {
         }
 
         if let Some(plugins) = plugin_registry {
-            for kit in plugins.brand_kits() {
+            for kit in plugins
+                .brand_kits()
+                .into_iter()
+                .take(MAX_DYNAMIC_PACK_COMMANDS_PER_KIND)
+            {
                 let raw_id = &kit.brand_kit.id;
-                let cmd_id = allocate_unique_command_id(&merged, "brand_kit.apply.", raw_id);
+                let Some(cmd_id) =
+                    allocate_unique_command_id(&merged, "brand_kit.apply.", raw_id)
+                else {
+                    continue;
+                };
                 let keywords = dedup_non_empty_keywords([
                     "brand",
                     "kit",
@@ -423,10 +433,29 @@ impl CommandRegistry {
                 }
             }
 
-            for resolved in plugins.platform_presets() {
+            let mut sorted_presets = plugins.platform_presets();
+            sorted_presets.sort_by(|a, b| {
+                let rank_a = CANONICAL_PRESET_ORDER
+                    .iter()
+                    .position(|&c| c == a.preset.id)
+                    .unwrap_or(CANONICAL_PRESET_ORDER.len());
+                let rank_b = CANONICAL_PRESET_ORDER
+                    .iter()
+                    .position(|&c| c == b.preset.id)
+                    .unwrap_or(CANONICAL_PRESET_ORDER.len());
+                rank_a.cmp(&rank_b).then_with(|| a.preset.id.cmp(&b.preset.id))
+            });
+
+            for resolved in sorted_presets
+                .into_iter()
+                .take(MAX_DYNAMIC_PACK_COMMANDS_PER_KIND)
+            {
                 let preset = &resolved.preset;
-                let cmd_id =
-                    allocate_unique_command_id(&merged, "platform_preset.apply.", &preset.id);
+                let Some(cmd_id) =
+                    allocate_unique_command_id(&merged, "platform_preset.apply.", &preset.id)
+                else {
+                    continue;
+                };
                 let dims = format!("{}x{}", preset.width, preset.height);
                 let mut kw_owned: Vec<String> = vec![
                     "platform".to_string(),
@@ -523,13 +552,13 @@ fn allocate_unique_command_id(
     existing: &BTreeMap<String, CommandDescriptor>,
     prefix: &str,
     raw_id: &str,
-) -> String {
+) -> Option<String> {
     let seg = sanitize_command_id_segment(raw_id);
     let max_seg_len = MAX_COMMAND_KEY_LEN.saturating_sub(prefix.len());
     let base_seg: String = seg.chars().take(max_seg_len).collect();
     let candidate = format!("{prefix}{base_seg}");
     if !existing.contains_key(&candidate) {
-        return candidate;
+        return Some(candidate);
     }
     for suffix_idx in 2u32..=999 {
         let suffix = format!("-{suffix_idx}");
@@ -537,10 +566,10 @@ fn allocate_unique_command_id(
         let trunc: String = base_seg.chars().take(trunc_len).collect();
         let next = format!("{prefix}{trunc}{suffix}");
         if !existing.contains_key(&next) {
-            return next;
+            return Some(next);
         }
     }
-    candidate
+    None
 }
 
 fn dedup_non_empty_keywords<'a>(iter: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -636,5 +665,40 @@ mod tests {
 
         let with_proj = reg.snapshot(Some("/tmp/p".to_string()), false, false, vec![]);
         assert!(with_proj.commands[0].enabled);
+    }
+
+    #[test]
+    fn allocate_unique_command_id_disambiguates_collisions_and_never_overwrites_on_exhaustion() {
+        let dummy = |id: String| CommandDescriptor {
+            id,
+            title_key: "cmd-valid".to_string(),
+            category_key: "cmd-cat".to_string(),
+            keywords: vec![],
+            shortcut: None,
+            enabled: true,
+            requires_project: false,
+            args: vec![],
+        };
+
+        let mut map = BTreeMap::new();
+        let first = allocate_unique_command_id(&map, "platform_preset.apply.", "9:16")
+            .expect("first slot");
+        assert_eq!(first, "platform_preset.apply.9-16");
+        map.insert(first.clone(), dummy(first));
+
+        let second = allocate_unique_command_id(&map, "platform_preset.apply.", "9-16")
+            .expect("disambiguated slot");
+        assert_eq!(second, "platform_preset.apply.9-16-2");
+        map.insert(second.clone(), dummy(second));
+
+        // Exhaust all 2..=999 suffixes and verify None is returned rather than overwriting `9-16`.
+        for idx in 3u32..=999 {
+            let id = format!("platform_preset.apply.9-16-{idx}");
+            map.insert(id.clone(), dummy(id));
+        }
+        assert_eq!(
+            allocate_unique_command_id(&map, "platform_preset.apply.", "9/16"),
+            None
+        );
     }
 }

@@ -1,4 +1,5 @@
 use rune::{Color, TextStyle};
+use zonda_doc::ColorRgba;
 
 /// Matte graphite primary canvas background (`docs/design/ui-concept-c-tactile.jpg`).
 pub const HEX_BG_CANVAS: &str = "#131315";
@@ -67,4 +68,12 @@ impl DirectionCTheme {
     pub const fn mono_tabular(size: f32, weight: f32) -> TextStyle {
         TextStyle::new(size, weight).mono().features("'tnum' 1")
     }
+}
+
+/// Converts a `zonda_doc::ColorRgba` (clamped to `[0.0, 1.0]`) into a Rune sRGB `Color`.
+pub(crate) fn doc_color_to_rune(c: ColorRgba) -> Color {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    Color::srgb((r << 16) | (g << 8) | b).alpha(c.a.clamp(0.0, 1.0))
 }

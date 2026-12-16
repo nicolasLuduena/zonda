@@ -1,12 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use rune::{Color, El, Spring, Tx, col, el, row, text};
+use rune::{El, Spring, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zonda_doc::{ColorRgba, Project};
+use zonda_doc::{ColorRgba, MAX_CANVAS_DIMENSION, Project};
 
 use crate::i18n::{FluentArgs, I18nCatalog};
-use crate::theme::DirectionCTheme;
+use crate::theme::{DirectionCTheme, doc_color_to_rune};
 
 /// Namespaced `Project.ext` key storing the active Brand Kit metadata (`zonda-plugin` contract).
 pub const BRAND_KIT_EXT_NAMESPACE: &str = "zonda.brand_kit";
@@ -27,6 +27,12 @@ const PREFERRED_SWATCH_ORDER: [&str; 6] = [
 ];
 const MAX_PACK_ID_LEN: usize = 128;
 const MAX_VISIBLE_SWATCHES: usize = 6;
+const MAX_CATALOG_BRAND_KITS: usize = 128;
+const MAX_CATALOG_PLATFORM_PRESETS: usize = 128;
+const MAX_PALETTE_ENTRIES: usize = 64;
+const MAX_TYPOGRAPHY_ENTRIES: usize = 32;
+const MAX_PLATFORMS_PER_PRESET: usize = 32;
+const MAX_PACK_STRING_BYTES: usize = 512;
 
 /// Discovery tier reported by `zondad` for a declarative plugin pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -116,6 +122,7 @@ impl BrandPresetsCatalog {
             }
         }
         brand_kits.sort_by(|a, b| a.id.cmp(&b.id));
+        brand_kits.truncate(MAX_CATALOG_BRAND_KITS);
 
         let mut platform_presets = Vec::new();
         if let Some(presets_val) = root.get("platform_presets") {
@@ -133,6 +140,7 @@ impl BrandPresetsCatalog {
             let rank_b = canonical_preset_rank(&b.id);
             rank_a.cmp(&rank_b).then_with(|| a.id.cmp(&b.id))
         });
+        platform_presets.truncate(MAX_CATALOG_PLATFORM_PRESETS);
 
         Ok(Self {
             brand_kits,
@@ -172,7 +180,7 @@ fn parse_color_value(value: &Value) -> Option<ColorRgba> {
 fn parse_hex_rgba(raw: &str) -> Option<ColorRgba> {
     let hex = raw.strip_prefix('#')?;
     let bytes = hex.as_bytes();
-    if bytes.len() != 6 && bytes.len() != 8 {
+    if (bytes.len() != 6 && bytes.len() != 8) || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
@@ -186,32 +194,42 @@ fn parse_hex_rgba(raw: &str) -> Option<ColorRgba> {
     Some(ColorRgba::from_u8(r, g, b, a))
 }
 
+fn bounded_str(raw: &str, max_bytes: usize) -> Option<String> {
+    if raw.len() > max_bytes || raw.contains('\0') {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 fn parse_brand_kit_entry(entry: &Value) -> Option<BrandKitItem> {
     let obj = entry.as_object()?;
     let kit_obj = obj.get("brand_kit")?.as_object()?;
     let id = kit_obj.get("id")?.as_str()?.to_string();
     validate_pack_id(&id).ok()?;
-    let name = kit_obj.get("name")?.as_str()?.to_string();
+    let name = bounded_str(kit_obj.get("name")?.as_str()?, MAX_PACK_STRING_BYTES)?;
     let version = kit_obj
         .get("version")
         .and_then(Value::as_str)
-        .unwrap_or("0.1.0")
-        .to_string();
+        .and_then(|s| bounded_str(s, MAX_PACK_ID_LEN))
+        .unwrap_or_else(|| "0.1.0".to_string());
     let description = kit_obj
         .get("description")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .and_then(|s| bounded_str(s, MAX_PACK_STRING_BYTES));
     let plugin_id = obj
         .get("plugin_id")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .and_then(|s| bounded_str(s, MAX_PACK_ID_LEN))
+        .unwrap_or_default();
     let source = parse_source(obj.get("source"));
 
     let mut palette = BTreeMap::new();
     if let Some(pal_obj) = kit_obj.get("palette").and_then(Value::as_object) {
-        for (k, v) in pal_obj {
-            if let Some(color) = parse_color_value(v) {
+        for (k, v) in pal_obj.iter().take(MAX_PALETTE_ENTRIES) {
+            if k.len() <= MAX_PACK_ID_LEN
+                && !k.contains('\0')
+                && let Some(color) = parse_color_value(v)
+            {
                 palette.insert(k.clone(), color);
             }
         }
@@ -219,9 +237,12 @@ fn parse_brand_kit_entry(entry: &Value) -> Option<BrandKitItem> {
 
     let mut typography = BTreeMap::new();
     if let Some(typo_obj) = kit_obj.get("typography").and_then(Value::as_object) {
-        for (k, v) in typo_obj {
-            if let Some(font) = v.as_str() {
-                typography.insert(k.clone(), font.to_string());
+        for (k, v) in typo_obj.iter().take(MAX_TYPOGRAPHY_ENTRIES) {
+            if k.len() <= MAX_PACK_ID_LEN
+                && !k.contains('\0')
+                && let Some(font) = v.as_str().and_then(|s| bounded_str(s, MAX_PACK_STRING_BYTES))
+            {
+                typography.insert(k.clone(), font);
             }
         }
     }
@@ -243,15 +264,19 @@ fn parse_platform_preset_entry(entry: &Value) -> Option<PlatformPresetItem> {
     let preset_obj = obj.get("preset")?.as_object()?;
     let id = preset_obj.get("id")?.as_str()?.to_string();
     validate_pack_id(&id).ok()?;
-    let name = preset_obj.get("name")?.as_str()?.to_string();
+    let name = bounded_str(preset_obj.get("name")?.as_str()?, MAX_PACK_STRING_BYTES)?;
     let aspect_ratio = preset_obj
         .get("aspect_ratio")
         .and_then(Value::as_str)
-        .unwrap_or(id.as_str())
-        .to_string();
+        .and_then(|s| bounded_str(s, MAX_PACK_ID_LEN))
+        .unwrap_or_else(|| id.clone());
     let width = u32::try_from(preset_obj.get("width")?.as_u64()?).ok()?;
     let height = u32::try_from(preset_obj.get("height")?.as_u64()?).ok()?;
-    if width == 0 || height == 0 {
+    if width == 0
+        || height == 0
+        || width > MAX_CANVAS_DIMENSION
+        || height > MAX_CANVAS_DIMENSION
+    {
         return None;
     }
     let platforms = preset_obj
@@ -259,16 +284,17 @@ fn parse_platform_preset_entry(entry: &Value) -> Option<PlatformPresetItem> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
+                .take(MAX_PLATFORMS_PER_PRESET)
                 .filter_map(Value::as_str)
-                .map(str::to_string)
+                .filter_map(|s| bounded_str(s, MAX_PACK_ID_LEN))
                 .collect()
         })
         .unwrap_or_default();
     let plugin_id = obj
         .get("plugin_id")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .and_then(|s| bounded_str(s, MAX_PACK_ID_LEN))
+        .unwrap_or_default();
     let source = parse_source(obj.get("source"));
 
     Some(PlatformPresetItem {
@@ -397,11 +423,18 @@ pub fn platform_preset_element_key(preset_id: &str) -> String {
     format!("platform-preset-item-{}", sanitize_key_segment(preset_id))
 }
 
-fn color_rgba_to_rune(c: ColorRgba) -> Color {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    Color::srgb((r << 16) | (g << 8) | b).alpha(c.a.clamp(0.0, 1.0))
+fn allocate_unique_key_segment(seen: &mut HashSet<String>, raw_id: &str) -> String {
+    let base = sanitize_key_segment(raw_id);
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for suffix in 2u32..=999 {
+        let candidate = format!("{base}-{suffix}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", seen.len().saturating_add(1))
 }
 
 /// Immutable inputs needed to render the Left Sidebar Brand Kits & Platform Presets panel.
@@ -523,8 +556,9 @@ pub fn view_brand_presets_panel<S: 'static>(
                 ),
         );
     } else {
+        let mut seen_kit_keys = HashSet::with_capacity(kits.len());
         for kit in kits {
-            let seg = sanitize_key_segment(&kit.id);
+            let seg = allocate_unique_key_segment(&mut seen_kit_keys, &kit.id);
             let is_active = active_kit.as_deref() == Some(kit.id.as_str());
             let mut tip_args = FluentArgs::new();
             tip_args.set("name", kit.name.clone());
@@ -586,7 +620,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                     el().key(format!("brand-kit-swatch-{seg}-{idx}"))
                         .size(13.0, 13.0)
                         .radius(3.0)
-                        .fill(color_rgba_to_rune(rgba))
+                        .fill(doc_color_to_rune(rgba))
                         .border(1.0, t.border_strong)
                         .a11y_hidden(),
                 );
@@ -595,7 +629,7 @@ pub fn view_brand_presets_panel<S: 'static>(
             let kit_id = kit.id.clone();
             let apply_cb = on_apply_brand_kit.clone();
             let mut card = col()
-                .key(brand_kit_element_key(&kit.id))
+                .key(format!("brand-kit-item-{seg}"))
                 .role("button")
                 .label(kit.name.clone())
                 .help(tip)
@@ -699,8 +733,9 @@ pub fn view_brand_presets_panel<S: 'static>(
                 ),
         );
     } else {
+        let mut seen_preset_keys = HashSet::with_capacity(presets.len());
         for preset in presets {
-            let seg = sanitize_key_segment(&preset.id);
+            let seg = allocate_unique_key_segment(&mut seen_preset_keys, &preset.id);
             let is_active = active_preset.as_deref() == Some(preset.id.as_str());
 
             let mut dim_args = FluentArgs::new();
@@ -779,7 +814,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 );
 
             let mut row_card = row()
-                .key(platform_preset_element_key(&preset.id))
+                .key(format!("platform-preset-item-{seg}"))
                 .role("button")
                 .label(preset.name.clone())
                 .help(tip)
@@ -839,7 +874,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 );
             }
 
-            if let Some(comp_id) = active_comp_id {
+            if can_apply_preset && let Some(comp_id) = active_comp_id {
                 let comp_owned = comp_id.to_string();
                 let preset_owned = preset.id.clone();
                 let apply_cb = on_apply_platform_preset.clone();
@@ -941,5 +976,83 @@ mod tests {
         );
         assert_eq!(parse_hex_rgba("FF5A36"), None);
         assert_eq!(parse_hex_rgba("#ZZZZZZ"), None);
+        assert_eq!(parse_hex_rgba("#+1+2+3"), None);
+    }
+
+    #[test]
+    fn from_plugins_json_skips_malformed_entries_and_disambiguates_colliding_keys() {
+        let payload = serde_json::json!({
+            "brand_kits": [
+                {
+                    "brand_kit": {
+                        "id": "../escape",
+                        "name": "Bad Kit",
+                        "palette": {}
+                    }
+                },
+                {
+                    "brand_kit": {
+                        "id": "acme.Brand",
+                        "name": "Acme Upper",
+                        "palette": { "primary": "#+1+2+3", "accent": "#112233" }
+                    }
+                },
+                {
+                    "brand_kit": {
+                        "id": "acme.brand",
+                        "name": "Acme Lower",
+                        "palette": { "primary": "#445566" }
+                    }
+                }
+            ],
+            "platform_presets": [
+                {
+                    "preset": {
+                        "id": "zero-dim",
+                        "name": "Zero",
+                        "width": 0,
+                        "height": 100
+                    }
+                },
+                {
+                    "preset": {
+                        "id": "huge-dim",
+                        "name": "Huge",
+                        "width": MAX_CANVAS_DIMENSION + 1,
+                        "height": 1080
+                    }
+                },
+                {
+                    "preset": {
+                        "id": "9:16",
+                        "name": "Vertical",
+                        "width": 1080,
+                        "height": 1920
+                    }
+                },
+                {
+                    "preset": {
+                        "id": "9-16",
+                        "name": "Dash Vertical",
+                        "width": 1080,
+                        "height": 1920
+                    }
+                }
+            ]
+        });
+
+        let cat = BrandPresetsCatalog::from_plugins_json(&payload).expect("parse payload");
+        assert_eq!(cat.brand_kits.len(), 2);
+        assert!(
+            !cat.brand_kits[0].palette.contains_key("primary"),
+            "malformed `#+1+2+3` must be rejected"
+        );
+        assert_eq!(cat.platform_presets.len(), 2);
+        assert_eq!(cat.platform_presets[0].id, "9:16");
+        assert_eq!(cat.platform_presets[1].id, "9-16");
+
+        let mut seen = HashSet::new();
+        assert_eq!(allocate_unique_key_segment(&mut seen, "9:16"), "9-16");
+        assert_eq!(allocate_unique_key_segment(&mut seen, "9-16"), "9-16-2");
     }
 }

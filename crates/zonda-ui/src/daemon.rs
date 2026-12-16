@@ -2991,17 +2991,13 @@ async fn handle_bridge_command(
                         .list_commands(Some(&project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
-                    let plugins_catalog = c
-                        .list_plugins(Some(&project_dir), Some(&paths.config_dir))
-                        .await
-                        .ok();
                     (
                         BridgeEvent::ProjectsUpdated {
                             recent_projects,
                             active_mirror: fresh_mirror,
                             ws_live: ws_stream.is_some(),
                             command_registry,
-                            plugins_catalog,
+                            plugins_catalog: None,
                         },
                         None,
                     )

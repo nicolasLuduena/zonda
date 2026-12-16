@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-use crate::daemon::{CommandRegistryResponse, RegistryEntry, SearchableProject};
+use crate::daemon::{
+    CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject,
+};
 use crate::i18n::{FluentArgs, I18nCatalog};
 
 /// Executable action represented by a Command Palette item.
@@ -66,19 +68,10 @@ pub fn build_palette_items(
                 if !has_active_project {
                     continue;
                 }
-                let Some(brand_kit_id) = desc
-                    .args
-                    .iter()
-                    .find(|a| a.name == "brand_kit_id")
-                    .and_then(|a| a.default_value.clone())
-                else {
+                let Some(brand_kit_id) = arg_default(&desc.args, "brand_kit_id") else {
                     continue;
                 };
-                let display_name = desc
-                    .args
-                    .iter()
-                    .find(|a| a.name == "brand_kit_name")
-                    .and_then(|a| a.default_value.clone())
+                let display_name = arg_default(&desc.args, "brand_kit_name")
                     .unwrap_or_else(|| brand_kit_id.clone());
                 let mut args = FluentArgs::new();
                 args.set("name", display_name);
@@ -103,25 +96,12 @@ pub fn build_palette_items(
                 if !has_active_project {
                     continue;
                 }
-                let Some(preset_id) = desc
-                    .args
-                    .iter()
-                    .find(|a| a.name == "preset_id")
-                    .and_then(|a| a.default_value.clone())
-                else {
+                let Some(preset_id) = arg_default(&desc.args, "preset_id") else {
                     continue;
                 };
-                let display_name = desc
-                    .args
-                    .iter()
-                    .find(|a| a.name == "preset_name")
-                    .and_then(|a| a.default_value.clone())
-                    .unwrap_or_else(|| preset_id.clone());
-                let dims = desc
-                    .args
-                    .iter()
-                    .find(|a| a.name == "dimensions")
-                    .and_then(|a| a.default_value.clone());
+                let display_name =
+                    arg_default(&desc.args, "preset_name").unwrap_or_else(|| preset_id.clone());
+                let dims = arg_default(&desc.args, "dimensions");
                 let mut args = FluentArgs::new();
                 args.set("name", display_name);
                 let title = catalog.lookup_args(&desc.title_key, &args);
@@ -287,6 +267,12 @@ pub fn build_palette_items(
     }
 
     items
+}
+
+fn arg_default(args: &[CommandArgSpec], name: &str) -> Option<String> {
+    args.iter()
+        .find(|a| a.name == name)
+        .and_then(|a| a.default_value.clone())
 }
 
 /// Formats a platform-agnostic shortcut string (e.g. `"Mod+Z"`) for display.
