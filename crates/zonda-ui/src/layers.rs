@@ -632,23 +632,12 @@ fn resolve_active_composition<'a>(
     selected_deliverable_id: Option<&str>,
     selected_composition_id: Option<&str>,
 ) -> Option<&'a Composition> {
-    let comp_id = selected_deliverable_id
-        .and_then(|deliv_id| project.deliverables.get(deliv_id))
-        .map(|deliv| deliv.composition_id.as_str())
-        .filter(|cid| project.compositions.contains_key(*cid))
-        .or_else(|| {
-            selected_composition_id.filter(|cid| project.compositions.contains_key(*cid))
-        })
-        .or_else(|| {
-            project
-                .deliverables
-                .values()
-                .map(|deliv| deliv.composition_id.as_str())
-                .find(|cid| project.compositions.contains_key(*cid))
-        })
-        .or_else(|| project.compositions.keys().next().map(String::as_str))?;
-
-    project.compositions.get(comp_id)
+    let comp_id = crate::brand_presets::resolve_active_composition_id(
+        project,
+        selected_deliverable_id,
+        selected_composition_id,
+    )?;
+    project.compositions.get(&comp_id)
 }
 
 fn find_static_layer<'a>(

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rune::{El, Spring, Tx, col, el, row, text};
 use zonda_doc::TrackKind;
 
@@ -11,6 +13,115 @@ use crate::layers::{
 };
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
+
+/// Ensures every emitted Rune element key within a single Layers tree render pass is unique,
+/// preserving exact canonical keys for non-colliding IDs and appending `-dup-{n}` only on collision.
+struct KeyDisambiguator {
+    used: HashSet<String>,
+}
+
+impl KeyDisambiguator {
+    fn new() -> Self {
+        Self {
+            used: HashSet::new(),
+        }
+    }
+
+    fn claim(&mut self, base: String) -> String {
+        if self.used.insert(base.clone()) {
+            return base;
+        }
+        let mut suffix: usize = 2;
+        loop {
+            let candidate = format!("{base}-dup-{suffix}");
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+}
+
+struct PageRenderKeys {
+    group: String,
+    header: String,
+    header_select: String,
+    toggle: String,
+    children: String,
+    empty: String,
+}
+
+fn claim_page_keys(keys: &mut KeyDisambiguator, page_id: &str) -> PageRenderKeys {
+    let base_group = layer_page_group_key(page_id);
+    let base_header = layer_page_header_key(page_id);
+    let base_toggle = layer_page_toggle_key(page_id);
+    PageRenderKeys {
+        group: keys.claim(base_group.clone()),
+        header: keys.claim(base_header.clone()),
+        header_select: keys.claim(format!("{base_header}-select")),
+        toggle: keys.claim(base_toggle),
+        children: keys.claim(format!("{base_group}-children")),
+        empty: keys.claim(format!("{base_group}-empty")),
+    }
+}
+
+struct LayerRenderKeys {
+    card: String,
+    item: String,
+    name: String,
+    kind: String,
+    move_up: String,
+    move_down: String,
+    visibility: String,
+    visibility_dot: String,
+    lock: String,
+    controls: String,
+}
+
+fn claim_layer_keys(
+    keys: &mut KeyDisambiguator,
+    page_id: &str,
+    layer_id: &str,
+) -> LayerRenderKeys {
+    let base_item = layer_item_key(page_id, layer_id);
+    let base_name = layer_name_key(page_id, layer_id);
+    let base_up = layer_move_up_key(page_id, layer_id);
+    let base_down = layer_move_down_key(page_id, layer_id);
+    let base_vis = layer_visibility_key(page_id, layer_id);
+    let base_lock = layer_lock_key(page_id, layer_id);
+    LayerRenderKeys {
+        card: keys.claim(format!("{base_item}-card")),
+        item: keys.claim(base_item.clone()),
+        name: keys.claim(base_name),
+        kind: keys.claim(format!("{base_item}-kind")),
+        move_up: keys.claim(base_up),
+        move_down: keys.claim(base_down),
+        visibility: keys.claim(base_vis.clone()),
+        visibility_dot: keys.claim(format!("{base_vis}-dot")),
+        lock: keys.claim(base_lock),
+        controls: keys.claim(format!("{base_item}-controls")),
+    }
+}
+
+struct TrackRenderKeys {
+    group: String,
+    header: String,
+    toggle: String,
+    clips: String,
+    empty: String,
+}
+
+fn claim_track_keys(keys: &mut KeyDisambiguator, track_id: &str) -> TrackRenderKeys {
+    let base_group = layer_track_group_key(track_id);
+    let base_toggle = layer_track_toggle_key(track_id);
+    TrackRenderKeys {
+        group: keys.claim(base_group.clone()),
+        header: keys.claim(format!("{base_group}-header")),
+        toggle: keys.claim(base_toggle),
+        clips: keys.claim(format!("{base_group}-clips")),
+        empty: keys.claim(format!("{base_group}-empty")),
+    }
+}
 
 /// Renders the interactive Left Sidebar hierarchical Layers tree panel for the active Composition
 /// (collapsible Page/Track containers, front-to-back stacking order, move up/down reorder,
@@ -67,6 +178,8 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
             );
     };
 
+    let mut keys = KeyDisambiguator::new();
+
     let mut total_args = FluentArgs::new();
     total_args.set("count", tree.total_layer_count as i64);
     let total_count_label = s.catalog.lookup_args("layers-page-count", &total_args);
@@ -111,7 +224,7 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
                 list_col = list_col.child(view_empty_box(s, "layers-empty-state", empty_hint));
             } else {
                 for page in &pages {
-                    list_col = list_col.child(view_static_page_group(s, page));
+                    list_col = list_col.child(view_static_page_group(s, page, &mut keys));
                 }
             }
         }
@@ -141,7 +254,7 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
                 list_col = list_col.child(view_empty_box(s, "layers-empty-state", empty_hint));
             } else {
                 for track in &tracks {
-                    list_col = list_col.child(view_timed_track_group(s, track));
+                    list_col = list_col.child(view_timed_track_group(s, track, &mut keys));
                 }
             }
         }
@@ -176,9 +289,14 @@ fn view_empty_box(s: &ShellState, key: &str, message: String) -> El {
         )
 }
 
-fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
+fn view_static_page_group(
+    s: &ShellState,
+    page: &LayerPageGroup,
+    keys: &mut KeyDisambiguator,
+) -> El {
     let t = s.theme;
     let page_id = page.page_id.clone();
+    let page_keys = claim_page_keys(keys, &page_id);
 
     let mut toggle_args = FluentArgs::new();
     toggle_args.set("name", page.name.clone());
@@ -196,7 +314,7 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
 
     let toggle_page_id = page_id.clone();
     let toggle_btn = el()
-        .key(layer_page_toggle_key(&page_id))
+        .key(page_keys.toggle)
         .role("button")
         .label(toggle_tip.clone())
         .help(toggle_tip)
@@ -218,9 +336,9 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
                 .color(t.text_secondary),
         );
 
-    let select_page_id = page_id.clone();
+    let select_page_id = page_id;
     let header_title_btn = row()
-        .key(format!("{}-select", layer_page_header_key(&page_id)))
+        .key(page_keys.header_select)
         .role("button")
         .label(page.name.clone())
         .focusable(true)
@@ -271,7 +389,7 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
         );
 
     let header_row = row()
-        .key(layer_page_header_key(&page_id))
+        .key(page_keys.header)
         .w_full()
         .min_w(0.0)
         .h(26.0)
@@ -292,7 +410,7 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
         .child(header_title_btn);
 
     let mut group_col = col()
-        .key(layer_page_group_key(&page_id))
+        .key(page_keys.group)
         .w_full()
         .min_w(0.0)
         .gap(4.0)
@@ -300,7 +418,7 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
 
     if !page.is_collapsed {
         let mut children_col = col()
-            .key(format!("{}-children", layer_page_group_key(&page_id)))
+            .key(page_keys.children)
             .w_full()
             .min_w(0.0)
             .pl(8.0)
@@ -310,14 +428,10 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
         let visible_entries = page.visible_layers();
         if visible_entries.is_empty() {
             let empty_page = s.catalog.lookup("layers-empty-page");
-            children_col = children_col.child(view_empty_box(
-                s,
-                &format!("{}-empty", layer_page_group_key(&page_id)),
-                empty_page,
-            ));
+            children_col = children_col.child(view_empty_box(s, &page_keys.empty, empty_page));
         } else {
             for entry in visible_entries {
-                children_col = children_col.child(view_layer_entry_card(s, entry));
+                children_col = children_col.child(view_layer_entry_card(s, entry, keys));
             }
         }
 
@@ -327,11 +441,16 @@ fn view_static_page_group(s: &ShellState, page: &LayerPageGroup) -> El {
     group_col
 }
 
-fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
+fn view_layer_entry_card(
+    s: &ShellState,
+    entry: &LayerTreeEntry,
+    keys: &mut KeyDisambiguator,
+) -> El {
     let t = s.theme;
     let comp_id = entry.composition_id.clone();
     let page_id = entry.page_id.clone();
     let layer_id = entry.layer_id.clone();
+    let layer_keys = claim_layer_keys(keys, &page_id, &layer_id);
 
     let kind_badge_text = s.catalog.lookup(entry.kind.badge_key());
     let kind_aria = s.catalog.lookup(entry.kind.label_key());
@@ -344,7 +463,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
     let select_page = page_id.clone();
     let select_layer = layer_id.clone();
     let top_row = row()
-        .key(layer_item_key(&page_id, &layer_id))
+        .key(layer_keys.item)
         .role("button")
         .label(format!("{} ({kind_aria})", entry.name))
         .focusable(true)
@@ -370,7 +489,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
         })
         .child(
             text(entry.name.clone())
-                .key(layer_name_key(&page_id, &layer_id))
+                .key(layer_keys.name)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
@@ -387,7 +506,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
                 }),
         )
         .child(
-            el().key(format!("{}-kind", layer_item_key(&page_id, &layer_id)))
+            el().key(layer_keys.kind)
                 .px(4.0)
                 .py(1.0)
                 .radius(3.0)
@@ -411,7 +530,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
     let up_layer = layer_id.clone();
     let can_up = entry.can_move_up;
     let btn_move_up = el()
-        .key(layer_move_up_key(&page_id, &layer_id))
+        .key(layer_keys.move_up)
         .role("button")
         .label(move_up_label)
         .help(move_up_tip)
@@ -461,7 +580,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
     let down_layer = layer_id.clone();
     let can_down = entry.can_move_down;
     let btn_move_down = el()
-        .key(layer_move_down_key(&page_id, &layer_id))
+        .key(layer_keys.move_down)
         .role("button")
         .label(move_down_label)
         .help(move_down_tip)
@@ -521,7 +640,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
     let vis_page = page_id.clone();
     let vis_layer = layer_id.clone();
     let btn_visibility = row()
-        .key(layer_visibility_key(&page_id, &layer_id))
+        .key(layer_keys.visibility)
         .role("button")
         .label(vis_aria)
         .help(vis_tip)
@@ -555,7 +674,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
             tx.instant();
         })
         .child(
-            el().key(format!("{}-dot", layer_visibility_key(&page_id, &layer_id)))
+            el().key(layer_keys.visibility_dot)
                 .size(5.0, 5.0)
                 .radius(3.0)
                 .fill(if entry.visible {
@@ -596,10 +715,10 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
     };
 
     let lock_comp = comp_id;
-    let lock_page = page_id.clone();
-    let lock_layer = layer_id.clone();
+    let lock_page = page_id;
+    let lock_layer = layer_id;
     let btn_lock = row()
-        .key(layer_lock_key(&page_id, &layer_id))
+        .key(layer_keys.lock)
         .role("button")
         .label(lock_aria)
         .help(lock_tip)
@@ -645,7 +764,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
         );
 
     let controls_row = row()
-        .key(format!("{}-controls", layer_item_key(&page_id, &layer_id)))
+        .key(layer_keys.controls)
         .w_full()
         .min_w(0.0)
         .h(20.0)
@@ -657,7 +776,7 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
         .child(btn_lock);
 
     col()
-        .key(format!("{}-card", layer_item_key(&page_id, &layer_id)))
+        .key(layer_keys.card)
         .w_full()
         .min_w(0.0)
         .px(5.0)
@@ -683,9 +802,14 @@ fn view_layer_entry_card(s: &ShellState, entry: &LayerTreeEntry) -> El {
         .child(controls_row)
 }
 
-fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
+fn view_timed_track_group(
+    s: &ShellState,
+    track: &TimedTrackGroup,
+    keys: &mut KeyDisambiguator,
+) -> El {
     let t = s.theme;
     let track_id = track.track_id.clone();
+    let track_keys = claim_track_keys(keys, &track_id);
 
     let kind_label = match track.kind {
         TrackKind::Video => s.catalog.lookup("timeline-track-video"),
@@ -693,11 +817,22 @@ fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
         TrackKind::Caption => s.catalog.lookup("timeline-track-captions"),
     };
 
-    let toggle_track_id = track_id.clone();
+    let mut toggle_args = FluentArgs::new();
+    toggle_args.set("name", track.name.clone());
+    let toggle_tip = if track.is_collapsed {
+        s.catalog
+            .lookup_args("layers-page-expand-tooltip", &toggle_args)
+    } else {
+        s.catalog
+            .lookup_args("layers-page-collapse-tooltip", &toggle_args)
+    };
+
+    let toggle_track_id = track_id;
     let toggle_btn = el()
-        .key(layer_track_toggle_key(&track_id))
+        .key(track_keys.toggle)
         .role("button")
-        .label(track.name.clone())
+        .label(toggle_tip.clone())
+        .help(toggle_tip)
         .focusable(true)
         .size(20.0, 20.0)
         .radius(4.0)
@@ -717,7 +852,7 @@ fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
         );
 
     let header = row()
-        .key(format!("{}-header", layer_track_group_key(&track_id)))
+        .key(track_keys.header)
         .w_full()
         .min_w(0.0)
         .h(26.0)
@@ -749,7 +884,7 @@ fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
         );
 
     let mut group_col = col()
-        .key(layer_track_group_key(&track_id))
+        .key(track_keys.group)
         .w_full()
         .min_w(0.0)
         .gap(4.0)
@@ -757,7 +892,7 @@ fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
 
     if !track.is_collapsed {
         let mut clips_col = col()
-            .key(format!("{}-clips", layer_track_group_key(&track_id)))
+            .key(track_keys.clips)
             .w_full()
             .min_w(0.0)
             .pl(8.0)
@@ -766,18 +901,15 @@ fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
 
         if track.clips.is_empty() {
             let empty_lane = s.catalog.lookup("timeline-lane-empty");
-            clips_col = clips_col.child(view_empty_box(
-                s,
-                &format!("{}-empty", layer_track_group_key(&track_id)),
-                empty_lane,
-            ));
+            clips_col = clips_col.child(view_empty_box(s, &track_keys.empty, empty_lane));
         } else {
             for clip in &track.clips {
                 let c_track = clip.track_id.clone();
                 let c_id = clip.clip_id.clone();
+                let clip_key = keys.claim(layer_clip_item_key(&clip.track_id, &clip.clip_id));
                 clips_col = clips_col.child(
                     row()
-                        .key(layer_clip_item_key(&clip.track_id, &clip.clip_id))
+                        .key(clip_key)
                         .role("button")
                         .label(clip.name.clone())
                         .focusable(true)
@@ -826,4 +958,78 @@ fn view_timed_track_group(s: &ShellState, track: &TimedTrackGroup) -> El {
     }
 
     group_col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_layer_key_vec(k: &LayerRenderKeys) -> Vec<&str> {
+        vec![
+            k.card.as_str(),
+            k.item.as_str(),
+            k.name.as_str(),
+            k.kind.as_str(),
+            k.move_up.as_str(),
+            k.move_down.as_str(),
+            k.visibility.as_str(),
+            k.visibility_dot.as_str(),
+            k.lock.as_str(),
+            k.controls.as_str(),
+        ]
+    }
+
+    #[test]
+    fn key_disambiguator_preserves_canonical_keys_and_resolves_case_and_dash_collisions() {
+        let mut keys = KeyDisambiguator::new();
+
+        // Case-folding collision: "Layer-1" vs "layer-1" on the same page
+        let first_case = claim_layer_keys(&mut keys, "page-1", "Layer-1");
+        let second_case = claim_layer_keys(&mut keys, "page-1", "layer-1");
+        assert_eq!(first_case.item, "layer-item-page-1-layer-1");
+        assert_eq!(second_case.item, "layer-item-page-1-layer-1-dup-2");
+        assert_eq!(first_case.visibility, "btn-layer-visibility-page-1-layer-1");
+        assert_eq!(
+            second_case.visibility,
+            "btn-layer-visibility-page-1-layer-1-dup-2"
+        );
+        assert_eq!(first_case.lock, "btn-layer-lock-page-1-layer-1");
+        assert_eq!(second_case.lock, "btn-layer-lock-page-1-layer-1-dup-2");
+
+        // Dash-joining collision: ("p-1", "a") vs ("p", "1-a") across pages
+        let first_join = claim_layer_keys(&mut keys, "p-1", "a");
+        let second_join = claim_layer_keys(&mut keys, "p", "1-a");
+        assert_eq!(first_join.item, "layer-item-p-1-a");
+        assert_eq!(second_join.item, "layer-item-p-1-a-dup-2");
+        assert_eq!(first_join.move_up, "btn-layer-move-up-p-1-a");
+        assert_eq!(second_join.move_up, "btn-layer-move-up-p-1-a-dup-2");
+
+        // Confirm every single emitted key across all 4 entries is globally unique
+        let mut all = Vec::new();
+        all.extend(collect_layer_key_vec(&first_case));
+        all.extend(collect_layer_key_vec(&second_case));
+        all.extend(collect_layer_key_vec(&first_join));
+        all.extend(collect_layer_key_vec(&second_join));
+        let unique: HashSet<&str> = all.iter().copied().collect();
+        assert_eq!(all.len(), unique.len(), "all emitted keys must be unique");
+    }
+
+    #[test]
+    fn key_disambiguator_resolves_colliding_page_and_track_ids() {
+        let mut keys = KeyDisambiguator::new();
+
+        let p1 = claim_page_keys(&mut keys, "Page-1");
+        let p2 = claim_page_keys(&mut keys, "page-1");
+        assert_eq!(p1.group, "layer-page-group-page-1");
+        assert_eq!(p2.group, "layer-page-group-page-1-dup-2");
+        assert_eq!(p1.toggle, "btn-layer-page-toggle-page-1");
+        assert_eq!(p2.toggle, "btn-layer-page-toggle-page-1-dup-2");
+
+        let t1 = claim_track_keys(&mut keys, "Track:1");
+        let t2 = claim_track_keys(&mut keys, "track-1");
+        assert_eq!(t1.group, "layer-track-group-track-1");
+        assert_eq!(t2.group, "layer-track-group-track-1-dup-2");
+        assert_eq!(t1.toggle, "btn-layer-track-toggle-track-1");
+        assert_eq!(t2.toggle, "btn-layer-track-toggle-track-1-dup-2");
+    }
 }

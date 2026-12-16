@@ -657,6 +657,7 @@ impl ShellState {
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
+                    self.layers_panel.reset();
                 }
                 if self.chat_bootstrapped && new_dir.is_some() {
                     self.bridge.send_async(BridgeCommand::LoadChatState {
@@ -1076,6 +1077,7 @@ impl ShellState {
                 self.selected_composition_id = None;
                 self.selected_page_id = None;
                 self.selected_timeline_clip = None;
+                self.layers_panel.reset();
             }
         }
         let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
@@ -1212,8 +1214,11 @@ impl ShellState {
         } else {
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
-            self.layers_panel
-                .reconcile_with_project(proj, self.selected_composition_id.as_deref());
+            let active_comp_id = self.active_composition_id();
+            if let Some(mirror) = self.active_mirror.as_ref() {
+                self.layers_panel
+                    .reconcile_with_project(mirror.project(), active_comp_id.as_deref());
+            }
         }
 
         self.refresh_active_safe_zone_preset();
@@ -1353,6 +1358,7 @@ impl ShellState {
         self.canvas_manipulation.clear_selection();
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
+        self.layers_panel.reset();
         self.refresh_active_canvas();
     }
 
@@ -1461,6 +1467,9 @@ impl ShellState {
             self.pending_layer_preview = None;
             self.layout.selection_mut().selected_layer_id = None;
             self.refresh_active_canvas();
+        }
+        if self.canvas_manipulation.is_dragging() {
+            self.restore_committed_canvas_scene();
         }
         let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
         if let Some((_, _, page)) = resolve_active_static_page(
@@ -6618,7 +6627,11 @@ mod tests {
     use super::*;
     use crate::chat::{ChatThread, ChatTurnStatus};
     use crate::daemon::ChatPromptAck;
-    use zonda_doc::Project;
+    use zonda_doc::{
+        ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind, Page,
+        Project, TextAlignment, TextStyle, Timeline, Track, TrackKind,
+    };
+    use zonda_time::FrameRate;
 
     fn make_test_mirror(dir: &Path, title: &str) -> ReadOnlyMirror {
         let project = Project::new(title, "2026-12-15T00:00:00Z").expect("test project");
@@ -6810,5 +6823,247 @@ mod tests {
         assert_eq!(state.chat_preview_cache.pixel_len(), 0);
         assert_eq!(state.chat_preview_cache.failed_len(), 0);
         assert_eq!(state.chat_preview_cache.in_flight_len(), 0);
+    }
+
+    fn make_text_layer(id: &str, name: &str, x: f32, y: f32) -> Layer {
+        Layer {
+            id: id.to_string(),
+            name: name.to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x,
+                y,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: name.to_string(),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "sans-serif".to_string(),
+                    font_size: 20.0,
+                    font_weight: 600,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: Some(180.0),
+                },
+            },
+        }
+    }
+
+    fn make_two_deliverable_shared_page_id_project() -> Project {
+        let mut project = Project::new("TwoDeliv", "2026-12-16T00:00:00Z").expect("project");
+        for (comp_id, deliv_id, name) in [
+            ("comp-a", "deliv-a", "Deck A"),
+            ("comp-b", "deliv-b", "Deck B"),
+        ] {
+            project.compositions.insert(
+                comp_id.to_string(),
+                Composition {
+                    id: comp_id.to_string(),
+                    name: name.to_string(),
+                    body: CompositionKind::Static {
+                        pages: vec![Page {
+                            id: "page-1".to_string(),
+                            name: format!("{name} Slide 1"),
+                            width: 320,
+                            height: 240,
+                            background: ColorRgba::from_u8(20, 24, 30, 255),
+                            layers: vec![
+                                make_text_layer("layer-a", "Layer A", 120.0, 100.0),
+                                make_text_layer("layer-b", "Layer B", 200.0, 140.0),
+                            ],
+                        }],
+                    },
+                },
+            );
+            project.deliverables.insert(
+                deliv_id.to_string(),
+                Deliverable {
+                    id: deliv_id.to_string(),
+                    name: name.to_string(),
+                    composition_id: comp_id.to_string(),
+                    format: ExportFormat::Png,
+                    width: 320,
+                    height: 240,
+                    copy_docs: Vec::new(),
+                },
+            );
+        }
+        project
+    }
+
+    #[test]
+    fn layers_panel_resets_across_deliverable_switches_and_connected_project_switch() {
+        let mut state = make_disconnected_shell(None);
+        let proj_a = make_two_deliverable_shared_page_id_project();
+        state.active_mirror = Some(ReadOnlyMirror::from_parts(
+            PathBuf::from("/tmp/proj-a"),
+            0,
+            proj_a.clone(),
+        ));
+        state.refresh_active_canvas();
+        assert_eq!(
+            state.layout.selection().selected_deliverable_id.as_deref(),
+            Some("deliv-a")
+        );
+
+        // Collapse "page-1" on deliv-a, then switch to deliv-b which also uses "page-1"
+        state.toggle_layer_container_collapsed("page-1".to_string());
+        assert!(state.layers_panel.is_collapsed("page-1"));
+
+        state.select_deliverable("deliv-b".to_string());
+        assert_eq!(
+            state.layout.selection().selected_deliverable_id.as_deref(),
+            Some("deliv-b")
+        );
+        assert!(
+            !state.layers_panel.is_collapsed("page-1"),
+            "switching deliverables with identical page IDs must reset stale collapse state"
+        );
+
+        // Collapse "page-1" on deliv-b, then trigger deliverable change via refresh_active_canvas
+        state.toggle_layer_container_collapsed("page-1".to_string());
+        assert!(state.layers_panel.is_collapsed("page-1"));
+        state.deliverables_panel.set_pending_select("deliv-a".to_string());
+        state.refresh_active_canvas();
+        assert_eq!(
+            state.layout.selection().selected_deliverable_id.as_deref(),
+            Some("deliv-a")
+        );
+        assert!(
+            !state.layers_panel.is_collapsed("page-1"),
+            "refresh_active_canvas deliverable switch must reset stale collapse state"
+        );
+
+        // Collapse "page-1" on proj-a, then handle BridgeEvent::Connected pointing to proj-b
+        state.toggle_layer_container_collapsed("page-1".to_string());
+        assert!(state.layers_panel.is_collapsed("page-1"));
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 1234,
+            port: 0,
+            recent_projects: Vec::new(),
+            active_mirror: Some(ReadOnlyMirror::from_parts(
+                PathBuf::from("/tmp/proj-b"),
+                0,
+                proj_a,
+            )),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            snapshots: None,
+        });
+        assert!(
+            !state.layers_panel.is_collapsed("page-1"),
+            "BridgeEvent::Connected with a new project dir must reset stale collapse state"
+        );
+
+        // Fallback timed branch (empty timed timeline where VideoPlaybackController::open_for_project returns None)
+        let mut timed_proj = Project::new("TimedEmpty", "2026-12-16T00:00:00Z").expect("project");
+        timed_proj.compositions.insert(
+            "comp-timed".to_string(),
+            Composition {
+                id: "comp-timed".to_string(),
+                name: "Timed Cut".to_string(),
+                body: CompositionKind::Timed {
+                    timeline: Timeline {
+                        width: 1920,
+                        height: 1080,
+                        background: ColorRgba::from_u8(16, 18, 22, 255),
+                        frame_rate: FrameRate::FPS_30,
+                        duration: Ticks::from_seconds(5).expect("5s"),
+                        tracks: vec![Track {
+                            id: "track-empty".to_string(),
+                            name: "Overlay".to_string(),
+                            kind: TrackKind::Overlay,
+                            visible: true,
+                            clips: Vec::new(),
+                        }],
+                    },
+                },
+            },
+        );
+        timed_proj.deliverables.insert(
+            "deliv-timed".to_string(),
+            Deliverable {
+                id: "deliv-timed".to_string(),
+                name: "Timed Cut".to_string(),
+                composition_id: "comp-timed".to_string(),
+                format: ExportFormat::Mp4,
+                width: 1920,
+                height: 1080,
+                copy_docs: Vec::new(),
+            },
+        );
+
+        state.active_mirror = Some(ReadOnlyMirror::from_parts(
+            PathBuf::from("/tmp/proj-timed"),
+            0,
+            timed_proj,
+        ));
+        state.layout.selection_mut().selected_deliverable_id = Some("deliv-timed".to_string());
+        state.selected_composition_id = None;
+        state.layers_panel.set_collapsed("track-empty", true);
+        state.layers_panel.set_collapsed("stale-id", true);
+        state.refresh_active_canvas();
+        assert!(
+            state.layers_panel.is_collapsed("track-empty"),
+            "fallback timed branch must preserve valid container collapse state using active_composition_id"
+        );
+        assert!(
+            !state.layers_panel.is_collapsed("stale-id"),
+            "fallback timed branch must prune stale container IDs"
+        );
+    }
+
+    #[test]
+    fn select_layer_from_tree_during_same_page_canvas_drag_restores_committed_scene() {
+        let mut state = make_disconnected_shell(None);
+        let proj = make_two_deliverable_shared_page_id_project();
+        state.active_mirror = Some(ReadOnlyMirror::from_parts(
+            PathBuf::from("/tmp/proj-drag"),
+            0,
+            proj,
+        ));
+        state.refresh_active_canvas();
+
+        let (proj_ref, active, page) = state.active_static_page().expect("active page");
+        let comp_id = active.composition_id.clone();
+        let page_clone = page.clone();
+        let proj_clone = proj_ref.clone();
+
+        // Arm an active canvas drag on layer-a and apply a live preview transform
+        let hit = state
+            .canvas_manipulation
+            .pointer_down(&proj_clone, &comp_id, &page_clone, [120.0, 100.0]);
+        assert_eq!(hit.as_deref(), Some("layer-a"));
+        let preview_xf = state
+            .canvas_manipulation
+            .pointer_move([170.0, 135.0])
+            .expect("preview transform");
+        state.apply_live_canvas_preview("layer-a", preview_xf);
+        assert!(state.canvas_manipulation.is_dragging());
+        assert_ne!(
+            state.active_static_canvas.as_ref().expect("active").scene,
+            *state.base_static_scene.as_ref().expect("base"),
+            "live drag preview must mutate active scene relative to committed base scene"
+        );
+
+        // Selecting another layer on the SAME page via the Layers tree must restore committed scene
+        state.select_layer_from_tree("page-1".to_string(), "layer-b".to_string());
+        assert!(!state.canvas_manipulation.is_dragging());
+        assert_eq!(state.canvas_manipulation.selected_layer_id(), Some("layer-b"));
+        assert_eq!(
+            state.layout.selection().selected_layer_id.as_deref(),
+            Some("layer-b")
+        );
+        assert_eq!(
+            state.active_static_canvas.as_ref().expect("active").scene,
+            *state.base_static_scene.as_ref().expect("base"),
+            "select_layer_from_tree during same-page drag must restore committed scene"
+        );
     }
 }
