@@ -392,7 +392,7 @@ pub struct CommandRegistryResponse {
 }
 
 /// Origin classification of a Time Travel Snapshot in `.zonda/history.db`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeTravelSnapshotKind {
     Named,

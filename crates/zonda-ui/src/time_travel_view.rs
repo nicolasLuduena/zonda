@@ -109,6 +109,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
             let card_key = (
                 idx,
                 snap.snapshot_id.as_str(),
+                snap.kind,
                 snap.revision,
                 snap.label.as_str(),
                 snap.uncompressed_bytes,
@@ -171,9 +172,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         view_drawer_header(s, drawer_title.clone())
     });
     let create_key = (
-        s.time_travel_label_input.text.as_str(),
-        s.time_travel_label_input.anchor,
-        s.time_travel_label_input.focus,
+        &s.time_travel_label_input,
         s.active_mirror.is_some(),
         locale,
     );

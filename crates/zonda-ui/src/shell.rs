@@ -336,6 +336,7 @@ pub(crate) struct ShellState {
     pub(crate) copy_doc_metrics_cache: RefCell<CopyDocMetricsCache>,
     pending_select_copy_doc_id: Option<String>,
     pending_copy_notice: Option<PendingCopyNotice>,
+    copy_doc_tx_in_flight: bool,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
@@ -431,6 +432,15 @@ impl ViewportHost for ShellState {
 
     fn viewport_site_metrics_slot(&self) -> Option<Arc<Mutex<Option<ViewportEffectSiteMetrics>>>> {
         Some(Arc::clone(&self.viewport_site_metrics))
+    }
+
+    fn has_pending_deferred_work(&self) -> bool {
+        self.pending_canvas_refresh
+            || !self.pending_timeline_cache_jobs.is_empty()
+            || self
+                .video_playback
+                .as_ref()
+                .is_some_and(VideoPlaybackController::has_deferred_open)
     }
 }
 
@@ -537,6 +547,7 @@ impl ShellState {
             copy_doc_metrics_cache: RefCell::new(CopyDocMetricsCache::default()),
             pending_select_copy_doc_id: None,
             pending_copy_notice: None,
+            copy_doc_tx_in_flight: false,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
@@ -731,6 +742,7 @@ impl ShellState {
                 self.transcript_panel.set_cut_pending(false);
                 self.pending_transcript_cut = None;
                 self.transcript_undo_pending = false;
+                self.copy_doc_tx_in_flight = false;
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -812,6 +824,7 @@ impl ShellState {
                 self.pending_layer_preview = None;
                 self.pending_select_copy_doc_id = None;
                 self.pending_copy_notice = None;
+                self.copy_doc_tx_in_flight = false;
                 self.copy_doc_edit_pending_sync = false;
             }
             BridgeEvent::ProjectsUpdated {
@@ -882,6 +895,7 @@ impl ShellState {
                     self.copy_doc_edit_pending_sync = false;
                     self.pending_select_copy_doc_id = None;
                     self.pending_copy_notice = None;
+                    self.copy_doc_tx_in_flight = false;
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
@@ -1054,6 +1068,7 @@ impl ShellState {
                     ));
                 }
                 self.transcript_undo_pending = false;
+                self.copy_doc_tx_in_flight = false;
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -1181,6 +1196,7 @@ impl ShellState {
                     .lookup_args("time-travel-restored-notice", &args);
                 self.time_travel.set_notice(Some(notice));
                 self.pending_copy_notice = None;
+                self.copy_doc_tx_in_flight = false;
                 force_copy_sync = true;
             }
             BridgeEvent::ExportJobsLoaded { jobs } => {
@@ -1445,6 +1461,13 @@ impl ShellState {
                 if kind == BridgeActionErrorKind::Undo {
                     self.transcript_undo_pending = false;
                 }
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::Transaction
+                        | BridgeActionErrorKind::InstantiateCopyTemplate
+                ) {
+                    self.copy_doc_tx_in_flight = false;
+                }
                 let localized_reason = if matches!(
                     kind,
                     BridgeActionErrorKind::FetchSkills | BridgeActionErrorKind::ToggleSkill
@@ -1581,6 +1604,7 @@ impl ShellState {
     }
 
     fn refresh_active_canvas(&mut self) {
+        self.pending_canvas_refresh = false;
         let Some(mirror) = self.active_mirror.as_ref() else {
             self.deliverables_panel.reset();
             self.layers_panel.reset();
@@ -3372,6 +3396,9 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_save_copy_doc(&mut self) {
+        if self.copy_doc_tx_in_flight {
+            return;
+        }
         self.force_sync_copy_doc_draft_from_input();
         if !self.copy_doc_editor.is_dirty() {
             return;
@@ -3391,6 +3418,7 @@ impl ShellState {
                     path,
                     expected_content,
                 });
+                self.copy_doc_tx_in_flight = true;
                 self.bridge
                     .send_async(BridgeCommand::DispatchTx { transaction: tx });
             }
@@ -3423,6 +3451,9 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_copy_doc(&mut self) {
+        if self.copy_doc_tx_in_flight {
+            return;
+        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -3457,6 +3488,7 @@ impl ShellState {
                 self.copy_doc_editor.set_status_notice(None);
                 self.pending_copy_notice = None;
                 self.pending_select_copy_doc_id = Some(doc.id);
+                self.copy_doc_tx_in_flight = true;
                 self.bridge
                     .send_async(BridgeCommand::DispatchTx { transaction: tx });
             }
@@ -3475,6 +3507,9 @@ impl ShellState {
         platform_id: String,
         template_name: String,
     ) {
+        if self.copy_doc_tx_in_flight {
+            return;
+        }
         let active_doc_id = self
             .copy_doc_editor
             .active_copy_doc_id()
@@ -3485,6 +3520,7 @@ impl ShellState {
         self.copy_doc_editor.set_status_notice(None);
         self.error_banner = None;
         self.pending_copy_notice = Some(PendingCopyNotice::TemplateInserted { template_name });
+        self.copy_doc_tx_in_flight = true;
         self.bridge.send_async(BridgeCommand::InstantiateCopyTemplate {
             deliverable_id,
             template_id,
@@ -4036,7 +4072,13 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
         s.refresh_active_canvas();
         changed = true;
     }
-    if !s.pending_timeline_cache_jobs.is_empty() && !changed {
+    if !s.pending_timeline_cache_jobs.is_empty()
+        && !changed
+        && !s
+            .video_playback
+            .as_ref()
+            .is_some_and(VideoPlaybackController::has_deferred_open)
+    {
         let jobs = std::mem::take(&mut s.pending_timeline_cache_jobs);
         s.timeline_cache_worker.submit_jobs(jobs);
     }
@@ -4937,12 +4979,8 @@ fn view_resources_pane(s: &ShellState, width: f32) -> El {
         let switcher_key = (
             switcher_hasher.finish(),
             s.active_mirror.as_ref().map(|m| m.project_dir()),
-            s.new_project_input.text.as_str(),
-            s.new_project_input.anchor,
-            s.new_project_input.focus,
-            s.open_folder_input.text.as_str(),
-            s.open_folder_input.anchor,
-            s.open_folder_input.focus,
+            &s.new_project_input,
+            &s.open_folder_input,
             s.catalog.resolved_locale(),
             width.to_bits(),
         );
@@ -5192,10 +5230,6 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         let chat_memo_key = (
             s.chat.revision(),
             s.chat_preview_cache.revision(),
-            s.chat_submit_pending,
-            s.chat_input.text.as_str(),
-            s.chat_input.anchor,
-            s.chat_input.focus,
             s.catalog.active_locale(),
             s.active_mirror.as_ref().map(|m| m.project_dir()),
             s.layout.mode(),
@@ -7854,36 +7888,23 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
             )
     }));
 
-    // Pre-warm cold overlay/drawer/timeline/copy-editor font sizes into Rune's glyph atlas on
+    // Pre-warm only the cold overlay/drawer/timeline font sizes into Rune's glyph atlas on
     // startup frame 0 only (`!s.glyph_warmup_done`), then unmount on frame 1 so steady-state
-    // frames carry zero hidden warmup instances while every interaction stays inside 8.33 ms.
+    // frames carry zero hidden warmup instances without overflowing the glyph atlas.
     if !s.glyph_warmup_done {
         root = root.child(rune::memo("palette-glyph-warmup", 0u8, || {
-            const WARMUP_SANS_A: &str =
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-            const WARMUP_SANS_B: &str =
-                ":.-+/(),[]%áéíóúñüÁÉÍÓÚÑÜ¿¡–—…←↑→↓·↵× ";
+            const WARMUP_SANS: &str =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:.-+/()áéíóúñ¿¡· ";
             const WARMUP_MONO: &str =
-                "0123456789:.-+/()#_·× ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                "0123456789:.-+/()#_·ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
             let mut warmup = el()
                 .key("palette-glyph-warmup")
                 .absolute(0.0, 0.0)
                 .size(720.0, 24.0)
                 .a11y_hidden();
             for (idx, font) in [
-                DirectionCTheme::sans(9.5, 400.0),
-                DirectionCTheme::sans(9.5, 600.0),
-                DirectionCTheme::sans(9.5, 700.0),
-                DirectionCTheme::sans(10.0, 400.0),
-                DirectionCTheme::sans(10.0, 500.0),
-                DirectionCTheme::sans(10.0, 600.0),
-                DirectionCTheme::sans(10.0, 700.0),
-                DirectionCTheme::sans(10.5, 400.0),
-                DirectionCTheme::sans(10.5, 500.0),
-                DirectionCTheme::sans(10.5, 600.0),
                 DirectionCTheme::sans(11.0, 400.0),
                 DirectionCTheme::sans(11.0, 600.0),
-                DirectionCTheme::sans(11.5, 400.0),
                 DirectionCTheme::sans(11.5, 500.0),
                 DirectionCTheme::sans(11.5, 600.0),
                 DirectionCTheme::sans(12.0, 400.0),
@@ -7891,49 +7912,29 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                 DirectionCTheme::sans(12.5, 600.0),
                 DirectionCTheme::sans(13.0, 500.0),
                 DirectionCTheme::sans(13.0, 600.0),
-                DirectionCTheme::sans(13.5, 600.0),
                 DirectionCTheme::sans(14.0, 500.0),
                 DirectionCTheme::sans(14.5, 600.0),
             ]
             .into_iter()
             .enumerate()
             {
-                warmup = warmup
-                    .child(
-                        text(WARMUP_SANS_A)
-                            .key(format!("glyph-warmup-sa-{idx}"))
-                            .absolute(0.0, 0.0)
-                            .w(720.0)
-                            .truncate()
-                            .font(font)
-                            .color(Color::TRANSPARENT)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(WARMUP_SANS_B)
-                            .key(format!("glyph-warmup-sb-{idx}"))
-                            .absolute(0.0, 0.0)
-                            .w(720.0)
-                            .truncate()
-                            .font(font)
-                            .color(Color::TRANSPARENT)
-                            .a11y_hidden(),
-                    );
+                warmup = warmup.child(
+                    text(WARMUP_SANS)
+                        .key(format!("glyph-warmup-s-{idx}"))
+                        .absolute(0.0, 0.0)
+                        .w(720.0)
+                        .truncate()
+                        .font(font)
+                        .color(Color::TRANSPARENT)
+                        .a11y_hidden(),
+                );
             }
             for (idx, font) in [
-                DirectionCTheme::mono_tabular(8.5, 600.0),
-                DirectionCTheme::mono_tabular(9.0, 500.0),
-                DirectionCTheme::mono_tabular(9.0, 600.0),
                 DirectionCTheme::mono_tabular(9.5, 500.0),
                 DirectionCTheme::mono_tabular(9.5, 600.0),
-                DirectionCTheme::mono_tabular(9.5, 700.0),
                 DirectionCTheme::mono_tabular(10.0, 400.0),
                 DirectionCTheme::mono_tabular(10.0, 500.0),
                 DirectionCTheme::mono_tabular(10.0, 600.0),
-                DirectionCTheme::mono_tabular(10.0, 700.0),
-                DirectionCTheme::mono_tabular(10.5, 500.0),
-                DirectionCTheme::mono_tabular(10.5, 600.0),
-                DirectionCTheme::mono_tabular(11.0, 400.0),
                 DirectionCTheme::mono_tabular(11.0, 600.0),
                 DirectionCTheme::mono_tabular(14.0, 600.0),
             ]
@@ -7951,7 +7952,16 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                         .a11y_hidden(),
                 );
             }
-            warmup
+            warmup.child(
+                text(">")
+                    .key("glyph-warmup-prompt")
+                    .absolute(0.0, 0.0)
+                    .w(24.0)
+                    .truncate()
+                    .font(DirectionCTheme::mono_tabular(15.0, 700.0))
+                    .color(Color::TRANSPARENT)
+                    .a11y_hidden(),
+            )
         }));
     }
 
@@ -9468,5 +9478,236 @@ mod tests {
         assert_eq!(state.transcript_panel.notice(), None);
         assert_eq!(state.transcript_panel.error(), None);
         assert_eq!(state.pending_transcript_cut, None);
+    }
+
+    #[test]
+    fn viewport_host_has_pending_deferred_work_tracks_canvas_cache_and_video_deferral() {
+        use crate::timeline_cache::{ClipVisualKind, TimelineCacheContentKey, TimelineCacheJob};
+
+        let mirror = build_test_mirror(1, "Initial", "Script", true);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+        assert!(
+            !state.has_pending_deferred_work(),
+            "idle shell must not report pending deferred work"
+        );
+
+        // 1. pending_canvas_refresh sets deferred work and refresh_active_canvas clears it.
+        state.pending_canvas_refresh = true;
+        assert!(state.has_pending_deferred_work());
+        state.refresh_active_canvas();
+        assert!(!state.pending_canvas_refresh);
+        assert!(!state.has_pending_deferred_work());
+
+        // select_deliverable also clears pending_canvas_refresh via refresh_active_canvas.
+        state.pending_canvas_refresh = true;
+        assert!(state.has_pending_deferred_work());
+        state.select_deliverable("deliv-other".to_string());
+        assert!(!state.pending_canvas_refresh);
+        assert!(!state.has_pending_deferred_work());
+
+        // 2. pending_timeline_cache_jobs sets deferred work until drained.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root")
+            .join("tests")
+            .join("fixtures")
+            .join("v1_bt709_quads.mp4");
+        let media = zonda_doc::SmartMedia {
+            id: "m1".to_string(),
+            kind: zonda_doc::MediaKind::Video,
+            storage: zonda_doc::MediaStorage::PathReference,
+            asset_path: fixture.to_string_lossy().into_owned(),
+            sha256: "a".repeat(64),
+            size_bytes: 1024,
+            width: 320,
+            height: 180,
+            duration: Some(zonda_time::Ticks::from_seconds(2).expect("2s")),
+        };
+        state.pending_timeline_cache_jobs.push(TimelineCacheJob {
+            key: TimelineCacheContentKey {
+                project_dir: PathBuf::from("/tmp/test-proj"),
+                media_id: "m1".to_string(),
+                media_sha256: "a".repeat(64),
+                kind: ClipVisualKind::VideoFilmstrip,
+                source_in: zonda_time::Ticks::ZERO,
+                source_duration: zonda_time::Ticks::from_seconds(2).expect("2s"),
+            },
+            media: media.clone(),
+        });
+        assert!(state.has_pending_deferred_work());
+        state.pending_timeline_cache_jobs.clear();
+        assert!(!state.has_pending_deferred_work());
+
+        // 3. VideoPlaybackController with deferred open sets deferred work until ticked past deferral.
+        let mut timed_proj =
+            zonda_doc::Project::new("Timed Deferred", "2026-12-16T00:00:00Z").expect("proj");
+        timed_proj.media.insert("m1".to_string(), media);
+        timed_proj.compositions.insert(
+            "comp-v".to_string(),
+            zonda_doc::Composition {
+                id: "comp-v".to_string(),
+                name: "Reel".to_string(),
+                body: zonda_doc::CompositionKind::Timed {
+                    timeline: zonda_doc::Timeline {
+                        width: 320,
+                        height: 180,
+                        background: zonda_doc::ColorRgba::from_u8(0, 0, 0, 255),
+                        frame_rate: zonda_time::FrameRate::FPS_30,
+                        duration: zonda_time::Ticks::from_seconds(2).expect("2s"),
+                        tracks: vec![zonda_doc::Track {
+                            id: "t1".to_string(),
+                            name: "V1".to_string(),
+                            kind: zonda_doc::TrackKind::Video,
+                            visible: true,
+                            clips: vec![zonda_doc::Clip {
+                                id: "c1".to_string(),
+                                name: "Clip 1".to_string(),
+                                media_id: "m1".to_string(),
+                                timeline_in: zonda_time::Ticks::ZERO,
+                                duration: zonda_time::Ticks::from_seconds(2).expect("2s"),
+                                source_in: zonda_time::Ticks::ZERO,
+                                playback_rate: zonda_time::Rational::ONE,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                            }],
+                        }],
+                    },
+                },
+            },
+        );
+        let controller = VideoPlaybackController::open_for_project_with_settle(
+            Path::new("/tmp/test-proj"),
+            &timed_proj,
+            1,
+            None,
+            Some("comp-v"),
+            zonda_time::Ticks::ZERO,
+            false,
+            WakeupSlot::new(),
+            true,
+            false,
+        )
+        .expect("timed controller");
+        state.video_playback = Some(controller);
+        assert!(state.has_pending_deferred_work());
+        state
+            .video_playback
+            .as_mut()
+            .expect("vp")
+            .tick(&timed_proj, 0.0);
+        assert!(state.has_pending_deferred_work());
+        state
+            .video_playback
+            .as_mut()
+            .expect("vp")
+            .tick(&timed_proj, 0.016);
+        assert!(!state.has_pending_deferred_work());
+    }
+
+    #[test]
+    fn copy_doc_tx_in_flight_blocks_double_submit_and_clears_on_completion_or_error() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        assert!(!state.copy_doc_tx_in_flight);
+
+        // Save sets copy_doc_tx_in_flight and dispatches 1 command.
+        state.copy_doc_edit.text = "Draft v2".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        state.trigger_save_copy_doc();
+        assert!(state.copy_doc_tx_in_flight);
+        assert_eq!(rec.drain_commands().len(), 1);
+
+        // While in flight, Save / Create / Insert Template are all blocked.
+        state.copy_doc_edit.text = "Draft v3".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        state.trigger_save_copy_doc();
+        state.trigger_create_copy_doc();
+        state.trigger_insert_copy_template(
+            "deliv-social".to_string(),
+            "tiktok-hook".to_string(),
+            "tiktok".to_string(),
+            "TikTok".to_string(),
+        );
+        assert!(
+            rec.drain_commands().is_empty(),
+            "in-flight guard must block duplicate Copy Doc transactions"
+        );
+        assert_eq!(state.pending_select_copy_doc_id, None);
+
+        // Unrelated ActionError does not clear copy_doc_tx_in_flight.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::FetchPlugins,
+            reason: "unrelated".to_string(),
+        });
+        assert!(state.copy_doc_tx_in_flight);
+
+        // ActionError::Transaction clears copy_doc_tx_in_flight.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::Transaction,
+            reason: "tx failed".to_string(),
+        });
+        assert!(!state.copy_doc_tx_in_flight);
+
+        // Insert template sets guard; ActionError::InstantiateCopyTemplate clears it.
+        state.trigger_insert_copy_template(
+            "deliv-social".to_string(),
+            "tiktok-hook".to_string(),
+            "tiktok".to_string(),
+            "TikTok".to_string(),
+        );
+        assert!(state.copy_doc_tx_in_flight);
+        assert_eq!(rec.drain_commands().len(), 1);
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::InstantiateCopyTemplate,
+            reason: "template failed".to_string(),
+        });
+        assert!(!state.copy_doc_tx_in_flight);
+
+        // Create sets guard; MirrorSynced clears it.
+        state.trigger_create_copy_doc();
+        assert!(state.copy_doc_tx_in_flight);
+        assert_eq!(rec.drain_commands().len(), 1);
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: build_test_mirror(2, "Draft v2", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+            transcript_cut_request_id: None,
+        });
+        assert!(!state.copy_doc_tx_in_flight);
+
+        // SnapshotRestored clears guard.
+        state.copy_doc_tx_in_flight = true;
+        state.apply_bridge_event(BridgeEvent::SnapshotRestored {
+            mirror: build_test_mirror(3, "Initial", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshot_id: "snap-1".to_string(),
+        });
+        assert!(!state.copy_doc_tx_in_flight);
+
+        // Project switch (ProjectsUpdated with different dir) clears guard.
+        state.copy_doc_tx_in_flight = true;
+        let other_dir = PathBuf::from("/tmp/copy-doc-other-proj");
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&other_dir, "Other")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(!state.copy_doc_tx_in_flight);
+
+        // Disconnected clears guard.
+        state.copy_doc_tx_in_flight = true;
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "offline".to_string(),
+        });
+        assert!(!state.copy_doc_tx_in_flight);
     }
 }

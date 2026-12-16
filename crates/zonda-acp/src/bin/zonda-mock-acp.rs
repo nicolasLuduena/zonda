@@ -1487,6 +1487,55 @@ fn run_mcp_script_workflow(
     }
 }
 
+fn load_script_json(script_path: &std::path::Path) -> Result<Value, String> {
+    let meta = fs::symlink_metadata(script_path).map_err(|e| {
+        format!(
+            "failed reading script metadata `{}`: {e}",
+            script_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "script path `{}` must not be a symlink",
+            script_path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "script path `{}` is not a regular file",
+            script_path.display()
+        ));
+    }
+    let file = fs::File::open(script_path)
+        .map_err(|e| format!("failed opening script `{}`: {e}", script_path.display()))?;
+    let file_meta = file.metadata().map_err(|e| {
+        format!(
+            "failed inspecting open script `{}`: {e}",
+            script_path.display()
+        )
+    })?;
+    if !file_meta.is_file() {
+        return Err(format!(
+            "script path `{}` is not a regular file",
+            script_path.display()
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_SCRIPT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("failed reading script `{}`: {e}", script_path.display()))?;
+    if raw_bytes.len() as u64 > MAX_SCRIPT_FILE_BYTES {
+        return Err(format!(
+            "script file exceeds maximum {} bytes",
+            MAX_SCRIPT_FILE_BYTES
+        ));
+    }
+    let raw_script = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("non-UTF-8 script `{}`: {e}", script_path.display()))?;
+    serde_json::from_str(&raw_script)
+        .map_err(|e| format!("invalid script JSON `{}`: {e}", script_path.display()))
+}
+
 fn execute_mcp_script(
     out: &mut impl Write,
     ctx: &McpScriptCtx<'_>,
@@ -1495,21 +1544,7 @@ fn execute_mcp_script(
     let script_path = ctx
         .script_path
         .ok_or_else(|| "missing --script <path> CLI argument for [mcp-script]".to_string())?;
-    let meta = fs::metadata(script_path)
-        .map_err(|e| format!("failed reading script metadata `{}`: {e}", script_path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("script path `{}` is not a file", script_path.display()));
-    }
-    if meta.len() > MAX_SCRIPT_FILE_BYTES {
-        return Err(format!(
-            "script file exceeds maximum {} bytes",
-            MAX_SCRIPT_FILE_BYTES
-        ));
-    }
-    let raw_script = fs::read_to_string(script_path)
-        .map_err(|e| format!("failed reading script `{}`: {e}", script_path.display()))?;
-    let script: Value = serde_json::from_str(&raw_script)
-        .map_err(|e| format!("invalid script JSON `{}`: {e}", script_path.display()))?;
+    let script = load_script_json(script_path)?;
 
     // 1. Validate required ACP session context (active .md Skills, Brand Kit, locale).
     if let Some(req_ctx) = script.get("require_context") {
@@ -1718,4 +1753,69 @@ fn execute_mcp_script(
         "Completed scripted ACP turn ({} MCP step(s)).",
         steps.len()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_script_json_accepts_valid_regular_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("script.json");
+        fs::write(&path, r#"{"steps":[]}"#)?;
+        let parsed = load_script_json(&path)?;
+        assert_eq!(parsed, json!({ "steps": [] }));
+        Ok(())
+    }
+
+    #[test]
+    fn load_script_json_rejects_oversized_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("oversized.json");
+        let oversized = vec![b' '; (MAX_SCRIPT_FILE_BYTES as usize) + 1];
+        fs::write(&path, oversized)?;
+        let Err(err) = load_script_json(&path) else {
+            return Err("oversized file must be rejected".into());
+        };
+        assert!(
+            err.contains("exceeds maximum"),
+            "unexpected error for oversized script: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_script_json_rejects_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let Err(err) = load_script_json(dir.path()) else {
+            return Err("directory must be rejected".into());
+        };
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error for directory: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_script_json_rejects_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let target = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        fs::write(&target, r#"{"steps":[]}"#)?;
+        symlink(&target, &link)?;
+        let Err(err) = load_script_json(&link) else {
+            return Err("symlink must be rejected".into());
+        };
+        assert!(
+            err.contains("must not be a symlink"),
+            "unexpected error for symlink: {err}"
+        );
+        Ok(())
+    }
 }

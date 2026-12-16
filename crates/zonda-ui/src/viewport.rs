@@ -65,6 +65,10 @@ pub trait ViewportHost: 'static {
     fn viewport_site_metrics_slot(&self) -> Option<Arc<Mutex<Option<ViewportEffectSiteMetrics>>>> {
         None
     }
+
+    fn has_pending_deferred_work(&self) -> bool {
+        false
+    }
 }
 
 /// Resolves the active static [`zonda_doc::Composition`] from `project` if one is active.
@@ -438,6 +442,7 @@ pub struct ViewportCompositor {
     uploaded_video_key: Option<(String, String)>,
     has_uploaded_video_frame: bool,
     is_playing: bool,
+    has_deferred_work: bool,
     last_drew_own: bool,
 }
 
@@ -458,6 +463,7 @@ impl ViewportCompositor {
             uploaded_video_key: None,
             has_uploaded_video_frame: false,
             is_playing: false,
+            has_deferred_work: false,
             last_drew_own: false,
         }
     }
@@ -515,13 +521,15 @@ impl ViewportCompositor {
         self.uploaded_video_key = None;
         self.has_uploaded_video_frame = false;
         self.is_playing = false;
+        self.has_deferred_work = false;
         self.last_drew_own = false;
     }
 
-    /// Returns `true` only while timed video playback is actively running; returns `false` when
-    /// paused and settled or on static canvases so Rune engages idle/trim tiers.
+    /// Returns `true` while timed video playback is actively running or the host has one-frame
+    /// deferred work queued; returns `false` when paused and settled or on static canvases so
+    /// Rune engages idle/trim tiers.
     pub const fn is_animating(&self) -> bool {
-        self.is_playing
+        self.is_playing || self.has_deferred_work
     }
 
     /// Polls `source.handoff.try_take_newer(uploaded_seq)` non-blockingly and uploads planar
@@ -724,6 +732,7 @@ impl ViewportCompositor {
 
 impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
     fn render(&mut self, f: &mut Frame<'_, S>) {
+        self.has_deferred_work = f.rt.state.has_pending_deferred_work();
         let has_slot = f.effect_slot(CANVAS_VIEWPORT_SLOT).is_some();
 
         if has_slot && let Some(video) = f.rt.state.active_video_viewport() {
@@ -739,7 +748,10 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 let _ = self.upload_video_if_newer(render_key, f.device, f.queue, source);
             }
 
-            let non_video_ok = if frame_has_non_video_visual_layers(&video.frame) {
+            let defer_frame_prepare = video.video_source.is_none() && self.has_deferred_work;
+            let non_video_ok = if defer_frame_prepare {
+                true
+            } else if frame_has_non_video_visual_layers(&video.frame) {
                 self.renderer
                     .prepare_frame_images_from_project(
                         f.device,
@@ -760,7 +772,13 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 return;
             }
 
-            let draw_frame = self.effective_video_frame_for_draw(&video);
+            let draw_frame = if defer_frame_prepare {
+                let mut bg_only = video.frame.clone();
+                bg_only.layers.clear();
+                Cow::Owned(bg_only)
+            } else {
+                self.effective_video_frame_for_draw(&video)
+            };
             let draw_frame_ref = draw_frame.as_ref();
 
             let renderer = &mut self.renderer;
