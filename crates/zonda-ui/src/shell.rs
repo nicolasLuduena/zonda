@@ -374,6 +374,7 @@ pub(crate) struct ShellState {
     canvas_manipulation: CanvasManipulationState,
     pending_layer_preview: Option<(String, String, String, Transform2D)>,
     view_rebuilds: ViewRebuildCounter,
+    glyph_warmup_done: bool,
     video_wakeup: WakeupSlot,
     video_playback: Option<VideoPlaybackController>,
     autoplay: bool,
@@ -389,6 +390,8 @@ pub(crate) struct ShellState {
     pending_select_clip: Option<(String, String)>,
     cache_wakeup: WakeupSlot,
     timeline_cache_worker: TimelineCacheWorker,
+    pending_timeline_cache_jobs: Vec<crate::timeline_cache::TimelineCacheJob>,
+    pending_canvas_refresh: bool,
     timeline_clip_keys: HashMap<String, TimelineCacheContentKey>,
     timeline_pixel_cache: HashMap<TimelineCacheContentKey, Pixels>,
     timeline_cache_in_flight: HashSet<TimelineCacheContentKey>,
@@ -572,6 +575,7 @@ impl ShellState {
             canvas_manipulation: CanvasManipulationState::new(),
             pending_layer_preview: None,
             view_rebuilds: ViewRebuildCounter::new(),
+            glyph_warmup_done: false,
             video_wakeup: WakeupSlot::new(),
             video_playback: None,
             autoplay: config.autoplay,
@@ -587,6 +591,8 @@ impl ShellState {
             pending_select_clip: None,
             cache_wakeup,
             timeline_cache_worker,
+            pending_timeline_cache_jobs: Vec::new(),
+            pending_canvas_refresh: false,
             timeline_clip_keys: HashMap::new(),
             timeline_pixel_cache: HashMap::new(),
             timeline_cache_in_flight: HashSet::new(),
@@ -1544,7 +1550,18 @@ impl ShellState {
                 self.deliverables_panel.clear_pending_select();
             }
         }
-        self.refresh_active_canvas();
+        // Pace mid-session Time Travel restores/undo/redo across two 8.33 ms frames when the
+        // drawer overlay is open (including co-arriving WebSocket `ProjectsUpdated` broadcasts)
+        // so updating the drawer/sidebar and mounting a different Static/Timed canvas composition
+        // never burst a single 120Hz frame over budget.
+        let defer_canvas_refresh =
+            self.time_travel.is_open() && self.view_rebuilds.count() > 0;
+        if defer_canvas_refresh {
+            self.pending_canvas_refresh = true;
+        } else {
+            self.pending_canvas_refresh = false;
+            self.refresh_active_canvas();
+        }
         self.sync_copy_doc_editor(force_copy_sync);
         if let Some(notice) = confirmed_copy_notice {
             self.copy_doc_editor.set_status_notice(Some(notice));
@@ -1695,7 +1712,8 @@ impl ShellState {
                 .take()
                 .map(seconds_to_ticks)
                 .unwrap_or(Ticks::ZERO);
-            let controller = VideoPlaybackController::open_for_project(
+            let settle_initial = self.headless && self.view_rebuilds.count() == 0;
+            let controller = VideoPlaybackController::open_for_project_with_settle(
                 mirror.project_dir(),
                 proj,
                 mirror.revision(),
@@ -1705,6 +1723,7 @@ impl ShellState {
                 self.autoplay,
                 self.video_wakeup.clone(),
                 self.headless,
+                settle_initial,
             );
             if let Some(vp) = &controller {
                 self.selected_composition_id = Some(vp.meta().composition_id.clone());
@@ -1772,14 +1791,20 @@ impl ShellState {
         }
 
         if !missing_jobs.is_empty() {
-            self.timeline_cache_worker.submit_jobs(missing_jobs);
             // Block synchronously only during pre-frame-0 startup so initial snapshots have
             // warmed filmstrips/waveforms without stalling subsequent 120Hz poll() frames.
-            if self.headless && self.view_rebuilds.count() == 0 {
-                let _ = self
-                    .timeline_cache_worker
-                    .wait_until_idle(HEADLESS_CACHE_TIMEOUT);
-                let _ = self.drain_timeline_cache_results();
+            if self.view_rebuilds.count() == 0 {
+                self.timeline_cache_worker.submit_jobs(missing_jobs);
+                if self.headless {
+                    let _ = self
+                        .timeline_cache_worker
+                        .wait_until_idle(HEADLESS_CACHE_TIMEOUT);
+                    let _ = self.drain_timeline_cache_results();
+                }
+            } else {
+                // Defer background FFmpeg filmstrip/waveform decode submission by one tick so it
+                // never competes for CPU/L3 cache with the composition-switch layout frame.
+                self.pending_timeline_cache_jobs.extend(missing_jobs);
             }
         }
 
@@ -3221,7 +3246,9 @@ impl ShellState {
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
-        self.dispatch_bridge_command(BridgeCommand::RestoreSnapshot { snapshot_id });
+        // Never block the 120Hz UI thread waiting on snapshot restore HTTP + SQLite I/O.
+        self.bridge
+            .send_async(BridgeCommand::RestoreSnapshot { snapshot_id });
     }
 
     pub(crate) fn trigger_undo_action(&mut self) {
@@ -3233,7 +3260,7 @@ impl ShellState {
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
         self.pending_copy_notice = None;
-        self.dispatch_bridge_command(BridgeCommand::Undo);
+        self.bridge.send_async(BridgeCommand::Undo);
     }
 
     pub(crate) fn trigger_redo_action(&mut self) {
@@ -3245,7 +3272,7 @@ impl ShellState {
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
         self.pending_copy_notice = None;
-        self.dispatch_bridge_command(BridgeCommand::Redo);
+        self.bridge.send_async(BridgeCommand::Redo);
     }
 
     fn set_copy_doc_edit_text(&mut self, text: String) {
@@ -3364,7 +3391,8 @@ impl ShellState {
                     path,
                     expected_content,
                 });
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.bridge
+                    .send_async(BridgeCommand::DispatchTx { transaction: tx });
             }
             Err(err_key) => {
                 self.pending_copy_notice = None;
@@ -3429,7 +3457,8 @@ impl ShellState {
                 self.copy_doc_editor.set_status_notice(None);
                 self.pending_copy_notice = None;
                 self.pending_select_copy_doc_id = Some(doc.id);
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.bridge
+                    .send_async(BridgeCommand::DispatchTx { transaction: tx });
             }
             Err(err_key) => {
                 self.pending_copy_notice = None;
@@ -3456,7 +3485,7 @@ impl ShellState {
         self.copy_doc_editor.set_status_notice(None);
         self.error_banner = None;
         self.pending_copy_notice = Some(PendingCopyNotice::TemplateInserted { template_name });
-        self.dispatch_bridge_command(BridgeCommand::InstantiateCopyTemplate {
+        self.bridge.send_async(BridgeCommand::InstantiateCopyTemplate {
             deliverable_id,
             template_id,
             copy_doc_id: active_doc_id,
@@ -4001,7 +4030,25 @@ fn setup(s: &mut ShellState, waker: Waker) {
 }
 
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.sync_palette_query();
+    let mut changed = false;
+    if s.pending_canvas_refresh {
+        s.pending_canvas_refresh = false;
+        s.refresh_active_canvas();
+        changed = true;
+    }
+    if !s.pending_timeline_cache_jobs.is_empty() && !changed {
+        let jobs = std::mem::take(&mut s.pending_timeline_cache_jobs);
+        s.timeline_cache_worker.submit_jobs(jobs);
+    }
+    if s.sync_palette_query() {
+        changed = true;
+    }
+    if !s.glyph_warmup_done && t > 0.0 && s.view_rebuilds.count() >= 1 {
+        // Release the Frame-0-only glyph warmup subtree on the first idle post-startup tick so
+        // steady-state frames carry zero hidden warmup instances while keeping the glyph atlas hot.
+        s.glyph_warmup_done = true;
+        changed = true;
+    }
     if s.sync_copy_doc_draft_from_input() {
         changed = true;
     }
@@ -4881,7 +4928,29 @@ fn view_resources_pane(s: &ShellState, width: f32) -> El {
         .gap(12.0);
 
     if s.switcher_expanded {
-        scroll_body = scroll_body.child(view_projects_switcher(s));
+        let mut switcher_hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        for entry in &s.recent_projects {
+            entry.path.hash(&mut switcher_hasher);
+            entry.title.hash(&mut switcher_hasher);
+        }
+        let switcher_key = (
+            switcher_hasher.finish(),
+            s.active_mirror.as_ref().map(|m| m.project_dir()),
+            s.new_project_input.text.as_str(),
+            s.new_project_input.anchor,
+            s.new_project_input.focus,
+            s.open_folder_input.text.as_str(),
+            s.open_folder_input.anchor,
+            s.open_folder_input.focus,
+            s.catalog.resolved_locale(),
+            width.to_bits(),
+        );
+        scroll_body = scroll_body.child(rune::memo(
+            "projects-switcher-panel",
+            switcher_key,
+            || view_projects_switcher(s),
+        ));
     }
     scroll_body = scroll_body.child(view_resource_sections(s));
 
@@ -4902,84 +4971,90 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     let subtitle = s.catalog.lookup(PaneSlot::Chat.subtitle_key(mode));
     let active_tab = s.layout.selection().active_chat_tab;
 
-    let mut tabs = row()
-        .key("chat-pane-tabs")
-        .w_full()
-        .min_w(0.0)
-        .px(3.0)
-        .py(3.0)
-        .radius(7.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .items_center()
-        .gap(2.0);
+    let locale = s.catalog.resolved_locale();
+    let tabs = rune::memo("chat-pane-tabs", (active_tab, locale), || {
+        let mut tabs = row()
+            .key("chat-pane-tabs")
+            .w_full()
+            .min_w(0.0)
+            .px(3.0)
+            .py(3.0)
+            .radius(7.0)
+            .fill(t.bg_surface)
+            .border(1.0, t.border_subtle)
+            .items_center()
+            .gap(2.0);
 
-    for tab in ChatPaneTab::ALL {
-        let is_selected = active_tab == tab;
-        let tab_label = s.catalog.lookup(tab.label_key());
-        tabs = tabs.child(
-            el().key(tab.element_key())
-                .role("button")
-                .label(tab_label.clone())
-                .focusable(true)
-                .focus_selected(is_selected)
-                .grow(tab.tab_flex_weight())
-                .min_w(0.0)
-                .h(24.0)
-                .px(4.0)
-                .radius(5.0)
-                .fill(if is_selected {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_surface
-                })
-                .hover_fill(t.bg_surface_hover)
-                .center()
-                .motion(Spring::NONE)
-                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    tx.instant();
-                    s.layout.selection_mut().active_chat_tab = tab;
-                })
-                .child(
-                    text(tab_label)
-                        .truncate()
-                        .font(DirectionCTheme::sans(
-                            10.5,
-                            if is_selected { 600.0 } else { 500.0 },
-                        ))
-                        .color(if is_selected {
-                            t.accent_amber
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-        );
-    }
+        for tab in ChatPaneTab::ALL {
+            let is_selected = active_tab == tab;
+            let tab_label = s.catalog.lookup(tab.label_key());
+            tabs = tabs.child(
+                el().key(tab.element_key())
+                    .role("button")
+                    .label(tab_label.clone())
+                    .focusable(true)
+                    .focus_selected(is_selected)
+                    .grow(tab.tab_flex_weight())
+                    .min_w(0.0)
+                    .h(24.0)
+                    .px(4.0)
+                    .radius(5.0)
+                    .fill(if is_selected {
+                        t.bg_surface_raised
+                    } else {
+                        t.bg_surface
+                    })
+                    .hover_fill(t.bg_surface_hover)
+                    .center()
+                    .motion(Spring::NONE)
+                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.layout.selection_mut().active_chat_tab = tab;
+                    })
+                    .child(
+                        text(tab_label)
+                            .truncate()
+                            .font(DirectionCTheme::sans(
+                                10.5,
+                                if is_selected { 600.0 } else { 500.0 },
+                            ))
+                            .color(if is_selected {
+                                t.accent_amber
+                            } else {
+                                t.text_secondary
+                            }),
+                    ),
+            );
+        }
+        tabs
+    });
 
     let show_acp_chat = s.active_mirror.is_some() && active_tab == ChatPaneTab::Chat;
     let show_transcript = s.active_mirror.is_some() && active_tab == ChatPaneTab::Transcript;
 
-    let heading_group = col()
-        .key("pane-chat-heading-group")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(title)
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(13.5, 600.0))
-                .color(t.text_primary),
-        )
-        .child(
-            text(subtitle)
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(11.0, 400.0))
-                .color(t.text_muted),
-        );
+    let heading_group = rune::memo("pane-chat-heading-group", (mode, locale), || {
+        col()
+            .key("pane-chat-heading-group")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text(title)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(13.5, 600.0))
+                    .color(t.text_primary),
+            )
+            .child(
+                text(subtitle)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.0, 400.0))
+                    .color(t.text_muted),
+            )
+    });
 
     let header_top = if (show_acp_chat || show_transcript) && let Some(mirror) = &s.active_mirror {
         let mut rev_args = FluentArgs::new();
@@ -5113,7 +5188,26 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                 s,
                 "chat-active-deliverable-badge",
             ));
-        content = content.child(deliverable_bar).child(view_acp_chat_body(s));
+        let widths = s.layout.resolved_widths();
+        let chat_memo_key = (
+            s.chat.revision(),
+            s.chat_preview_cache.revision(),
+            s.chat_submit_pending,
+            s.chat_input.text.as_str(),
+            s.chat_input.anchor,
+            s.chat_input.focus,
+            s.catalog.active_locale(),
+            s.active_mirror.as_ref().map(|m| m.project_dir()),
+            s.layout.mode(),
+            s.layout.viewport_width().to_bits(),
+            widths.left.to_bits(),
+            widths.right.to_bits(),
+        );
+        content = content
+            .child(deliverable_bar)
+            .child(rune::memo("slot-chat-acp-body", chat_memo_key, || {
+                view_acp_chat_body(s)
+            }));
     } else if show_transcript {
         content = content.child(view_transcript_panel(
             s,
@@ -7729,62 +7823,157 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         .h_full()
         .fill(t.bg_canvas);
 
-    // Pre-warm the Command Palette's cold font sizes into Rune's glyph atlas during the initial
-    // startup frame (placed underneath workspace chrome in z-order so it never intercepts clicks),
-    // keeping the first Ctrl+Shift+P keypress comfortably inside the 8.33 ms 120Hz frame budget.
-    if !s.palette.is_open() {
-        const WARMUP_GLYPHS: &str =
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:.-+()…↑↓·↵";
-        root = root.child(
-            col()
+    // Keep color-emoji fallback hot across tab switches with only 4 transparent glyphs so
+    // NotoColorEmoji bitmaps are never evicted mid-session when the bulk startup warmup unmounts.
+    root = root.child(rune::memo("emoji-glyph-warmup", 0u8, || {
+        const WARMUP_EMOJI: &str = "🚀🔥";
+        el()
+            .key("emoji-glyph-warmup")
+            .absolute(0.0, 0.0)
+            .size(80.0, 24.0)
+            .a11y_hidden()
+            .child(
+                text(WARMUP_EMOJI)
+                    .key("glyph-warmup-em-0")
+                    .absolute(0.0, 0.0)
+                    .w(80.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.5, 400.0))
+                    .color(Color::TRANSPARENT)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(WARMUP_EMOJI)
+                    .key("glyph-warmup-em-1")
+                    .absolute(0.0, 0.0)
+                    .w(80.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(12.0, 400.0))
+                    .color(Color::TRANSPARENT)
+                    .a11y_hidden(),
+            )
+    }));
+
+    // Pre-warm cold overlay/drawer/timeline/copy-editor font sizes into Rune's glyph atlas on
+    // startup frame 0 only (`!s.glyph_warmup_done`), then unmount on frame 1 so steady-state
+    // frames carry zero hidden warmup instances while every interaction stays inside 8.33 ms.
+    if !s.glyph_warmup_done {
+        root = root.child(rune::memo("palette-glyph-warmup", 0u8, || {
+            const WARMUP_SANS_A: &str =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            const WARMUP_SANS_B: &str =
+                ":.-+/(),[]%áéíóúñüÁÉÍÓÚÑÜ¿¡–—…←↑→↓·↵× ";
+            const WARMUP_MONO: &str =
+                "0123456789:.-+/()#_·× ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            let mut warmup = el()
                 .key("palette-glyph-warmup")
                 .absolute(0.0, 0.0)
-                .w(420.0)
-                .a11y_hidden()
-                .child(
-                    text(WARMUP_GLYPHS)
-                        .w(420.0)
+                .size(720.0, 24.0)
+                .a11y_hidden();
+            for (idx, font) in [
+                DirectionCTheme::sans(9.5, 400.0),
+                DirectionCTheme::sans(9.5, 600.0),
+                DirectionCTheme::sans(9.5, 700.0),
+                DirectionCTheme::sans(10.0, 400.0),
+                DirectionCTheme::sans(10.0, 500.0),
+                DirectionCTheme::sans(10.0, 600.0),
+                DirectionCTheme::sans(10.0, 700.0),
+                DirectionCTheme::sans(10.5, 400.0),
+                DirectionCTheme::sans(10.5, 500.0),
+                DirectionCTheme::sans(10.5, 600.0),
+                DirectionCTheme::sans(11.0, 400.0),
+                DirectionCTheme::sans(11.0, 600.0),
+                DirectionCTheme::sans(11.5, 400.0),
+                DirectionCTheme::sans(11.5, 500.0),
+                DirectionCTheme::sans(11.5, 600.0),
+                DirectionCTheme::sans(12.0, 400.0),
+                DirectionCTheme::sans(12.5, 400.0),
+                DirectionCTheme::sans(12.5, 600.0),
+                DirectionCTheme::sans(13.0, 500.0),
+                DirectionCTheme::sans(13.0, 600.0),
+                DirectionCTheme::sans(13.5, 600.0),
+                DirectionCTheme::sans(14.0, 500.0),
+                DirectionCTheme::sans(14.5, 600.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                warmup = warmup
+                    .child(
+                        text(WARMUP_SANS_A)
+                            .key(format!("glyph-warmup-sa-{idx}"))
+                            .absolute(0.0, 0.0)
+                            .w(720.0)
+                            .truncate()
+                            .font(font)
+                            .color(Color::TRANSPARENT)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(WARMUP_SANS_B)
+                            .key(format!("glyph-warmup-sb-{idx}"))
+                            .absolute(0.0, 0.0)
+                            .w(720.0)
+                            .truncate()
+                            .font(font)
+                            .color(Color::TRANSPARENT)
+                            .a11y_hidden(),
+                    );
+            }
+            for (idx, font) in [
+                DirectionCTheme::mono_tabular(8.5, 600.0),
+                DirectionCTheme::mono_tabular(9.0, 500.0),
+                DirectionCTheme::mono_tabular(9.0, 600.0),
+                DirectionCTheme::mono_tabular(9.5, 500.0),
+                DirectionCTheme::mono_tabular(9.5, 600.0),
+                DirectionCTheme::mono_tabular(9.5, 700.0),
+                DirectionCTheme::mono_tabular(10.0, 400.0),
+                DirectionCTheme::mono_tabular(10.0, 500.0),
+                DirectionCTheme::mono_tabular(10.0, 600.0),
+                DirectionCTheme::mono_tabular(10.0, 700.0),
+                DirectionCTheme::mono_tabular(10.5, 500.0),
+                DirectionCTheme::mono_tabular(10.5, 600.0),
+                DirectionCTheme::mono_tabular(11.0, 400.0),
+                DirectionCTheme::mono_tabular(11.0, 600.0),
+                DirectionCTheme::mono_tabular(14.0, 600.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                warmup = warmup.child(
+                    text(WARMUP_MONO)
+                        .key(format!("glyph-warmup-m-{idx}"))
+                        .absolute(0.0, 0.0)
+                        .w(720.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(13.0, 500.0))
+                        .font(font)
                         .color(Color::TRANSPARENT)
                         .a11y_hidden(),
-                )
-                .child(
-                    text(WARMUP_GLYPHS)
-                        .w(420.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(13.0, 600.0))
-                        .color(Color::TRANSPARENT)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(WARMUP_GLYPHS)
-                        .w(420.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(14.0, 500.0))
-                        .color(Color::TRANSPARENT)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(WARMUP_GLYPHS)
-                        .w(420.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.0, 400.0))
-                        .color(Color::TRANSPARENT)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(WARMUP_GLYPHS)
-                        .w(420.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                        .color(Color::TRANSPARENT)
-                        .a11y_hidden(),
-                ),
-        );
+                );
+            }
+            warmup
+        }));
     }
 
-    root = root.child(view_top_bar(s)).child(body);
+    let top_bar_status: u8 = match &s.status {
+        DaemonStatus::Connected { .. } => 2,
+        DaemonStatus::Connecting => 1,
+        DaemonStatus::Disconnected(_) => 0,
+    };
+    let top_bar_key = (
+        s.active_mirror.as_ref().map(|m| m.project().title.as_str()),
+        s.switcher_expanded,
+        s.catalog.resolved_locale(),
+        top_bar_status,
+        s.layout.mode(),
+        s.export_drawer.is_open(),
+        s.layout.viewport_width().to_bits(),
+    );
+    root = root
+        .child(rune::memo("top-chrome-bar", top_bar_key, || {
+            view_top_bar(s)
+        }))
+        .child(body);
 
     if s.time_travel.is_open() {
         root = root.child(view_time_travel_drawer(s));

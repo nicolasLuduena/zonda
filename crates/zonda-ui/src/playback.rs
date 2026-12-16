@@ -262,6 +262,14 @@ pub fn seconds_to_ticks(seconds: f64) -> Ticks {
     Ticks::new(raw.clamp(0.0, i64::MAX as f64) as i64)
 }
 
+struct PendingDecoderOpen {
+    source_path: PathBuf,
+    cache_key: String,
+    clip_id: String,
+    source_time: Ticks,
+    result: Result<AsyncVideoDecoder, String>,
+}
+
 /// In-process 120Hz video playback controller wiring `zonda-doc` pure evaluation to
 /// `zonda-media`'s async `ffmpeg-next` planar `YUV420P` triple-buffer decoder.
 pub struct VideoPlaybackController {
@@ -279,6 +287,9 @@ pub struct VideoPlaybackController {
     active_source_path: Option<PathBuf>,
     active_clip_id: Option<String>,
     decoder: Option<AsyncVideoDecoder>,
+    pending_open: Arc<Mutex<Option<PendingDecoderOpen>>>,
+    pending_open_path: Option<PathBuf>,
+    deferred_open: Option<(PathBuf, String, String, Ticks)>,
     stream_generation: u64,
     last_requested_source_frame: Option<(String, i64)>,
     telemetry: Arc<VideoUploadTelemetry>,
@@ -301,6 +312,36 @@ impl VideoPlaybackController {
         autoplay: bool,
         wakeup_slot: WakeupSlot,
         headless: bool,
+    ) -> Option<Self> {
+        Self::open_for_project_with_settle(
+            project_dir,
+            project,
+            revision,
+            selected_deliverable_id,
+            selected_composition_id,
+            initial_playhead,
+            autoplay,
+            wakeup_slot,
+            headless,
+            headless,
+        )
+    }
+
+    /// Opens a playback controller while allowing post-startup headless composition switches
+    /// (such as Time Travel restores or deliverable switches) to decode the initial frame
+    /// asynchronously off the 120Hz UI thread when `settle_initial` is `false`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_for_project_with_settle(
+        project_dir: &Path,
+        project: &Project,
+        revision: u64,
+        selected_deliverable_id: Option<&str>,
+        selected_composition_id: Option<&str>,
+        initial_playhead: Ticks,
+        autoplay: bool,
+        wakeup_slot: WakeupSlot,
+        headless: bool,
+        settle_initial: bool,
     ) -> Option<Self> {
         let meta = resolve_active_timed_composition(
             project,
@@ -325,6 +366,9 @@ impl VideoPlaybackController {
             active_source_path: None,
             active_clip_id: None,
             decoder: None,
+            pending_open: Arc::new(Mutex::new(None)),
+            pending_open_path: None,
+            deferred_open: None,
             stream_generation: 0,
             last_requested_source_frame: None,
             telemetry: Arc::new(VideoUploadTelemetry::new()),
@@ -332,7 +376,7 @@ impl VideoPlaybackController {
             headless,
             last_error: None,
         };
-        controller.sync_decoder_for_current_frame(project, true);
+        controller.sync_decoder_for_current_frame_ex(project, true, settle_initial);
         Some(controller)
     }
 
@@ -518,6 +562,13 @@ impl VideoPlaybackController {
     /// Returns `true` when playback is active and playhead/decoder state was stepped.
     /// Does zero work and returns `false` when paused.
     pub fn tick(&mut self, project: &Project, t: f64) -> bool {
+        if self.last_seen_t.is_some()
+            && let Some((open_path, open_cache_key, open_clip_id, open_source_time)) =
+                self.deferred_open.take()
+        {
+            self.spawn_decoder_open(open_path, open_cache_key, open_clip_id, open_source_time);
+        }
+        self.poll_pending_decoder_open();
         if !t.is_finite() {
             return false;
         }
@@ -586,10 +637,88 @@ impl VideoPlaybackController {
         if let Some(mut decoder) = self.decoder.take() {
             decoder.stop();
         }
+        self.deferred_open = None;
+        self.pending_open_path = None;
+        if let Ok(mut slot) = self.pending_open.lock()
+            && let Some(opened) = slot.take()
+            && let Ok(mut dec) = opened.result
+        {
+            dec.stop();
+        }
         self.active_cache_key = None;
         self.active_source_path = None;
         self.active_clip_id = None;
         self.last_requested_source_frame = None;
+    }
+
+    fn spawn_decoder_open(
+        &mut self,
+        open_path: PathBuf,
+        open_cache_key: String,
+        open_clip_id: String,
+        open_source_time: Ticks,
+    ) {
+        let slot = Arc::clone(&self.pending_open);
+        let wakeup = self.wakeup_slot.clone();
+        let _ = std::thread::Builder::new()
+            .name("zonda-video-open".to_string())
+            .spawn(move || {
+                let result = AsyncVideoDecoder::open(&open_path, wakeup.decoder_callback())
+                    .inspect(|dec| {
+                        dec.request_seek(open_source_time);
+                    })
+                    .map_err(|err| err.to_string());
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(PendingDecoderOpen {
+                        source_path: open_path,
+                        cache_key: open_cache_key,
+                        clip_id: open_clip_id,
+                        source_time: open_source_time,
+                        result,
+                    });
+                }
+                wakeup.wake();
+            });
+    }
+
+    fn poll_pending_decoder_open(&mut self) {
+        let ready = self
+            .pending_open
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(opened) = ready else {
+            return;
+        };
+        if self.pending_open_path.as_deref() != Some(opened.source_path.as_path()) {
+            if let Ok(mut stale) = opened.result {
+                stale.stop();
+            }
+            return;
+        }
+        self.pending_open_path = None;
+        match opened.result {
+            Ok(dec) => {
+                let source_frame_idx = dec
+                    .probe()
+                    .frame_rate
+                    .ticks_to_frame_floor(opened.source_time)
+                    .unwrap_or(0);
+                self.decoder = Some(dec);
+                self.stream_generation = self.stream_generation.saturating_add(1);
+                self.active_source_path = Some(opened.source_path);
+                self.active_cache_key = Some(opened.cache_key.clone());
+                self.active_clip_id = Some(opened.clip_id);
+                self.last_requested_source_frame = Some((opened.cache_key, source_frame_idx));
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+                self.active_source_path = None;
+                self.active_cache_key = None;
+                self.active_clip_id = None;
+            }
+        }
     }
 
     fn sync_decoder_for_current_frame(&mut self, project: &Project, force_seek: bool) {
@@ -636,6 +765,35 @@ impl VideoPlaybackController {
             if let Some(mut old) = self.decoder.take() {
                 old.stop();
             }
+            if !settle_headless {
+                if self.pending_open_path.as_deref() != Some(resolved_path.as_path()) {
+                    self.pending_open_path = Some(resolved_path.clone());
+                    self.active_source_path = Some(resolved_path.clone());
+                    self.active_cache_key = Some(cache_key.clone());
+                    self.active_clip_id = Some(vid.clip_id.clone());
+                    self.last_requested_source_frame = None;
+                    if self.last_seen_t.is_none() {
+                        // Defer FFmpeg open spawn by one frame so background decoder init never
+                        // competes for CPU/L3 cache with the composition-switch layout frame.
+                        self.deferred_open = Some((
+                            resolved_path,
+                            cache_key,
+                            vid.clip_id.clone(),
+                            vid.source_time,
+                        ));
+                    } else {
+                        self.spawn_decoder_open(
+                            resolved_path,
+                            cache_key,
+                            vid.clip_id.clone(),
+                            vid.source_time,
+                        );
+                    }
+                }
+                return;
+            }
+            self.deferred_open = None;
+            self.pending_open_path = None;
             match AsyncVideoDecoder::open(&resolved_path, self.wakeup_slot.decoder_callback()) {
                 Ok(dec) => {
                     self.decoder = Some(dec);
