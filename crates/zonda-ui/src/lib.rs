@@ -10,6 +10,8 @@
 
 pub mod brand_presets;
 pub mod canvas_transform;
+pub mod chat;
+mod chat_view;
 pub mod daemon;
 pub mod deliverables;
 mod deliverables_view;

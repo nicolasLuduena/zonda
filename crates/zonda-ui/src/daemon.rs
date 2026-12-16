@@ -33,6 +33,9 @@ use zonda_proto::{
 };
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
+use crate::chat::{
+    ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatThread, ChatThreadSummary,
+};
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const DISCOVERY_FILE_NAME: &str = "daemon.json";
@@ -424,6 +427,87 @@ pub struct SnapshotListResponse {
 pub struct SnapshotCreateResponse {
     pub project_dir: String,
     pub snapshot: TimeTravelSnapshot,
+}
+
+/// Acknowledgement returned by `POST /v1/chats/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPromptAck {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub turn_index: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillsWireResponse {
+    #[serde(default)]
+    skills: Vec<ResolvedSkillWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolvedSkillWire {
+    skill: MarkdownSkillWire,
+    source: String,
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarkdownSkillWire {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatStartBody {
+    project_dir: String,
+    profile: ChatAgentProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatThreadRefBody {
+    project_dir: String,
+    thread_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatPromptBody {
+    project_dir: String,
+    thread_id: String,
+    prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<ChatAgentProfile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatThreadWireResponse {
+    #[allow(dead_code)]
+    project_dir: String,
+    thread: ChatThread,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatThreadListWireResponse {
+    #[allow(dead_code)]
+    project_dir: String,
+    threads: Vec<ChatThreadSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatCancelWireResponse {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    thread_id: String,
+    cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1072,6 +1156,134 @@ impl DaemonConnection {
             .request_json(Method::POST, "/v1/exports/cancel", &body)
             .await?;
         Ok(env.job)
+    }
+
+    /// Queries enabled Skills via `GET /v1/skills?active_only=true`, optionally localized to `locale`.
+    pub async fn list_active_skills(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        locale: Option<&str>,
+    ) -> Result<Vec<ActiveSkillBadge>, DaemonError> {
+        let mut params = vec!["active_only=true".to_string()];
+        if let Some(dir) = project_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "project={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+            params.push(format!(
+                "config_dir={}",
+                percent_encode_query_value(&dir.to_string_lossy())
+            ));
+        }
+        if let Some(tag) = locale.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("locale={}", percent_encode_query_value(tag)));
+        }
+        let uri = format!("/v1/skills?{}", params.join("&"));
+        let resp: SkillsWireResponse = self.request_no_body(Method::GET, &uri).await?;
+        Ok(resp
+            .skills
+            .into_iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| ActiveSkillBadge {
+                id: entry.skill.id,
+                name: entry.skill.name,
+                source: entry.source,
+            })
+            .collect())
+    }
+
+    /// Starts a new persisted ACP chat thread under `<project>/.zonda/chats/`.
+    pub async fn start_chat(
+        &self,
+        project_dir: &Path,
+        profile: ChatAgentProfile,
+        thread_id: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<ChatThread, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            profile,
+            thread_id: thread_id.map(ToOwned::to_owned),
+            title: title.map(ToOwned::to_owned),
+        };
+        let resp: ChatThreadWireResponse = self
+            .request_json(Method::POST, "/v1/chats/start", &body)
+            .await?;
+        Ok(resp.thread)
+    }
+
+    /// Lists all persisted `.zonda/chats/` threads for `project_dir`.
+    pub async fn list_chats(
+        &self,
+        project_dir: &Path,
+    ) -> Result<Vec<ChatThreadSummary>, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        let resp: ChatThreadListWireResponse = self
+            .request_json(Method::POST, "/v1/chats/list", &body)
+            .await?;
+        Ok(resp.threads)
+    }
+
+    /// Loads one persisted `.zonda/chats/<thread_id>.json` thread from `zondad`.
+    pub async fn get_chat(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+    ) -> Result<ChatThread, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatThreadRefBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+        };
+        let resp: ChatThreadWireResponse = self
+            .request_json(Method::POST, "/v1/chats/get", &body)
+            .await?;
+        Ok(resp.thread)
+    }
+
+    /// Submits a conversational prompt turn to `zondad` (`POST /v1/chats/prompt`).
+    pub async fn send_chat_prompt(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        prompt: &str,
+        profile: Option<ChatAgentProfile>,
+    ) -> Result<ChatPromptAck, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatPromptBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+            prompt: prompt.to_string(),
+            profile,
+        };
+        self.request_json(Method::POST, "/v1/chats/prompt", &body)
+            .await
+    }
+
+    /// Cancels an in-flight ACP turn on `thread_id` (`POST /v1/chats/cancel`).
+    pub async fn cancel_chat_turn(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+    ) -> Result<bool, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatThreadRefBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+        };
+        let resp: ChatCancelWireResponse = self
+            .request_json(Method::POST, "/v1/chats/cancel", &body)
+            .await?;
+        Ok(resp.cancelled)
     }
 
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
@@ -2468,6 +2680,24 @@ pub enum BridgeCommand {
         job_id: String,
     },
     ListExportJobs,
+    LoadChatState {
+        locale: String,
+        preferred_thread_id: Option<String>,
+    },
+    SelectChatThread { thread_id: String },
+    StartChatThread {
+        profile: ChatAgentProfile,
+        thread_id: Option<String>,
+        title: Option<String>,
+    },
+    SendChatPrompt {
+        existing_thread_id: Option<String>,
+        create_thread_id: Option<String>,
+        profile: ChatAgentProfile,
+        prompt: String,
+    },
+    CancelChatTurn { thread_id: String },
+    RefreshActiveSkills { locale: String },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -2527,6 +2757,39 @@ pub enum BridgeEvent {
     ExportJobUpdated {
         job: ExportJobRecord,
     },
+    ChatStateLoaded {
+        project_dir: PathBuf,
+        threads: Vec<ChatThreadSummary>,
+        active_thread: Option<ChatThread>,
+        active_skills: Vec<ActiveSkillBadge>,
+    },
+    ChatThreadSelected {
+        project_dir: PathBuf,
+        thread: ChatThread,
+        threads: Vec<ChatThreadSummary>,
+    },
+    ChatPromptSubmitted {
+        project_dir: PathBuf,
+        thread: ChatThread,
+        threads: Vec<ChatThreadSummary>,
+        ack: ChatPromptAck,
+        prompt: String,
+    },
+    ChatCancelAck {
+        project_dir: PathBuf,
+        thread_id: String,
+        cancelled: bool,
+    },
+    ChatAgentEvent {
+        project_dir: PathBuf,
+        thread_id: String,
+        turn_id: String,
+        sequence: u64,
+        event: ChatAgentEvent,
+    },
+    ActiveSkillsLoaded {
+        active_skills: Vec<ActiveSkillBadge>,
+    },
     ActionError {
         kind: BridgeActionErrorKind,
         reason: String,
@@ -2548,6 +2811,7 @@ pub enum BridgeActionErrorKind {
     CreateSnapshot,
     RestoreSnapshot,
     ExportJob,
+    Chat,
 }
 
 struct BridgeRequest {
@@ -2770,6 +3034,29 @@ impl DaemonBridge {
                             }
                             maybe_ws = next_ws_event(&mut ws_stream) => {
                                 match maybe_ws {
+                                    Some(Ok(WsEvent::AgentEvent {
+                                        project_dir,
+                                        thread_id,
+                                        turn_id,
+                                        sequence,
+                                        event,
+                                    })) => {
+                                        if let Ok(typed_event) =
+                                            serde_json::from_value::<ChatAgentEvent>(event)
+                                        {
+                                            push_event(
+                                                &inbox_bg,
+                                                &waker_bg,
+                                                BridgeEvent::ChatAgentEvent {
+                                                    project_dir: PathBuf::from(project_dir),
+                                                    thread_id,
+                                                    turn_id,
+                                                    sequence,
+                                                    event: typed_event,
+                                                },
+                                            );
+                                        }
+                                    }
                                     Some(Ok(ws_ev)) => {
                                         if consume_local_tx_echo(&mut recent_local_tx_echoes, &ws_ev)
                                         {
@@ -3619,6 +3906,295 @@ async fn handle_bridge_command(
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExportJob, err)
                 }
             }
+        }
+        BridgeCommand::LoadChatState {
+            locale,
+            preferred_thread_id,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                let active_skills = c
+                    .list_active_skills(None, Some(&paths.config_dir), Some(&locale))
+                    .await
+                    .unwrap_or_default();
+                return (BridgeEvent::ActiveSkillsLoaded { active_skills }, None);
+            };
+
+            let threads = match c.list_chats(&project_dir).await {
+                Ok(list) => list,
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    return (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    );
+                }
+            };
+
+            let active_thread = if let Some(preferred) = preferred_thread_id.as_deref() {
+                if threads.iter().any(|t| t.id == preferred) {
+                    c.get_chat(&project_dir, preferred).await.ok()
+                } else {
+                    None
+                }
+            } else if let Some(first) = threads.first() {
+                c.get_chat(&project_dir, &first.id).await.ok()
+            } else {
+                None
+            };
+
+            let active_skills = c
+                .list_active_skills(
+                    Some(&project_dir),
+                    Some(&paths.config_dir),
+                    Some(&locale),
+                )
+                .await
+                .unwrap_or_default();
+
+            (
+                BridgeEvent::ChatStateLoaded {
+                    project_dir,
+                    threads,
+                    active_thread,
+                    active_skills,
+                },
+                None,
+            )
+        }
+        BridgeCommand::SelectChatThread { thread_id } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Chat,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.get_chat(&project_dir, &thread_id).await {
+                Ok(thread) => {
+                    let threads = c.list_chats(&project_dir).await.unwrap_or_default();
+                    (
+                        BridgeEvent::ChatThreadSelected {
+                            project_dir,
+                            thread,
+                            threads,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::StartChatThread {
+            profile,
+            thread_id,
+            title,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Chat,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_chat(
+                    &project_dir,
+                    profile,
+                    thread_id.as_deref(),
+                    title.as_deref(),
+                )
+                .await
+            {
+                Ok(thread) => {
+                    let threads = c.list_chats(&project_dir).await.unwrap_or_default();
+                    (
+                        BridgeEvent::ChatThreadSelected {
+                            project_dir,
+                            thread,
+                            threads,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::SendChatPrompt {
+            existing_thread_id,
+            create_thread_id,
+            profile,
+            prompt,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Chat,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+
+            let thread_res = if let Some(tid) = existing_thread_id.as_deref() {
+                c.get_chat(&project_dir, tid).await
+            } else {
+                c.start_chat(&project_dir, profile, create_thread_id.as_deref(), None)
+                    .await
+            };
+
+            let thread = match thread_res {
+                Ok(t) => t,
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    return (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    );
+                }
+            };
+
+            match c
+                .send_chat_prompt(&project_dir, &thread.id, &prompt, Some(profile))
+                .await
+            {
+                Ok(ack) => {
+                    let threads = c.list_chats(&project_dir).await.unwrap_or_default();
+                    (
+                        BridgeEvent::ChatPromptSubmitted {
+                            project_dir,
+                            thread,
+                            threads,
+                            ack,
+                            prompt,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::CancelChatTurn { thread_id } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Chat,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.cancel_chat_turn(&project_dir, &thread_id).await {
+                Ok(cancelled) => (
+                    BridgeEvent::ChatCancelAck {
+                        project_dir,
+                        thread_id,
+                        cancelled,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::RefreshActiveSkills { locale } => {
+            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let active_skills = c
+                .list_active_skills(active_dir, Some(&paths.config_dir), Some(&locale))
+                .await
+                .unwrap_or_default();
+            (BridgeEvent::ActiveSkillsLoaded { active_skills }, None)
         }
     }
 }

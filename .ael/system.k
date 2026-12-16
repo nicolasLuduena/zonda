@@ -1258,6 +1258,11 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("viewport::build_viewport_draw_params_with_zoom")
         impl.symbol("viewport::fit_canvas_rect_in_slot")
         impl.symbol("viewport::fit_canvas_rect_in_slot_with_zoom")
+        impl.symbol("chat::ChatAgentProfile")
+        impl.symbol("chat::ChatPaneState")
+        impl.symbol("chat::ChatPreviewWorker")
+        impl.symbol("chat::extract_render_frame_previews")
+        impl.symbol("chat::resolve_safe_preview_path")
         impl.symbol("shell::run_shell")
     ]
 }
@@ -1283,6 +1288,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
     ]
 }
 
@@ -1326,6 +1332,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs")
         impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
     ]
 }
 
@@ -1385,6 +1392,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_command_registry_brand_presets.rs")
         impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
     ]
 }
 
@@ -1489,6 +1497,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
     ]
 }
 
@@ -1508,6 +1517,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
     ]
 }
 
