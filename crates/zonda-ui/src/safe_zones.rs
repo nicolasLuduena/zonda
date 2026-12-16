@@ -1,5 +1,4 @@
-use rune::tok::motion;
-use rune::{Color, El, Tx, col, el, row, text};
+use rune::{Color, El, Spring, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{MAX_CANVAS_DIMENSION, Project, validate_identifier};
 use zonda_render::GuideOverlayConfig;
@@ -527,7 +526,7 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
         )
         .items_center()
         .gap(5.0)
-        .motion(motion::SNAPPY)
+        .motion(Spring::NONE)
         .on_press(on_toggle)
         .child(
             el().key("viewport-safe-zones-dot")

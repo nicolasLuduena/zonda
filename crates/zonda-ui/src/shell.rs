@@ -77,7 +77,7 @@ const PLAYHEAD_NEEDLE_W: f32 = 3.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const PALETTE_INPUT_KEY: &str = "command-palette-input";
 const PALETTE_DIALOG_W: f32 = 580.0;
-const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
+const MAX_VISIBLE_PALETTE_ITEMS: usize = 6;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -269,6 +269,7 @@ pub(crate) struct ShellState {
     timeline_cache_in_flight: HashSet<TimelineCacheContentKey>,
     safe_zones_enabled: bool,
     viewport_zoom: f32,
+    active_safe_zone_preset: Option<ResolvedSafeZonePreset>,
 }
 
 impl ViewportHost for ShellState {
@@ -283,8 +284,10 @@ impl ViewportHost for ShellState {
     }
 
     fn active_guide_overlay(&self) -> Option<GuideOverlayConfig> {
-        let preset = self.active_safe_zone_preset();
-        build_guide_overlay_config(self.safe_zones_enabled, preset.as_ref())
+        if !self.safe_zones_enabled {
+            return None;
+        }
+        build_guide_overlay_config(true, self.active_safe_zone_preset.as_ref())
     }
 
     fn viewport_zoom(&self) -> f32 {
@@ -400,6 +403,7 @@ impl ShellState {
             timeline_cache_in_flight: HashSet::new(),
             safe_zones_enabled: false,
             viewport_zoom: 1.0,
+            active_safe_zone_preset: None,
         };
 
         if let Some(ev) = initial_event {
@@ -489,6 +493,10 @@ impl ShellState {
             }
             BridgeEvent::CommandsLoaded { registry } => {
                 self.command_registry = Some(registry);
+                if self.palette.is_open() {
+                    self.refresh_palette_items();
+                }
+                return;
             }
             BridgeEvent::PluginsLoaded {
                 catalog,
@@ -616,6 +624,7 @@ impl ShellState {
             self.video_playback = None;
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
+            self.active_safe_zone_preset = None;
             return;
         };
         let proj = mirror.project();
@@ -647,6 +656,7 @@ impl ShellState {
             self.selected_timeline_clip = None;
             self.timeline_clip_keys.clear();
             self.active_static_canvas = evaluated;
+            self.refresh_active_safe_zone_preset();
             return;
         }
         self.active_static_canvas = None;
@@ -714,6 +724,7 @@ impl ShellState {
             self.timeline_clip_keys.clear();
         }
 
+        self.refresh_active_safe_zone_preset();
         self.refresh_video_live_hud();
     }
 
@@ -1175,7 +1186,11 @@ impl ShellState {
         self.safe_zones_enabled = !self.safe_zones_enabled;
     }
 
-    fn active_safe_zone_preset(&self) -> Option<ResolvedSafeZonePreset> {
+    fn refresh_active_safe_zone_preset(&mut self) {
+        self.active_safe_zone_preset = self.compute_active_safe_zone_preset();
+    }
+
+    fn compute_active_safe_zone_preset(&self) -> Option<ResolvedSafeZonePreset> {
         let project = self.active_mirror.as_ref()?.project();
         if let Some(video) = &self.video_playback {
             let meta = video.meta();
@@ -1193,6 +1208,10 @@ impl ShellState {
             active.scene.canvas_width,
             active.scene.canvas_height,
         )
+    }
+
+    fn active_safe_zone_preset(&self) -> Option<&ResolvedSafeZonePreset> {
+        self.active_safe_zone_preset.as_ref()
     }
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
@@ -1222,6 +1241,8 @@ impl ShellState {
     fn open_palette(&mut self, tx: &mut Tx) {
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
+                // Keep opening the Command Palette non-blocking on the 120Hz frame thread when
+                // the mirror-synced registry is already populated, refreshing asynchronously.
                 self.bridge.send_async(BridgeCommand::FetchCommands);
             } else {
                 self.dispatch_bridge_command(BridgeCommand::FetchCommands);
@@ -3012,7 +3033,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     let safe_zone_btn = view_safe_zone_toggle_button(
         t,
         &s.catalog,
-        preset.as_ref(),
+        preset,
         s.safe_zones_enabled,
         |s: &mut ShellState, tx: &mut Tx| {
             s.toggle_safe_zones();
@@ -3125,7 +3146,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
         gpu_stage = gpu_stage.child(
             el().key("canvas-safe-zone-overlay")
                 .absolute(10.0, 10.0)
-                .child(view_safe_zone_indicator(t, &s.catalog, preset.as_ref())),
+                .child(view_safe_zone_indicator(t, &s.catalog, preset)),
         );
     }
 
@@ -3484,7 +3505,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
     let safe_zone_btn = view_safe_zone_toggle_button(
         t,
         &s.catalog,
-        preset.as_ref(),
+        preset,
         s.safe_zones_enabled,
         |s: &mut ShellState, tx: &mut Tx| {
             s.toggle_safe_zones();
@@ -3665,7 +3686,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
             .min_w(0.0)
             .items_end()
             .justify_between()
-            .child(view_safe_zone_indicator(t, &s.catalog, preset.as_ref()))
+            .child(view_safe_zone_indicator(t, &s.catalog, preset))
             .child(hud_bottom_pill)
     } else {
         row()
@@ -4868,8 +4889,12 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                 );
 
             if let Some(sub) = &item.subtitle {
+                let sub_display = match &item.action {
+                    PaletteAction::SwitchProject { .. } => display_recent_path(sub, s.headless),
+                    _ => sub.clone(),
+                };
                 label_col = label_col.child(
-                    text(sub.clone())
+                    text(sub_display)
                         .w(312.0)
                         .truncate()
                         .font(DirectionCTheme::mono_tabular(10.0, 400.0))
