@@ -90,7 +90,7 @@ async fn collect_export_job_events_until_terminal(
     expected_job_id: &str,
     timeout: Duration,
 ) -> Vec<(u64, ExportJobRecord)> {
-    let mut collected = Vec::new();
+    let mut collected: Vec<(u64, ExportJobRecord)> = Vec::new();
     let mut last_seq = 0u64;
 
     loop {
