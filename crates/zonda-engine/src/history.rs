@@ -310,8 +310,7 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
         DiffOp::DeliverableCreated { deliverable } => Some(DiffOp::DeliverableRemoved {
             deliverable_id: deliverable.id.clone(),
         }),
-        DiffOp::CompositionRemoved { composition_id: _ }
-        | DiffOp::DeliverableRemoved { deliverable_id: _ } => None,
+        DiffOp::DeliverableRemoved { deliverable_id: _ } => None,
         DiffOp::DeliverableRenamed {
             deliverable_id,
             old_name,
