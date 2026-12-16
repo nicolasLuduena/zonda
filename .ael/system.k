@@ -1164,6 +1164,23 @@ impl.Bind(ref.component("zonda_ui")) {
         impl.symbol("canvas_transform::hit_test_layer_at_canvas_point")
         impl.symbol("canvas_transform::hit_test_scale_handle")
         impl.symbol("canvas_transform::layer_natural_size")
+        impl.symbol("copy_doc_editor::CopyDocEditorState")
+        impl.symbol("copy_doc_editor::CopyGuideItem")
+        impl.symbol("copy_doc_editor::CopyLimitStatusUi")
+        impl.symbol("copy_doc_editor::CopyTemplateItem")
+        impl.symbol("copy_doc_editor::CopyTemplateKindUi")
+        impl.symbol("copy_doc_editor::LiveCopyGuideMetrics")
+        impl.symbol("copy_doc_editor::SocialCopyCatalog")
+        impl.symbol("copy_doc_editor::copy_doc_guide_chip_key")
+        impl.symbol("copy_doc_editor::copy_doc_template_btn_key")
+        impl.symbol("copy_doc_editor::count_graphemes")
+        impl.symbol("copy_doc_editor::count_hashtags")
+        impl.symbol("copy_doc_editor::detect_cta")
+        impl.symbol("copy_doc_editor::evaluate_copy_guide_live")
+        impl.symbol("copy_doc_editor::localized_guide_name")
+        impl.symbol("copy_doc_editor::localized_template_name")
+        impl.symbol("copy_doc_editor::measure_hook_graphemes")
+        impl.symbol("copy_doc_editor::resolve_active_deliverable_id")
         impl.symbol("export::ExportDrawerCallbacks")
         impl.symbol("export::ExportDrawerState")
         impl.symbol("export::ExportDrawerViewModel")
@@ -1315,6 +1332,7 @@ impl.Bind(ref.invariant("strict_layer_firewall")) {
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
     ]
 }
 
@@ -1359,6 +1377,7 @@ impl.Bind(ref.invariant("bounded_untrusted_parsing")) {
         impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
     ]
 }
 
@@ -1419,6 +1438,7 @@ impl.Bind(ref.invariant("canonical_path_boundaries")) {
         impl.file("crates/zondad/tests/acceptance_export_jobs_ws.rs")
         impl.file("crates/zonda-ui/tests/acceptance_export_drawer.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
     ]
 }
 
@@ -1491,6 +1511,7 @@ impl.Bind(ref.invariant("atomic_transactions_and_undo_redo")) {
         impl.file("crates/zonda/tests/acceptance_media_relink_consolidate_cli.rs")
         impl.file("crates/zonda-ui/tests/acceptance_canvas_layer_manipulation.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
     ]
 }
 
@@ -1526,6 +1547,7 @@ impl.Bind(ref.invariant("localhost_daemon_security")) {
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
     ]
 }
 
@@ -1547,6 +1569,7 @@ impl.Bind(ref.invariant("generic_bcp47_i18n")) {
         impl.file("crates/zonda-ui/tests/acceptance_deliverables_sidebar.rs")
         impl.file("crates/zonda-ui/tests/acceptance_acp_chat_pane.rs")
         impl.file("crates/zonda-ui/tests/acceptance_layers_sidebar.rs")
+        impl.file("crates/zonda-ui/tests/acceptance_copy_doc_editor.rs")
     ]
 }
 
