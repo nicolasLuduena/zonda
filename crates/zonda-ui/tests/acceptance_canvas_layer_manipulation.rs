@@ -108,8 +108,8 @@ fn make_quadrant_png_bytes(width: u32, height: u32) -> Vec<u8> {
 
 fn make_solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&rgba);
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        *chunk = rgba;
     }
     let buf = RgbaImageBuffer::new(width, height, pixels).expect("solid buffer");
     encode_png_bytes(&buf).expect("encode solid png")
