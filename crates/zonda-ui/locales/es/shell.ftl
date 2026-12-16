@@ -344,3 +344,45 @@ deliverables-err-invalid-name = El nombre del entregable no puede estar vacío, 
 deliverables-err-not-found = No se encontró el entregable { $id } en el proyecto.
 deliverables-err-unchanged-name = El entregable { $id } ya tiene ese nombre.
 deliverables-err-protocol = No se pudo construir una transacción de protocolo válida: { $reason }
+
+# Panel de Chat ACP del Estudio (U5a)
+chat-agent-claude-code = Claude Code
+chat-agent-gemini-cli = Gemini CLI
+chat-agent-codex = Codex
+chat-agent-mock = Agente simulado
+chat-agent-label = AGENTE
+chat-active-agent-badge = Agente: { $agent }
+chat-skills-label = HABILIDADES
+chat-threads-heading = HILOS
+chat-new-thread = + Nuevo hilo
+chat-new-thread-tooltip = Iniciar un nuevo hilo de chat ACP persistido
+chat-thread-untitled = Hilo sin título
+chat-empty-thread = Envía una orden para ejecutar ediciones no destructivas o control visual con tu agente ACP.
+chat-turn-you-label = Tú
+chat-turn-assistant-label = Asistente
+chat-turn-status-running = Transmitiendo…
+chat-turn-status-completed = Listo
+chat-turn-status-cancelled = Cancelado
+chat-turn-status-failed = Error
+chat-step-status-pending = Pendiente
+chat-step-status-in-progress = En curso
+chat-step-status-completed = Completado
+chat-step-status-failed = Fallido
+chat-step-status-cancelled = Cancelado
+chat-step-expand = Expandir
+chat-step-collapse = Contraer
+chat-step-input-label = ENTRADA
+chat-step-output-label = SALIDA
+chat-step-count = { $count ->
+    [one] 1 paso
+   *[other] { $count } pasos
+}
+chat-preview-heading = QA VISUAL
+chat-preview-loading = Cargando vista previa…
+chat-preview-unavailable = Vista previa no disponible
+chat-preview-dimensions = { $width } × { $height }
+chat-send = Enviar
+chat-send-tooltip = Enviar orden al agente ACP activo
+chat-cancel = Cancelar
+chat-cancel-tooltip = Cancelar el turno ACP en curso
+chat-action-failed = Error en el chat: { $reason }

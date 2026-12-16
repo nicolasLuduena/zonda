@@ -1,0 +1,1340 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use zonda_doc::{
+    DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_no_traversal,
+    verify_existing_child_within_root,
+};
+use zonda_media::WakeupCallback;
+use zonda_render::decode_png_bytes;
+
+const CACHE_DIR_NAME: &str = "cache";
+const MAX_PREVIEWS_PER_STEP: usize = 8;
+const MAX_PREVIEW_PNG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREVIEW_DIMENSION: u32 = 8_192;
+const MAX_PREVIEW_PIXELS: u64 = 33_554_432;
+const MAX_THUMB_WIDTH: u32 = 360;
+const MAX_THUMB_HEIGHT: u32 = 240;
+const MAX_FORMATTED_PAYLOAD_BYTES: usize = 4_096;
+const MAX_STEPS_PER_TURN: usize = 512;
+const MAX_KEY_PART_BYTES: usize = 64;
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const PNG_IHDR_TAG: [u8; 4] = *b"IHDR";
+const PNG_MIN_HEADER_BYTES: usize = 24;
+
+/// Supported external ACP agent harness profiles selectable from the ACP Chat Pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChatAgentProfile {
+    ClaudeCode,
+    GeminiCli,
+    Codex,
+    Mock,
+}
+
+impl ChatAgentProfile {
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::GeminiCli, Self::Codex, Self::Mock];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::GeminiCli => "gemini-cli",
+            Self::Codex => "codex",
+            Self::Mock => "mock",
+        }
+    }
+
+    pub fn from_cli_arg(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "claude-code" => Some(Self::ClaudeCode),
+            "gemini-cli" => Some(Self::GeminiCli),
+            "codex" => Some(Self::Codex),
+            "mock" => Some(Self::Mock),
+            _ => None,
+        }
+    }
+
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "chat-agent-claude-code",
+            Self::GeminiCli => "chat-agent-gemini-cli",
+            Self::Codex => "chat-agent-codex",
+            Self::Mock => "chat-agent-mock",
+        }
+    }
+}
+
+/// Lifecycle state of an agent tool-call step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatToolCallStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl ChatToolCallStatus {
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::Pending => "chat-step-status-pending",
+            Self::InProgress => "chat-step-status-in-progress",
+            Self::Completed => "chat-step-status-completed",
+            Self::Failed => "chat-step-status-failed",
+            Self::Cancelled => "chat-step-status-cancelled",
+        }
+    }
+}
+
+/// Terminal stop reason reported when an ACP prompt turn completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatStopReason {
+    EndTurn,
+    Cancelled,
+    MaxTokens,
+    Refusal,
+    Error,
+}
+
+/// Lifecycle state of a persisted or streaming chat turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnStatus {
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl ChatTurnStatus {
+    pub fn as_key_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::Running => "chat-turn-status-running",
+            Self::Completed => "chat-turn-status-completed",
+            Self::Cancelled => "chat-turn-status-cancelled",
+            Self::Failed => "chat-turn-status-failed",
+        }
+    }
+}
+
+/// Initial structured tool-call step streamed from the daemon WebSocket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCallStep {
+    pub tool_call_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub status: ChatToolCallStatus,
+    #[serde(default)]
+    pub raw_input: Option<Value>,
+}
+
+/// Incremental update to a previously reported tool-call step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCallUpdate {
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<ChatToolCallStatus>,
+    #[serde(default)]
+    pub raw_output: Option<Value>,
+}
+
+/// Ordered event emitted during an ACP prompt turn over the daemon WebSocket stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatAgentEvent {
+    MessageChunk { text: String },
+    ThoughtChunk { text: String },
+    ToolCall(ChatToolCallStep),
+    ToolCallUpdate(ChatToolCallUpdate),
+    TurnCompleted { stop_reason: ChatStopReason },
+    TurnFailed { error: String },
+}
+
+/// Persisted or streaming record of a tool-call step within a [`ChatTurn`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCallRecord {
+    pub tool_call_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub status: ChatToolCallStatus,
+    #[serde(default)]
+    pub raw_input: Option<Value>,
+    #[serde(default)]
+    pub raw_output: Option<Value>,
+}
+
+/// Persisted or streaming record of one prompt/response turn inside a [`ChatThread`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTurn {
+    pub turn_id: String,
+    pub turn_index: u64,
+    pub prompt: String,
+    pub assistant_text: String,
+    #[serde(default)]
+    pub thought_text: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<ChatToolCallRecord>,
+    pub status: ChatTurnStatus,
+    #[serde(default)]
+    pub stop_reason: Option<ChatStopReason>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub started_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+/// Persisted project-scoped ACP chat thread stored under `<project>/.zonda/chats/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThread {
+    pub schema_version: u32,
+    pub id: String,
+    pub project_dir: String,
+    pub profile: ChatAgentProfile,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub turns: Vec<ChatTurn>,
+}
+
+/// Lightweight summary returned when listing persisted threads under `.zonda/chats/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThreadSummary {
+    pub id: String,
+    pub profile: ChatAgentProfile,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub turn_count: usize,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Active localized Skill badge rendered in the ACP Chat Pane header strip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSkillBadge {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+}
+
+/// Extracted metadata for an inline `render_frame` visual QA PNG capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderFramePreviewRef {
+    pub relative_path: Option<String>,
+    pub output_path: Option<String>,
+    pub deliverable_id: Option<String>,
+    pub composition_id: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub mime_type: Option<String>,
+    pub sha256: Option<String>,
+}
+
+impl RenderFramePreviewRef {
+    /// Returns the preferred lookup key string (`relative_path` when present, else `output_path`).
+    pub fn path_key(&self) -> Option<&str> {
+        self.relative_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.output_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+}
+
+/// Validation or decoding error when loading an inline `render_frame` visual QA PNG preview.
+#[derive(Debug, Error)]
+pub enum ChatPreviewError {
+    #[error("document/path validation error: {0}")]
+    Doc(#[from] DocError),
+
+    #[error("I/O error at `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid preview path: {reason}")]
+    InvalidPath { reason: &'static str },
+
+    #[error("preview path `{path}` escapes project `.zonda/cache/` directory")]
+    OutsideCache { path: PathBuf },
+
+    #[error("preview file `{path}` is not a regular PNG file")]
+    NotAPngFile { path: PathBuf },
+
+    #[error("preview PNG dimensions {width}x{height} exceed safe decode limits")]
+    DimensionsOutOfBounds { width: u32, height: u32 },
+
+    #[error("preview PNG decode error: {reason}")]
+    Decode { reason: String },
+}
+
+/// Extracts bounded `render_frame` visual QA PNG preview references from a tool-call `raw_output`.
+///
+/// Supports:
+/// - `{ "renders": [ { ... }, ... ] }` (multi-render MCP wrapper)
+/// - `{ "structuredContent": { ... } }` (raw MCP tool result)
+/// - flat single `render_frame` result object
+pub fn extract_render_frame_previews(raw_output: &Value) -> Vec<RenderFramePreviewRef> {
+    let mut out = Vec::new();
+    let Some(obj) = raw_output.as_object() else {
+        return out;
+    };
+
+    if let Some(renders) = obj.get("renders").and_then(Value::as_array) {
+        for item in renders {
+            if out.len() >= MAX_PREVIEWS_PER_STEP {
+                break;
+            }
+            if let Some(preview) = parse_single_preview_object(item) {
+                out.push(preview);
+            }
+        }
+        return out;
+    }
+
+    if let Some(structured) = obj.get("structuredContent") {
+        if let Some(renders) = structured.get("renders").and_then(Value::as_array) {
+            for item in renders {
+                if out.len() >= MAX_PREVIEWS_PER_STEP {
+                    break;
+                }
+                if let Some(preview) = parse_single_preview_object(item) {
+                    out.push(preview);
+                }
+            }
+            return out;
+        }
+        if let Some(preview) = parse_single_preview_object(structured) {
+            out.push(preview);
+            return out;
+        }
+    }
+
+    if let Some(preview) = parse_single_preview_object(raw_output) {
+        out.push(preview);
+    }
+    out
+}
+
+fn parse_single_preview_object(val: &Value) -> Option<RenderFramePreviewRef> {
+    let obj = val.as_object()?;
+    let relative_path = obj
+        .get("relative_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let output_path = obj
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if relative_path.is_none() && output_path.is_none() {
+        return None;
+    }
+
+    let mime_type = obj
+        .get("mime_type")
+        .or_else(|| obj.get("mimeType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    // Filter out non-PNG outputs cleanly; if mime_type is omitted, require `.png` extension.
+    if let Some(mime) = mime_type.as_deref() {
+        if !mime.eq_ignore_ascii_case("image/png") {
+            return None;
+        }
+    } else {
+        let candidate = relative_path
+            .as_deref()
+            .or(output_path.as_deref())
+            .unwrap_or_default();
+        let is_png = Path::new(candidate)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        if !is_png {
+            return None;
+        }
+    }
+
+    let deliverable_id = obj
+        .get("deliverable_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let composition_id = obj
+        .get("composition_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let width = obj
+        .get("width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let height = obj
+        .get("height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let sha256 = obj
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Some(RenderFramePreviewRef {
+        relative_path,
+        output_path,
+        deliverable_id,
+        composition_id,
+        width,
+        height,
+        mime_type,
+        sha256,
+    })
+}
+
+/// Validates and canonicalizes an inline `render_frame` preview path, enforcing strict
+/// containment inside `<canonical_project_dir>/.zonda/cache/` (rejecting traversal segments,
+/// symlink escapes, paths outside `.zonda/cache/`, directories, and non-`.png` files).
+pub fn resolve_safe_preview_path(
+    project_dir: &Path,
+    preview: &RenderFramePreviewRef,
+) -> Result<PathBuf, ChatPreviewError> {
+    validate_no_traversal(project_dir)?;
+    let canonical_project = fs::canonicalize(project_dir).map_err(|source| ChatPreviewError::Io {
+        path: project_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical_project.is_dir() {
+        return Err(ChatPreviewError::InvalidPath {
+            reason: "project directory is not a directory",
+        });
+    }
+
+    let internals = verify_existing_child_within_root(&canonical_project, INTERNALS_DIR_NAME)?
+        .ok_or(ChatPreviewError::InvalidPath {
+            reason: "project `.zonda` directory does not exist",
+        })?;
+    if !internals.is_dir() {
+        return Err(ChatPreviewError::InvalidPath {
+            reason: "project `.zonda` entry is not a directory",
+        });
+    }
+
+    let canonical_cache = verify_existing_child_within_root(&internals, CACHE_DIR_NAME)?
+        .ok_or(ChatPreviewError::InvalidPath {
+            reason: "project `.zonda/cache` directory does not exist",
+        })?;
+    if !canonical_cache.is_dir() {
+        return Err(ChatPreviewError::InvalidPath {
+            reason: "project `.zonda/cache` entry is not a directory",
+        });
+    }
+
+    let candidate_path = if let Some(rel) = preview
+        .relative_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if rel.contains('\0') {
+            return Err(ChatPreviewError::InvalidPath {
+                reason: "relative_path contains NUL byte",
+            });
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute() {
+            return Err(ChatPreviewError::InvalidPath {
+                reason: "relative_path must be relative to project root",
+            });
+        }
+        validate_no_traversal(rel_path)?;
+        canonical_project.join(rel_path)
+    } else if let Some(abs) = preview
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if abs.contains('\0') {
+            return Err(ChatPreviewError::InvalidPath {
+                reason: "output_path contains NUL byte",
+            });
+        }
+        let abs_path = Path::new(abs);
+        validate_no_traversal(abs_path)?;
+        abs_path.to_path_buf()
+    } else {
+        return Err(ChatPreviewError::InvalidPath {
+            reason: "preview is missing both relative_path and output_path",
+        });
+    };
+
+    if !has_png_extension(&candidate_path) {
+        return Err(ChatPreviewError::NotAPngFile {
+            path: candidate_path,
+        });
+    }
+
+    let canonical_file = fs::canonicalize(&candidate_path).map_err(|source| ChatPreviewError::Io {
+        path: candidate_path.clone(),
+        source,
+    })?;
+
+    if !canonical_file.starts_with(&canonical_cache) {
+        return Err(ChatPreviewError::OutsideCache {
+            path: canonical_file,
+        });
+    }
+
+    if !canonical_file.is_file() || !has_png_extension(&canonical_file) {
+        return Err(ChatPreviewError::NotAPngFile {
+            path: canonical_file,
+        });
+    }
+
+    Ok(canonical_file)
+}
+
+fn has_png_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+/// Inspects the 24-byte PNG signature and IHDR header BEFORE invoking the decoder so crafted
+/// dimension-bomb PNGs (e.g., 65535×65535) are rejected before allocating pixel buffers.
+fn validate_png_ihdr_bounds(bytes: &[u8]) -> Result<(u32, u32), ChatPreviewError> {
+    if bytes.len() < PNG_MIN_HEADER_BYTES {
+        return Err(ChatPreviewError::Decode {
+            reason: "PNG file is shorter than 24-byte signature + IHDR header".to_string(),
+        });
+    }
+    if bytes.get(0..8) != Some(PNG_SIGNATURE.as_slice()) {
+        return Err(ChatPreviewError::Decode {
+            reason: "invalid PNG signature".to_string(),
+        });
+    }
+    let ihdr_len = read_be_u32(bytes, 8).ok_or_else(|| ChatPreviewError::Decode {
+        reason: "missing IHDR length".to_string(),
+    })?;
+    if ihdr_len != 13 || bytes.get(12..16) != Some(PNG_IHDR_TAG.as_slice()) {
+        return Err(ChatPreviewError::Decode {
+            reason: "invalid or missing PNG IHDR chunk".to_string(),
+        });
+    }
+    let width = read_be_u32(bytes, 16).ok_or_else(|| ChatPreviewError::Decode {
+        reason: "missing IHDR width".to_string(),
+    })?;
+    let height = read_be_u32(bytes, 20).ok_or_else(|| ChatPreviewError::Decode {
+        reason: "missing IHDR height".to_string(),
+    })?;
+
+    let pixel_count = u64::from(width).saturating_mul(u64::from(height));
+    if width == 0
+        || height == 0
+        || width > MAX_PREVIEW_DIMENSION
+        || height > MAX_PREVIEW_DIMENSION
+        || pixel_count > MAX_PREVIEW_PIXELS
+    {
+        return Err(ChatPreviewError::DimensionsOutOfBounds { width, height });
+    }
+    Ok((width, height))
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+/// Content-addressed key for an inline `render_frame` preview image cached in memory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChatPreviewKey {
+    pub project_dir: PathBuf,
+    pub path_key: String,
+    pub sha256: Option<String>,
+}
+
+/// Background job submitted to [`ChatPreviewWorker`] to validate and decode one QA PNG off-thread.
+#[derive(Clone, Debug)]
+pub struct ChatPreviewJob {
+    pub key: ChatPreviewKey,
+    pub preview: RenderFramePreviewRef,
+}
+
+/// Completed RGBA8 thumbnail produced by [`ChatPreviewWorker`] off the UI render thread.
+#[derive(Clone, Debug)]
+pub struct ChatPreviewResult {
+    pub key: ChatPreviewKey,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    pub failed: bool,
+    pub error: Option<String>,
+}
+
+/// Observability counters for [`ChatPreviewWorker`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatPreviewWorkerStats {
+    pub submitted_jobs: u64,
+    pub completed_jobs: u64,
+    pub failed_jobs: u64,
+}
+
+struct WorkerShared {
+    queue: VecDeque<ChatPreviewJob>,
+    shutdown: bool,
+    in_flight: usize,
+    stats: ChatPreviewWorkerStats,
+}
+
+/// Dedicated background worker thread validating, decoding, and downscaling inline `render_frame`
+/// visual QA PNGs completely off the 120Hz UI render thread.
+pub struct ChatPreviewWorker {
+    shared: Arc<(Mutex<WorkerShared>, Condvar)>,
+    result_rx: Mutex<mpsc::Receiver<ChatPreviewResult>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ChatPreviewWorker {
+    pub fn start(wakeup: WakeupCallback) -> Self {
+        let shared = Arc::new((
+            Mutex::new(WorkerShared {
+                queue: VecDeque::new(),
+                shutdown: false,
+                in_flight: 0,
+                stats: ChatPreviewWorkerStats::default(),
+            }),
+            Condvar::new(),
+        ));
+        let (result_tx, result_rx) = mpsc::channel::<ChatPreviewResult>();
+        let worker_shared = Arc::clone(&shared);
+
+        let join = thread::Builder::new()
+            .name("zonda-chat-preview".to_string())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.queue.is_empty() && !guard.shutdown {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if guard.shutdown && guard.queue.is_empty() {
+                            break;
+                        }
+                        let next = guard.queue.pop_front();
+                        if next.is_some() {
+                            guard.in_flight = guard.in_flight.saturating_add(1);
+                        }
+                        next
+                    };
+
+                    let Some(job) = job else {
+                        continue;
+                    };
+
+                    let result = decode_preview_job(&job);
+                    let failed = result.failed;
+                    let _ = result_tx.send(result);
+
+                    {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.in_flight = guard.in_flight.saturating_sub(1);
+                        guard.stats.completed_jobs = guard.stats.completed_jobs.saturating_add(1);
+                        if failed {
+                            guard.stats.failed_jobs = guard.stats.failed_jobs.saturating_add(1);
+                        }
+                        if guard.queue.is_empty() && guard.in_flight == 0 {
+                            cvar.notify_all();
+                        }
+                    }
+
+                    wakeup();
+                }
+            })
+            .ok();
+
+        Self {
+            shared,
+            result_rx: Mutex::new(result_rx),
+            join,
+        }
+    }
+
+    pub fn submit_jobs(&self, jobs: Vec<ChatPreviewJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.stats.submitted_jobs = guard.stats.submitted_jobs.saturating_add(jobs.len() as u64);
+        guard.queue.extend(jobs);
+        cvar.notify_one();
+    }
+
+    pub fn drain_results(&self) -> Vec<ChatPreviewResult> {
+        let mut out = Vec::new();
+        let guard = match self.result_rx.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while let Ok(res) = guard.try_recv() {
+            out.push(res);
+        }
+        out
+    }
+
+    pub fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !guard.queue.is_empty() || guard.in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            guard = match cvar.wait_timeout(guard, wait) {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+
+    pub fn stats(&self) -> ChatPreviewWorkerStats {
+        let (lock, _) = &*self.shared;
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.stats
+    }
+}
+
+impl Drop for ChatPreviewWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn decode_preview_job(job: &ChatPreviewJob) -> ChatPreviewResult {
+    match decode_preview_job_inner(&job.key.project_dir, &job.preview) {
+        Ok((width, height, rgba)) => ChatPreviewResult {
+            key: job.key.clone(),
+            width,
+            height,
+            rgba,
+            failed: false,
+            error: None,
+        },
+        Err(err) => ChatPreviewResult {
+            key: job.key.clone(),
+            width: 0,
+            height: 0,
+            rgba: Arc::from([]),
+            failed: true,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+fn decode_preview_job_inner(
+    project_dir: &Path,
+    preview: &RenderFramePreviewRef,
+) -> Result<(u32, u32, Arc<[u8]>), ChatPreviewError> {
+    let canonical_file = resolve_safe_preview_path(project_dir, preview)?;
+    let limits = ParseLimits {
+        max_bytes: MAX_PREVIEW_PNG_BYTES,
+        max_depth: 1,
+    };
+    let bytes = read_bounded_file(&canonical_file, limits)?;
+    let _ = validate_png_ihdr_bounds(&bytes)?;
+    let decoded = decode_png_bytes(&bytes).map_err(|err| ChatPreviewError::Decode {
+        reason: err.to_string(),
+    })?;
+    let (width, height, rgba) = downscale_rgba_if_needed(
+        decoded.width,
+        decoded.height,
+        &decoded.pixels,
+        MAX_THUMB_WIDTH,
+        MAX_THUMB_HEIGHT,
+    );
+    Ok((width, height, Arc::from(rgba)))
+}
+
+fn downscale_rgba_if_needed(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    if src_w == 0 || src_h == 0 {
+        return (0, 0, Vec::new());
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h, src_rgba.to_vec());
+    }
+
+    let scale_x = f64::from(max_w) / f64::from(src_w);
+    let scale_y = f64::from(max_h) / f64::from(src_h);
+    let scale = scale_x.min(scale_y);
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_h);
+
+    let mut dst = vec![0u8; (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(4)];
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h))
+            .min(u64::from(src_h.saturating_sub(1))) as u32;
+        for dx in 0..dst_w {
+            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w))
+                .min(u64::from(src_w.saturating_sub(1))) as u32;
+            let src_idx = ((sy as usize).saturating_mul(src_w as usize) + sx as usize) * 4;
+            let dst_idx = ((dy as usize).saturating_mul(dst_w as usize) + dx as usize) * 4;
+            if let (Some(src_px), Some(dst_px)) = (
+                src_rgba.get(src_idx..src_idx + 4),
+                dst.get_mut(dst_idx..dst_idx + 4),
+            ) {
+                dst_px.copy_from_slice(src_px);
+            }
+        }
+    }
+    (dst_w, dst_h, dst)
+}
+
+/// Pure UI state machine for the ACP Chat Pane (threads, active agent/Skills, streaming turns,
+/// collapsible tool-call step cards, and preview job collection).
+#[derive(Debug, Clone)]
+pub struct ChatPaneState {
+    selected_profile: ChatAgentProfile,
+    preferred_thread_id: Option<String>,
+    threads: Vec<ChatThreadSummary>,
+    active_thread: Option<ChatThread>,
+    active_skills: Vec<ActiveSkillBadge>,
+    expanded_steps: HashSet<String>,
+    last_sequences: HashMap<(String, String), u64>,
+    cancel_requested: bool,
+    chat_error: Option<String>,
+}
+
+impl ChatPaneState {
+    pub fn new(initial_profile: ChatAgentProfile) -> Self {
+        Self {
+            selected_profile: initial_profile,
+            preferred_thread_id: None,
+            threads: Vec::new(),
+            active_thread: None,
+            active_skills: Vec::new(),
+            expanded_steps: HashSet::new(),
+            last_sequences: HashMap::new(),
+            cancel_requested: false,
+            chat_error: None,
+        }
+    }
+
+    pub fn active_profile(&self) -> ChatAgentProfile {
+        self.active_thread
+            .as_ref()
+            .map(|t| t.profile)
+            .unwrap_or(self.selected_profile)
+    }
+
+    pub fn selected_profile(&self) -> ChatAgentProfile {
+        self.selected_profile
+    }
+
+    pub fn set_selected_profile(&mut self, profile: ChatAgentProfile) {
+        self.selected_profile = profile;
+    }
+
+    pub fn preferred_thread_id(&self) -> Option<&str> {
+        self.preferred_thread_id.as_deref()
+    }
+
+    pub fn set_preferred_thread_id(&mut self, thread_id: Option<String>) {
+        self.preferred_thread_id = thread_id;
+    }
+
+    pub fn threads(&self) -> &[ChatThreadSummary] {
+        &self.threads
+    }
+
+    pub fn set_threads(&mut self, threads: Vec<ChatThreadSummary>) {
+        self.threads = threads;
+    }
+
+    pub fn active_skills(&self) -> &[ActiveSkillBadge] {
+        &self.active_skills
+    }
+
+    pub fn set_active_skills(&mut self, skills: Vec<ActiveSkillBadge>) {
+        self.active_skills = skills;
+    }
+
+    pub fn active_thread(&self) -> Option<&ChatThread> {
+        self.active_thread.as_ref()
+    }
+
+    pub fn chat_error(&self) -> Option<&str> {
+        self.chat_error.as_deref()
+    }
+
+    pub fn set_chat_error(&mut self, err: Option<String>) {
+        self.chat_error = err;
+    }
+
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel_requested
+    }
+
+    pub fn set_cancel_requested(&mut self, requested: bool) {
+        self.cancel_requested = requested;
+    }
+
+    pub fn reset_for_project(&mut self) {
+        self.threads.clear();
+        self.active_thread = None;
+        self.active_skills.clear();
+        self.expanded_steps.clear();
+        self.last_sequences.clear();
+        self.cancel_requested = false;
+        self.chat_error = None;
+    }
+
+    pub fn clear_active_thread(&mut self) {
+        self.active_thread = None;
+        self.expanded_steps.clear();
+        self.cancel_requested = false;
+        self.chat_error = None;
+    }
+
+    pub fn select_loaded_thread(&mut self, thread: ChatThread) {
+        let same_thread = self
+            .active_thread
+            .as_ref()
+            .is_some_and(|existing| existing.id == thread.id);
+        if !same_thread {
+            self.expanded_steps.clear();
+            self.cancel_requested = false;
+        }
+        self.selected_profile = thread.profile;
+        self.preferred_thread_id = Some(thread.id.clone());
+        self.active_thread = Some(thread);
+        self.chat_error = None;
+    }
+
+    pub fn is_turn_running(&self) -> bool {
+        self.active_thread.as_ref().is_some_and(|thread| {
+            thread
+                .turns
+                .iter()
+                .any(|turn| turn.status == ChatTurnStatus::Running)
+        })
+    }
+
+    /// Inserts or reconciles a running optimistic turn for `thread_id`.
+    pub fn begin_optimistic_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        turn_index: u64,
+        prompt: String,
+        started_at: String,
+    ) {
+        let Some(thread) = self.active_thread.as_mut() else {
+            return;
+        };
+        if thread.id != thread_id {
+            return;
+        }
+        self.cancel_requested = false;
+        self.chat_error = None;
+        if let Some(existing) = thread.turns.iter_mut().find(|t| t.turn_id == turn_id) {
+            existing.prompt = prompt;
+            existing.turn_index = turn_index;
+            if existing.started_at.is_empty() {
+                existing.started_at = started_at;
+            }
+            return;
+        }
+        thread.turns.push(ChatTurn {
+            turn_id: turn_id.to_string(),
+            turn_index,
+            prompt,
+            assistant_text: String::new(),
+            thought_text: None,
+            steps: Vec::new(),
+            status: ChatTurnStatus::Running,
+            stop_reason: None,
+            error: None,
+            started_at,
+            completed_at: None,
+        });
+        if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {
+            summary.turn_count = thread.turns.len();
+        }
+    }
+
+    /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
+    ///
+    /// Returns `true` when state changed; ignores events for other threads or duplicate/stale
+    /// sequence numbers idempotently.
+    pub fn apply_agent_event(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        sequence: u64,
+        event: ChatAgentEvent,
+    ) -> bool {
+        let Some(thread) = self.active_thread.as_mut() else {
+            return false;
+        };
+        if thread.id != thread_id {
+            return false;
+        }
+        if sequence == 0 {
+            return false;
+        }
+
+        let seq_key = (thread_id.to_string(), turn_id.to_string());
+        if let Some(&last_seq) = self.last_sequences.get(&seq_key)
+            && sequence <= last_seq
+        {
+            return false;
+        }
+        self.last_sequences.insert(seq_key, sequence);
+
+        let turn = match thread.turns.iter_mut().position(|t| t.turn_id == turn_id) {
+            Some(idx) => match thread.turns.get_mut(idx) {
+                Some(t) => t,
+                None => return false,
+            },
+            None => {
+                let next_index = (thread.turns.len() as u64).saturating_add(1);
+                thread.turns.push(ChatTurn {
+                    turn_id: turn_id.to_string(),
+                    turn_index: next_index,
+                    prompt: String::new(),
+                    assistant_text: String::new(),
+                    thought_text: None,
+                    steps: Vec::new(),
+                    status: ChatTurnStatus::Running,
+                    stop_reason: None,
+                    error: None,
+                    started_at: String::new(),
+                    completed_at: None,
+                });
+                match thread.turns.last_mut() {
+                    Some(t) => t,
+                    None => return false,
+                }
+            }
+        };
+
+        match event {
+            ChatAgentEvent::MessageChunk { text } => {
+                turn.assistant_text.push_str(&text);
+            }
+            ChatAgentEvent::ThoughtChunk { text } => {
+                let target = turn.thought_text.get_or_insert_with(String::new);
+                target.push_str(&text);
+            }
+            ChatAgentEvent::ToolCall(step) => {
+                if let Some(existing) = turn
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.tool_call_id == step.tool_call_id)
+                {
+                    existing.title = step.title;
+                    if step.kind.is_some() {
+                        existing.kind = step.kind;
+                    }
+                    existing.status = step.status;
+                    if step.raw_input.is_some() {
+                        existing.raw_input = step.raw_input;
+                    }
+                } else if turn.steps.len() < MAX_STEPS_PER_TURN {
+                    turn.steps.push(ChatToolCallRecord {
+                        tool_call_id: step.tool_call_id,
+                        title: step.title,
+                        kind: step.kind,
+                        status: step.status,
+                        raw_input: step.raw_input,
+                        raw_output: None,
+                    });
+                }
+            }
+            ChatAgentEvent::ToolCallUpdate(update) => {
+                if let Some(existing) = turn
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.tool_call_id == update.tool_call_id)
+                {
+                    if let Some(title) = update.title {
+                        existing.title = title;
+                    }
+                    if let Some(status) = update.status {
+                        existing.status = status;
+                    }
+                    if update.raw_output.is_some() {
+                        existing.raw_output = update.raw_output;
+                    }
+                } else if turn.steps.len() < MAX_STEPS_PER_TURN {
+                    turn.steps.push(ChatToolCallRecord {
+                        title: update.title.unwrap_or_else(|| update.tool_call_id.clone()),
+                        tool_call_id: update.tool_call_id,
+                        kind: None,
+                        status: update.status.unwrap_or(ChatToolCallStatus::InProgress),
+                        raw_input: None,
+                        raw_output: update.raw_output,
+                    });
+                }
+            }
+            ChatAgentEvent::TurnCompleted { stop_reason } => {
+                turn.stop_reason = Some(stop_reason);
+                turn.status = match stop_reason {
+                    ChatStopReason::Cancelled => ChatTurnStatus::Cancelled,
+                    ChatStopReason::Error => ChatTurnStatus::Failed,
+                    ChatStopReason::EndTurn
+                    | ChatStopReason::MaxTokens
+                    | ChatStopReason::Refusal => ChatTurnStatus::Completed,
+                };
+                self.cancel_requested = false;
+            }
+            ChatAgentEvent::TurnFailed { error } => {
+                turn.status = ChatTurnStatus::Failed;
+                turn.stop_reason = Some(ChatStopReason::Error);
+                turn.error = Some(error.clone());
+                self.cancel_requested = false;
+                self.chat_error = Some(error);
+            }
+        }
+
+        if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {
+            summary.turn_count = thread.turns.len();
+        }
+        true
+    }
+
+    pub fn is_step_expanded(&self, tool_call_id: &str) -> bool {
+        self.expanded_steps.contains(tool_call_id)
+    }
+
+    /// Toggles the expanded state of `tool_call_id` and returns the new expanded state (`true` = expanded).
+    pub fn toggle_step_expanded(&mut self, tool_call_id: &str) -> bool {
+        if self.expanded_steps.contains(tool_call_id) {
+            let _ = self.expanded_steps.remove(tool_call_id);
+            false
+        } else {
+            self.expanded_steps.insert(tool_call_id.to_string());
+            true
+        }
+    }
+
+    /// Purely collects deduplicated [`ChatPreviewJob`]s for all `render_frame` visual QA captures
+    /// referenced by the active thread (zero filesystem I/O on the UI thread).
+    pub fn collect_preview_jobs(&self, project_dir: &Path) -> Vec<ChatPreviewJob> {
+        let mut jobs = Vec::new();
+        let mut seen = HashSet::new();
+        let Some(thread) = self.active_thread.as_ref() else {
+            return jobs;
+        };
+
+        for turn in &thread.turns {
+            for step in &turn.steps {
+                let Some(raw_output) = step.raw_output.as_ref() else {
+                    continue;
+                };
+                for preview in extract_render_frame_previews(raw_output) {
+                    let Some(path_key) = preview.path_key() else {
+                        continue;
+                    };
+                    let key = ChatPreviewKey {
+                        project_dir: project_dir.to_path_buf(),
+                        path_key: path_key.to_string(),
+                        sha256: preview.sha256.clone(),
+                    };
+                    if seen.insert(key.clone()) {
+                        jobs.push(ChatPreviewJob { key, preview });
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Formats a tool-call JSON input/output payload into a bounded, UTF-8 safe pretty string.
+    pub fn format_step_payload(value: &Value) -> String {
+        Self::format_step_payload_sanitized(value, None, false)
+    }
+
+    /// Formats a tool-call JSON payload with optional headless `project_dir` path sanitization so
+    /// headless snapshots stay pixel-deterministic across ephemeral temporary directories.
+    pub fn format_step_payload_sanitized(
+        value: &Value,
+        project_dir: Option<&Path>,
+        headless: bool,
+    ) -> String {
+        let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+        let cleaned = if headless && let Some(dir) = project_dir {
+            let dir_str = dir.to_string_lossy();
+            if !dir_str.is_empty() {
+                pretty.replace(dir_str.as_ref(), "<project>")
+            } else {
+                pretty
+            }
+        } else {
+            pretty
+        };
+
+        if cleaned.len() <= MAX_FORMATTED_PAYLOAD_BYTES {
+            return cleaned;
+        }
+
+        let suffix = "\n…";
+        let max_prefix = MAX_FORMATTED_PAYLOAD_BYTES.saturating_sub(suffix.len());
+        let mut cutoff = max_prefix.min(cleaned.len());
+        while cutoff > 0 && !cleaned.is_char_boundary(cutoff) {
+            cutoff = cutoff.saturating_sub(1);
+        }
+        let mut bounded = cleaned
+            .get(..cutoff)
+            .unwrap_or_default()
+            .to_string();
+        bounded.push_str(suffix);
+        bounded
+    }
+}
+
+/// Sanitizes arbitrary IDs (such as `tool_call_id`, `thread_id`, or `skill_id`) into deterministic,
+/// bounded ASCII element-key segments (`[A-Za-z0-9_-]`).
+pub fn sanitize_element_key_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_KEY_PART_BYTES));
+    for ch in raw.chars() {
+        if out.len() >= MAX_KEY_PART_BYTES {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "item".to_string()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_element_key_part_handles_edge_cases() {
+        assert_eq!(sanitize_element_key_part("tc-1-render-frame"), "tc-1-render-frame");
+        assert_eq!(sanitize_element_key_part("a/b:c d"), "a-b-c-d");
+        assert_eq!(sanitize_element_key_part(""), "item");
+        assert_eq!(sanitize_element_key_part(&"x".repeat(200)).len(), MAX_KEY_PART_BYTES);
+    }
+
+    #[test]
+    fn headless_payload_sanitization_strips_ephemeral_project_dir() {
+        let dir = Path::new("/tmp/.tmpXYZ123/StudioQA");
+        let val = json!({
+            "output_path": "/tmp/.tmpXYZ123/StudioQA/.zonda/cache/qa/frame.png"
+        });
+        let sanitized = ChatPaneState::format_step_payload_sanitized(&val, Some(dir), true);
+        assert!(sanitized.contains("<project>/.zonda/cache/qa/frame.png"));
+        assert!(!sanitized.contains(".tmpXYZ123"));
+    }
+
+    #[test]
+    fn extract_previews_handles_structured_content_wrapper() {
+        let wrapped = json!({
+            "structuredContent": {
+                "deliverable_id": "deliv-1",
+                "relative_path": ".zonda/cache/qa/f.png",
+                "mime_type": "image/png",
+                "width": 120,
+                "height": 80
+            }
+        });
+        let previews = extract_render_frame_previews(&wrapped);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].deliverable_id.as_deref(), Some("deliv-1"));
+        assert_eq!(previews[0].width, Some(120));
+    }
+}

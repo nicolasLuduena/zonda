@@ -344,3 +344,45 @@ deliverables-err-invalid-name = Deliverable name cannot be empty, whitespace, or
 deliverables-err-not-found = Deliverable { $id } was not found in the project.
 deliverables-err-unchanged-name = Deliverable { $id } already has that name.
 deliverables-err-protocol = Could not construct valid protocol transaction: { $reason }
+
+# Studio ACP Chat Pane (U5a)
+chat-agent-claude-code = Claude Code
+chat-agent-gemini-cli = Gemini CLI
+chat-agent-codex = Codex
+chat-agent-mock = Mock Agent
+chat-agent-label = AGENT
+chat-active-agent-badge = Agent: { $agent }
+chat-skills-label = SKILLS
+chat-threads-heading = THREADS
+chat-new-thread = + New Thread
+chat-new-thread-tooltip = Start a new persisted ACP chat thread
+chat-thread-untitled = Untitled Thread
+chat-empty-thread = Send a prompt to run non-destructive edits or visual QA with your ACP agent.
+chat-turn-you-label = You
+chat-turn-assistant-label = Assistant
+chat-turn-status-running = Streaming…
+chat-turn-status-completed = Done
+chat-turn-status-cancelled = Cancelled
+chat-turn-status-failed = Failed
+chat-step-status-pending = Pending
+chat-step-status-in-progress = Running
+chat-step-status-completed = Completed
+chat-step-status-failed = Failed
+chat-step-status-cancelled = Cancelled
+chat-step-expand = Expand
+chat-step-collapse = Collapse
+chat-step-input-label = INPUT
+chat-step-output-label = OUTPUT
+chat-step-count = { $count ->
+    [one] 1 step
+   *[other] { $count } steps
+}
+chat-preview-heading = VISUAL QA
+chat-preview-loading = Loading preview…
+chat-preview-unavailable = Preview unavailable
+chat-preview-dimensions = { $width } × { $height }
+chat-send = Send
+chat-send-tooltip = Send prompt to active ACP agent
+chat-cancel = Cancel
+chat-cancel-tooltip = Cancel the in-flight ACP turn
+chat-action-failed = Chat request failed: { $reason }
