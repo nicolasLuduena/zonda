@@ -1916,9 +1916,12 @@ async fn handle_reload_plugins(
     let req: PluginReloadRequest = read_bounded_optional_body_json(body).await?;
     let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
     let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
-    let registry = state
+    let mut registry = state
         .reload_plugins(&cfg_dir, project_dir.as_deref())
         .await?;
+    state
+        .refresh_project_skill_state(&mut registry, project_dir.as_deref())
+        .await;
     Ok(Json(PluginsResponse::from(&registry)))
 }
 
@@ -1951,9 +1954,12 @@ async fn handle_reload_skills(
     let req: PluginReloadRequest = read_bounded_optional_body_json(body).await?;
     let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
     let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
-    let registry = state
+    let mut registry = state
         .reload_plugins(&cfg_dir, project_dir.as_deref())
         .await?;
+    state
+        .refresh_project_skill_state(&mut registry, project_dir.as_deref())
+        .await;
     Ok(Json(SkillsResponse::from_registry(&registry, false, None)))
 }
 

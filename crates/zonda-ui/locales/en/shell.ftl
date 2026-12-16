@@ -534,3 +534,39 @@ media-err-empty-path = Enter an absolute local file or folder path first.
 media-err-nul-byte = Media path cannot contain NUL characters.
 media-err-not-absolute = Media path must be an absolute local path.
 media-err-path-traversal = Media path cannot contain parent traversal segments.
+
+# Left Sidebar Configurable Skills Panel & Reload Plugins/Skills (U3e)
+cmd-category-plugins = Plugins
+cmd-plugins-reload-title = Reload Plugins/Skills
+skills-panel-heading = SKILLS
+skills-reload-btn = Reload
+skills-reloading-btn = Reloading…
+skills-reload-tooltip = Reload discovered plugins and Markdown skills from zondad
+skills-scope-global = Global
+skills-scope-project = Project
+skills-scope-global-tooltip = Persist skill toggles globally for your user profile
+skills-scope-project-tooltip = Persist skill toggles per project in zonda.json
+skills-source-builtin = Built-in
+skills-source-global = Global
+skills-source-project = Project override
+skills-toggle-enabled = Enabled
+skills-toggle-disabled = Disabled
+skills-toggle-pending = Saving…
+skills-toggle-disable-tooltip = Disable skill { $name }
+skills-toggle-enable-tooltip = Enable skill { $name }
+skills-empty = No Markdown skills discovered.
+skills-reloaded-notice = { $count ->
+    [one] Reloaded 1 skill
+   *[other] Reloaded { $count } skills
+}
+skills-warnings-count = { $count ->
+    [one] 1 discovery warning
+   *[other] { $count } discovery warnings
+}
+skills-fetch-failed = Could not load skills: { $reason }
+skills-toggle-failed = Could not update skill: { $reason }
+skills-err-id-bounds = Skill identifier must be 1 to 128 bytes.
+skills-err-id-traversal = Skill identifier cannot contain path traversal segments.
+skills-err-id-charset = Skill identifier contains invalid characters.
+skills-err-no-active-project = Open a project to persist per-project skill overrides.
+skills-err-disconnected = Daemon is disconnected.

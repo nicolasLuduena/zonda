@@ -27,6 +27,8 @@ pub mod palette;
 pub mod playback;
 pub mod safe_zones;
 pub mod shell;
+pub mod skills;
+mod skills_view;
 pub mod theme;
 pub mod time_travel;
 pub(crate) mod time_travel_view;

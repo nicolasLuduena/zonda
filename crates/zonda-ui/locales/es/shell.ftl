@@ -534,3 +534,39 @@ media-err-empty-path = Introduce primero una ruta local absoluta de archivo o ca
 media-err-nul-byte = La ruta del medio no puede contener caracteres NUL.
 media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
 media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.
+
+# Panel de habilidades configurables en la barra lateral y recarga de complementos (U3e)
+cmd-category-plugins = Módulos
+cmd-plugins-reload-title = Recargar complementos y habilidades
+skills-panel-heading = HABILIDADES
+skills-reload-btn = Recargar
+skills-reloading-btn = Recargando…
+skills-reload-tooltip = Recargar complementos y habilidades Markdown desde zondad
+skills-scope-global = Global
+skills-scope-project = Proyecto
+skills-scope-global-tooltip = Guardar cambios de habilidades de forma global para tu perfil
+skills-scope-project-tooltip = Guardar cambios de habilidades en el proyecto actual (zonda.json)
+skills-source-builtin = Integrada
+skills-source-global = Global
+skills-source-project = Override de proyecto
+skills-toggle-enabled = Activa
+skills-toggle-disabled = Inactiva
+skills-toggle-pending = Guardando…
+skills-toggle-disable-tooltip = Desactivar habilidad { $name }
+skills-toggle-enable-tooltip = Activar habilidad { $name }
+skills-empty = No se encontraron habilidades Markdown.
+skills-reloaded-notice = { $count ->
+    [one] 1 habilidad recargada
+   *[other] { $count } habilidades recargadas
+}
+skills-warnings-count = { $count ->
+    [one] 1 aviso de descubrimiento
+   *[other] { $count } avisos de descubrimiento
+}
+skills-fetch-failed = No se pudieron cargar las habilidades: { $reason }
+skills-toggle-failed = No se pudo actualizar la habilidad: { $reason }
+skills-err-id-bounds = El identificador de la habilidad debe tener entre 1 y 128 bytes.
+skills-err-id-traversal = El identificador de la habilidad no puede contener rutas relativas.
+skills-err-id-charset = El identificador de la habilidad contiene caracteres no válidos.
+skills-err-no-active-project = Abre un proyecto para guardar anulaciones de habilidades por proyecto.
+skills-err-disconnected = El demonio está desconectado.

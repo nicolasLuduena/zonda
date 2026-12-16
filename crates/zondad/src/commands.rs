@@ -403,6 +403,27 @@ impl CommandRegistry {
                     default_value: None,
                 }],
             },
+            CommandDescriptor {
+                id: "plugins.reload".to_string(),
+                title_key: "cmd-plugins-reload-title".to_string(),
+                category_key: "cmd-category-plugins".to_string(),
+                keywords: vec![
+                    "reload".to_string(),
+                    "plugins".to_string(),
+                    "skills".to_string(),
+                    "refresh".to_string(),
+                    "brand".to_string(),
+                    "presets".to_string(),
+                    "recargar".to_string(),
+                    "complementos".to_string(),
+                    "habilidades".to_string(),
+                    "actualizar".to_string(),
+                ],
+                shortcut: None,
+                enabled: true,
+                requires_project: false,
+                args: Vec::new(),
+            },
         ];
 
         for desc in builtins {
