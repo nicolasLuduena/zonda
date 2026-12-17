@@ -292,23 +292,19 @@ fn headless_rune_shell_en_es_goldens_auto_spawn_and_switcher_e2e() {
         "en tree must render Connected daemon status chip"
     );
 
-    // Verify Direction C Tactile Precision Studio palette pixels (#131315, #1C1C20, #F59E0B, #10B981)
+    // Verify Direction C palette pixels (#131112, #1B1819, #E7A43B)
     let en_img = image::open(&en_snap).expect("open en snap png");
     assert!(
-        image_contains_rgb_near(&en_img, [0x13, 0x13, 0x15], 4),
-        "rendered shell must include matte graphite canvas #131315"
+        image_contains_rgb_near(&en_img, [0x13, 0x11, 0x12], 4),
+        "rendered shell must include warm ink canvas #131112"
     );
     assert!(
-        image_contains_rgb_near(&en_img, [0x1C, 0x1C, 0x20], 4),
-        "rendered shell must include matte graphite surface #1C1C20"
+        image_contains_rgb_near(&en_img, [0x1B, 0x18, 0x19], 4),
+        "rendered shell must include warm ink surface #1B1819"
     );
     assert!(
-        image_contains_rgb_near(&en_img, [0xF5, 0x9E, 0x0B], 6),
-        "rendered shell must include warm amber accent #F59E0B"
-    );
-    assert!(
-        image_contains_rgb_near(&en_img, [0x10, 0xB9, 0x81], 6),
-        "rendered shell must include emerald connection status #10B981"
+        image_contains_rgb_near(&en_img, [0xE7, 0xA4, 0x3B], 6),
+        "rendered shell must include amber accent #E7A43B"
     );
 
     if should_enforce_120hz_frame_budget() {

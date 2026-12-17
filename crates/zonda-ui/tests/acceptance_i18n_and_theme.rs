@@ -5,7 +5,7 @@ use fluent_bundle::FluentArgs;
 use tempfile::TempDir;
 use zonda_ui::i18n::{DEFAULT_LOCALE, I18nCatalog, I18nError};
 use zonda_ui::theme::{
-    DirectionCTheme, HEX_ACCENT_AMBER, HEX_BG_CANVAS, HEX_BG_SURFACE, HEX_STATUS_EMERALD,
+    DirectionCTheme, HEX_ACCENT_AMBER, HEX_BG_CANVAS, HEX_BG_SURFACE, HEX_STATUS_OK,
 };
 
 fn repo_root() -> PathBuf {
@@ -202,15 +202,15 @@ fn adversarial_i18n_dir_loader_rejects_traversal_and_oversized_ftl() {
 
 #[test]
 fn direction_c_theme_tokens_match_tactile_precision_studio_palette() {
-    assert_eq!(HEX_BG_CANVAS, "#131315");
-    assert_eq!(HEX_BG_SURFACE, "#1C1C20");
-    assert_eq!(HEX_ACCENT_AMBER, "#F59E0B");
-    assert_eq!(HEX_STATUS_EMERALD, "#10B981");
+    assert_eq!(HEX_BG_CANVAS, "#131112");
+    assert_eq!(HEX_BG_SURFACE, "#1B1819");
+    assert_eq!(HEX_ACCENT_AMBER, "#E7A43B");
+    assert_eq!(HEX_STATUS_OK, "#8CB8C5");
 
     let theme = DirectionCTheme::default();
     let expect_srgb = |hex: u32| rune::Color::srgb(hex);
-    assert_eq!(theme.bg_canvas, expect_srgb(0x131315));
-    assert_eq!(theme.bg_surface, expect_srgb(0x1C1C20));
-    assert_eq!(theme.accent_amber, expect_srgb(0xF59E0B));
-    assert_eq!(theme.status_emerald, expect_srgb(0x10B981));
+    assert_eq!(theme.bg_canvas, expect_srgb(0x131112));
+    assert_eq!(theme.bg_surface, expect_srgb(0x1B1819));
+    assert_eq!(theme.accent_amber, expect_srgb(0xE7A43B));
+    assert_eq!(theme.status_ok, expect_srgb(0x8CB8C5));
 }
