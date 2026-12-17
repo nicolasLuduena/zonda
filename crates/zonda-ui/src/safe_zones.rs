@@ -1,6 +1,6 @@
 use std::io;
 
-use rune::{Color, El, Spring, Tx, col, el, row, text};
+use rune::{Color, El, Spring, Tx, el, row, text};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     DEFAULT_MAX_JSON_DEPTH, ExportFormat, MAX_CANVAS_DIMENSION, Project, validate_identifier,
@@ -21,6 +21,8 @@ pub const SAFE_ZONE_TOGGLE_BTN_KEY: &str = "btn-viewport-safe-zones";
 
 /// Stable Rune element key for the active viewport safe-zone guide legend/indicator badge.
 pub const SAFE_ZONE_INDICATOR_KEY: &str = "viewport-safe-zone-indicator";
+/// Height of the safe-zone legend caption; equal to the viewport stage's top margin.
+pub const SAFE_ZONE_INDICATOR_H: f32 = 12.0;
 
 /// Canonical Command Palette action identifier for toggling viewport safe-zone guides.
 pub const PALETTE_CMD_TOGGLE_SAFE_ZONES_ID: &str = "view.toggle_safe_zones";
@@ -573,11 +575,6 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
     let toggle_label = catalog.lookup("viewport-safe-zones-toggle");
     let toggle_tooltip = catalog.lookup("viewport-safe-zones-toggle-tooltip");
     let toggle_aria = catalog.lookup("viewport-safe-zones-toggle-aria");
-    let dot_color = if enabled {
-        Color::srgb(ACTION_SAFE_SWATCH_HEX)
-    } else {
-        theme.text_muted
-    };
 
     row()
         .key(SAFE_ZONE_TOGGLE_BTN_KEY)
@@ -586,39 +583,22 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
         .help(toggle_tooltip)
         .focusable(true)
         .focus_selected(enabled)
-        .h(22.0)
-        .px(7.0)
-        .radius(4.0)
+        .h(24.0)
+        .px(8.0)
         .fill(if enabled {
-            theme.accent_amber_soft
+            theme.bg_surface_raised
         } else {
             theme.bg_canvas
         })
         .hover_fill(theme.bg_surface_hover)
-        .border(
-            1.0,
-            if enabled {
-                theme.accent_amber.alpha(0.55)
-            } else {
-                theme.border_subtle
-            },
-        )
         .items_center()
-        .gap(5.0)
         .motion(Spring::NONE)
         .on_press(on_toggle)
         .child(
-            el().key("viewport-safe-zones-dot")
-                .size(5.0, 5.0)
-                .radius(3.0)
-                .fill(dot_color)
-                .a11y_hidden(),
-        )
-        .child(
             text(toggle_label)
-                .font(DirectionCTheme::mono_tabular(
-                    9.5,
-                    if enabled { 700.0 } else { 500.0 },
+                .font(DirectionCTheme::sans(
+                    11.5,
+                    if enabled { 600.0 } else { 500.0 },
                 ))
                 .color(if enabled {
                     theme.accent_amber
@@ -657,23 +637,20 @@ pub fn view_safe_zone_indicator(
     let action_color = Color::srgb(ACTION_SAFE_SWATCH_HEX);
     let title_color = Color::srgb(TITLE_SAFE_SWATCH_HEX);
 
-    col()
+    // A one-line caption, 12pt tall, sized to sit inside the stage's top margin: the picture
+    // never enters that margin, so the legend never covers artwork and toggling it moves nothing.
+    row()
         .key(SAFE_ZONE_INDICATOR_KEY)
-        .min_w(0.0)
-        .max_w(210.0)
-        .px(8.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(Color::srgb(0x131315).alpha(0.86))
-        .border(1.0, theme.border_strong)
-        .gap(3.0)
+        .h(SAFE_ZONE_INDICATOR_H)
+        .items_center()
+        .gap(10.0)
         .child(
             text(indicator_label)
                 .key("viewport-safe-zone-preset-label")
-                .max_w(194.0)
+                .max_w(120.0)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(9.5, 700.0))
-                .color(theme.text_primary),
+                .font(DirectionCTheme::mono_tabular(9.0, 600.0).lh(SAFE_ZONE_INDICATOR_H))
+                .color(theme.text_secondary),
         )
         .child(
             row()
@@ -688,13 +665,12 @@ pub fn view_safe_zone_indicator(
                         .child(
                             el().key("viewport-safe-zone-action-swatch")
                                 .size(6.0, 6.0)
-                                .radius(3.0)
                                 .fill(action_color)
                                 .a11y_hidden(),
                         )
                         .child(
                             text(action_label)
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
+                                .font(DirectionCTheme::mono_tabular(9.0, 600.0).lh(SAFE_ZONE_INDICATOR_H))
                                 .color(action_color),
                         ),
                 )
@@ -706,13 +682,12 @@ pub fn view_safe_zone_indicator(
                         .child(
                             el().key("viewport-safe-zone-title-swatch")
                                 .size(6.0, 6.0)
-                                .radius(3.0)
                                 .fill(title_color)
                                 .a11y_hidden(),
                         )
                         .child(
                             text(title_label)
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
+                                .font(DirectionCTheme::mono_tabular(9.0, 600.0).lh(SAFE_ZONE_INDICATOR_H))
                                 .color(title_color),
                         ),
                 ),

@@ -5,11 +5,11 @@ use zonda_doc::TrackKind;
 
 use crate::i18n::FluentArgs;
 use crate::layers::{
-    CompositionLayerHierarchy, LayerNodeKind, LayerPageGroup, LayerReorderDirection,
-    LayerTreeEntry, TimedTrackGroup, build_active_composition_layer_tree, layer_clip_item_key,
-    layer_item_key, layer_lock_key, layer_move_down_key, layer_move_up_key, layer_name_key,
-    layer_page_group_key, layer_page_header_key, layer_page_toggle_key, layer_track_group_key,
-    layer_track_toggle_key, layer_visibility_key,
+    CompositionLayerHierarchy, LayerPageGroup, LayerReorderDirection, LayerTreeEntry,
+    TimedTrackGroup, build_active_composition_layer_tree, layer_clip_item_key, layer_item_key,
+    layer_lock_key, layer_move_down_key, layer_move_up_key, layer_name_key, layer_page_group_key,
+    layer_page_header_key, layer_page_toggle_key, layer_track_group_key, layer_track_toggle_key,
+    layer_visibility_key,
 };
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
@@ -123,6 +123,17 @@ fn claim_track_keys(keys: &mut KeyDisambiguator, track_id: &str) -> TrackRenderK
     }
 }
 
+/// Width of the selection edge a selectable row draws on its left. The edge is painted over the
+/// row's own fill and takes no layout space, so a row with filled children pads them past it.
+const EDGE_W: f32 = 2.0;
+/// Width of the collapse toggle that hangs in the gutter of a page or track header.
+const TOGGLE_W: f32 = 20.0;
+/// Gap between the gutter and a name.
+const NAME_GAP: f32 = 6.0;
+/// Distance from the panel's left edge to the column every page, track, layer and clip name
+/// starts in.
+const NAME_X: f32 = EDGE_W + TOGGLE_W + NAME_GAP;
+
 /// Renders the interactive Left Sidebar hierarchical Layers tree panel for the active Composition
 /// (collapsible Page/Track containers, front-to-back stacking order, move up/down reorder,
 /// visibility toggle, lock toggle, and bidirectional selection sync).
@@ -157,25 +168,7 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
             .key("layers-sidebar-panel")
             .w_full()
             .min_w(0.0)
-            .gap(5.0)
-            .child(
-                el().key("layers-empty-state")
-                    .w_full()
-                    .min_w(0.0)
-                    .px(8.0)
-                    .py(7.0)
-                    .radius(6.0)
-                    .fill(t.bg_canvas)
-                    .border(1.0, t.border_subtle)
-                    .child(
-                        text(empty_hint)
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap()
-                            .font(DirectionCTheme::sans(10.5, 400.0).lh(14.5))
-                            .color(t.text_muted),
-                    ),
-            );
+            .child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
     };
 
     let mut keys = KeyDisambiguator::new();
@@ -188,40 +181,36 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
         .key("layers-composition-header")
         .w_full()
         .min_w(0.0)
-        .px(7.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
+        .pr(8.0)
         .items_center()
         .justify_between()
-        .gap(5.0)
+        .gap(6.0)
         .child(
             text(tree.composition_name)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(11.0, 600.0))
+                .font(DirectionCTheme::sans(12.0, 600.0))
                 .color(t.text_primary),
         )
         .child(
             text(total_count_label)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                .color(t.accent_amber),
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(t.text_muted),
         );
 
     let mut list_col = col()
         .key("layers-tree-list")
         .w_full()
         .min_w(0.0)
-        .gap(6.0);
+        .gap(8.0);
 
     match tree.hierarchy {
         CompositionLayerHierarchy::Static { pages } => {
             if pages.is_empty() {
                 let empty_hint = s.catalog.lookup("layers-empty-page");
-                list_col = list_col.child(view_empty_box(s, "layers-empty-state", empty_hint));
+                list_col = list_col.child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
             } else {
                 for page in &pages {
                     list_col = list_col.child(view_static_page_group(s, page, &mut keys));
@@ -230,28 +219,16 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
         }
         CompositionLayerHierarchy::Timed { tracks } => {
             let readonly_hint = s.catalog.lookup("layers-timed-readonly-hint");
-            list_col = list_col.child(
-                el().key("layers-timed-readonly-hint")
-                    .w_full()
-                    .min_w(0.0)
-                    .px(7.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(t.bg_canvas)
-                    .border(1.0, t.border_subtle)
-                    .child(
-                        text(readonly_hint)
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap()
-                            .font(DirectionCTheme::sans(10.0, 400.0).lh(13.5))
-                            .color(t.text_muted),
-                    ),
-            );
+            list_col = list_col.child(view_empty_line(
+                s,
+                "layers-timed-readonly-hint",
+                readonly_hint,
+                0.0,
+            ));
 
             if tracks.is_empty() {
                 let empty_hint = s.catalog.lookup("layers-empty-timed");
-                list_col = list_col.child(view_empty_box(s, "layers-empty-state", empty_hint));
+                list_col = list_col.child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
             } else {
                 for track in &tracks {
                     list_col = list_col.child(view_timed_track_group(s, track, &mut keys));
@@ -264,27 +241,25 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
         .key("layers-sidebar-panel")
         .w_full()
         .min_w(0.0)
-        .gap(5.0)
+        .gap(8.0)
         .child(comp_header)
         .child(list_col)
 }
 
-fn view_empty_box(s: &ShellState, key: &str, message: String) -> El {
+/// One muted line of wrapping text: an empty tree, page or lane, or a hint. `indent` moves it to
+/// the column of the names it sits under.
+fn view_empty_line(s: &ShellState, key: &str, message: String, indent: f32) -> El {
     let t = s.theme;
     el().key(key)
         .w_full()
         .min_w(0.0)
-        .px(8.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
+        .pl(indent)
         .child(
             text(message)
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(10.0, 400.0).lh(14.0))
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(t.text_muted),
         )
 }
@@ -312,6 +287,14 @@ fn view_static_page_group(
     count_args.set("count", page.total_layer_count as i64);
     let count_text = s.catalog.lookup_args("layers-page-count", &count_args);
 
+    // The header is one row: the active page is the selected row, and its two buttons take the
+    // row's fill so only the hovered one stands out.
+    let row_fill = if page.is_active_page {
+        t.bg_surface_raised
+    } else {
+        t.bg_surface
+    };
+
     let toggle_page_id = page_id.clone();
     let toggle_btn = el()
         .key(page_keys.toggle)
@@ -319,11 +302,9 @@ fn view_static_page_group(
         .label(toggle_tip.clone())
         .help(toggle_tip)
         .focusable(true)
-        .size(20.0, 20.0)
-        .radius(4.0)
-        .fill(t.bg_surface)
+        .size(TOGGLE_W, 26.0)
+        .fill(row_fill)
         .hover_fill(t.bg_surface_hover)
-        .border(1.0, t.border_subtle)
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -332,7 +313,7 @@ fn view_static_page_group(
         })
         .child(
             text(if page.is_collapsed { ">" } else { "v" })
-                .font(DirectionCTheme::mono_tabular(9.5, 700.0))
+                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
                 .color(t.text_secondary),
         );
 
@@ -345,18 +326,14 @@ fn view_static_page_group(
         .focus_selected(page.is_active_page)
         .grow(1.0)
         .min_w(0.0)
-        .h(22.0)
-        .px(5.0)
-        .radius(4.0)
-        .fill(if page.is_active_page {
-            t.bg_surface_raised
-        } else {
-            t.bg_canvas
-        })
+        .h(26.0)
+        .pl(NAME_GAP)
+        .pr(8.0)
+        .fill(row_fill)
         .hover_fill(t.bg_surface_hover)
         .items_center()
         .justify_between()
-        .gap(4.0)
+        .gap(6.0)
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             s.select_layer_page_from_tree(select_page_id.clone());
@@ -368,7 +345,7 @@ fn view_static_page_group(
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(
-                    10.5,
+                    12.0,
                     if page.is_active_page { 600.0 } else { 500.0 },
                 ))
                 .color(if page.is_active_page {
@@ -380,12 +357,8 @@ fn view_static_page_group(
         .child(
             text(count_text)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(9.0, 500.0))
-                .color(if page.is_active_page {
-                    t.accent_amber
-                } else {
-                    t.text_muted
-                }),
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(t.text_muted),
         );
 
     let header_row = row()
@@ -393,19 +366,17 @@ fn view_static_page_group(
         .w_full()
         .min_w(0.0)
         .h(26.0)
-        .px(4.0)
-        .radius(5.0)
-        .fill(t.bg_canvas)
-        .border(
-            1.0,
+        .pl(EDGE_W)
+        .fill(row_fill)
+        .border_sides(
+            [0.0, 0.0, 0.0, EDGE_W],
             if page.is_active_page {
-                t.accent_amber.alpha(0.45)
+                t.accent_amber
             } else {
-                t.border_subtle
+                t.bg_surface
             },
         )
         .items_center()
-        .gap(4.0)
         .child(toggle_btn)
         .child(header_title_btn);
 
@@ -421,14 +392,13 @@ fn view_static_page_group(
             .key(page_keys.children)
             .w_full()
             .min_w(0.0)
-            .pl(8.0)
-            .border_sides([0.0, 0.0, 0.0, 2.0], t.border_subtle)
             .gap(4.0);
 
         let visible_entries = page.visible_layers();
         if visible_entries.is_empty() {
             let empty_page = s.catalog.lookup("layers-empty-page");
-            children_col = children_col.child(view_empty_box(s, &page_keys.empty, empty_page));
+            children_col =
+                children_col.child(view_empty_line(s, &page_keys.empty, empty_page, NAME_X));
         } else {
             for entry in visible_entries {
                 children_col = children_col.child(view_layer_entry_card(s, entry, keys));
@@ -455,9 +425,12 @@ fn view_layer_entry_card(
     let kind_badge_text = s.catalog.lookup(entry.kind.badge_key());
     let kind_aria = s.catalog.lookup(entry.kind.label_key());
 
-    let (kind_bg, kind_fg) = match entry.kind {
-        LayerNodeKind::Image => (t.status_emerald_soft, t.status_emerald),
-        LayerNodeKind::Text => (t.accent_amber_soft, t.accent_amber),
+    // A layer is two lines (its name, then its controls) that select as one row, so every
+    // control inside takes the row's fill.
+    let row_fill = if entry.is_selected {
+        t.bg_surface_raised
+    } else {
+        t.bg_surface
     };
 
     let select_page = page_id.clone();
@@ -470,18 +443,14 @@ fn view_layer_entry_card(
         .focus_selected(entry.is_selected)
         .w_full()
         .min_w(0.0)
-        .h(22.0)
-        .px(4.0)
-        .radius(4.0)
-        .fill(if entry.is_selected {
-            t.bg_surface_raised
-        } else {
-            t.bg_canvas
-        })
+        .h(26.0)
+        .pl(NAME_X - EDGE_W)
+        .pr(8.0)
+        .fill(row_fill)
         .hover_fill(t.bg_surface_hover)
         .items_center()
         .justify_between()
-        .gap(4.0)
+        .gap(6.0)
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             s.select_layer_from_tree(select_page.clone(), select_layer.clone());
@@ -494,7 +463,7 @@ fn view_layer_entry_card(
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(
-                    10.5,
+                    12.0,
                     if entry.is_selected { 600.0 } else { 500.0 },
                 ))
                 .color(if !entry.visible {
@@ -506,17 +475,11 @@ fn view_layer_entry_card(
                 }),
         )
         .child(
-            el().key(layer_keys.kind)
-                .px(4.0)
-                .py(1.0)
-                .radius(3.0)
-                .fill(kind_bg)
-                .child(
-                    text(kind_badge_text)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(8.5, 600.0))
-                        .color(kind_fg),
-                ),
+            el().key(layer_keys.kind).child(
+                text(kind_badge_text)
+                    .font(DirectionCTheme::sans(11.0, 500.0))
+                    .color(t.text_muted),
+            ),
         );
 
     // Move Up button (toward front of stacking order)
@@ -535,15 +498,13 @@ fn view_layer_entry_card(
         .label(move_up_label)
         .help(move_up_tip)
         .focusable(can_up)
-        .size(20.0, 20.0)
-        .radius(4.0)
-        .fill(t.bg_surface)
+        .size(24.0, 24.0)
+        .fill(row_fill)
         .hover_fill(if can_up {
             t.bg_surface_hover
         } else {
-            t.bg_surface
+            row_fill
         })
-        .border(1.0, t.border_subtle)
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -559,11 +520,11 @@ fn view_layer_entry_card(
         })
         .child(
             text("↑")
-                .font(DirectionCTheme::mono_tabular(10.0, 700.0))
+                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
                 .color(if can_up {
-                    t.text_primary
+                    t.text_secondary
                 } else {
-                    t.text_muted.alpha(0.45)
+                    t.text_muted
                 }),
         );
 
@@ -585,15 +546,13 @@ fn view_layer_entry_card(
         .label(move_down_label)
         .help(move_down_tip)
         .focusable(can_down)
-        .size(20.0, 20.0)
-        .radius(4.0)
-        .fill(t.bg_surface)
+        .size(24.0, 24.0)
+        .fill(row_fill)
         .hover_fill(if can_down {
             t.bg_surface_hover
         } else {
-            t.bg_surface
+            row_fill
         })
-        .border(1.0, t.border_subtle)
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -609,15 +568,17 @@ fn view_layer_entry_card(
         })
         .child(
             text("↓")
-                .font(DirectionCTheme::mono_tabular(10.0, 700.0))
+                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
                 .color(if can_down {
-                    t.text_primary
+                    t.text_secondary
                 } else {
-                    t.text_muted.alpha(0.45)
+                    t.text_muted
                 }),
         );
 
-    // Visibility (Eye) toggle button
+    // Visibility (Eye) toggle button. It reads as switched on while the layer is hidden: that is
+    // the state worth noticing, and the one whose word is a status ("Hidden") instead of an
+    // action ("Hide").
     let mut vis_args = FluentArgs::new();
     vis_args.set("name", entry.name.clone());
     let (vis_aria, vis_tip, vis_display) = if entry.visible {
@@ -646,57 +607,40 @@ fn view_layer_entry_card(
         .help(vis_tip)
         .focusable(true)
         .focus_selected(entry.visible)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(20.0)
-        .px(5.0)
-        .radius(4.0)
+        .shrink()
+        .h(24.0)
+        .px(6.0)
         .fill(if entry.visible {
-            t.status_emerald_soft
+            row_fill
         } else {
-            t.bg_surface
+            t.bg_surface_raised
         })
         .hover_fill(t.bg_surface_hover)
-        .border(
-            1.0,
-            if entry.visible {
-                t.status_emerald.alpha(0.4)
-            } else {
-                t.border_subtle
-            },
-        )
         .items_center()
-        .justify_center()
-        .gap(3.0)
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             s.trigger_toggle_layer_visibility(vis_comp.clone(), vis_page.clone(), vis_layer.clone());
             tx.instant();
         })
+        // Keyed placeholder kept in the element tree; it draws nothing.
         .child(
             el().key(layer_keys.visibility_dot)
-                .size(5.0, 5.0)
-                .radius(3.0)
-                .fill(if entry.visible {
-                    t.status_emerald
-                } else {
-                    t.text_muted.alpha(0.45)
-                })
+                .size(0.0, 0.0)
                 .a11y_hidden(),
         )
         .child(
             text(vis_display)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(9.5, 600.0))
+                .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(if entry.visible {
-                    t.status_emerald
+                    t.text_secondary
                 } else {
-                    t.text_muted
+                    t.accent_amber
                 }),
         );
 
-    // Lock toggle button
+    // Lock toggle button: switched on while the layer is locked.
     let mut lock_args = FluentArgs::new();
     lock_args.set("name", entry.name.clone());
     let (lock_aria, lock_tip, lock_display) = if entry.locked {
@@ -724,28 +668,16 @@ fn view_layer_entry_card(
         .help(lock_tip)
         .focusable(true)
         .focus_selected(entry.locked)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(20.0)
-        .px(5.0)
-        .radius(4.0)
+        .shrink()
+        .h(24.0)
+        .px(6.0)
         .fill(if entry.locked {
-            t.accent_amber_soft
+            t.bg_surface_raised
         } else {
-            t.bg_surface
+            row_fill
         })
         .hover_fill(t.bg_surface_hover)
-        .border(
-            1.0,
-            if entry.locked {
-                t.accent_amber.alpha(0.5)
-            } else {
-                t.border_subtle
-            },
-        )
         .items_center()
-        .justify_center()
-        .gap(3.0)
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             s.trigger_toggle_layer_lock(lock_comp.clone(), lock_page.clone(), lock_layer.clone());
@@ -755,7 +687,7 @@ fn view_layer_entry_card(
             text(lock_display)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(9.5, 600.0))
+                .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(if entry.locked {
                     t.accent_amber
                 } else {
@@ -763,13 +695,17 @@ fn view_layer_entry_card(
                 }),
         );
 
+    // The 24px arrow buttons center their glyph, so the row starts 8px early to put the first
+    // glyph in the name column.
     let controls_row = row()
         .key(layer_keys.controls)
         .w_full()
         .min_w(0.0)
-        .h(20.0)
+        .h(24.0)
+        .pl(NAME_X - EDGE_W - 8.0)
+        .pr(8.0)
         .items_center()
-        .gap(3.0)
+        .gap(4.0)
         .child(btn_move_up)
         .child(btn_move_down)
         .child(btn_visibility)
@@ -779,25 +715,16 @@ fn view_layer_entry_card(
         .key(layer_keys.card)
         .w_full()
         .min_w(0.0)
-        .px(5.0)
-        .py(4.0)
-        .radius(5.0)
-        .fill(if entry.is_selected {
-            t.bg_surface_raised
-        } else {
-            t.bg_canvas
-        })
-        .border(
-            1.0,
+        .pl(EDGE_W)
+        .fill(row_fill)
+        .border_sides(
+            [0.0, 0.0, 0.0, EDGE_W],
             if entry.is_selected {
-                t.accent_amber.alpha(0.6)
-            } else if entry.locked {
-                t.accent_amber.alpha(0.28)
+                t.accent_amber
             } else {
-                t.border_subtle
+                t.bg_surface
             },
         )
-        .gap(3.0)
         .child(top_row)
         .child(controls_row)
 }
@@ -834,11 +761,9 @@ fn view_timed_track_group(
         .label(toggle_tip.clone())
         .help(toggle_tip)
         .focusable(true)
-        .size(20.0, 20.0)
-        .radius(4.0)
+        .size(TOGGLE_W, 26.0)
         .fill(t.bg_surface)
         .hover_fill(t.bg_surface_hover)
-        .border(1.0, t.border_subtle)
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -847,29 +772,29 @@ fn view_timed_track_group(
         })
         .child(
             text(if track.is_collapsed { ">" } else { "v" })
-                .font(DirectionCTheme::mono_tabular(9.5, 700.0))
+                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
                 .color(t.text_secondary),
         );
 
+    // A track cannot be selected here, so its header reserves the edge's width without drawing
+    // one, which keeps its name in the same column as a page's.
     let header = row()
         .key(track_keys.header)
         .w_full()
         .min_w(0.0)
         .h(26.0)
-        .px(5.0)
-        .radius(5.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
+        .pl(EDGE_W)
+        .pr(8.0)
         .items_center()
         .justify_between()
-        .gap(4.0)
+        .gap(NAME_GAP)
         .child(toggle_btn)
         .child(
             text(track.name.clone())
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(10.5, 600.0))
+                .font(DirectionCTheme::sans(12.0, 600.0))
                 .color(if track.visible {
                     t.text_primary
                 } else {
@@ -879,8 +804,8 @@ fn view_timed_track_group(
         .child(
             text(kind_label)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                .color(t.accent_amber),
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(t.text_muted),
         );
 
     let mut group_col = col()
@@ -891,17 +816,11 @@ fn view_timed_track_group(
         .child(header);
 
     if !track.is_collapsed {
-        let mut clips_col = col()
-            .key(track_keys.clips)
-            .w_full()
-            .min_w(0.0)
-            .pl(8.0)
-            .border_sides([0.0, 0.0, 0.0, 2.0], t.border_subtle)
-            .gap(3.0);
+        let mut clips_col = col().key(track_keys.clips).w_full().min_w(0.0);
 
         if track.clips.is_empty() {
             let empty_lane = s.catalog.lookup("timeline-lane-empty");
-            clips_col = clips_col.child(view_empty_box(s, &track_keys.empty, empty_lane));
+            clips_col = clips_col.child(view_empty_line(s, &track_keys.empty, empty_lane, NAME_X));
         } else {
             for clip in &track.clips {
                 let c_track = clip.track_id.clone();
@@ -916,21 +835,21 @@ fn view_timed_track_group(
                         .focus_selected(clip.is_selected)
                         .w_full()
                         .min_w(0.0)
-                        .h(22.0)
-                        .px(6.0)
-                        .radius(4.0)
+                        .h(26.0)
+                        .pl(NAME_X)
+                        .pr(8.0)
                         .fill(if clip.is_selected {
                             t.bg_surface_raised
                         } else {
-                            t.bg_canvas
+                            t.bg_surface
                         })
                         .hover_fill(t.bg_surface_hover)
-                        .border(
-                            1.0,
+                        .border_sides(
+                            [0.0, 0.0, 0.0, EDGE_W],
                             if clip.is_selected {
-                                t.accent_amber.alpha(0.55)
+                                t.accent_amber
                             } else {
-                                t.border_subtle
+                                t.bg_surface
                             },
                         )
                         .items_center()
@@ -944,7 +863,10 @@ fn view_timed_track_group(
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .truncate()
-                                .font(DirectionCTheme::sans(10.0, 500.0))
+                                .font(DirectionCTheme::sans(
+                                    12.0,
+                                    if clip.is_selected { 600.0 } else { 500.0 },
+                                ))
                                 .color(if clip.is_selected {
                                     t.text_primary
                                 } else {

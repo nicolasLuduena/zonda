@@ -53,28 +53,29 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
         .key("slot-chat-acp-body")
         .w_full()
         .min_w(0.0)
-        .gap(8.0);
+        .gap(14.0);
 
     body = body.child(view_context_bar(s));
-    body = body.child(view_thread_bar(s));
+    if let Some(thread_bar) = view_thread_bar(s) {
+        body = body.child(thread_bar);
+    }
 
     if let Some(err) = chat.chat_error() {
         body = body.child(
             el().key("chat-error-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(7.0)
+                .px(12.0)
+                .py(8.0)
                 .fill(t.status_error_soft)
-                .border(1.0, t.status_error.alpha(0.4))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(11.0, 500.0))
-                        .color(t.status_error),
+                        .font(DirectionCTheme::sans(12.0, 500.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -101,11 +102,9 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
             .help(cancel_tooltip)
             .focusable(true)
             .h(28.0)
-            .px(10.0)
-            .radius(6.0)
-            .fill(t.status_error_soft)
-            .hover_fill(t.status_error.alpha(0.28))
-            .border(1.0, t.status_error.alpha(0.55))
+            .px(12.0)
+            .fill(t.bg_surface_raised)
+            .hover_fill(t.bg_surface_hover)
             .center()
             .motion(Spring::NONE)
             .on_press(|s: &mut S, tx: &mut Tx| {
@@ -128,26 +127,17 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
             .help(send_tooltip)
             .focusable(can_send)
             .h(28.0)
-            .px(10.0)
-            .radius(6.0)
+            .px(12.0)
             .fill(if can_send {
                 t.accent_amber
             } else {
-                t.bg_surface_raised
+                t.bg_surface
             })
             .hover_fill(if can_send {
                 t.accent_amber_hover
             } else {
-                t.bg_surface_raised
+                t.bg_surface
             })
-            .border(
-                1.0,
-                if can_send {
-                    t.accent_amber
-                } else {
-                    t.border_subtle
-                },
-            )
             .center()
             .motion(Spring::NONE)
             .on_press(|s: &mut S, tx: &mut Tx| {
@@ -182,19 +172,17 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
     el().key("slot-chat-composer")
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .px(16.0)
+        .pb(14.0)
         .child(
             row()
                 .key("chat-composer-bar")
                 .w_full()
                 .min_w(0.0)
-                .h(38.0)
-                .px(10.0)
-                .radius(8.0)
+                .h(40.0)
+                .pl(12.0)
+                .pr(6.0)
                 .fill(t.bg_surface)
-                .border(1.0, t.border_subtle)
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -203,7 +191,11 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
         )
 }
 
+/// Two quiet lines above the conversation: which agent answers (the one real choice here), and
+/// which Skills it carries. Skills are managed in the sidebar, so here they are only named.
 fn view_context_bar<S: ChatHost>(s: &S) -> El {
+    /// Shared label gutter so the agent and skills lines align.
+    const CONTEXT_LABEL_W: f32 = 72.0;
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
@@ -215,46 +207,17 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
     agent_args.set("agent", agent_name);
     let agent_badge_text = catalog.lookup_args("chat-active-agent-badge", &agent_args);
 
-    let agent_header = row()
-        .key("chat-agent-row")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .child(
-            text(agent_label)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(9.0, 700.0).tracking(0.8))
-                .color(t.text_muted),
-        )
-        .child(
-            el().key("chat-active-agent-badge")
-                .min_w(0.0)
-                .px(7.0)
-                .py(2.5)
-                .radius(5.0)
-                .fill(t.accent_amber_soft)
-                .border(1.0, t.accent_amber.alpha(0.4))
-                .child(
-                    text(agent_badge_text)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                        .color(t.accent_amber),
-                ),
-        );
-
     let mut profile_switcher = row()
         .key("chat-profile-switcher")
-        .w_full()
         .min_w(0.0)
-        .items_center()
-        .gap(4.0);
+        .items_center();
 
     for profile in ChatAgentProfile::ALL {
         let is_active = profile == active_profile;
+        // The mock agent is a test double: it is only listed when the app was started on it.
+        if profile == ChatAgentProfile::Mock && !is_active {
+            continue;
+        }
         let label = catalog.lookup(profile.label_key());
         profile_switcher = profile_switcher.child(
             el().key(format!("chat-profile-btn-{}", profile.as_str()))
@@ -262,25 +225,15 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
                 .label(label.clone())
                 .focusable(true)
                 .focus_selected(is_active)
-                .grow(1.0)
                 .min_w(0.0)
-                .h(20.0)
-                .px(5.0)
-                .radius(4.0)
+                .h(24.0)
+                .px(8.0)
                 .fill(if is_active {
                     t.bg_surface_raised
                 } else {
                     t.bg_canvas
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if is_active {
-                        t.accent_amber.alpha(0.45)
-                    } else {
-                        t.border_subtle
-                    },
-                )
                 .center()
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -292,32 +245,43 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
                         .min_w(0.0)
                         .truncate()
                         .font(DirectionCTheme::sans(
-                            9.5,
+                            11.5,
                             if is_active { 600.0 } else { 500.0 },
                         ))
                         .color(if is_active {
-                            t.text_primary
+                            t.accent_amber
                         } else {
-                            t.text_muted
+                            t.text_secondary
                         }),
                 ),
         );
     }
 
+    let agent_row = row()
+        .key("chat-agent-row")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(10.0)
+        .child(
+            text(agent_label)
+                .key("chat-active-agent-badge")
+                .label(agent_badge_text)
+                .w(CONTEXT_LABEL_W)
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(t.text_muted),
+        )
+        .child(profile_switcher);
+
+    // Skills read as a two-column list of names under the same label gutter as the agent row.
     let skills_label = catalog.lookup("chat-skills-label");
     let mut skills_col = col()
         .key("chat-active-skills-strip")
+        .label(skills_label.clone())
         .w_full()
         .min_w(0.0)
-        .gap(4.0)
-        .child(
-            text(skills_label)
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(9.0, 700.0).tracking(0.8))
-                .color(t.text_muted),
-        );
+        .gap(2.0);
 
     let skills = chat.active_skills();
     let mut used_skill_keys = HashSet::new();
@@ -327,167 +291,139 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
             .key(format!("chat-skills-row-{row_idx}"))
             .w_full()
             .min_w(0.0)
-            .gap(4.0);
+            .items_center()
+            .gap(10.0)
+            .child(
+                text(if row_idx == 0 {
+                    skills_label.clone()
+                } else {
+                    String::new()
+                })
+                .w(CONTEXT_LABEL_W)
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(t.text_muted)
+                .a11y_hidden(),
+            );
         for skill in pair {
             let safe_id = disambiguate_element_key(&mut used_skill_keys, &skill.id, skill_global_idx);
             skill_global_idx = skill_global_idx.saturating_add(1);
             skill_row = skill_row.child(
-                el().key(format!("chat-skill-badge-{safe_id}"))
+                text(skill.name.clone())
+                    .key(format!("chat-skill-badge-{safe_id}"))
                     .grow(1.0)
                     .min_w(0.0)
-                    .px(6.0)
-                    .py(3.0)
-                    .radius(4.0)
-                    .fill(t.bg_canvas)
-                    .border(1.0, t.border_subtle)
-                    .child(
-                        text(skill.name.clone())
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(10.0, 500.0))
-                            .color(t.text_secondary),
-                    ),
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.5, 400.0))
+                    .color(t.text_secondary),
             );
         }
         skills_col = skills_col.child(skill_row);
     }
 
-    col()
+    let mut bar = col()
         .key("chat-context-bar")
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(5.0)
-        .child(agent_header)
-        .child(profile_switcher)
-        .child(skills_col)
+        .gap(6.0)
+        .child(agent_row);
+    if !skills.is_empty() {
+        bar = bar.child(skills_col);
+    }
+    bar
 }
 
-fn view_thread_bar<S: ChatHost>(s: &S) -> El {
+/// Thread switcher: one flat row of threads with "new thread" at its end. Absent until a first
+/// thread exists, since sending the first prompt creates it.
+fn view_thread_bar<S: ChatHost>(s: &S) -> Option<El> {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
     let active_id = chat.active_thread().map(|th| th.id.as_str());
+    let threads = chat.threads();
+    if threads.is_empty() {
+        return None;
+    }
 
     let heading = catalog.lookup("chat-threads-heading");
     let new_label = catalog.lookup("chat-new-thread");
     let new_tooltip = catalog.lookup("chat-new-thread-tooltip");
     let untitled = catalog.lookup("chat-thread-untitled");
 
-    let top_row = row()
-        .key("chat-thread-bar-header")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
+    let new_thread_btn = el()
+        .key("chat-new-thread-btn")
+        .role("button")
+        .label(new_label.clone())
+        .help(new_tooltip)
+        .focusable(true)
+        .h(24.0)
+        .px(8.0)
+        .fill(t.bg_canvas)
+        .hover_fill(t.bg_surface_hover)
+        .center()
+        .motion(Spring::NONE)
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.chat_start_new_thread();
+        })
         .child(
-            text(heading)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(9.5, 700.0).tracking(0.8))
-                .color(t.text_muted),
-        )
-        .child(
-            el().key("chat-new-thread-btn")
-                .role("button")
-                .label(new_label.clone())
-                .help(new_tooltip)
-                .focusable(true)
-                .h(22.0)
-                .px(8.0)
-                .radius(5.0)
-                .fill(t.bg_surface_raised)
-                .hover_fill(t.bg_surface_hover)
-                .border(1.0, t.border_subtle)
-                .center()
-                .motion(Spring::NONE)
-                .on_press(|s: &mut S, tx: &mut Tx| {
-                    tx.instant();
-                    s.chat_start_new_thread();
-                })
-                .child(
-                    text(new_label)
-                        .font(DirectionCTheme::sans(10.5, 600.0))
-                        .color(t.text_primary),
-                ),
+            text(new_label)
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(t.text_secondary),
         );
 
-    let mut bar = col()
-        .key("chat-thread-bar")
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(5.0)
-        .child(top_row);
-
-    let threads = chat.threads();
-    if !threads.is_empty() {
-        let mut used_thread_keys = HashSet::new();
-        let rows = partition_thread_rows(threads);
-        if rows.len() == 1 {
-            let mut chips = row()
-                .key("chat-thread-chips")
-                .w_full()
-                .min_w(0.0)
-                .gap(5.0);
-            if let Some(single_row) = rows.first() {
-                for (idx, summary) in single_row.iter().enumerate() {
-                    let safe_id =
-                        disambiguate_element_key(&mut used_thread_keys, &summary.id, idx);
-                    chips = chips.child(view_thread_chip::<S>(
-                        t,
-                        active_id,
-                        &untitled,
-                        summary,
-                        safe_id,
-                    ));
-                }
+    let mut used_thread_keys = HashSet::new();
+    let rows = partition_thread_rows(threads);
+    let chips = if rows.len() == 1 {
+        let mut chips = row().key("chat-thread-chips").grow(1.0).min_w(0.0);
+        if let Some(single_row) = rows.first() {
+            for (idx, summary) in single_row.iter().enumerate() {
+                let safe_id = disambiguate_element_key(&mut used_thread_keys, &summary.id, idx);
+                chips = chips.child(view_thread_chip::<S>(
+                    t, active_id, &untitled, summary, safe_id,
+                ));
             }
-            bar = bar.child(chips);
-        } else {
-            let mut chips_scroll = col()
-                .key("chat-thread-chips")
-                .w_full()
-                .min_w(0.0)
-                .max_h(84.0)
-                .scroll(ScrollSpec::default())
-                .gap(4.0);
-            let mut global_idx: usize = 0;
-            for (row_idx, chunk) in rows.iter().enumerate() {
-                let mut chip_row = row()
-                    .key(format!("chat-thread-chips-row-{row_idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(5.0);
-                for summary in *chunk {
-                    let safe_id =
-                        disambiguate_element_key(&mut used_thread_keys, &summary.id, global_idx);
-                    global_idx = global_idx.saturating_add(1);
-                    chip_row = chip_row.child(view_thread_chip::<S>(
-                        t,
-                        active_id,
-                        &untitled,
-                        summary,
-                        safe_id,
-                    ));
-                }
-                chips_scroll = chips_scroll.child(chip_row);
-            }
-            bar = bar.child(chips_scroll);
         }
-    }
+        chips
+    } else {
+        let mut chips_scroll = col()
+            .key("chat-thread-chips")
+            .grow(1.0)
+            .min_w(0.0)
+            .max_h(84.0)
+            .scroll(ScrollSpec::default());
+        let mut global_idx: usize = 0;
+        for (row_idx, chunk) in rows.iter().enumerate() {
+            let mut chip_row = row()
+                .key(format!("chat-thread-chips-row-{row_idx}"))
+                .w_full()
+                .min_w(0.0);
+            for summary in *chunk {
+                let safe_id =
+                    disambiguate_element_key(&mut used_thread_keys, &summary.id, global_idx);
+                global_idx = global_idx.saturating_add(1);
+                chip_row = chip_row.child(view_thread_chip::<S>(
+                    t, active_id, &untitled, summary, safe_id,
+                ));
+            }
+            chips_scroll = chips_scroll.child(chip_row);
+        }
+        chips_scroll
+    };
 
-    bar
+    Some(
+        row()
+            .key("chat-thread-bar")
+            .label(heading)
+            .w_full()
+            .min_w(0.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+            .items_start()
+            .justify_between()
+            .gap(8.0)
+            .child(chips)
+            .child(new_thread_btn),
+    )
 }
 
 fn partition_thread_rows(threads: &[ChatThreadSummary]) -> Vec<&[ChatThreadSummary]> {
@@ -525,25 +461,16 @@ fn view_thread_chip<S: ChatHost>(
         .label(display_text.clone())
         .focusable(true)
         .focus_selected(is_selected)
-        .grow(1.0)
         .min_w(0.0)
+        .max_w(200.0)
         .h(24.0)
-        .px(7.0)
-        .radius(5.0)
+        .px(8.0)
         .fill(if is_selected {
-            t.accent_amber_soft
+            t.bg_surface_raised
         } else {
             t.bg_canvas
         })
         .hover_fill(t.bg_surface_hover)
-        .border(
-            1.0,
-            if is_selected {
-                t.accent_amber.alpha(0.5)
-            } else {
-                t.border_subtle
-            },
-        )
         .items_center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -552,11 +479,10 @@ fn view_thread_chip<S: ChatHost>(
         })
         .child(
             text(display_text)
-                .w_full()
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(
-                    10.5,
+                    11.5,
                     if is_selected { 600.0 } else { 500.0 },
                 ))
                 .color(if is_selected {
@@ -573,7 +499,7 @@ fn view_messages<S: ChatHost>(s: &S, catalog: &I18nCatalog, t: DirectionCTheme) 
         .key("chat-thread-messages")
         .w_full()
         .min_w(0.0)
-        .gap(8.0);
+        .gap(14.0);
 
     let Some(thread) = chat.active_thread() else {
         return list.child(view_empty_thread_card(catalog, t));
@@ -596,24 +522,17 @@ fn view_messages<S: ChatHost>(s: &S, catalog: &I18nCatalog, t: DirectionCTheme) 
 
 fn view_empty_thread_card(catalog: &I18nCatalog, t: DirectionCTheme) -> El {
     let hint = catalog.lookup("chat-empty-thread");
-    el().key("chat-thread-empty")
+    text(hint)
+        .key("chat-thread-empty")
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(12.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .child(
-            text(hint)
-                .w_full()
-                .min_w(0.0)
-                .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
-                .color(t.text_secondary),
-        )
+        .wrap()
+        .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
+        .color(t.text_muted)
 }
 
+/// One conversation turn, read top to bottom: the person's prompt, the tool-call steps the agent
+/// took (indented, with any `render_frame` previews), then the agent's reply with its status.
 fn view_turn<S: ChatHost>(
     s: &S,
     turn_idx: usize,
@@ -625,63 +544,38 @@ fn view_turn<S: ChatHost>(
     let you_label = catalog.lookup("chat-turn-you-label");
     let assistant_label = catalog.lookup("chat-turn-assistant-label");
     let status_label = catalog.lookup(turn.status.label_key());
-    let (status_fg, status_bg) = turn_status_colors(turn.status, t);
+    let status_fg = turn_status_color(turn.status, t);
 
     let prompt_header = row()
         .key(format!("chat-turn-header-{turn_idx}"))
         .w_full()
         .min_w(0.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
         .child(
-            row()
+            col()
                 .key(format!("chat-turn-prompt-{turn_idx}"))
                 .grow(1.0)
                 .min_w(0.0)
-                .items_center()
-                .gap(6.0)
+                .gap(2.0)
                 .child(
                     text(you_label)
-                        .font(DirectionCTheme::sans(10.0, 700.0))
-                        .color(t.accent_amber),
+                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .color(t.accent_blush),
                 )
                 .child(
                     text(turn.prompt.clone())
-                        .grow(1.0)
+                        .w_full()
                         .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.5, 500.0))
+                        .wrap()
+                        .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
                         .color(t.text_primary),
                 ),
-        )
-        .child(
-            el().key(format!(
-                "chat-turn-status-{}-{turn_idx}",
-                turn.status.as_key_str()
-            ))
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .fill(status_bg)
-            .border(1.0, status_fg.alpha(0.35))
-            .child(
-                text(status_label)
-                    .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                    .color(status_fg),
-            ),
         );
 
-    let mut card = col()
+    let mut turn_col = col()
         .key(format!("chat-turn-{turn_idx}"))
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(9.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(6.0)
+        .gap(8.0)
         .child(prompt_header);
 
     if !turn.steps.is_empty() {
@@ -693,13 +587,14 @@ fn view_turn<S: ChatHost>(
             .key(format!("chat-turn-steps-{turn_idx}"))
             .w_full()
             .min_w(0.0)
-            .gap(4.0)
             .child(
                 text(step_count_label)
                     .w_full()
                     .min_w(0.0)
+                    .px(8.0)
+                    .pb(2.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                    .font(DirectionCTheme::sans(11.0, 600.0))
                     .color(t.text_muted),
             );
 
@@ -717,7 +612,7 @@ fn view_turn<S: ChatHost>(
             };
             steps_col = steps_col.child(view_step_card(s, step, keys));
         }
-        card = card.child(steps_col);
+        turn_col = turn_col.child(steps_col);
     }
 
     // Inline visual QA previews extracted from any completed render_frame step in this turn.
@@ -731,50 +626,67 @@ fn view_turn<S: ChatHost>(
                     .map(|k| k.element_key.as_str())
                     .unwrap_or(fallback_key.as_str());
                 for (preview_idx, preview) in previews.iter().enumerate() {
-                    card = card.child(view_preview_card(s, safe_step_id, preview_idx, preview));
+                    turn_col =
+                        turn_col.child(view_preview_card(s, safe_step_id, preview_idx, preview));
                 }
             }
         }
     }
 
+    // The status word sits beside the speaker label, so a reply with no text yet needs no body.
     let reply_body = if !turn.assistant_text.is_empty() {
-        turn.assistant_text.clone()
-    } else if let Some(err) = &turn.error {
-        err.clone()
+        Some(turn.assistant_text.clone())
     } else {
-        catalog.lookup(turn.status.label_key())
+        turn.error.clone()
     };
 
-    let reply_box = col()
+    let mut reply = col()
         .key(format!("chat-turn-reply-{turn_idx}"))
         .w_full()
         .min_w(0.0)
-        .px(8.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
         .gap(2.0)
         .child(
-            text(assistant_label)
+            row()
+                .key(format!("chat-turn-reply-header-{turn_idx}"))
                 .w_full()
                 .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(9.5, 600.0))
-                .color(t.text_muted),
-        )
-        .child(
-            text(reply_body)
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(assistant_label)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    el().key(format!(
+                        "chat-turn-status-{}-{turn_idx}",
+                        turn.status.as_key_str()
+                    ))
+                    .child(
+                        text(status_label)
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(status_fg),
+                    ),
+                ),
+        );
+    if let Some(body) = reply_body {
+        reply = reply.child(
+            text(body)
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
                 .color(t.text_primary),
         );
+    }
 
-    card.child(reply_box)
+    turn_col.child(reply)
 }
 
+/// One tool-call step as a quiet row: status word, title, expand control. Expanding it shows
+/// the step's input and output in a well, since that is preformatted text.
 fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRenderKeys) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
@@ -787,7 +699,7 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
     } else {
         "chat-step-expand"
     });
-    let (status_fg, status_bg) = step_status_colors(step.status, t);
+    let status_fg = step_status_color(step.status, t);
     let step_id_for_click = keys.expand_key.clone();
 
     let header_btn = row()
@@ -798,14 +710,13 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
         .focus_selected(is_expanded)
         .w_full()
         .min_w(0.0)
-        .h(26.0)
+        .h(24.0)
         .px(8.0)
-        .radius(5.0)
         .fill(t.bg_canvas)
         .hover_fill(t.bg_surface_hover)
         .items_center()
         .justify_between()
-        .gap(6.0)
+        .gap(8.0)
         .motion(Spring::NONE)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
@@ -817,52 +728,33 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
                 .grow(1.0)
                 .min_w(0.0)
                 .items_center()
-                .gap(6.0)
+                .gap(8.0)
                 .child(
-                    el().key(format!("chat-step-status-{safe_id}"))
-                        .px(5.0)
-                        .py(1.5)
-                        .radius(3.5)
-                        .fill(status_bg)
-                        .child(
-                            text(status_label)
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                                .color(status_fg),
-                        ),
+                    el().key(format!("chat-step-status-{safe_id}")).child(
+                        text(status_label)
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(status_fg),
+                    ),
                 )
                 .child(
                     text(step.title.clone())
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(11.0, 500.0))
+                        .font(DirectionCTheme::sans(11.5, 400.0))
                         .color(t.text_primary),
                 ),
         )
         .child(
             text(toggle_action)
-                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                .color(if is_expanded {
-                    t.accent_amber
-                } else {
-                    t.text_muted
-                }),
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(t.text_secondary),
         );
 
     let mut card = col()
         .key(format!("chat-step-card-{safe_id}"))
         .w_full()
         .min_w(0.0)
-        .radius(6.0)
-        .fill(t.bg_canvas)
-        .border(
-            1.0,
-            if is_expanded {
-                t.accent_amber.alpha(0.45)
-            } else {
-                t.border_subtle
-            },
-        )
         .child(header_btn);
 
     if is_expanded {
@@ -876,7 +768,7 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
             .scroll(ScrollSpec::default())
             .px(8.0)
             .py(6.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+            .fill(t.bg_input)
             .gap(4.0);
 
         if let Some(raw_in) = step.raw_input.as_ref() {
@@ -888,7 +780,7 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(8.5, 700.0))
+                        .font(DirectionCTheme::sans(11.0, 600.0))
                         .color(t.text_muted),
                 )
                 .child(
@@ -911,7 +803,7 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(8.5, 700.0))
+                        .font(DirectionCTheme::sans(11.0, 600.0))
                         .color(t.text_muted),
                 )
                 .child(
@@ -931,6 +823,8 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
     card
 }
 
+/// A `render_frame` preview: the thumbnail in a media well, with its caption as plain text
+/// beside it. Indented to line up with the step rows it came from.
 fn view_preview_card<S: ChatHost>(
     s: &S,
     safe_step_id: &str,
@@ -956,39 +850,35 @@ fn view_preview_card<S: ChatHost>(
     let media_el = if let Some(pixels) = maybe_pixels {
         el().key(format!("chat-preview-image-{safe_step_id}-{preview_idx}"))
             .size(PREVIEW_THUMB_W, PREVIEW_THUMB_H)
-            .radius(5.0)
-            .clip_rounded(5.0)
-            .fill(t.bg_canvas)
+            .clip_rounded(0.0)
+            .fill(t.bg_input)
             .border(1.0, t.border_strong)
             .pixels_fit(pixels, SurfaceFit::Fit)
     } else if is_failed {
         let unavailable = catalog.lookup("chat-preview-unavailable");
         el().key(format!("chat-preview-error-{safe_step_id}-{preview_idx}"))
             .size(PREVIEW_THUMB_W, 44.0)
-            .radius(5.0)
             .fill(t.status_error_soft)
-            .border(1.0, t.status_error.alpha(0.35))
+            .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
             .center()
             .child(
                 text(unavailable)
                     .px(6.0)
                     .truncate()
-                    .font(DirectionCTheme::sans(10.0, 500.0))
-                    .color(t.status_error),
+                    .font(DirectionCTheme::sans(11.5, 500.0))
+                    .color(t.text_primary),
             )
     } else {
         let loading = catalog.lookup("chat-preview-loading");
         el().key(format!("chat-preview-loading-{safe_step_id}-{preview_idx}"))
             .size(PREVIEW_THUMB_W, 44.0)
-            .radius(5.0)
-            .fill(t.bg_canvas)
-            .border(1.0, t.border_subtle)
+            .fill(t.bg_input)
             .center()
             .child(
                 text(loading)
                     .px(6.0)
                     .truncate()
-                    .font(DirectionCTheme::sans(10.0, 500.0))
+                    .font(DirectionCTheme::sans(11.5, 400.0))
                     .color(t.text_muted),
             )
     };
@@ -1007,14 +897,14 @@ fn view_preview_card<S: ChatHost>(
         .key(format!("chat-preview-meta-{safe_step_id}-{preview_idx}"))
         .grow(1.0)
         .min_w(0.0)
-        .gap(3.0)
+        .gap(2.0)
         .child(
             text(heading)
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(9.0, 700.0).tracking(0.8))
-                .color(t.accent_amber),
+                .font(DirectionCTheme::sans(11.0, 600.0))
+                .color(t.text_muted),
         );
 
     if let Some(deliv_id) = preview.deliverable_id.as_deref() {
@@ -1023,8 +913,8 @@ fn view_preview_card<S: ChatHost>(
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(11.0, 600.0))
-                .color(t.text_primary),
+                .font(DirectionCTheme::mono_tabular(11.0, 400.0))
+                .color(t.text_secondary),
         );
     }
 
@@ -1034,8 +924,8 @@ fn view_preview_card<S: ChatHost>(
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                .color(t.text_secondary),
+                .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                .color(t.text_muted),
         );
     }
 
@@ -1044,33 +934,29 @@ fn view_preview_card<S: ChatHost>(
         .w_full()
         .min_w(0.0)
         .px(8.0)
-        .py(7.0)
-        .radius(6.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
-        .items_center()
+        .items_start()
         .gap(10.0)
         .child(media_el)
         .child(meta_col)
 }
 
-fn turn_status_colors(status: ChatTurnStatus, t: DirectionCTheme) -> (Color, Color) {
+/// Text color for a turn's status word: teal when done, red when failed, neutral otherwise.
+fn turn_status_color(status: ChatTurnStatus, t: DirectionCTheme) -> Color {
     match status {
-        ChatTurnStatus::Running => (t.accent_amber, t.accent_amber_soft),
-        ChatTurnStatus::Completed => (t.status_emerald, t.status_emerald_soft),
-        ChatTurnStatus::Cancelled => (t.text_secondary, t.bg_surface_raised),
-        ChatTurnStatus::Failed => (t.status_error, t.status_error_soft),
+        ChatTurnStatus::Running => t.text_secondary,
+        ChatTurnStatus::Completed => t.status_ok,
+        ChatTurnStatus::Cancelled => t.text_muted,
+        ChatTurnStatus::Failed => t.status_error,
     }
 }
 
-fn step_status_colors(status: ChatToolCallStatus, t: DirectionCTheme) -> (Color, Color) {
+/// Text color for a tool-call step's status word, on the same scale as [`turn_status_color`].
+fn step_status_color(status: ChatToolCallStatus, t: DirectionCTheme) -> Color {
     match status {
-        ChatToolCallStatus::Pending | ChatToolCallStatus::InProgress => {
-            (t.accent_amber, t.accent_amber_soft)
-        }
-        ChatToolCallStatus::Completed => (t.status_emerald, t.status_emerald_soft),
-        ChatToolCallStatus::Cancelled => (t.text_secondary, t.bg_surface_raised),
-        ChatToolCallStatus::Failed => (t.status_error, t.status_error_soft),
+        ChatToolCallStatus::Pending | ChatToolCallStatus::InProgress => t.text_secondary,
+        ChatToolCallStatus::Completed => t.status_ok,
+        ChatToolCallStatus::Cancelled => t.text_muted,
+        ChatToolCallStatus::Failed => t.status_error,
     }
 }
 

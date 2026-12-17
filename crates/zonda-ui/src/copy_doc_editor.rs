@@ -1020,8 +1020,9 @@ pub(crate) fn is_copy_doc_save_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("s")))
 }
 
-/// Renders the tabbed Studio Markdown Copy Doc editor pane with live Social Copy Helper
-/// character-limit meters and 1-click starter template actions.
+/// Renders the Studio Markdown Copy Doc editor: the Deliverable's Copy Docs as a list, the editing
+/// surface for the selected one, live Social Copy Helper character-limit meters and 1-click
+/// starter template actions. It sits in the chat pane's scrolling content, on `bg_canvas`.
 pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El {
     let t = s.theme;
     let catalog = &s.catalog;
@@ -1035,56 +1036,39 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
     let new_btn_label = catalog.lookup("copy-doc-new-btn");
     let new_btn_tooltip = catalog.lookup("copy-doc-new-tooltip");
 
+    // The pane's tab already names it, so the heading only labels the region.
     let mut panel = col()
         .key(COPY_DOC_EDITOR_PANEL_KEY)
+        .label(editor_heading)
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(9.0)
-        .radius(9.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(7.0);
+        .gap(12.0);
 
-    // 1. Header row: Editor heading + active Deliverable subtitle on left, status badge + New button on right
+    // 1. Header row: active Deliverable on the left, saved state + New on the right
     let mut header_row = row()
         .key("copy-doc-editor-header")
         .w_full()
         .min_w(0.0)
         .items_center()
-        .justify_between()
+        .justify_end()
         .gap(8.0);
-
-    let mut title_cluster = col()
-        .key("copy-doc-header-title-cluster")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(editor_heading)
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(12.5, 600.0))
-                .color(t.text_primary),
-        );
 
     if let Some(deliv) = active_deliverable {
         let mut deliv_args = FluentArgs::new();
         deliv_args.set("name", deliv.name.clone());
         let deliv_badge_text = catalog.lookup_args("copy-doc-deliverable-label", &deliv_args);
-        title_cluster = title_cluster.child(
+        header_row = header_row.child(
             text(deliv_badge_text)
                 .key("copy-doc-deliverable-badge")
-                .w_full()
+                .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(11.0, 400.0))
-                .color(t.text_muted),
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(t.text_secondary),
         );
     }
 
-    let mut header_actions = row().key("copy-doc-header-actions").items_center().gap(5.0);
+    let mut header_actions = row().key("copy-doc-header-actions").items_center().gap(8.0);
 
     let live_draft = s.copy_doc_edit.text.as_str();
     let live_dirty = editor.active_copy_doc_id().is_some()
@@ -1097,32 +1081,15 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
         } else {
             catalog.lookup("copy-doc-saved-badge")
         };
-        let (badge_bg, badge_border, badge_fg) = if is_dirty {
-            (
-                t.accent_amber_soft,
-                t.accent_amber.alpha(0.45),
-                t.accent_amber,
-            )
-        } else {
-            (
-                t.status_emerald_soft,
-                t.status_emerald.alpha(0.35),
-                t.status_emerald,
-            )
-        };
         header_actions = header_actions.child(
-            el().key("copy-doc-dirty-pill")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(badge_bg)
-                .border(1.0, badge_border)
-                .child(
-                    text(badge_text)
-                        .key(COPY_DOC_DIRTY_BADGE_KEY)
-                        .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                        .color(badge_fg),
-                ),
+            text(badge_text)
+                .key(COPY_DOC_DIRTY_BADGE_KEY)
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(if is_dirty {
+                    t.accent_amber
+                } else {
+                    t.status_ok
+                }),
         );
     }
 
@@ -1135,18 +1102,12 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
             .focusable(can_create_doc)
             .h(24.0)
             .px(8.0)
-            .radius(5.0)
-            .fill(if can_create_doc {
-                t.bg_surface_raised
-            } else {
-                t.bg_canvas
-            })
+            .fill(t.bg_canvas)
             .hover_fill(if can_create_doc {
                 t.bg_surface_hover
             } else {
                 t.bg_canvas
             })
-            .border(1.0, t.border_strong)
             .center()
             .motion(motion::SNAPPY)
             .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -1157,16 +1118,16 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
             })
             .child(
                 text(new_btn_label)
-                    .font(DirectionCTheme::sans(11.5, 600.0))
+                    .font(DirectionCTheme::sans(11.5, 500.0))
                     .color(if can_create_doc {
-                        t.text_primary
+                        t.text_secondary
                     } else {
                         t.text_muted
                     }),
             ),
     );
 
-    header_row = header_row.child(title_cluster).child(header_actions);
+    header_row = header_row.child(header_actions);
     panel = panel.child(header_row);
 
     // No Deliverable fallback
@@ -1178,19 +1139,18 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(17.0))
-                .color(t.text_secondary),
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
         );
     };
 
-    // 2. Attached Copy Doc tabs grid (2 cards per row so 3+ attached docs wrap cleanly instead of
-    //    crushing, while preserving copy-doc-preview-list / copy-doc-card-{idx} / copy-doc-title-{idx}
-    //    / copy-doc-path-{idx} / copy-doc-body-{idx} keys)
+    // 2. Attached Copy Docs as list rows (title + path, then a one-line preview), preserving the
+    //    copy-doc-preview-list / copy-doc-card-{idx} / copy-doc-title-{idx} / copy-doc-path-{idx}
+    //    / copy-doc-body-{idx} keys
     let mut tabs_strip = col()
         .key("copy-doc-preview-list")
         .w_full()
-        .min_w(0.0)
-        .gap(6.0);
+        .min_w(0.0);
 
     if deliverable.copy_docs.is_empty() {
         let empty_hint = catalog.lookup("copy-doc-empty-hint");
@@ -1199,95 +1159,93 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.5))
-                .color(t.text_secondary),
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
         );
     } else {
         let active_doc_id = editor.active_copy_doc_id();
-        for (chunk_idx, chunk) in deliverable.copy_docs.chunks(2).enumerate() {
-            let mut card_row = row().w_full().min_w(0.0).gap(6.0);
-            for (offset, doc) in chunk.iter().enumerate() {
-                let idx = chunk_idx * 2 + offset;
-                let is_selected = active_doc_id == Some(doc.id.as_str());
-                let doc_id_owned = doc.id.clone();
-                let raw_body = mirror
-                    .copy_docs()
-                    .get(&doc.path)
-                    .map_or("", String::as_str);
-                let preview_body = copy_doc_preview_snippet(raw_body, MAX_COPY_DOC_PREVIEW_CHARS);
+        for (idx, doc) in deliverable.copy_docs.iter().enumerate() {
+            let is_selected = active_doc_id == Some(doc.id.as_str());
+            let doc_id_owned = doc.id.clone();
+            let raw_body = mirror
+                .copy_docs()
+                .get(&doc.path)
+                .map_or("", String::as_str);
+            let preview_body = copy_doc_preview_snippet(raw_body, MAX_COPY_DOC_PREVIEW_CHARS);
 
-                let card = col()
-                    .key(format!("copy-doc-card-{idx}"))
-                    .role("button")
-                    .label(doc.title.clone())
-                    .focusable(true)
-                    .focus_selected(is_selected)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .px(8.0)
-                    .py(6.0)
-                    .radius(6.0)
-                    .fill(if is_selected {
-                        t.bg_surface_raised
+            let card = col()
+                .key(format!("copy-doc-card-{idx}"))
+                .role("button")
+                .label(doc.title.clone())
+                .focusable(true)
+                .focus_selected(is_selected)
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .fill(if is_selected {
+                    t.bg_surface_raised
+                } else {
+                    t.bg_canvas
+                })
+                .hover_fill(t.bg_surface_hover)
+                .border_sides(
+                    [0.0, 0.0, 0.0, 2.0],
+                    if is_selected {
+                        t.accent_amber
                     } else {
                         t.bg_canvas
-                    })
-                    .hover_fill(t.bg_surface_hover)
-                    .border(
-                        1.0,
-                        if is_selected {
-                            t.accent_amber.alpha(0.55)
-                        } else {
-                            t.border_subtle
-                        },
-                    )
-                    .gap(2.0)
-                    .motion(motion::SNAPPY)
-                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                        tx.instant();
-                        s.select_copy_doc_tab(doc_id_owned.clone());
-                    })
-                    .child(
-                        text(doc.title.clone())
-                            .key(format!("copy-doc-title-{idx}"))
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(
-                                11.5,
-                                if is_selected { 600.0 } else { 400.0 },
-                            ))
-                            .color(if is_selected {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            }),
-                    )
-                    .child(
-                        text(doc.path.clone())
-                            .key(format!("copy-doc-path-{idx}"))
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::mono_tabular(11.0, 400.0))
-                            .color(if is_selected {
-                                t.accent_amber
-                            } else {
-                                t.text_muted
-                            }),
-                    )
-                    .child(
-                        text(preview_body)
-                            .key(format!("copy-doc-body-{idx}"))
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(11.0, 400.0))
-                            .color(t.text_muted),
-                    );
-                card_row = card_row.child(card);
-            }
-            tabs_strip = tabs_strip.child(card_row);
+                    },
+                )
+                .gap(1.0)
+                .motion(motion::SNAPPY)
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.select_copy_doc_tab(doc_id_owned.clone());
+                })
+                .child(
+                    row()
+                        .key(format!("copy-doc-card-head-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(doc.title.clone())
+                                .key(format!("copy-doc-title-{idx}"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::sans(
+                                    12.0,
+                                    if is_selected { 600.0 } else { 500.0 },
+                                ))
+                                .color(if is_selected {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                }),
+                        )
+                        .child(
+                            text(doc.path.clone())
+                                .key(format!("copy-doc-path-{idx}"))
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                                .color(t.text_muted),
+                        ),
+                )
+                .child(
+                    text(preview_body)
+                        .key(format!("copy-doc-body-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .color(t.text_muted),
+                );
+            tabs_strip = tabs_strip.child(card);
         }
     }
     panel = panel.child(tabs_strip);
@@ -1301,32 +1259,30 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .key(COPY_DOC_SYNC_NOTICE_KEY)
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
+                .px(10.0)
+                .py(8.0)
                 .fill(t.accent_amber_soft)
-                .border(1.0, t.accent_amber.alpha(0.45))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.accent_amber)
                 .items_center()
                 .justify_between()
-                .gap(6.0)
+                .gap(8.0)
                 .child(
                     text(notice_text)
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
-                        .color(t.accent_amber),
+                        .font(DirectionCTheme::sans(11.5, 400.0))
+                        .color(t.text_primary),
                 )
                 .child(
                     el().key(COPY_DOC_RELOAD_EXTERNAL_BTN_KEY)
                         .role("button")
                         .label(reload_label.clone())
                         .focusable(true)
-                        .h(22.0)
+                        .h(24.0)
                         .px(8.0)
-                        .radius(4.0)
-                        .fill(t.accent_amber)
-                        .hover_fill(t.accent_amber_hover)
+                        .fill(t.bg_surface_raised)
+                        .hover_fill(t.bg_surface_hover)
                         .center()
                         .motion(motion::SNAPPY)
                         .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -1335,8 +1291,8 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         })
                         .child(
                             text(reload_label)
-                                .font(DirectionCTheme::sans(11.5, 600.0))
-                                .color(t.accent_amber_ink),
+                                .font(DirectionCTheme::sans(11.5, 500.0))
+                                .color(t.text_primary),
                         ),
                 ),
         );
@@ -1348,18 +1304,17 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
             el().key("copy-doc-error-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(5.0)
+                .px(10.0)
+                .py(8.0)
                 .fill(t.status_error_soft)
-                .border(1.0, t.status_error.alpha(0.4))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
                         .font(DirectionCTheme::sans(11.5, 400.0))
-                        .color(t.status_error),
+                        .color(t.text_primary),
                 ),
         );
     } else if let Some(notice) = editor.status_notice() {
@@ -1367,18 +1322,17 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
             el().key("copy-doc-status-notice")
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(t.status_emerald_soft)
-                .border(1.0, t.status_emerald.alpha(0.35))
+                .px(10.0)
+                .py(8.0)
+                .fill(t.status_ok_soft)
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
-                        .color(t.status_emerald),
+                        .font(DirectionCTheme::sans(11.5, 400.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -1403,12 +1357,12 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
         .min_w(0.0)
         .items_center()
         .justify_between()
-        .gap(6.0)
+        .gap(8.0)
         .child(
             row()
                 .key("copy-doc-toolbar-primary")
                 .items_center()
-                .gap(5.0)
+                .gap(4.0)
                 .child(
                     el().key(COPY_DOC_SAVE_BTN_KEY)
                         .role("button")
@@ -1417,7 +1371,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .focusable(can_save)
                         .h(26.0)
                         .px(10.0)
-                        .radius(5.0)
                         .fill(if can_save {
                             t.accent_amber
                         } else {
@@ -1428,14 +1381,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         } else {
                             t.bg_canvas
                         })
-                        .border(
-                            1.0,
-                            if can_save {
-                                t.accent_amber
-                            } else {
-                                t.border_subtle
-                            },
-                        )
                         .center()
                         .motion(motion::SNAPPY)
                         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -1462,18 +1407,12 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         .focusable(can_revert)
                         .h(26.0)
                         .px(8.0)
-                        .radius(5.0)
-                        .fill(if can_revert {
-                            t.bg_surface_raised
-                        } else {
-                            t.bg_canvas
-                        })
+                        .fill(t.bg_canvas)
                         .hover_fill(if can_revert {
                             t.bg_surface_hover
                         } else {
                             t.bg_canvas
                         })
-                        .border(1.0, t.border_subtle)
                         .center()
                         .motion(motion::SNAPPY)
                         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -1484,9 +1423,9 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                         })
                         .child(
                             text(revert_label)
-                                .font(DirectionCTheme::sans(11.5, 400.0))
+                                .font(DirectionCTheme::sans(11.5, 500.0))
                                 .color(if can_revert {
-                                    t.text_primary
+                                    t.text_secondary
                                 } else {
                                     t.text_muted
                                 }),
@@ -1497,7 +1436,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
             row()
                 .key("copy-doc-toolbar-history")
                 .items_center()
-                .gap(5.0)
+                .gap(4.0)
                 .child(view_small_action_btn(
                     t,
                     COPY_DOC_UNDO_BTN_KEY,
@@ -1513,7 +1452,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                     |s| s.trigger_copy_doc_redo(),
                 )),
         );
-    panel = panel.child(toolbar);
 
     // Multi-line Markdown editor box
     let editor_placeholder = catalog.lookup("copy-doc-editor-placeholder");
@@ -1530,7 +1468,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
     .wrap_anywhere()
     .color(t.text_primary)
     .placeholder(editor_placeholder, t.text_muted)
-    .caret(t.accent_amber, t.accent_amber.alpha(0.32))
+    .caret(t.accent_amber, t.accent_amber)
     .return_inserts_newline(true)
     .on_edit(|s: &mut ShellState| {
         s.copy_doc_edit_pending_sync = true;
@@ -1549,19 +1487,19 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
         .h(92.0)
         .px(10.0)
         .py(7.0)
-        .radius(7.0)
-        .fill(t.bg_input)
-        .border(
-            1.0,
-            if s.copy_doc_edit.focused {
-                t.accent_amber.alpha(0.65)
-            } else {
-                t.border_strong
-            },
-        )
+        .fill(t.bg_surface)
         .scroll(ScrollSpec::default())
         .child(editor_field);
-    panel = panel.child(editor_shell);
+
+    panel = panel.child(
+        col()
+            .key("copy-doc-editor-group")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(toolbar)
+            .child(editor_shell),
+    );
 
     // 4. Live Social Copy Helper Platform Character-Limit Guides
     panel = panel.child(view_social_copy_guides_section(s, catalog, t));
@@ -1577,6 +1515,7 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
     panel
 }
 
+/// A quiet toolbar button on the editor's `bg_canvas` background.
 fn view_small_action_btn(
     t: DirectionCTheme,
     key: &'static str,
@@ -1590,18 +1529,12 @@ fn view_small_action_btn(
         .focusable(enabled)
         .h(26.0)
         .px(8.0)
-        .radius(5.0)
-        .fill(if enabled {
-            t.bg_surface_raised
-        } else {
-            t.bg_canvas
-        })
+        .fill(t.bg_canvas)
         .hover_fill(if enabled {
             t.bg_surface_hover
         } else {
             t.bg_canvas
         })
-        .border(1.0, t.border_subtle)
         .center()
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -1612,9 +1545,9 @@ fn view_small_action_btn(
         })
         .child(
             text(label)
-                .font(DirectionCTheme::sans(11.5, 400.0))
+                .font(DirectionCTheme::sans(11.5, 500.0))
                 .color(if enabled {
-                    t.text_primary
+                    t.text_secondary
                 } else {
                     t.text_muted
                 }),
@@ -1642,54 +1575,29 @@ fn view_social_copy_guides_section(
         .key("copy-doc-guides-section")
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(7.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
-        .gap(6.0)
+        .gap(8.0)
         .child(
             text(guides_heading)
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         );
 
-    // Compute cached live metrics once for the selected guide and reuse its grapheme count across
-    // all platform chips so large drafts are never scanned twice per frame.
-    let selected_metrics = selected_guide.map(|guide| {
-        s.copy_doc_metrics_cache
-            .borrow_mut()
-            .get_or_compute(draft, guide)
-    });
-    let live_graphemes = selected_metrics
-        .as_ref()
-        .map_or(0, |metrics| metrics.grapheme_count);
+    // Platform choice: a grid of segments, three per row.
     let mut chip_grid = col()
         .key(COPY_DOC_GUIDE_SELECTOR_KEY)
         .w_full()
-        .min_w(0.0)
-        .gap(4.0);
+        .min_w(0.0);
     let mut seen_guide_keys = HashSet::new();
 
     for chunk in guides.chunks(3) {
-        let mut chip_row = row().w_full().min_w(0.0).gap(4.0);
+        let mut chip_row = row().w_full().min_w(0.0);
         for guide in chunk {
-            let chip_limit = guide.max_graphemes.max(1);
-            let chip_warn = guide.warn_at_graphemes.clamp(1, chip_limit);
-            let chip_status = if live_graphemes > chip_limit {
-                CopyLimitStatusUi::Overflow
-            } else if live_graphemes >= chip_warn {
-                CopyLimitStatusUi::Warning
-            } else {
-                CopyLimitStatusUi::Ok
-            };
             let is_selected =
                 selected_guide.is_some_and(|active| active.platform_id == guide.platform_id);
             let chip_label = localized_guide_name(catalog, guide);
-            let dot_color = limit_status_color(t, chip_status);
             let platform_id_owned = guide.platform_id.clone();
             let chip_key_seg = allocate_unique_key_segment(&mut seen_guide_keys, &guide.platform_id);
 
@@ -1703,34 +1611,18 @@ fn view_social_copy_guides_section(
                     .grow(1.0)
                     .min_w(0.0)
                     .h(24.0)
-                    .px(6.0)
-                    .radius(5.0)
+                    .px(8.0)
                     .fill(if is_selected {
                         t.bg_surface_raised
                     } else {
-                        t.bg_surface
+                        t.bg_canvas
                     })
                     .hover_fill(t.bg_surface_hover)
-                    .border(
-                        1.0,
-                        if is_selected {
-                            dot_color.alpha(0.75)
-                        } else {
-                            t.border_subtle
-                        },
-                    )
                     .items_center()
-                    .gap(4.0)
                     .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                         tx.instant();
                         s.copy_doc_editor.select_platform(platform_id_owned.clone());
                     })
-                    .child(
-                        el().size(5.0, 5.0)
-                            .radius(3.0)
-                            .fill(dot_color)
-                            .a11y_hidden(),
-                    )
                     .child(
                         text(chip_label)
                             .grow(1.0)
@@ -1738,10 +1630,10 @@ fn view_social_copy_guides_section(
                             .truncate()
                             .font(DirectionCTheme::sans(
                                 11.5,
-                                if is_selected { 600.0 } else { 400.0 },
+                                if is_selected { 600.0 } else { 500.0 },
                             ))
                             .color(if is_selected {
-                                t.text_primary
+                                t.accent_amber
                             } else {
                                 t.text_secondary
                             }),
@@ -1752,9 +1644,15 @@ fn view_social_copy_guides_section(
     }
     section = section.child(chip_grid);
 
+    // Cached live metrics for the selected guide, so a large draft is scanned once per change.
+    let selected_metrics = selected_guide.map(|guide| {
+        s.copy_doc_metrics_cache
+            .borrow_mut()
+            .get_or_compute(draft, guide)
+    });
+
     if let Some(metrics) = selected_metrics {
         let status_color = limit_status_color(t, metrics.status);
-        let status_bg = limit_status_soft_color(t, metrics.status);
 
         let mut counter_args = FluentArgs::new();
         counter_args.set("count", metrics.grapheme_count as i64);
@@ -1783,33 +1681,21 @@ fn view_social_copy_guides_section(
             .min_w(0.0)
             .items_center()
             .justify_between()
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 text(counter_text)
                     .key(COPY_DOC_CHAR_COUNTER_KEY)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(11.0, 600.0))
-                    .color(if metrics.status == CopyLimitStatusUi::Overflow {
-                        t.status_error
-                    } else {
-                        t.text_primary
-                    }),
+                    .font(DirectionCTheme::mono_tabular(11.0, 500.0))
+                    .color(t.text_primary),
             )
             .child(
-                el().key("copy-doc-limit-status-pill")
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(status_bg)
-                    .border(1.0, status_color.alpha(0.45))
-                    .child(
-                        text(status_text)
-                            .key(COPY_DOC_LIMIT_STATUS_KEY)
-                            .font(DirectionCTheme::sans(11.5, 600.0))
-                            .color(status_color),
-                    ),
+                text(status_text)
+                    .key(COPY_DOC_LIMIT_STATUS_KEY)
+                    .font(DirectionCTheme::sans(11.5, 500.0))
+                    .color(status_color),
             );
 
         // Progress bar track + fill (proportional width using flex grow weights so it adapts cleanly to any pane width)
@@ -1820,14 +1706,12 @@ fn view_social_copy_guides_section(
             .w_full()
             .min_w(0.0)
             .h(5.0)
-            .radius(3.0)
             .fill(t.bg_surface_raised);
         if fill_weight > 0.0 {
             bar_track = bar_track.child(
                 el().key(COPY_DOC_LIMIT_BAR_FILL_KEY)
                     .grow(fill_weight)
                     .h_full()
-                    .radius(3.0)
                     .fill(status_color)
                     .a11y_hidden(),
             );
@@ -1844,7 +1728,7 @@ fn view_social_copy_guides_section(
             bar_track = bar_track.child(el().grow(empty_weight).h_full().a11y_hidden());
         }
 
-        // Hook / Hashtag / CTA live lint badges
+        // Hook / Hashtag / CTA live lint readouts
         let hook_text = match metrics.hook_limit {
             Some(lim) => {
                 let mut a = FluentArgs::new();
@@ -1884,14 +1768,14 @@ fn view_social_copy_guides_section(
             .w_full()
             .min_w(0.0)
             .items_center()
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 text(hook_text)
                     .key(COPY_DOC_HOOK_BADGE_KEY)
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
+                    .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                     .color(if metrics.hook_overflow {
                         t.accent_amber
                     } else {
@@ -1904,7 +1788,7 @@ fn view_social_copy_guides_section(
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
+                    .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                     .color(if metrics.hashtag_overflow {
                         t.accent_amber
                     } else {
@@ -1917,9 +1801,9 @@ fn view_social_copy_guides_section(
                     .shrink()
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::sans(11.5, 600.0))
+                    .font(DirectionCTheme::sans(11.0, 500.0))
                     .color(if metrics.has_cta {
-                        t.status_emerald
+                        t.status_ok
                     } else if metrics.missing_cta {
                         t.accent_amber
                     } else {
@@ -1927,23 +1811,25 @@ fn view_social_copy_guides_section(
                     }),
             );
 
-        section = section
-            .child(meter_top)
-            .child(bar_track)
-            .child(
-                text(detail_text)
-                    .key(COPY_DOC_LIMIT_DETAIL_KEY)
-                    .w_full()
-                    .min_w(0.0)
-                    .truncate()
-                    .font(DirectionCTheme::mono_tabular(11.0, 400.0))
-                    .color(if metrics.status == CopyLimitStatusUi::Overflow {
-                        t.status_error
-                    } else {
-                        t.text_secondary
-                    }),
-            )
-            .child(lint_row);
+        section = section.child(
+            col()
+                .key("copy-doc-meter")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(meter_top)
+                .child(bar_track)
+                .child(
+                    text(detail_text)
+                        .key(COPY_DOC_LIMIT_DETAIL_KEY)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                        .color(t.text_secondary),
+                )
+                .child(lint_row),
+        );
     }
 
     section
@@ -1961,22 +1847,17 @@ fn view_social_copy_templates_section(
         .as_ref()
         .map_or(&[], |c| c.copy_templates.as_slice());
 
-    let mut section = col()
+    let section = col()
         .key(COPY_DOC_TEMPLATES_SECTION_KEY)
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(7.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
-        .gap(6.0)
+        .gap(8.0)
         .child(
             text(heading)
                 .w_full()
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(10.5, 600.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         );
 
@@ -1987,14 +1868,19 @@ fn view_social_copy_templates_section(
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(11.0, 400.0))
-                .color(t.text_secondary),
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
         );
     }
 
+    let mut grid = col()
+        .key("copy-doc-templates-grid")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
     let mut seen_template_keys = HashSet::new();
     for chunk in templates.chunks(2) {
-        let mut tpl_row = row().w_full().min_w(0.0).gap(5.0);
+        let mut tpl_row = row().w_full().min_w(0.0).gap(4.0);
         for tpl in chunk {
             let label = localized_template_name(catalog, tpl);
             let mut tip_args = FluentArgs::new();
@@ -2016,10 +1902,8 @@ fn view_social_copy_templates_section(
                     .min_w(0.0)
                     .h(26.0)
                     .px(8.0)
-                    .radius(5.0)
-                    .fill(t.bg_surface)
+                    .fill(t.bg_surface_raised)
                     .hover_fill(t.bg_surface_hover)
-                    .border(1.0, t.border_subtle)
                     .center()
                     .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                         tx.instant();
@@ -2035,30 +1919,22 @@ fn view_social_copy_templates_section(
                             .w_full()
                             .min_w(0.0)
                             .truncate()
-                            .font(DirectionCTheme::sans(11.5, 400.0))
+                            .font(DirectionCTheme::sans(11.5, 500.0))
                             .color(t.text_primary),
                     ),
             );
         }
-        section = section.child(tpl_row);
+        grid = grid.child(tpl_row);
     }
 
-    section
+    section.child(grid)
 }
 
 fn limit_status_color(t: DirectionCTheme, status: CopyLimitStatusUi) -> Color {
     match status {
-        CopyLimitStatusUi::Ok => t.status_emerald,
+        CopyLimitStatusUi::Ok => t.status_ok,
         CopyLimitStatusUi::Warning => t.accent_amber,
         CopyLimitStatusUi::Overflow => t.status_error,
-    }
-}
-
-fn limit_status_soft_color(t: DirectionCTheme, status: CopyLimitStatusUi) -> Color {
-    match status {
-        CopyLimitStatusUi::Ok => t.status_emerald_soft,
-        CopyLimitStatusUi::Warning => t.accent_amber_soft,
-        CopyLimitStatusUi::Overflow => t.status_error_soft,
     }
 }
 

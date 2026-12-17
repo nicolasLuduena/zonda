@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use rune::{Color, El, ScrollSpec, Spring, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, Spring, Tx, col, el, row, text};
 use zonda_doc::{
     CompositionKind, EXPORTS_DIR_NAME, ExportFormat, Project, validate_no_traversal,
     verify_existing_child_within_root,
@@ -643,10 +643,25 @@ pub fn view_export_trigger_button<S: 'static>(
     catalog: &I18nCatalog,
     theme: DirectionCTheme,
     drawer_open: bool,
+    has_deliverables: bool,
     on_press: fn(&mut S, &mut Tx),
 ) -> El {
     let label = catalog.lookup("export-open-button");
     let tooltip = catalog.lookup("export-open-tooltip");
+    // Amber marks the next thing worth doing; with nothing to export yet, that is not Export.
+    let (fill, hover, ink) = if has_deliverables {
+        (
+            theme.accent_amber,
+            theme.accent_amber_hover,
+            theme.accent_amber_ink,
+        )
+    } else {
+        (
+            theme.bg_surface_raised,
+            theme.bg_surface_hover,
+            theme.text_secondary,
+        )
+    };
 
     el().key("btn-open-export-drawer")
         .role("button")
@@ -654,11 +669,10 @@ pub fn view_export_trigger_button<S: 'static>(
         .help(tooltip)
         .focusable(true)
         .focus_selected(drawer_open)
-        .h(30.0)
+        .h(26.0)
         .px(12.0)
-        .radius(7.0)
-        .fill(theme.accent_amber)
-        .hover_fill(theme.accent_amber_hover)
+        .fill(fill)
+        .hover_fill(hover)
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -667,7 +681,7 @@ pub fn view_export_trigger_button<S: 'static>(
         .child(
             text(label)
                 .font(DirectionCTheme::sans(12.0, 600.0))
-                .color(theme.accent_amber_ink),
+                .color(ink),
         )
 }
 
@@ -685,34 +699,19 @@ pub fn view_export_drawer<S: 'static>(
     let header = row()
         .key("export-drawer-header")
         .w_full()
-        .h(48.0)
+        .h(40.0)
         .px(16.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
         .items_center()
         .justify_between()
         .gap(8.0)
         .child(
-            row()
-                .key("export-drawer-title-group")
+            text(title.clone())
                 .grow(1.0)
                 .min_w(0.0)
-                .items_center()
-                .gap(8.0)
-                .child(
-                    el().key("export-drawer-accent-dot")
-                        .size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(t.accent_amber)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(title.clone())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(13.5, 600.0))
-                        .color(t.text_primary),
-                ),
+                .truncate()
+                .font(DirectionCTheme::sans(12.5, 600.0))
+                .color(t.text_primary),
         )
         .child(
             el().key("btn-close-export-drawer")
@@ -720,11 +719,9 @@ pub fn view_export_drawer<S: 'static>(
                 .label(close_label.clone())
                 .focusable(true)
                 .h(26.0)
-                .px(10.0)
-                .radius(6.0)
-                .fill(t.bg_surface_raised)
+                .px(8.0)
+                .fill(t.bg_surface)
                 .hover_fill(t.bg_surface_hover)
-                .border(1.0, t.border_subtle)
                 .center()
                 .motion(Spring::NONE)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -732,7 +729,7 @@ pub fn view_export_drawer<S: 'static>(
                 })
                 .child(
                     text(close_label)
-                        .font(DirectionCTheme::sans(12.0, 500.0))
+                        .font(DirectionCTheme::sans(11.5, 500.0))
                         .color(t.text_secondary),
                 ),
         );
@@ -754,16 +751,15 @@ pub fn view_export_drawer<S: 'static>(
                 .min_w(0.0)
                 .px(10.0)
                 .py(8.0)
-                .radius(7.0)
                 .fill(t.status_error_soft)
-                .border(1.0, t.status_error.alpha(0.4))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(12.0, 500.0))
-                        .color(t.status_error),
+                        .font(DirectionCTheme::sans(12.0, 400.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -774,25 +770,15 @@ pub fn view_export_drawer<S: 'static>(
         .child(view_start_export_bar(vm, &cb));
 
     if let Some(outcome) = vm.state.reveal_outcome() {
-        let (fill, border, fg, is_failed) = match outcome {
-            RevealStatus::Ready(_) => (
-                t.status_emerald_soft,
-                t.status_emerald.alpha(0.38),
-                t.status_emerald,
-                false,
-            ),
-            RevealStatus::Failed(_) => (
-                t.status_error_soft,
-                t.status_error.alpha(0.42),
-                t.status_error,
-                true,
-            ),
+        let (fill, edge, is_failed) = match outcome {
+            RevealStatus::Ready(_) => (t.status_ok_soft, t.status_ok, false),
+            RevealStatus::Failed(_) => (t.status_error_soft, t.status_error, true),
         };
         let mut status_text = text(outcome.message().to_string())
             .w_full()
             .min_w(0.0)
-            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-            .color(fg);
+            .font(DirectionCTheme::sans(11.5, 400.0))
+            .color(t.text_primary);
         status_text = if is_failed {
             status_text.wrap()
         } else {
@@ -803,10 +789,9 @@ pub fn view_export_drawer<S: 'static>(
                 .w_full()
                 .min_w(0.0)
                 .px(10.0)
-                .py(7.0)
-                .radius(7.0)
+                .py(8.0)
                 .fill(fill)
-                .border(1.0, border)
+                .border_sides([0.0, 0.0, 0.0, 2.0], edge)
                 .child(status_text),
         );
     }
@@ -820,7 +805,7 @@ pub fn view_export_drawer<S: 'static>(
         .w(DRAWER_WIDTH)
         .h_full()
         .fill(t.bg_surface)
-        .border_sides([0.0, 0.0, 0.0, 1.0], t.border_strong)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.border_subtle)
         .motion(Spring::NONE)
         .instant_changes()
         .instant_entrances()
@@ -835,7 +820,7 @@ pub fn view_export_drawer<S: 'static>(
         .w_full()
         .h_full()
         .justify_end()
-        .fill(Color::srgb(0x09090B).alpha(0.62))
+        .fill(t.bg_canvas.alpha(0.62))
         .raise()
         .modal_trap()
         .motion(Spring::NONE)
@@ -861,12 +846,13 @@ fn view_deliverables_section<S: 'static>(
         .key("export-deliverables-header")
         .w_full()
         .min_w(0.0)
+        .h(24.0)
         .items_center()
         .justify_between()
         .gap(8.0)
         .child(
             text(heading)
-                .font(DirectionCTheme::sans(10.5, 700.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         );
 
@@ -879,12 +865,10 @@ fn view_deliverables_section<S: 'static>(
                 .role("button")
                 .label(select_all_label.clone())
                 .focusable(true)
-                .h(22.0)
+                .h(24.0)
                 .px(8.0)
-                .radius(5.0)
-                .fill(t.bg_surface_raised)
+                .fill(t.bg_surface)
                 .hover_fill(t.bg_surface_hover)
-                .border(1.0, t.border_subtle)
                 .center()
                 .motion(Spring::NONE)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -892,62 +876,49 @@ fn view_deliverables_section<S: 'static>(
                 })
                 .child(
                     text(select_all_label)
-                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .font(DirectionCTheme::sans(11.5, 500.0))
                         .color(t.text_secondary),
                 ),
         );
     }
 
-    let mut section = col()
+    let section = col()
         .key("export-deliverables-section")
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(4.0)
         .child(header_row);
 
     let Some(project) = vm.active_project else {
         let hint = vm.catalog.lookup("export-no-project");
         return section.child(
-            el().key("export-no-project-card")
+            text(hint)
+                .key("export-no-project-card")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(10.0)
-                .radius(7.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
-                .child(
-                    text(hint)
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
-                        .color(t.text_muted),
-                ),
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
         );
     };
 
     if project.deliverables.is_empty() {
         let hint = vm.catalog.lookup("export-no-deliverables");
         return section.child(
-            el().key("export-no-deliverables-card")
+            text(hint)
+                .key("export-no-deliverables-card")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(10.0)
-                .radius(7.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
-                .child(
-                    text(hint)
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
-                        .color(t.text_muted),
-                ),
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
         );
     }
+
+    let mut list = col()
+        .key("export-deliverables-list")
+        .w_full()
+        .min_w(0.0);
 
     let focused_id = vm.state.focused_deliverable_id();
     for (deliv_id, deliv) in &project.deliverables {
@@ -974,26 +945,13 @@ fn view_deliverables_section<S: 'static>(
             .label(deliv.name.clone())
             .focusable(true)
             .focus_selected(is_selected)
-            .size(22.0, 22.0)
-            .radius(5.0)
+            .size(24.0, 24.0)
             .fill(if is_selected {
-                t.accent_amber
-            } else {
                 t.bg_surface_raised
-            })
-            .hover_fill(if is_selected {
-                t.accent_amber_hover
             } else {
-                t.bg_surface_hover
+                t.bg_input
             })
-            .border(
-                1.0,
-                if is_selected {
-                    t.accent_amber
-                } else {
-                    t.border_strong
-                },
-            )
+            .hover_fill(t.bg_surface_hover)
             .center()
             .motion(Spring::NONE)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1001,8 +959,8 @@ fn view_deliverables_section<S: 'static>(
             })
             .child(
                 text(if is_selected { "x" } else { "" })
-                    .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                    .color(t.accent_amber_ink),
+                    .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+                    .color(t.accent_amber),
             );
 
         let focus_id = deliv_id.clone();
@@ -1015,26 +973,25 @@ fn view_deliverables_section<S: 'static>(
             .focus_selected(is_focused)
             .grow(1.0)
             .min_w(0.0)
-            .h(34.0)
-            .px(9.0)
-            .radius(6.0)
+            .h(28.0)
+            .px(8.0)
             .fill(if is_focused {
                 t.bg_surface_raised
             } else {
-                t.bg_canvas
+                t.bg_surface
             })
             .hover_fill(t.bg_surface_hover)
-            .border(
-                1.0,
+            .border_sides(
+                [0.0, 0.0, 0.0, 2.0],
                 if is_focused {
-                    t.accent_amber.alpha(0.6)
+                    t.accent_amber
                 } else {
-                    t.border_subtle
+                    t.bg_surface
                 },
             )
             .items_center()
             .justify_between()
-            .gap(6.0)
+            .gap(8.0)
             .motion(Spring::NONE)
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 on_focus(s, focus_id.clone(), tx);
@@ -1058,55 +1015,40 @@ fn view_deliverables_section<S: 'static>(
                 row()
                     .key(format!("export-deliv-badges-{}", sanitize_key_segment(deliv_id)))
                     .items_center()
-                    .gap(4.0)
+                    .gap(8.0)
                     .child(
-                        el().px(5.0)
-                            .py(1.5)
-                            .radius(4.0)
-                            .fill(if is_timed {
-                                t.accent_amber_soft
+                        text(kind_label)
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(if is_timed {
+                                t.accent_rose
                             } else {
-                                t.status_emerald_soft
-                            })
-                            .child(
-                                text(kind_label)
-                                    .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                                    .color(if is_timed {
-                                        t.accent_amber
-                                    } else {
-                                        t.status_emerald
-                                    }),
-                            ),
+                                t.status_ok
+                            }),
                     )
                     .child(
-                        el().px(5.0)
-                            .py(1.5)
-                            .radius(4.0)
-                            .fill(t.bg_surface)
-                            .border(1.0, t.border_subtle)
-                            .child(
-                                text(profile_badge)
-                                    .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                                    .color(t.text_secondary),
-                            ),
+                        text(profile_badge)
+                            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                            .color(t.text_muted),
                     ),
             );
 
-        section = section.child(
+        list = list.child(
             row()
                 .key(format!("export-deliv-row-{}", sanitize_key_segment(deliv_id)))
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .gap(7.0)
+                .gap(4.0)
                 .child(check_btn)
                 .child(item_btn),
         );
     }
 
-    section
+    section.child(list)
 }
 
+/// Format choice for the focused Deliverable: one row of segments, with the selected profile's
+/// description underneath.
 fn view_profile_section<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: &ExportDrawerCallbacks<S>,
@@ -1114,14 +1056,14 @@ fn view_profile_section<S: 'static>(
     let t = vm.theme;
     let heading = vm.catalog.lookup("export-profile-heading");
 
-    let mut section = col()
+    let section = col()
         .key("export-profile-section")
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(4.0)
         .child(
             text(heading)
-                .font(DirectionCTheme::sans(10.5, 700.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         );
 
@@ -1146,82 +1088,69 @@ fn view_profile_section<S: 'static>(
             ExportProfile::default_for_kind(ExportTargetKind::from_composition_kind(&comp.body))
         });
 
+    let mut segments = row()
+        .key("export-profile-segments")
+        .w_full()
+        .min_w(0.0)
+        .items_center();
+    let mut current_desc = None;
+
     for &profile in profiles {
         let is_selected = profile == current_profile;
         let label = vm.catalog.lookup(profile.label_key());
-        let desc = vm.catalog.lookup(profile.description_key());
+        if is_selected {
+            current_desc = Some(vm.catalog.lookup(profile.description_key()));
+        }
         let deliv_id_owned = focused_id.to_string();
         let on_select = cb.on_select_profile;
 
-        section = section.child(
-            row()
-                .key(profile.element_key())
+        segments = segments.child(
+            el().key(profile.element_key())
                 .role("button")
                 .label(label.clone())
                 .focusable(true)
                 .focus_selected(is_selected)
-                .w_full()
                 .min_w(0.0)
+                .h(26.0)
                 .px(10.0)
-                .py(8.0)
-                .radius(7.0)
                 .fill(if is_selected {
                     t.bg_surface_raised
                 } else {
-                    t.bg_canvas
+                    t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if is_selected {
-                        t.accent_amber.alpha(0.65)
-                    } else {
-                        t.border_subtle
-                    },
-                )
-                .items_center()
-                .justify_between()
-                .gap(8.0)
+                .center()
                 .motion(Spring::NONE)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     on_select(s, deliv_id_owned.clone(), profile, tx);
                 })
                 .child(
-                    col()
-                        .grow(1.0)
+                    text(label)
                         .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(label)
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::sans(12.0, 600.0))
-                                .color(if is_selected {
-                                    t.accent_amber
-                                } else {
-                                    t.text_primary
-                                }),
-                        )
-                        .child(
-                            text(desc)
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::sans(11.0, 400.0))
-                                .color(t.text_muted),
-                        ),
-                )
-                .child(
-                    el().size(10.0, 10.0)
-                        .radius(5.0)
-                        .fill(if is_selected {
+                        .truncate()
+                        .font(DirectionCTheme::sans(
+                            11.5,
+                            if is_selected { 600.0 } else { 500.0 },
+                        ))
+                        .color(if is_selected {
                             t.accent_amber
                         } else {
-                            t.border_strong
-                        })
-                        .a11y_hidden(),
+                            t.text_secondary
+                        }),
                 ),
+        );
+    }
+
+    let mut section = section.child(segments);
+    if let Some(desc) = current_desc {
+        section = section.child(
+            text(desc)
+                .key("export-profile-desc")
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
         );
     }
 
@@ -1252,27 +1181,18 @@ fn view_start_export_bar<S: 'static>(
         .label(label.clone())
         .focusable(can_start)
         .w_full()
-        .h(36.0)
-        .px(14.0)
-        .radius(8.0)
+        .h(28.0)
+        .px(12.0)
         .fill(if can_start {
             t.accent_amber
         } else {
-            t.bg_surface_raised
+            t.bg_surface
         })
         .hover_fill(if can_start {
             t.accent_amber_hover
         } else {
-            t.bg_surface_raised
+            t.bg_surface
         })
-        .border(
-            1.0,
-            if can_start {
-                t.accent_amber
-            } else {
-                t.border_subtle
-            },
-        )
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1292,6 +1212,8 @@ fn view_start_export_bar<S: 'static>(
         )
 }
 
+/// Export jobs as plain rows: name, format and state word, then progress with its bar, then the
+/// output paths (or the failure) once the job ends.
 fn view_jobs_section<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: &ExportDrawerCallbacks<S>,
@@ -1301,16 +1223,16 @@ fn view_jobs_section<S: 'static>(
     let cancel_label = vm.catalog.lookup("export-cancel-button");
     let reveal_label = vm.catalog.lookup("export-reveal-button");
 
-    let mut section = col()
+    let section = col()
         .key("export-jobs-section")
         .w_full()
         .min_w(0.0)
-        .pt(8.0)
+        .pt(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
         .gap(8.0)
         .child(
             text(heading)
-                .font(DirectionCTheme::sans(10.5, 700.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         );
 
@@ -1322,10 +1244,16 @@ fn view_jobs_section<S: 'static>(
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(11.0, 400.0))
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(t.text_muted),
         );
     }
+
+    let mut list = col()
+        .key("export-jobs-list")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0);
 
     for (idx, job) in vm.state.jobs().iter().enumerate() {
         let state_label = vm.catalog.lookup(export_job_state_key(job.progress.state));
@@ -1338,13 +1266,12 @@ fn view_jobs_section<S: 'static>(
             .catalog
             .lookup_args("export-job-progress-frames", &prog_args);
 
-        let (badge_fg, badge_bg) = match job.progress.state {
-            ExportJobState::Completed => (t.status_emerald, t.status_emerald_soft),
-            ExportJobState::Failed => (t.status_error, t.status_error_soft),
-            ExportJobState::Cancelled => (t.text_secondary, t.bg_surface_raised),
-            ExportJobState::Queued | ExportJobState::Running => {
-                (t.accent_amber, t.accent_amber_soft)
-            }
+        // One color per state, shared by the state word and the progress fill.
+        let state_color = match job.progress.state {
+            ExportJobState::Completed => t.status_ok,
+            ExportJobState::Failed => t.status_error,
+            ExportJobState::Cancelled => t.text_secondary,
+            ExportJobState::Queued | ExportJobState::Running => t.accent_amber,
         };
 
         let bar_fill_w = (PROGRESS_TRACK_W * (f32::from(pct) / 100.0)).clamp(0.0, PROGRESS_TRACK_W);
@@ -1354,53 +1281,36 @@ fn view_jobs_section<S: 'static>(
             .w_full()
             .min_w(0.0)
             .items_center()
-            .justify_between()
-            .gap(6.0)
+            .gap(8.0)
             .child(
-                row()
+                text(job.deliverable_name.clone())
                     .grow(1.0)
                     .min_w(0.0)
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        text(job.deliverable_name.clone())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(12.0, 600.0))
-                            .color(t.text_primary),
-                    )
-                    .child(
-                        el().px(5.0)
-                            .py(1.5)
-                            .radius(4.0)
-                            .fill(t.bg_surface_raised)
-                            .child(
-                                text(format_tag)
-                                    .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                                    .color(t.text_secondary),
-                            ),
-                    ),
+                    .truncate()
+                    .font(DirectionCTheme::sans(12.0, 600.0))
+                    .color(t.text_primary),
+            )
+            .child(
+                text(format_tag)
+                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .color(t.text_muted),
             )
             .child(
                 el().key(format!("export-job-state-{idx}"))
-                    .px(7.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(badge_bg)
                     .child(
                         text(state_label)
-                            .font(DirectionCTheme::mono_tabular(10.5, 600.0))
-                            .color(badge_fg),
+                            .font(DirectionCTheme::sans(11.0, 600.0))
+                            .color(state_color),
                     ),
             );
 
-        let progress_row = row()
+        let mut progress_row = row()
             .w_full()
             .min_w(0.0)
+            .h(24.0)
             .items_center()
             .justify_between()
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 text(progress_label)
                     .key(format!("export-job-progress-{idx}"))
@@ -1411,65 +1321,51 @@ fn view_jobs_section<S: 'static>(
                     .color(t.text_secondary),
             );
 
+        if !job.progress.is_terminal() {
+            let job_id_cancel = job.job_id.clone();
+            let on_cancel = cb.on_cancel_job;
+            progress_row = progress_row.child(
+                el().key(format!("btn-cancel-export-job-{idx}"))
+                    .role("button")
+                    .label(cancel_label.clone())
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .fill(t.bg_surface)
+                    .hover_fill(t.bg_surface_hover)
+                    .center()
+                    .motion(Spring::NONE)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        on_cancel(s, job_id_cancel.clone(), tx);
+                    })
+                    .child(
+                        text(cancel_label.clone())
+                            .font(DirectionCTheme::sans(11.5, 500.0))
+                            .color(t.text_secondary),
+                    ),
+            );
+        }
+
         let progress_bar = el()
             .key(format!("export-job-bar-{idx}"))
             .w(PROGRESS_TRACK_W)
             .h(5.0)
-            .radius(3.0)
-            .fill(t.bg_surface_raised)
-            .clip_rounded(3.0)
+            .fill(t.bg_input)
+            .clip_rounded(0.0)
             .child(
                 el().w(bar_fill_w)
                     .h(5.0)
-                    .radius(3.0)
-                    .fill(badge_fg),
+                    .fill(state_color),
             );
 
         let mut card = col()
             .key(format!("export-job-card-{idx}"))
             .w_full()
             .min_w(0.0)
-            .px(10.0)
-            .py(9.0)
-            .radius(8.0)
-            .fill(t.bg_canvas)
-            .border(1.0, t.border_subtle)
-            .gap(6.0)
+            .gap(4.0)
             .child(top_row)
             .child(progress_row)
             .child(progress_bar);
-
-        if !job.progress.is_terminal() {
-            let job_id_cancel = job.job_id.clone();
-            let on_cancel = cb.on_cancel_job;
-            card = card.child(
-                row()
-                    .w_full()
-                    .justify_end()
-                    .child(
-                        el().key(format!("btn-cancel-export-job-{idx}"))
-                            .role("button")
-                            .label(cancel_label.clone())
-                            .focusable(true)
-                            .h(24.0)
-                            .px(10.0)
-                            .radius(5.0)
-                            .fill(t.status_error_soft)
-                            .hover_fill(t.status_error.alpha(0.24))
-                            .border(1.0, t.status_error.alpha(0.45))
-                            .center()
-                            .motion(Spring::NONE)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                on_cancel(s, job_id_cancel.clone(), tx);
-                            })
-                            .child(
-                                text(cancel_label.clone())
-                                    .font(DirectionCTheme::sans(12.0, 600.0))
-                                    .color(t.status_error),
-                            ),
-                    ),
-            );
-        }
 
         if job.progress.state == ExportJobState::Completed {
             for (path_idx, raw_output) in job.output_paths.iter().enumerate() {
@@ -1506,7 +1402,7 @@ fn view_jobs_section<S: 'static>(
                                 .min_w(0.0)
                                 .truncate()
                                 .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                                .color(t.status_emerald),
+                                .color(t.text_secondary),
                         )
                         .child(
                             el().key(btn_key)
@@ -1514,11 +1410,9 @@ fn view_jobs_section<S: 'static>(
                                 .label(reveal_label.clone())
                                 .focusable(true)
                                 .h(24.0)
-                                .px(9.0)
-                                .radius(5.0)
-                                .fill(t.bg_surface_raised)
+                                .px(8.0)
+                                .fill(t.bg_surface)
                                 .hover_fill(t.bg_surface_hover)
-                                .border(1.0, t.border_strong)
                                 .center()
                                 .motion(Spring::NONE)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1526,8 +1420,8 @@ fn view_jobs_section<S: 'static>(
                                 })
                                 .child(
                                     text(reveal_label.clone())
-                                        .font(DirectionCTheme::sans(11.0, 400.0))
-                                        .color(t.text_primary),
+                                        .font(DirectionCTheme::sans(11.5, 500.0))
+                                        .color(t.text_secondary),
                                 ),
                         ),
                 );
@@ -1541,26 +1435,25 @@ fn view_jobs_section<S: 'static>(
                 el().key(format!("export-job-error-{idx}"))
                     .w_full()
                     .min_w(0.0)
-                    .px(8.0)
-                    .py(6.0)
-                    .radius(5.0)
+                    .px(10.0)
+                    .py(8.0)
                     .fill(t.status_error_soft)
-                    .border(1.0, t.status_error.alpha(0.4))
+                    .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                     .child(
                         text(err_msg.to_string())
                             .w_full()
                             .min_w(0.0)
                             .wrap()
-                            .font(DirectionCTheme::sans(11.0, 400.0))
-                            .color(t.status_error),
+                            .font(DirectionCTheme::sans(11.5, 400.0))
+                            .color(t.text_primary),
                     ),
             );
         }
 
-        section = section.child(card);
+        list = list.child(card);
     }
 
-    section
+    section.child(list)
 }
 
 #[cfg(test)]

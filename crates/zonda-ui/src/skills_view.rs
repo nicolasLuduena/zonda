@@ -2,14 +2,12 @@ use rune::{El, Spring, Tx, col, el, row, text};
 
 use crate::i18n::FluentArgs;
 use crate::shell::ShellState;
-use crate::skills::{
-    SkillProvenance, SkillToggleScope, allocate_unique_skill_key_segments,
-};
+use crate::skills::{SkillToggleScope, allocate_unique_skill_key_segments};
 use crate::theme::DirectionCTheme;
 
-/// Renders the Left Sidebar Skills panel with localized provenance badges (`built-in`, `global`,
-/// `project override`), per-Skill enable/disable toggles, persistence scope selector, and manual
-/// Reload control.
+/// Renders the Left Sidebar Skills panel: the persistence scope switch and manual Reload control
+/// on one line, then each Skill with its enable/disable switch and its localized provenance
+/// (`built-in`, `global`, `project override`).
 pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
     let t = s.theme;
     let has_project = s.active_mirror.is_some();
@@ -32,21 +30,19 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
         .label(reload_label.clone())
         .help(reload_tooltip)
         .focusable(can_reload)
-        .h(20.0)
-        .px(7.0)
-        .radius(4.0)
-        .fill(t.bg_canvas)
+        .h(24.0)
+        .px(8.0)
+        .fill(t.bg_surface)
         .hover_fill(if can_reload {
             t.bg_surface_hover
         } else {
-            t.bg_canvas
+            t.bg_surface
         })
-        .border(1.0, t.border_subtle)
         .center()
         .motion(Spring::NONE)
         .child(
             text(reload_label)
-                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                .font(DirectionCTheme::sans(11.5, 500.0))
                 .color(if can_reload {
                     t.text_secondary
                 } else {
@@ -60,23 +56,6 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
             s.trigger_reload_plugins();
         });
     }
-
-    let header = row()
-        .key("skills-header")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .child(
-            text(heading_label)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
-                .color(t.text_muted),
-        )
-        .child(reload_btn);
 
     let active_scope = s.skills_panel.toggle_scope();
     let global_label = s.catalog.lookup(SkillToggleScope::Global.label_key());
@@ -94,25 +73,15 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
         .help(global_tip)
         .focusable(true)
         .focus_selected(global_selected)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(20.0)
-        .px(6.0)
-        .radius(4.0)
+        .shrink()
+        .h(24.0)
+        .px(8.0)
         .fill(if global_selected {
             t.bg_surface_raised
         } else {
-            t.bg_canvas
+            t.bg_surface
         })
         .hover_fill(t.bg_surface_hover)
-        .border(
-            1.0,
-            if global_selected {
-                t.accent_amber.alpha(0.5)
-            } else {
-                t.border_subtle
-            },
-        )
         .center()
         .motion(Spring::NONE)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -121,9 +90,10 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
         })
         .child(
             text(global_label)
+                .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(
-                    9.5,
+                .font(DirectionCTheme::sans(
+                    11.5,
                     if global_selected { 600.0 } else { 500.0 },
                 ))
                 .color(if global_selected {
@@ -133,6 +103,11 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
                 }),
         );
 
+    let project_fill = if project_selected {
+        t.bg_surface_raised
+    } else {
+        t.bg_surface
+    };
     let mut scope_project_btn = el()
         .key("btn-skills-scope-project")
         .role("button")
@@ -140,36 +115,23 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
         .help(project_tip)
         .focusable(has_project)
         .focus_selected(project_selected)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(20.0)
-        .px(6.0)
-        .radius(4.0)
-        .fill(if project_selected {
-            t.bg_surface_raised
-        } else {
-            t.bg_canvas
-        })
+        .shrink()
+        .h(24.0)
+        .px(8.0)
+        .fill(project_fill)
         .hover_fill(if has_project {
             t.bg_surface_hover
         } else {
-            t.bg_canvas
+            project_fill
         })
-        .border(
-            1.0,
-            if project_selected {
-                t.accent_amber.alpha(0.5)
-            } else {
-                t.border_subtle
-            },
-        )
         .center()
         .motion(Spring::NONE)
         .child(
             text(project_label)
+                .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(
-                    9.5,
+                .font(DirectionCTheme::sans(
+                    11.5,
                     if project_selected { 600.0 } else { 500.0 },
                 ))
                 .color(if project_selected {
@@ -190,40 +152,46 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
 
     let scope_bar = row()
         .key("skills-scope-bar")
-        .w_full()
+        .grow(1.0)
         .min_w(0.0)
         .items_center()
-        .gap(4.0)
         .child(scope_global_btn)
         .child(scope_project_btn);
 
-    let mut panel = col()
-        .key("skills-panel")
+    // One toolbar line: where toggles are saved on the left, Reload on the right.
+    let header = row()
+        .key("skills-header")
         .w_full()
         .min_w(0.0)
-        .pt(3.0)
-        .pb(2.0)
-        .gap(5.0)
-        .child(header)
-        .child(scope_bar);
+        .items_center()
+        .gap(8.0)
+        .child(scope_bar)
+        .child(reload_btn);
+
+    let mut panel = col()
+        .key("skills-panel")
+        .label(heading_label)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(header);
 
     if let Some(err_msg) = s.skills_panel.error_message() {
         panel = panel.child(
             el().key("skills-error-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(7.0)
-                .py(4.0)
-                .radius(5.0)
+                .px(10.0)
+                .py(6.0)
                 .fill(t.status_error_soft)
-                .border(1.0, t.status_error.alpha(0.45))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err_msg.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(10.0, 500.0).lh(13.5))
-                        .color(t.status_error),
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                        .color(t.text_primary),
                 ),
         );
     } else if let Some(notice) = s.skills_panel.status_notice() {
@@ -231,18 +199,17 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
             el().key("skills-status-notice")
                 .w_full()
                 .min_w(0.0)
-                .px(7.0)
-                .py(3.5)
-                .radius(5.0)
-                .fill(t.status_emerald_soft)
-                .border(1.0, t.status_emerald.alpha(0.35))
+                .px(10.0)
+                .py(6.0)
+                .fill(t.status_ok_soft)
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()
                         .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(10.0, 500.0))
-                        .color(t.status_emerald),
+                        .wrap()
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -256,18 +223,17 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
             el().key("skills-warnings-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(7.0)
-                .py(3.5)
-                .radius(5.0)
+                .px(10.0)
+                .py(6.0)
                 .fill(t.accent_amber_soft)
-                .border(1.0, t.accent_amber.alpha(0.35))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.accent_amber)
                 .child(
                     text(warn_text)
                         .w_full()
                         .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(10.0, 500.0))
-                        .color(t.accent_amber),
+                        .wrap()
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -279,17 +245,12 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
             el().key("skills-empty")
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
                 .child(
                     text(empty_text)
                         .w_full()
                         .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .wrap()
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                         .color(t.text_muted),
                 ),
         );
@@ -306,7 +267,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
         .key("skills-list")
         .w_full()
         .min_w(0.0)
-        .gap(5.0);
+        .gap(8.0);
 
     for (skill, seg) in skills.iter().zip(segments) {
         let display_name = skill.localized_name(&active_locale).to_string();
@@ -331,22 +292,14 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
                 .lookup_args("skills-toggle-enable-tooltip", &tip_args)
         };
 
-        let (toggle_fill, toggle_border, toggle_fg, dot_color) = if is_pending {
-            (
-                t.accent_amber_soft,
-                t.accent_amber.alpha(0.4),
-                t.accent_amber,
-                t.accent_amber,
-            )
+        // The switch reads as on while the Skill is enabled, and as unavailable while its change
+        // is being saved.
+        let (toggle_fill, toggle_fg) = if is_pending {
+            (t.bg_surface, t.text_muted)
         } else if skill.enabled {
-            (
-                t.status_emerald_soft,
-                t.status_emerald.alpha(0.45),
-                t.status_emerald,
-                t.status_emerald,
-            )
+            (t.bg_surface_raised, t.text_primary)
         } else {
-            (t.bg_surface, t.border_subtle, t.text_muted, t.text_muted)
+            (t.bg_surface, t.text_muted)
         };
 
         let mut toggle_btn = row()
@@ -356,29 +309,25 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
             .help(toggle_tip)
             .focusable(can_toggle)
             .focus_selected(skill.enabled)
-            .h(19.0)
-            .px(6.0)
-            .radius(9.5)
+            .h(24.0)
+            .px(8.0)
             .fill(toggle_fill)
             .hover_fill(if can_toggle {
                 t.bg_surface_hover
             } else {
                 toggle_fill
             })
-            .border(1.0, toggle_border)
             .items_center()
-            .gap(4.0)
             .motion(Spring::NONE)
+            // Keyed placeholder kept in the element tree; it draws nothing.
             .child(
                 el().key(format!("skill-toggle-dot-{seg}"))
-                    .size(5.0, 5.0)
-                    .radius(2.5)
-                    .fill(dot_color)
+                    .size(0.0, 0.0)
                     .a11y_hidden(),
             )
             .child(
                 text(toggle_text)
-                    .font(DirectionCTheme::mono_tabular(9.0, 600.0))
+                    .font(DirectionCTheme::sans(11.0, 500.0))
                     .color(toggle_fg),
             );
 
@@ -403,10 +352,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
-                    .font(DirectionCTheme::sans(
-                        11.5,
-                        if skill.enabled { 600.0 } else { 500.0 },
-                    ))
+                    .font(DirectionCTheme::sans(12.0, 500.0))
                     .color(if skill.enabled {
                         t.text_primary
                     } else {
@@ -416,67 +362,29 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
             .child(toggle_btn);
 
         let provenance_label = s.catalog.lookup(skill.source.badge_key());
-        let (badge_fill, badge_border, badge_fg) = match skill.source {
-            SkillProvenance::Builtin => (t.bg_surface, t.border_subtle, t.text_secondary),
-            SkillProvenance::Global => (
-                t.status_emerald_soft,
-                t.status_emerald.alpha(0.35),
-                t.status_emerald,
-            ),
-            SkillProvenance::Project => (
-                t.accent_amber_soft,
-                t.accent_amber.alpha(0.45),
-                t.accent_amber,
-            ),
-        };
-
-        let provenance_badge = el()
-            .key(format!("skill-source-{seg}"))
-            .px(5.0)
-            .py(1.5)
-            .radius(4.0)
-            .fill(badge_fill)
-            .border(1.0, badge_border)
-            .child(
-                text(provenance_label)
-                    .truncate()
-                    .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                    .color(badge_fg),
-            );
+        let provenance_badge = el().key(format!("skill-source-{seg}")).shrink().child(
+            text(provenance_label)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        );
 
         let meta_row = row()
             .key(format!("skill-meta-row-{seg}"))
             .w_full()
             .min_w(0.0)
             .items_center()
-            .gap(4.0)
             .child(provenance_badge);
 
-        let card = col()
+        let entry = col()
             .key(format!("skill-item-{seg}"))
             .w_full()
             .min_w(0.0)
-            .px(8.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(if skill.enabled {
-                t.bg_canvas
-            } else {
-                t.bg_surface
-            })
-            .border(
-                1.0,
-                if skill.enabled {
-                    t.border_subtle
-                } else {
-                    t.border_subtle.alpha(0.6)
-                },
-            )
-            .gap(4.0)
             .child(title_row)
             .child(meta_row);
 
-        list_col = list_col.child(card);
+        list_col = list_col.child(entry);
     }
 
     panel.child(list_col)

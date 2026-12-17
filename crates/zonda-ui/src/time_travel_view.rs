@@ -1,5 +1,5 @@
 use rune::tok::motion;
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, Spring, Tx, col, el, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, Spring, Tx, col, el, row, text, text_input};
 
 use crate::daemon::{ReadOnlyMirror, TimeTravelSnapshot, TimeTravelSnapshotKind};
 use crate::i18n::FluentArgs;
@@ -22,7 +22,10 @@ pub(crate) fn is_time_travel_shortcut(ev: &KeyEvent) -> bool {
         && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("h"))
 }
 
-/// Renders the right-docked Direction C Time Travel Snapshot drawer overlay.
+/// Renders the right-docked Time Travel Snapshot drawer over a backdrop scrim.
+///
+/// The drawer panel is `bg_surface`, so quiet controls and unselected rows inside it are filled
+/// with `bg_surface`.
 pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
     let t = s.theme;
     let drawer_title = s.catalog.lookup("time-travel-drawer-title");
@@ -35,26 +38,26 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .px(16.0)
-        .py(12.0)
-        .gap(8.0);
+        .pt(8.0)
+        .pb(12.0)
+        .gap(4.0);
 
     if let Some(err_msg) = s.time_travel.error() {
         list_col = list_col.child(
             el().key("time-travel-error-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
+                .px(12.0)
+                .py(8.0)
                 .fill(t.status_error_soft)
-                .border(1.0, t.status_error.alpha(0.4))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err_msg.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(11.5, 500.0))
-                        .color(t.status_error),
+                        .font(DirectionCTheme::sans(12.0, 500.0))
+                        .color(t.text_primary),
                 ),
         );
     } else if let Some(notice) = s.time_travel.notice() {
@@ -62,18 +65,17 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
             el().key("time-travel-notice")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.status_emerald_soft)
-                .border(1.0, t.status_emerald.alpha(0.35))
+                .px(12.0)
+                .py(8.0)
+                .fill(t.status_ok_soft)
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(11.5, 500.0))
-                        .color(t.status_emerald),
+                        .font(DirectionCTheme::sans(12.0, 500.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -82,22 +84,13 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
     if visible.is_empty() {
         let empty_text = s.catalog.lookup("time-travel-empty");
         list_col = list_col.child(
-            el().key("time-travel-empty")
+            text(empty_text)
+                .key("time-travel-empty")
                 .w_full()
                 .min_w(0.0)
-                .px(14.0)
-                .py(18.0)
-                .radius(8.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
-                .child(
-                    text(empty_text)
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(12.0, 400.0).lh(17.5))
-                        .color(t.text_muted),
-                ),
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
         );
     } else {
         let restore_btn_label = s.catalog.lookup("time-travel-restore-btn");
@@ -145,12 +138,10 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
                     .label(show_more_label.clone())
                     .focusable(true)
                     .w_full()
-                    .h(30.0)
+                    .h(28.0)
                     .px(12.0)
-                    .radius(6.0)
                     .fill(t.bg_surface_raised)
                     .hover_fill(t.bg_surface_hover)
-                    .border(1.0, t.border_strong)
                     .center()
                     .motion(motion::SNAPPY)
                     .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -160,7 +151,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
                     .child(
                         text(show_more_label)
                             .truncate()
-                            .font(DirectionCTheme::sans(11.5, 600.0))
+                            .font(DirectionCTheme::sans(11.5, 500.0))
                             .color(t.text_primary),
                     ),
             );
@@ -200,7 +191,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         .w(DRAWER_WIDTH)
         .h_full()
         .fill(t.bg_surface)
-        .border_sides([0.0, 0.0, 0.0, 1.0], t.border_strong)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.border_subtle)
         .motion(Spring::NONE)
         .instant_changes()
         .instant_entrances()
@@ -217,7 +208,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
         .w_full()
         .h_full()
         .justify_end()
-        .fill(Color::srgb(0x09090B).alpha(0.56))
+        .fill(t.bg_canvas.alpha(0.56))
         .raise()
         .modal_trap()
         .motion(Spring::NONE)
@@ -232,41 +223,26 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
 
 fn view_drawer_header(s: &ShellState, drawer_title: String) -> El {
     let t = s.theme;
-    let drawer_subtitle = s.catalog.lookup("time-travel-drawer-subtitle");
     let close_label = s.catalog.lookup("time-travel-close-label");
 
     row()
         .key("time-travel-header")
         .w_full()
         .min_w(0.0)
-        .px(16.0)
-        .py(14.0)
+        .pl(16.0)
+        .pr(10.0)
+        .py(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
         .items_center()
         .justify_between()
-        .gap(10.0)
+        .gap(8.0)
         .child(
-            col()
-                .key("time-travel-header-titles")
+            text(drawer_title)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    text(drawer_title)
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(14.5, 600.0))
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(drawer_subtitle)
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
-                        .color(t.text_muted),
-                ),
+                .truncate()
+                .font(DirectionCTheme::sans(13.0, 600.0))
+                .color(t.text_primary),
         )
         .child(
             el().key("time-travel-close-btn")
@@ -274,10 +250,8 @@ fn view_drawer_header(s: &ShellState, drawer_title: String) -> El {
                 .label(close_label)
                 .focusable(true)
                 .size(28.0, 28.0)
-                .radius(6.0)
-                .fill(t.bg_canvas)
+                .fill(t.bg_surface)
                 .hover_fill(t.bg_surface_hover)
-                .border(1.0, t.border_subtle)
                 .center()
                 .motion(motion::SNAPPY)
                 .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -286,7 +260,7 @@ fn view_drawer_header(s: &ShellState, drawer_title: String) -> El {
                 })
                 .child(
                     text("×")
-                        .font(DirectionCTheme::mono_tabular(14.0, 600.0))
+                        .font(DirectionCTheme::sans(14.0, 500.0))
                         .color(t.text_secondary),
                 ),
         )
@@ -307,27 +281,18 @@ fn view_history_action_btn(
         .focusable(enabled)
         .grow(1.0)
         .min_w(0.0)
-        .h(30.0)
+        .h(28.0)
         .px(10.0)
-        .radius(6.0)
         .fill(if enabled {
             t.bg_surface_raised
         } else {
-            t.bg_canvas
+            t.bg_surface
         })
         .hover_fill(if enabled {
             t.bg_surface_hover
         } else {
-            t.bg_canvas
+            t.bg_surface
         })
-        .border(
-            1.0,
-            if enabled {
-                t.border_strong
-            } else {
-                t.border_subtle
-            },
-        )
         .items_center()
         .justify_between()
         .gap(6.0)
@@ -343,7 +308,7 @@ fn view_history_action_btn(
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(11.5, 600.0))
+                .font(DirectionCTheme::sans(11.5, 500.0))
                 .color(if enabled {
                     t.text_primary
                 } else {
@@ -352,7 +317,7 @@ fn view_history_action_btn(
         )
         .child(
             text(shortcut)
-                .font(DirectionCTheme::mono_tabular(9.5, 500.0))
+                .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                 .color(t.text_muted),
         )
 }
@@ -390,24 +355,15 @@ fn view_undo_redo_bar(s: &ShellState) -> El {
         .w_full()
         .min_w(0.0)
         .px(16.0)
-        .py(10.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .pt(12.0)
         .items_center()
-        .gap(8.0)
+        .gap(4.0)
         .child(
-            el().key("time-travel-current-rev-pill")
-                .h(30.0)
-                .px(9.0)
-                .radius(6.0)
-                .fill(t.accent_amber_soft)
-                .border(1.0, t.accent_amber.alpha(0.35))
-                .center()
-                .child(
-                    text(current_rev_label)
-                        .key("time-travel-current-rev")
-                        .font(DirectionCTheme::mono_tabular(11.0, 600.0))
-                        .color(t.accent_amber),
-                ),
+            text(current_rev_label)
+                .key("time-travel-current-rev")
+                .pr(8.0)
+                .font(DirectionCTheme::mono_tabular(11.0, 500.0))
+                .color(t.text_secondary),
         )
         .child(undo_btn)
         .child(redo_btn)
@@ -419,28 +375,27 @@ fn view_create_section(s: &ShellState) -> El {
     let create_btn_label = s.catalog.lookup("time-travel-create-btn");
     let has_project = s.active_mirror.is_some();
 
-    col()
+    row()
         .key("time-travel-create-section")
         .w_full()
         .min_w(0.0)
         .px(16.0)
         .py(12.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
-        .gap(8.0)
+        .items_center()
+        .gap(4.0)
         .child(
             el().key("time-travel-input-wrap")
-                .w_full()
+                .grow(1.0)
                 .min_w(0.0)
-                .h(34.0)
-                .px(10.0)
-                .radius(7.0)
+                .h(28.0)
+                .px(8.0)
                 .fill(t.bg_input)
-                .border(1.0, t.border_subtle)
                 .items_center()
                 .child(
                     text_input(
                         &s.time_travel_label_input,
-                        DirectionCTheme::sans(12.5, 400.0),
+                        DirectionCTheme::sans(12.0, 400.0),
                     )
                     .key(TIME_TRAVEL_LABEL_INPUT_KEY)
                     .label(placeholder.clone())
@@ -457,19 +412,17 @@ fn view_create_section(s: &ShellState) -> El {
                 .role("button")
                 .label(create_btn_label.clone())
                 .focusable(has_project)
-                .w_full()
-                .h(34.0)
+                .h(28.0)
                 .px(12.0)
-                .radius(7.0)
                 .fill(if has_project {
                     t.accent_amber
                 } else {
-                    t.bg_surface_raised
+                    t.bg_surface
                 })
                 .hover_fill(if has_project {
                     t.accent_amber_hover
                 } else {
-                    t.bg_surface_raised
+                    t.bg_surface
                 })
                 .center()
                 .motion(motion::SNAPPY)
@@ -482,7 +435,7 @@ fn view_create_section(s: &ShellState) -> El {
                 .child(
                     text(create_btn_label)
                         .truncate()
-                        .font(DirectionCTheme::sans(12.5, 600.0))
+                        .font(DirectionCTheme::sans(12.0, 600.0))
                         .color(if has_project {
                             t.accent_amber_ink
                         } else {
@@ -508,25 +461,15 @@ fn view_filter_bar(s: &ShellState) -> El {
                 .label(label.clone())
                 .focusable(true)
                 .focus_selected(is_selected)
-                .grow(1.0)
                 .min_w(0.0)
-                .h(26.0)
-                .px(6.0)
-                .radius(5.0)
+                .h(24.0)
+                .px(8.0)
                 .fill(if is_selected {
                     t.bg_surface_raised
                 } else {
-                    t.bg_canvas
+                    t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if is_selected {
-                        t.accent_amber.alpha(0.45)
-                    } else {
-                        t.bg_canvas
-                    },
-                )
                 .center()
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -536,8 +479,8 @@ fn view_filter_bar(s: &ShellState) -> El {
                 .child(
                     text(label)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(
-                            10.5,
+                        .font(DirectionCTheme::sans(
+                            11.5,
                             if is_selected { 600.0 } else { 500.0 },
                         ))
                         .color(if is_selected {
@@ -553,10 +496,8 @@ fn view_filter_bar(s: &ShellState) -> El {
         .w_full()
         .min_w(0.0)
         .px(16.0)
-        .py(10.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .pt(12.0)
         .items_center()
-        .gap(6.0)
         .child(make_filter_btn(
             SnapshotFilter::All,
             "time-travel-filter-all",
@@ -577,6 +518,8 @@ fn view_filter_bar(s: &ShellState) -> El {
         ))
 }
 
+/// One snapshot as a two-line list row: its label and the Restore action, then kind, revision,
+/// time and size as plain text.
 fn view_snapshot_card(
     s: &ShellState,
     idx: usize,
@@ -587,17 +530,10 @@ fn view_snapshot_card(
 ) -> El {
     let t = s.theme;
     let row_view = build_snapshot_summary(&s.catalog, snap, s.headless);
-    let (kind_bg, kind_border, kind_fg) = match row_view.kind {
-        TimeTravelSnapshotKind::Named => (
-            t.accent_amber_soft,
-            t.accent_amber.alpha(0.4),
-            t.accent_amber,
-        ),
-        TimeTravelSnapshotKind::Auto => (
-            t.status_emerald_soft,
-            t.status_emerald.alpha(0.4),
-            t.status_emerald,
-        ),
+    // A named checkpoint carries words a person wrote; an automatic one does not.
+    let kind_fg = match row_view.kind {
+        TimeTravelSnapshotKind::Named => t.accent_blush,
+        TimeTravelSnapshotKind::Auto => t.text_secondary,
     };
     let snap_id_select = row_view.snapshot_id.clone();
     let snap_id_restore = row_view.snapshot_id.clone();
@@ -610,37 +546,16 @@ fn view_snapshot_card(
         .justify_between()
         .gap(8.0)
         .child(
-            row()
-                .key(format!("time-travel-row-badges-{idx}"))
-                .items_center()
-                .gap(6.0)
-                .child(
-                    el().key(format!("time-travel-kind-{idx}"))
-                        .label(row_view.kind_badge.clone())
-                        .px(7.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(kind_bg)
-                        .border(1.0, kind_border)
-                        .child(
-                            text(row_view.kind_badge)
-                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                                .color(kind_fg),
-                        ),
-                )
-                .child(
-                    el().key(format!("time-travel-rev-{idx}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(t.bg_surface_raised)
-                        .border(1.0, t.border_subtle)
-                        .child(
-                            text(row_view.revision_badge)
-                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                                .color(t.text_secondary),
-                        ),
-                ),
+            text(row_view.label)
+                .key(format!("time-travel-label-{idx}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(
+                    12.5,
+                    if is_selected { 600.0 } else { 500.0 },
+                ))
+                .color(t.text_primary),
         )
         .child(
             el().key(format!("time-travel-restore-{idx}"))
@@ -649,11 +564,9 @@ fn view_snapshot_card(
                 .help(restore_tooltip.to_string())
                 .focusable(true)
                 .h(24.0)
-                .px(9.0)
-                .radius(5.0)
+                .px(8.0)
                 .fill(t.bg_surface_raised)
-                .hover_fill(t.accent_amber_soft)
-                .border(1.0, t.accent_amber.alpha(0.5))
+                .hover_fill(t.bg_surface_hover)
                 .center()
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -662,8 +575,8 @@ fn view_snapshot_card(
                 })
                 .child(
                     text(restore_btn_label.to_string())
-                        .font(DirectionCTheme::sans(11.0, 600.0))
-                        .color(t.accent_amber),
+                        .font(DirectionCTheme::sans(11.5, 500.0))
+                        .color(t.text_primary),
                 ),
         );
 
@@ -675,6 +588,28 @@ fn view_snapshot_card(
         .justify_between()
         .gap(8.0)
         .child(
+            row()
+                .key(format!("time-travel-row-badges-{idx}"))
+                .items_center()
+                .gap(8.0)
+                .child(
+                    el().key(format!("time-travel-kind-{idx}"))
+                        .label(row_view.kind_badge.clone())
+                        .child(
+                            text(row_view.kind_badge)
+                                .font(DirectionCTheme::sans(11.0, 500.0))
+                                .color(kind_fg),
+                        ),
+                )
+                .child(
+                    el().key(format!("time-travel-rev-{idx}")).child(
+                        text(row_view.revision_badge)
+                            .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                            .color(t.text_muted),
+                    ),
+                ),
+        )
+        .child(
             text(row_view.timestamp_display)
                 .key(format!("time-travel-time-{idx}"))
                 .description(row_view.timestamp_exact.clone())
@@ -682,13 +617,13 @@ fn view_snapshot_card(
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::mono_tabular(10.0, 400.0))
+                .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                 .color(t.text_muted),
         )
         .child(
             text(row_view.size_summary)
-                .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                .color(t.text_secondary),
+                .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                .color(t.text_muted),
         );
 
     col()
@@ -696,37 +631,27 @@ fn view_snapshot_card(
         .description(row_view.snapshot_id)
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(10.0)
-        .radius(8.0)
+        .px(10.0)
+        .py(6.0)
         .fill(if is_selected {
             t.bg_surface_raised
         } else {
-            t.bg_canvas
+            t.bg_surface
         })
         .hover_fill(t.bg_surface_raised)
-        .border(
-            1.0,
+        .border_sides(
+            [0.0, 0.0, 0.0, 2.0],
             if is_selected {
-                t.accent_amber.alpha(0.5)
+                t.accent_amber
             } else {
-                t.border_subtle
+                t.bg_surface
             },
         )
-        .gap(6.0)
+        .gap(2.0)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
             s.time_travel.select_snapshot(snap_id_select.clone());
         })
         .child(top_line)
-        .child(
-            text(row_view.label)
-                .key(format!("time-travel-label-{idx}"))
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(12.5, 600.0))
-                .color(t.text_primary),
-        )
         .child(meta_line)
 }

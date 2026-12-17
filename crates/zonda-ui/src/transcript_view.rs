@@ -30,6 +30,9 @@ pub(crate) trait TranscriptHost: 'static {
 }
 
 /// Renders the clickable Whisper Transcript tab inside the right workspace pane.
+///
+/// The panel sits on the chat pane's `bg_canvas`, so quiet controls and unselected rows are
+/// filled with `bg_canvas`.
 pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge: Option<El>) -> El {
     let t = s.transcript_theme();
     let catalog = s.transcript_catalog();
@@ -37,9 +40,10 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
 
     let mut root = col()
         .key("transcript-panel")
+        .label(catalog.lookup("transcript-panel-title"))
         .w_full()
         .min_w(0.0)
-        .gap(8.0);
+        .gap(12.0);
 
     if let Some(badge) = deliverable_badge {
         root = root.child(
@@ -63,16 +67,11 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
                 "transcript-empty-static-body",
             )
         };
-        let empty_card = col()
+        let empty_state = col()
             .key("transcript-empty-card")
             .w_full()
             .min_w(0.0)
-            .px(12.0)
-            .py(12.0)
-            .radius(8.0)
-            .fill(t.bg_surface)
-            .border(1.0, t.border_subtle)
-            .gap(6.0)
+            .gap(4.0)
             .child(
                 text(catalog.lookup(title_key))
                     .w_full()
@@ -86,10 +85,10 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
                     .w_full()
                     .min_w(0.0)
                     .wrap()
-                    .font(DirectionCTheme::sans(11.0, 400.0).lh(16.0))
-                    .color(t.text_secondary),
+                    .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                    .color(t.text_muted),
             );
-        return root.child(empty_card);
+        return root.child(empty_state);
     };
 
     root = root.child(view_header_card(s, &view, state, catalog, t));
@@ -105,18 +104,17 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
             el().key("transcript-error-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(7.0)
+                .px(12.0)
+                .py(8.0)
                 .fill(t.status_error_soft)
-                .border(1.0, t.status_error.alpha(0.45))
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(11.0, 500.0))
-                        .color(t.status_error),
+                        .font(DirectionCTheme::sans(12.0, 500.0))
+                        .color(t.text_primary),
                 ),
         );
     } else if let Some(notice) = state.notice() {
@@ -124,18 +122,17 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
             el().key("transcript-notice-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(7.0)
-                .fill(t.status_emerald_soft)
-                .border(1.0, t.status_emerald.alpha(0.4))
+                .px(12.0)
+                .py(8.0)
+                .fill(t.status_ok_soft)
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(11.0, 500.0))
-                        .color(t.status_emerald),
+                        .font(DirectionCTheme::sans(12.0, 500.0))
+                        .color(t.text_primary),
                 ),
         );
     }
@@ -148,28 +145,20 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
         trunc_args.set("total", i64::from(view.total_word_count));
         let trunc_label = catalog.lookup_args("transcript-truncated-notice", &trunc_args);
         root = root.child(
-            el().key("transcript-truncated-banner")
+            text(trunc_label)
+                .key("transcript-truncated-banner")
                 .w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(t.bg_surface)
-                .border(1.0, t.border_subtle)
-                .child(
-                    text(trunc_label)
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                        .color(t.text_muted),
-                ),
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 400.0))
+                .color(t.text_muted),
         );
     }
 
     root
 }
 
+/// One line of facts about the transcript: word count and duration, language, live playhead.
 fn view_header_card<S: TranscriptHost>(
     s: &S,
     view: &ActiveTranscriptView,
@@ -196,42 +185,13 @@ fn view_header_card<S: TranscriptHost>(
 
     let playhead_label = catalog.lookup("transcript-playhead-label");
 
-    let top_row = row()
-        .key("transcript-header-top")
+    row()
+        .key("transcript-header-card")
         .w_full()
         .min_w(0.0)
         .items_center()
         .justify_between()
-        .gap(6.0)
-        .child(
-            text(catalog.lookup("transcript-panel-title"))
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(12.0, 600.0))
-                .color(t.text_primary),
-        )
-        .child(
-            el().key("transcript-lang-badge")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(t.accent_amber_soft)
-                .border(1.0, t.accent_amber.alpha(0.35))
-                .child(
-                    text(lang_badge)
-                        .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                        .color(t.accent_amber),
-                ),
-        );
-
-    let meta_row = row()
-        .key("transcript-header-meta")
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
+        .gap(12.0)
         .child(
             el().key("transcript-state-summary")
                 .description(marker)
@@ -242,50 +202,39 @@ fn view_header_card<S: TranscriptHost>(
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                        .font(DirectionCTheme::sans(11.5, 500.0))
                         .color(t.text_secondary),
                 ),
         )
         .child(
+            text(lang_badge)
+                .key("transcript-lang-badge")
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        )
+        .child(
             row()
                 .key("transcript-playhead-chip")
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
                 .items_center()
                 .gap(4.0)
                 .child(
                     text(playhead_label)
-                        .font(DirectionCTheme::sans(9.5, 500.0))
+                        .font(DirectionCTheme::sans(11.0, 400.0))
                         .color(t.text_muted),
                 )
                 .child(
                     text("")
                         .key("transcript-live-playhead")
-                        .w(78.0)
+                        .w(84.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                        .color(t.accent_amber)
+                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                        .color(t.text_primary)
                         .live_text(s.transcript_live_timecode()),
                 ),
-        );
-
-    col()
-        .key("transcript-header-card")
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(6.0)
-        .child(top_row)
-        .child(meta_row)
+        )
 }
 
+/// Segmented choice between the transcripts attached to the active composition.
 fn view_transcript_selector<S: TranscriptHost>(
     view: &ActiveTranscriptView,
     catalog: &I18nCatalog,
@@ -293,29 +242,15 @@ fn view_transcript_selector<S: TranscriptHost>(
 ) -> El {
     let mut selector_col = col()
         .key("transcript-selector-bar")
+        .label(catalog.lookup("transcript-selector-label"))
         .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(5.0)
-        .child(
-            text(catalog.lookup("transcript-selector-label"))
-                .w_full()
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(9.0, 700.0).tracking(0.8))
-                .color(t.text_muted),
-        );
+        .min_w(0.0);
 
     for (row_idx, chunk) in view.available_transcripts.chunks(2).enumerate() {
         let mut r = row()
             .key(format!("transcript-selector-row-{row_idx}"))
             .w_full()
-            .min_w(0.0)
-            .gap(4.0);
+            .min_w(0.0);
         for opt in chunk {
             let tid = opt.transcript_id.clone();
             let is_active = opt.is_active;
@@ -328,23 +263,14 @@ fn view_transcript_selector<S: TranscriptHost>(
                     .focus_selected(is_active)
                     .grow(1.0)
                     .min_w(0.0)
-                    .h(22.0)
-                    .px(6.0)
-                    .radius(5.0)
+                    .h(24.0)
+                    .px(8.0)
                     .fill(if is_active {
-                        t.accent_amber_soft
+                        t.bg_surface_raised
                     } else {
                         t.bg_canvas
                     })
                     .hover_fill(t.bg_surface_hover)
-                    .border(
-                        1.0,
-                        if is_active {
-                            t.accent_amber.alpha(0.5)
-                        } else {
-                            t.border_subtle
-                        },
-                    )
                     .center()
                     .motion(Spring::NONE)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -355,7 +281,10 @@ fn view_transcript_selector<S: TranscriptHost>(
                         text(btn_label)
                             .min_w(0.0)
                             .truncate()
-                            .font(DirectionCTheme::mono_tabular(10.0, 600.0))
+                            .font(DirectionCTheme::mono_tabular(
+                                10.5,
+                                if is_active { 600.0 } else { 500.0 },
+                            ))
                             .color(if is_active {
                                 t.accent_amber
                             } else {
@@ -395,7 +324,8 @@ fn view_action_toolbar<S: TranscriptHost>(
     let extend_armed = state.span_extend_armed();
     let has_selection = view.selection.is_some();
     let cut_pending = state.is_cut_pending();
-    let can_cut = view.can_dispatch_cut && s.transcript_is_connected();
+    let is_connected = s.transcript_is_connected();
+    let can_cut = view.can_dispatch_cut && is_connected;
 
     let delete_label = catalog.lookup("transcript-mode-delete");
     let keep_label = catalog.lookup("transcript-mode-keep");
@@ -406,37 +336,26 @@ fn view_action_toolbar<S: TranscriptHost>(
     };
     let extend_tooltip = catalog.lookup("transcript-extend-span-tooltip");
 
-    let mode_and_span_row = row()
-        .key("transcript-mode-row")
-        .w_full()
+    // Delete / Keep is one segmented choice; Span is a separate toggle beside it.
+    let mode_segment = row()
+        .key("transcript-mode-segment")
         .min_w(0.0)
         .items_center()
-        .gap(4.0)
         .child(
             el().key("transcript-mode-delete")
                 .role("button")
                 .label(delete_label.clone())
                 .focusable(true)
                 .focus_selected(delete_active)
-                .grow(1.0)
                 .min_w(0.0)
                 .h(24.0)
-                .px(6.0)
-                .radius(5.0)
+                .px(8.0)
                 .fill(if delete_active {
                     t.bg_surface_raised
                 } else {
                     t.bg_canvas
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if delete_active {
-                        t.accent_amber.alpha(0.5)
-                    } else {
-                        t.border_subtle
-                    },
-                )
                 .center()
                 .motion(Spring::NONE)
                 .on_press(|s: &mut S, tx: &mut Tx| {
@@ -447,7 +366,7 @@ fn view_action_toolbar<S: TranscriptHost>(
                     text(delete_label)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(10.5, if delete_active { 600.0 } else { 500.0 }))
+                        .font(DirectionCTheme::sans(11.5, if delete_active { 600.0 } else { 500.0 }))
                         .color(if delete_active {
                             t.accent_amber
                         } else {
@@ -461,25 +380,15 @@ fn view_action_toolbar<S: TranscriptHost>(
                 .label(keep_label.clone())
                 .focusable(true)
                 .focus_selected(keep_active)
-                .grow(1.0)
                 .min_w(0.0)
                 .h(24.0)
-                .px(6.0)
-                .radius(5.0)
+                .px(8.0)
                 .fill(if keep_active {
                     t.bg_surface_raised
                 } else {
                     t.bg_canvas
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if keep_active {
-                        t.accent_amber.alpha(0.5)
-                    } else {
-                        t.border_subtle
-                    },
-                )
                 .center()
                 .motion(Spring::NONE)
                 .on_press(|s: &mut S, tx: &mut Tx| {
@@ -490,14 +399,22 @@ fn view_action_toolbar<S: TranscriptHost>(
                     text(keep_label)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(10.5, if keep_active { 600.0 } else { 500.0 }))
+                        .font(DirectionCTheme::sans(11.5, if keep_active { 600.0 } else { 500.0 }))
                         .color(if keep_active {
                             t.accent_amber
                         } else {
                             t.text_secondary
                         }),
                 ),
-        )
+        );
+
+    let mode_and_span_row = row()
+        .key("transcript-mode-row")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(8.0)
+        .child(mode_segment)
         .child(
             el().key("transcript-btn-extend-span")
                 .role("button")
@@ -505,25 +422,21 @@ fn view_action_toolbar<S: TranscriptHost>(
                 .help(extend_tooltip)
                 .focusable(has_selection)
                 .focus_selected(extend_armed)
-                .grow(1.0)
                 .min_w(0.0)
                 .h(24.0)
-                .px(6.0)
-                .radius(5.0)
+                .px(8.0)
                 .fill(if extend_armed {
-                    t.accent_amber_soft
+                    t.bg_surface_raised
                 } else {
                     t.bg_canvas
                 })
-                .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if extend_armed {
-                        t.accent_amber
-                    } else {
-                        t.border_subtle
-                    },
-                )
+                .hover_fill(if has_selection {
+                    t.bg_surface_hover
+                } else if extend_armed {
+                    t.bg_surface_raised
+                } else {
+                    t.bg_canvas
+                })
                 .center()
                 .motion(Spring::NONE)
                 .on_press(|s: &mut S, tx: &mut Tx| {
@@ -534,11 +447,11 @@ fn view_action_toolbar<S: TranscriptHost>(
                     text(extend_label)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(10.5, 600.0))
+                        .font(DirectionCTheme::sans(11.5, if extend_armed { 600.0 } else { 500.0 }))
                         .color(if extend_armed {
                             t.accent_amber
                         } else if has_selection {
-                            t.text_primary
+                            t.text_secondary
                         } else {
                             t.text_muted
                         }),
@@ -567,29 +480,19 @@ fn view_action_toolbar<S: TranscriptHost>(
                 .label(cut_label.clone())
                 .help(cut_tooltip)
                 .focusable(can_cut)
-                .grow(1.2)
                 .min_w(0.0)
                 .h(26.0)
-                .px(8.0)
-                .radius(5.5)
+                .px(12.0)
                 .fill(if can_cut {
                     t.accent_amber
                 } else {
-                    t.bg_surface_raised
+                    t.bg_canvas
                 })
                 .hover_fill(if can_cut {
                     t.accent_amber_hover
                 } else {
-                    t.bg_surface_raised
+                    t.bg_canvas
                 })
-                .border(
-                    1.0,
-                    if can_cut {
-                        t.accent_amber
-                    } else {
-                        t.border_subtle
-                    },
-                )
                 .center()
                 .motion(Spring::NONE)
                 .on_press(|s: &mut S, tx: &mut Tx| {
@@ -600,7 +503,7 @@ fn view_action_toolbar<S: TranscriptHost>(
                     text(cut_label)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .font(DirectionCTheme::sans(11.5, 600.0))
                         .color(if can_cut {
                             t.accent_amber_ink
                         } else {
@@ -613,14 +516,15 @@ fn view_action_toolbar<S: TranscriptHost>(
                 .role("button")
                 .label(clear_label.clone())
                 .focusable(has_selection)
-                .grow(0.9)
                 .min_w(0.0)
                 .h(26.0)
-                .px(6.0)
-                .radius(5.5)
+                .px(8.0)
                 .fill(t.bg_canvas)
-                .hover_fill(t.bg_surface_hover)
-                .border(1.0, t.border_subtle)
+                .hover_fill(if has_selection {
+                    t.bg_surface_hover
+                } else {
+                    t.bg_canvas
+                })
                 .center()
                 .motion(Spring::NONE)
                 .on_press(|s: &mut S, tx: &mut Tx| {
@@ -631,7 +535,7 @@ fn view_action_toolbar<S: TranscriptHost>(
                     text(clear_label)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(10.5, 500.0))
+                        .font(DirectionCTheme::sans(11.5, 500.0))
                         .color(if has_selection {
                             t.text_secondary
                         } else {
@@ -644,15 +548,16 @@ fn view_action_toolbar<S: TranscriptHost>(
                 .role("button")
                 .label(undo_label.clone())
                 .help(undo_tooltip)
-                .focusable(s.transcript_is_connected())
-                .grow(0.95)
+                .focusable(is_connected)
                 .min_w(0.0)
                 .h(26.0)
-                .px(6.0)
-                .radius(5.5)
+                .px(8.0)
                 .fill(t.bg_canvas)
-                .hover_fill(t.bg_surface_hover)
-                .border(1.0, t.border_subtle)
+                .hover_fill(if is_connected {
+                    t.bg_surface_hover
+                } else {
+                    t.bg_canvas
+                })
                 .center()
                 .motion(Spring::NONE)
                 .on_press(|s: &mut S, tx: &mut Tx| {
@@ -663,9 +568,9 @@ fn view_action_toolbar<S: TranscriptHost>(
                     text(undo_label)
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::sans(10.5, 500.0))
-                        .color(if s.transcript_is_connected() {
-                            t.text_primary
+                        .font(DirectionCTheme::sans(11.5, 500.0))
+                        .color(if is_connected {
+                            t.text_secondary
                         } else {
                             t.text_muted
                         }),
@@ -676,19 +581,14 @@ fn view_action_toolbar<S: TranscriptHost>(
         .key("transcript-toolbar")
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(8.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
-        .gap(6.0)
+        .gap(8.0)
         .child(
             text(summary_text)
                 .key("transcript-selection-summary")
                 .w_full()
                 .min_w(0.0)
                 .wrap()
-                .font(DirectionCTheme::sans(10.5, 500.0).lh(14.5))
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(if has_selection {
                     t.text_primary
                 } else {
@@ -704,17 +604,13 @@ fn view_word_list<S: TranscriptHost>(
     catalog: &I18nCatalog,
     t: DirectionCTheme,
 ) -> El {
-    let mut list = col()
-        .key("transcript-word-list")
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0);
+    let mut list = col().key("transcript-word-list").w_full().min_w(0.0);
 
     let ts_col_width = if view.timeline_duration >= Ticks::from_seconds(3_600).unwrap_or(Ticks::ZERO)
     {
-        78.0
+        84.0
     } else {
-        60.0
+        64.0
     };
 
     for word in &view.words {
@@ -724,7 +620,7 @@ fn view_word_list<S: TranscriptHost>(
         let mut tip_args = FluentArgs::new();
         tip_args.set("time", ts_label.clone());
         let tooltip = catalog.lookup_args("transcript-word-seek-tooltip", &tip_args);
-        let idx_badge = format!("#{idx}");
+        let idx_label = format!("#{idx}");
         let is_selected = word.is_selected;
 
         let word_row = row()
@@ -736,25 +632,20 @@ fn view_word_list<S: TranscriptHost>(
             .focus_selected(is_selected)
             .w_full()
             .min_w(0.0)
-            .h(28.0)
+            .h(26.0)
             .px(8.0)
-            .radius(6.0)
             .fill(if is_selected {
-                t.accent_amber_soft
+                t.bg_surface_raised
             } else {
-                t.bg_surface
+                t.bg_canvas
             })
-            .hover_fill(if is_selected {
-                t.accent_amber.alpha(0.24)
-            } else {
-                t.bg_surface_hover
-            })
-            .border(
-                1.0,
+            .hover_fill(t.bg_surface_hover)
+            .border_sides(
+                [0.0, 0.0, 0.0, 2.0],
                 if is_selected {
-                    t.accent_amber.alpha(0.65)
+                    t.accent_amber
                 } else {
-                    t.border_subtle
+                    t.bg_canvas
                 },
             )
             .items_center()
@@ -768,12 +659,8 @@ fn view_word_list<S: TranscriptHost>(
                 text(ts_label)
                     .w(ts_col_width)
                     .truncate()
-                    .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                    .color(if is_selected {
-                        t.accent_amber
-                    } else {
-                        t.text_muted
-                    }),
+                    .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                    .color(t.text_muted),
             )
             .child(
                 text(word.text.clone())
@@ -791,31 +678,9 @@ fn view_word_list<S: TranscriptHost>(
                     }),
             )
             .child(
-                el().px(5.0)
-                    .py(1.5)
-                    .radius(4.0)
-                    .fill(if is_selected {
-                        t.accent_amber.alpha(0.22)
-                    } else {
-                        t.bg_canvas
-                    })
-                    .border(
-                        1.0,
-                        if is_selected {
-                            t.accent_amber.alpha(0.5)
-                        } else {
-                            t.border_subtle
-                        },
-                    )
-                    .child(
-                        text(idx_badge)
-                            .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                            .color(if is_selected {
-                                t.accent_amber
-                            } else {
-                                t.text_muted
-                            }),
-                    ),
+                text(idx_label)
+                    .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                    .color(t.text_muted),
             );
 
         list = list.child(word_row);

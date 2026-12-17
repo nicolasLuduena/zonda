@@ -467,13 +467,17 @@ pub struct BrandPresetsViewModel<'a> {
 }
 
 /// Renders the Left Sidebar Brand Kit and Platform Preset selector sections with Direction C
-/// styling, color swatches, active badges, and Fluent BCP-47 localization.
+/// styling: each kit or preset is a list row, the applied one is the selected row, and a kit
+/// shows its color swatches. All text is Fluent BCP-47 localized.
 pub fn view_brand_presets_panel<S: 'static>(
     vm: &BrandPresetsViewModel<'_>,
     on_apply_brand_kit: impl Fn(&mut S, String) + Clone + 'static,
     on_apply_platform_preset: impl Fn(&mut S, String, String) + Clone + 'static,
     on_reload_plugins: impl Fn(&mut S) + Clone + 'static,
 ) -> El {
+    /// Horizontal inset shared by the rows, headings, hints and the Reload button, so their text
+    /// starts and ends in the same columns.
+    const ROW_PX: f32 = 8.0;
     let t = vm.theme;
     let has_project = vm.active_project.is_some();
     let active_kit = vm.active_project.and_then(active_brand_kit_id);
@@ -495,12 +499,10 @@ pub fn view_brand_presets_panel<S: 'static>(
         .label(reload_label.clone())
         .help(reload_tooltip)
         .focusable(true)
-        .h(20.0)
-        .px(7.0)
-        .radius(4.0)
-        .fill(t.bg_canvas)
+        .h(24.0)
+        .px(ROW_PX)
+        .fill(t.bg_surface)
         .hover_fill(t.bg_surface_hover)
-        .border(1.0, t.border_subtle)
         .center()
         .motion(Spring::NONE)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -509,7 +511,7 @@ pub fn view_brand_presets_panel<S: 'static>(
         })
         .child(
             text(reload_label)
-                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                .font(DirectionCTheme::sans(11.5, 500.0))
                 .color(t.text_secondary),
         );
 
@@ -517,6 +519,7 @@ pub fn view_brand_presets_panel<S: 'static>(
         .key("brand-kits-header")
         .w_full()
         .min_w(0.0)
+        .pl(ROW_PX)
         .items_center()
         .justify_between()
         .gap(6.0)
@@ -525,7 +528,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         )
         .child(reload_btn);
@@ -534,7 +537,7 @@ pub fn view_brand_presets_panel<S: 'static>(
         .key("brand-kits-section")
         .w_full()
         .min_w(0.0)
-        .gap(5.0)
+        .gap(4.0)
         .child(brand_kits_header);
 
     if !has_project {
@@ -544,8 +547,9 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .key("brand-presets-no-project-hint")
                 .w_full()
                 .min_w(0.0)
+                .px(ROW_PX)
                 .wrap()
-                .font(DirectionCTheme::sans(10.5, 400.0).lh(14.5))
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(t.text_muted),
         );
     }
@@ -561,17 +565,13 @@ pub fn view_brand_presets_panel<S: 'static>(
             el().key("brand-kits-empty")
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
+                .px(ROW_PX)
                 .child(
                     text(empty)
                         .w_full()
                         .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .wrap()
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                         .color(t.text_muted),
                 ),
         );
@@ -597,29 +597,25 @@ pub fn view_brand_presets_panel<S: 'static>(
                         .min_w(0.0)
                         .truncate()
                         .font(DirectionCTheme::sans(
-                            11.5,
+                            12.0,
                             if is_active { 600.0 } else { 500.0 },
                         ))
-                        .color(if has_project {
+                        .color(if !has_project {
+                            t.text_muted
+                        } else if is_active {
                             t.text_primary
                         } else {
-                            t.text_muted
+                            t.text_secondary
                         }),
                 );
 
             if is_active {
                 title_row = title_row.child(
-                    el().key(format!("brand-kit-active-badge-{seg}"))
-                        .px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
-                        .fill(t.status_emerald_soft)
-                        .border(1.0, t.status_emerald.alpha(0.4))
-                        .child(
-                            text(active_badge_label.clone())
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                                .color(t.status_emerald),
-                        ),
+                    el().key(format!("brand-kit-active-badge-{seg}")).child(
+                        text(active_badge_label.clone())
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(t.accent_amber),
+                    ),
                 );
             }
 
@@ -639,7 +635,6 @@ pub fn view_brand_presets_panel<S: 'static>(
                 swatch_row = swatch_row.child(
                     el().key(format!("brand-kit-swatch-{seg}-{idx}"))
                         .size(13.0, 13.0)
-                        .radius(3.0)
                         .fill(doc_color_to_rune(rgba))
                         .border(1.0, t.border_strong)
                         .a11y_hidden(),
@@ -648,7 +643,12 @@ pub fn view_brand_presets_panel<S: 'static>(
 
             let kit_id = kit.id.clone();
             let apply_cb = on_apply_brand_kit.clone();
-            let mut card = col()
+            let row_fill = if is_active {
+                t.bg_surface_raised
+            } else {
+                t.bg_surface
+            };
+            let mut kit_row = col()
                 .key(format!("brand-kit-item-{seg}"))
                 .role("button")
                 .label(kit.name.clone())
@@ -657,40 +657,35 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .focus_selected(is_active)
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
+                .px(ROW_PX)
                 .py(6.0)
-                .radius(6.0)
-                .fill(if is_active {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_canvas
-                })
+                .fill(row_fill)
                 .hover_fill(if has_project {
                     t.bg_surface_hover
                 } else {
-                    t.bg_canvas
+                    row_fill
                 })
-                .border(
-                    1.0,
+                .border_sides(
+                    [0.0, 0.0, 0.0, 2.0],
                     if is_active {
-                        t.accent_amber.alpha(0.6)
+                        t.accent_amber
                     } else {
-                        t.border_subtle
+                        t.bg_surface
                     },
                 )
-                .gap(5.0)
+                .gap(6.0)
                 .motion(Spring::NONE)
                 .child(title_row)
                 .child(swatch_row);
 
             if has_project {
-                card = card.on_press(move |s: &mut S, tx: &mut Tx| {
+                kit_row = kit_row.on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     apply_cb(s, kit_id.clone());
                 });
             }
 
-            brand_kits_section = brand_kits_section.child(card);
+            brand_kits_section = brand_kits_section.child(kit_row);
         }
     }
 
@@ -698,16 +693,15 @@ pub fn view_brand_presets_panel<S: 'static>(
         .key("platform-presets-section")
         .w_full()
         .min_w(0.0)
-        .pt(4.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
-        .gap(5.0)
+        .gap(4.0)
         .child(
             text(platform_presets_heading)
                 .key("platform-presets-header")
                 .w_full()
                 .min_w(0.0)
+                .px(ROW_PX)
                 .truncate()
-                .font(DirectionCTheme::sans(10.0, 700.0).tracking(0.8))
+                .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.text_muted),
         );
 
@@ -721,8 +715,9 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .key("platform-presets-no-comp-hint")
                 .w_full()
                 .min_w(0.0)
+                .px(ROW_PX)
                 .wrap()
-                .font(DirectionCTheme::sans(10.5, 400.0).lh(14.5))
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(t.text_muted),
         );
     }
@@ -738,17 +733,13 @@ pub fn view_brand_presets_panel<S: 'static>(
             el().key("platform-presets-empty")
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
+                .px(ROW_PX)
                 .child(
                     text(empty)
                         .w_full()
                         .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .wrap()
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                         .color(t.text_muted),
                 ),
         );
@@ -773,35 +764,18 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .catalog
                 .lookup_args("platform-preset-apply-tooltip", &tip_args);
 
-            let ratio_pill = el()
+            // The aspect ratio leads each row in a fixed-width column so the names line up.
+            let ratio_label = el()
                 .key(format!("platform-preset-ratio-{seg}"))
-                .w(36.0)
-                .h(20.0)
-                .px(3.0)
-                .clip_rounded(4.0)
-                .fill(if is_active {
-                    t.accent_amber_soft
-                } else {
-                    t.bg_surface
-                })
-                .border(
-                    1.0,
-                    if is_active {
-                        t.accent_amber.alpha(0.55)
-                    } else {
-                        t.border_subtle
-                    },
-                )
-                .center()
+                .w(40.0)
                 .child(
                     text(preset.aspect_ratio.clone())
-                        .max_w(30.0)
+                        .w_full()
+                        .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(9.5, 700.0))
-                        .color(if is_active {
-                            t.accent_amber
-                        } else if can_apply_preset {
-                            t.text_primary
+                        .font(DirectionCTheme::mono_tabular(11.0, 500.0))
+                        .color(if can_apply_preset {
+                            t.text_secondary
                         } else {
                             t.text_muted
                         }),
@@ -818,13 +792,15 @@ pub fn view_brand_presets_panel<S: 'static>(
                         .min_w(0.0)
                         .truncate()
                         .font(DirectionCTheme::sans(
-                            11.0,
+                            12.0,
                             if is_active { 600.0 } else { 500.0 },
                         ))
-                        .color(if can_apply_preset {
+                        .color(if !can_apply_preset {
+                            t.text_muted
+                        } else if is_active {
                             t.text_primary
                         } else {
-                            t.text_muted
+                            t.text_secondary
                         }),
                 )
                 .child(
@@ -832,11 +808,16 @@ pub fn view_brand_presets_panel<S: 'static>(
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .font(DirectionCTheme::mono_tabular(9.5, 400.0))
+                        .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                         .color(t.text_muted),
                 );
 
-            let mut row_card = row()
+            let row_fill = if is_active {
+                t.bg_surface_raised
+            } else {
+                t.bg_surface
+            };
+            let mut preset_row = row()
                 .key(format!("platform-preset-item-{seg}"))
                 .role("button")
                 .label(preset.name.clone())
@@ -846,29 +827,24 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .w_full()
                 .min_w(0.0)
                 .h(38.0)
-                .px(7.0)
-                .radius(6.0)
-                .fill(if is_active {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_canvas
-                })
+                .px(ROW_PX)
+                .fill(row_fill)
                 .hover_fill(if can_apply_preset {
                     t.bg_surface_hover
                 } else {
-                    t.bg_canvas
+                    row_fill
                 })
-                .border(
-                    1.0,
+                .border_sides(
+                    [0.0, 0.0, 0.0, 2.0],
                     if is_active {
-                        t.accent_amber.alpha(0.6)
+                        t.accent_amber
                     } else {
-                        t.border_subtle
+                        t.bg_surface
                     },
                 )
                 .items_center()
                 .justify_between()
-                .gap(7.0)
+                .gap(8.0)
                 .motion(Spring::NONE)
                 .child(
                     row()
@@ -876,23 +852,18 @@ pub fn view_brand_presets_panel<S: 'static>(
                         .grow(1.0)
                         .min_w(0.0)
                         .items_center()
-                        .gap(7.0)
-                        .child(ratio_pill)
+                        .gap(8.0)
+                        .child(ratio_label)
                         .child(info_col),
                 );
 
             if is_active {
-                row_card = row_card.child(
+                preset_row = preset_row.child(
                     el().key(format!("platform-preset-active-badge-{seg}"))
-                        .px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
-                        .fill(t.status_emerald_soft)
-                        .border(1.0, t.status_emerald.alpha(0.4))
                         .child(
                             text(active_badge_label.clone())
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
-                                .color(t.status_emerald),
+                                .font(DirectionCTheme::sans(11.0, 500.0))
+                                .color(t.accent_amber),
                         ),
                 );
             }
@@ -901,13 +872,13 @@ pub fn view_brand_presets_panel<S: 'static>(
                 let comp_owned = comp_id.to_string();
                 let preset_owned = preset.id.clone();
                 let apply_cb = on_apply_platform_preset.clone();
-                row_card = row_card.on_press(move |s: &mut S, tx: &mut Tx| {
+                preset_row = preset_row.on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     apply_cb(s, comp_owned.clone(), preset_owned.clone());
                 });
             }
 
-            presets_section = presets_section.child(row_card);
+            presets_section = presets_section.child(preset_row);
         }
     }
 
@@ -915,9 +886,7 @@ pub fn view_brand_presets_panel<S: 'static>(
         .key("brand-presets-panel")
         .w_full()
         .min_w(0.0)
-        .pl(6.0)
-        .py(4.0)
-        .gap(8.0)
+        .gap(14.0)
         .child(brand_kits_section)
         .child(presets_section)
 }

@@ -1,16 +1,26 @@
 use rune::{Color, TextStyle};
 use zonda_doc::ColorRgba;
 
-/// Matte graphite primary canvas background (`docs/design/ui-concept-c-tactile.jpg`).
-pub const HEX_BG_CANVAS: &str = "#131315";
-/// Elevated matte graphite panel and chrome surface.
-pub const HEX_BG_SURFACE: &str = "#1C1C20";
-/// Warm amber tactile primary accent and CTA color.
-pub const HEX_ACCENT_AMBER: &str = "#F59E0B";
-/// Emerald live connection / daemon status color.
-pub const HEX_STATUS_EMERALD: &str = "#10B981";
+/// Sumi-ink primary background behind panes and the canvas stage.
+pub const HEX_BG_CANVAS: &str = "#131112";
+/// Raised ink surface for chrome (top bar, sidebar, docks).
+pub const HEX_BG_SURFACE: &str = "#1B1819";
+/// Amber: the one action and selection color.
+pub const HEX_ACCENT_AMBER: &str = "#E7A43B";
+/// Teal: healthy / done status, and the Static deliverable kind.
+pub const HEX_STATUS_OK: &str = "#8CB8C5";
+/// Rose: the Timed deliverable kind.
+pub const HEX_ACCENT_ROSE: &str = "#D0839A";
+/// Blush: words written by people (the user's prompts, captions).
+pub const HEX_ACCENT_BLUSH: &str = "#DDB1B1";
+/// Red: errors and destructive actions only.
+pub const HEX_STATUS_ERROR: &str = "#E72222";
 
-/// Direction C — Tactile Precision Studio visual design tokens.
+/// Direction C visual design tokens.
+///
+/// The five hues are the "Japan" palette; each carries exactly one meaning (see the `HEX_*`
+/// constants). Everything else is a warm ink neutral. Every token is opaque: tints are
+/// pre-mixed against `bg_surface`, so no surface relies on alpha blending for its color.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectionCTheme {
     pub bg_canvas: Color,
@@ -24,10 +34,14 @@ pub struct DirectionCTheme {
     pub accent_amber_hover: Color,
     pub accent_amber_soft: Color,
     pub accent_amber_ink: Color,
-    pub status_emerald: Color,
-    pub status_emerald_soft: Color,
+    pub status_ok: Color,
+    pub status_ok_soft: Color,
     pub status_error: Color,
     pub status_error_soft: Color,
+    pub accent_rose: Color,
+    pub accent_rose_soft: Color,
+    pub accent_blush: Color,
+    pub accent_blush_soft: Color,
     pub text_primary: Color,
     pub text_secondary: Color,
     pub text_muted: Color,
@@ -36,24 +50,28 @@ pub struct DirectionCTheme {
 impl Default for DirectionCTheme {
     fn default() -> Self {
         Self {
-            bg_canvas: Color::srgb(0x131315),
-            bg_surface: Color::srgb(0x1C1C20),
-            bg_surface_raised: Color::srgb(0x232329),
-            bg_surface_hover: Color::srgb(0x2B2B33),
-            bg_input: Color::srgb(0x151519),
-            border_subtle: Color::srgb(0x2A2A31),
-            border_strong: Color::srgb(0x383842),
-            accent_amber: Color::srgb(0xF59E0B),
-            accent_amber_hover: Color::srgb(0xFBBF24),
-            accent_amber_soft: Color::srgb(0xF59E0B).alpha(0.14),
-            accent_amber_ink: Color::srgb(0x131315),
-            status_emerald: Color::srgb(0x10B981),
-            status_emerald_soft: Color::srgb(0x10B981).alpha(0.14),
-            status_error: Color::srgb(0xEF4444),
-            status_error_soft: Color::srgb(0xEF4444).alpha(0.14),
-            text_primary: Color::srgb(0xF4F4F6),
-            text_secondary: Color::srgb(0xA1A1AA),
-            text_muted: Color::srgb(0x71717A),
+            bg_canvas: Color::srgb(0x131112),
+            bg_surface: Color::srgb(0x1B1819),
+            bg_surface_raised: Color::srgb(0x262223),
+            bg_surface_hover: Color::srgb(0x322D2E),
+            bg_input: Color::srgb(0x0F0D0E),
+            border_subtle: Color::srgb(0x2E292A),
+            border_strong: Color::srgb(0x4A4344),
+            accent_amber: Color::srgb(0xE7A43B),
+            accent_amber_hover: Color::srgb(0xF0B95E),
+            accent_amber_soft: Color::srgb(0x40311F),
+            accent_amber_ink: Color::srgb(0x131112),
+            status_ok: Color::srgb(0x8CB8C5),
+            status_ok_soft: Color::srgb(0x2F3538),
+            status_error: Color::srgb(0xE72222),
+            status_error_soft: Color::srgb(0x401A1B),
+            accent_rose: Color::srgb(0xD0839A),
+            accent_rose_soft: Color::srgb(0x3C2B30),
+            accent_blush: Color::srgb(0xDDB1B1),
+            accent_blush_soft: Color::srgb(0x3E3434),
+            text_primary: Color::srgb(0xF3ECEA),
+            text_secondary: Color::srgb(0xB5AAAA),
+            text_muted: Color::srgb(0x81777A),
         }
     }
 }

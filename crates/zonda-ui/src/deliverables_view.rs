@@ -20,11 +20,9 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
         .key("deliverables-create-input-box")
         .w_full()
         .min_w(0.0)
-        .h(26.0)
-        .px(7.0)
-        .radius(5.0)
+        .h(28.0)
+        .px(8.0)
         .fill(t.bg_input)
-        .border(1.0, t.border_subtle)
         .items_center()
         .child(
             text_input(
@@ -53,12 +51,10 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .h(24.0)
+        .h(28.0)
         .px(6.0)
-        .radius(5.0)
-        .fill(t.status_emerald_soft)
+        .fill(t.bg_surface_raised)
         .hover_fill(t.bg_surface_hover)
-        .border(1.0, t.status_emerald.alpha(0.4))
         .center()
         .motion(Spring::NONE)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -68,8 +64,8 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
         .child(
             text(create_static_label)
                 .truncate()
-                .font(DirectionCTheme::sans(10.5, 600.0))
-                .color(t.status_emerald),
+                .font(DirectionCTheme::sans(11.5, 600.0))
+                .color(t.status_ok),
         );
 
     let btn_create_timed = el()
@@ -80,12 +76,10 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .h(24.0)
+        .h(28.0)
         .px(6.0)
-        .radius(5.0)
-        .fill(t.accent_amber_soft)
+        .fill(t.bg_surface_raised)
         .hover_fill(t.bg_surface_hover)
-        .border(1.0, t.accent_amber.alpha(0.4))
         .center()
         .motion(Spring::NONE)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -95,20 +89,15 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
         .child(
             text(create_timed_label)
                 .truncate()
-                .font(DirectionCTheme::sans(10.5, 600.0))
-                .color(t.accent_amber),
+                .font(DirectionCTheme::sans(11.5, 600.0))
+                .color(t.accent_rose),
         );
 
     let create_form = col()
         .key("deliverables-create-form")
         .w_full()
         .min_w(0.0)
-        .px(7.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(t.bg_canvas)
-        .border(1.0, t.border_subtle)
-        .gap(5.0)
+        .gap(4.0)
         .child(create_input)
         .child(
             row()
@@ -116,7 +105,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .gap(5.0)
+                .gap(4.0)
                 .child(btn_create_static)
                 .child(btn_create_timed),
         );
@@ -124,8 +113,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
     let mut list_col = col()
         .key("deliverables-list")
         .w_full()
-        .min_w(0.0)
-        .gap(4.0);
+        .min_w(0.0);
 
     let items = s
         .active_mirror
@@ -144,17 +132,12 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
             el().key("deliverables-empty-state")
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.bg_canvas)
-                .border(1.0, t.border_subtle)
                 .child(
                     text(empty_hint)
                         .w_full()
                         .min_w(0.0)
                         .wrap()
-                        .font(DirectionCTheme::sans(10.5, 400.0).lh(14.5))
+                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                         .color(t.text_muted),
                 ),
         );
@@ -194,26 +177,25 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                 .focus_selected(is_active)
                 .grow(1.0)
                 .min_w(0.0)
-                .h(26.0)
-                .px(7.0)
-                .radius(5.0)
+                .h(28.0)
+                .px(8.0)
                 .fill(if is_active {
                     t.bg_surface_raised
                 } else {
-                    t.bg_canvas
+                    t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
+                .border_sides(
+                    [0.0, 0.0, 0.0, 2.0],
                     if is_active {
-                        t.accent_amber.alpha(0.6)
+                        t.accent_amber
                     } else {
-                        t.border_subtle
+                        t.bg_surface
                     },
                 )
                 .items_center()
                 .justify_between()
-                .gap(5.0)
+                .gap(6.0)
                 .motion(Spring::NONE)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                     s.select_deliverable(click_id.clone());
@@ -226,7 +208,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                         .min_w(0.0)
                         .truncate()
                         .font(DirectionCTheme::sans(
-                            11.0,
+                            12.0,
                             if is_active { 600.0 } else { 500.0 },
                         ))
                         .color(if is_active {
@@ -237,21 +219,13 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                 )
                 .child(
                     el().key(format!("deliverable-kind-badge-{deliv_id}"))
-                        .px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
-                        .fill(if is_timed {
-                            t.accent_amber_soft
-                        } else {
-                            t.status_emerald_soft
-                        })
                         .child(
                             text(badge_text)
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0))
+                                .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(if is_timed {
-                                    t.accent_amber
+                                    t.accent_rose
                                 } else {
-                                    t.status_emerald
+                                    t.status_ok
                                 }),
                         ),
                 );
@@ -263,23 +237,14 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                 .label(rename_btn_label.clone())
                 .help(rename_tip)
                 .focusable(true)
-                .h(26.0)
+                .h(28.0)
                 .px(6.0)
-                .radius(5.0)
                 .fill(if is_renaming {
                     t.bg_surface_raised
                 } else {
-                    t.bg_canvas
+                    t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border(
-                    1.0,
-                    if is_renaming {
-                        t.accent_amber.alpha(0.55)
-                    } else {
-                        t.border_subtle
-                    },
-                )
                 .center()
                 .motion(Spring::NONE)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -288,11 +253,11 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                 })
                 .child(
                     text(rename_btn_label.clone())
-                        .font(DirectionCTheme::sans(10.0, 500.0))
+                        .font(DirectionCTheme::sans(11.0, 500.0))
                         .color(if is_renaming {
                             t.accent_amber
                         } else {
-                            t.text_secondary
+                            t.text_muted
                         }),
                 );
 
@@ -307,7 +272,6 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                         .w_full()
                         .min_w(0.0)
                         .items_center()
-                        .gap(4.0)
                         .child(select_btn)
                         .child(rename_btn),
                 );
@@ -317,11 +281,9 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                     .key(format!("deliverable-rename-field-wrap-{deliv_id}"))
                     .grow(1.0)
                     .min_w(0.0)
-                    .h(24.0)
-                    .px(6.0)
-                    .radius(5.0)
+                    .h(26.0)
+                    .px(8.0)
                     .fill(t.bg_input)
-                    .border(1.0, t.accent_amber.alpha(0.55))
                     .items_center()
                     .child(
                         text_input(
@@ -355,9 +317,8 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                     .role("button")
                     .label(rename_confirm_label.clone())
                     .focusable(true)
-                    .h(24.0)
-                    .px(6.0)
-                    .radius(5.0)
+                    .h(26.0)
+                    .px(8.0)
                     .fill(t.accent_amber)
                     .hover_fill(t.accent_amber_hover)
                     .center()
@@ -377,12 +338,10 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                     .role("button")
                     .label(rename_cancel_label.clone())
                     .focusable(true)
-                    .h(24.0)
-                    .px(6.0)
-                    .radius(5.0)
+                    .h(26.0)
+                    .px(8.0)
                     .fill(t.bg_surface_raised)
                     .hover_fill(t.bg_surface_hover)
-                    .border(1.0, t.border_subtle)
                     .center()
                     .motion(Spring::NONE)
                     .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -416,73 +375,48 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
         .key("deliverables-sidebar-panel")
         .w_full()
         .min_w(0.0)
-        .gap(5.0)
+        .gap(8.0)
         .child(create_form)
         .child(list_col)
 }
 
-/// Renders a compact cross-pane active Deliverable indicator pill (`chat-active-deliverable-badge`
-/// or `canvas-active-deliverable-badge`) localized via Fluent `.ftl`.
-pub(crate) fn view_active_deliverable_badge(s: &ShellState, element_key: &'static str) -> El {
+/// Names the active Deliverable in a pane header (`chat-active-deliverable-badge` or
+/// `canvas-active-deliverable-badge`): its name, then its kind in the kind's color. Renders
+/// nothing while no Deliverable is active, because there is nothing to name.
+pub(crate) fn view_active_deliverable_badge(s: &ShellState, element_key: &'static str) -> Option<El> {
     let t = s.theme;
-    let active = s.active_deliverable_item();
-
-    let (label_text, dot_color, bg_color, border_color, text_color) = match active {
-        Some(item) => {
-            let kind_label = s.catalog.lookup(item.kind.badge_key());
-            let mut args = FluentArgs::new();
-            args.set("name", item.name);
-            args.set("kind", kind_label);
-            let formatted = s.catalog.lookup_args("deliverables-active-indicator", &args);
-            match item.kind {
-                DeliverableCompositionKind::Timed => (
-                    formatted,
-                    t.accent_amber,
-                    t.accent_amber_soft,
-                    t.accent_amber.alpha(0.38),
-                    t.accent_amber,
-                ),
-                DeliverableCompositionKind::Static => (
-                    formatted,
-                    t.status_emerald,
-                    t.status_emerald_soft,
-                    t.status_emerald.alpha(0.38),
-                    t.status_emerald,
-                ),
-            }
-        }
-        None => (
-            s.catalog.lookup("deliverables-active-none"),
-            t.text_muted,
-            t.bg_canvas,
-            t.border_subtle,
-            t.text_muted,
-        ),
+    let item = s.active_deliverable_item()?;
+    let kind_label = s.catalog.lookup(item.kind.badge_key());
+    let kind_color = match item.kind {
+        DeliverableCompositionKind::Timed => t.accent_rose,
+        DeliverableCompositionKind::Static => t.status_ok,
     };
+    let mut args = FluentArgs::new();
+    args.set("name", item.name.clone());
+    args.set("kind", kind_label.clone());
+    let a11y_label = s.catalog.lookup_args("deliverables-active-indicator", &args);
 
-    row()
-        .key(element_key)
-        .label(label_text.clone())
-        .max_w(196.0)
-        .px(7.0)
-        .py(3.0)
-        .radius(5.0)
-        .fill(bg_color)
-        .border(1.0, border_color)
-        .items_center()
-        .gap(5.0)
-        .child(
-            el().key(format!("{element_key}-dot"))
-                .size(5.0, 5.0)
-                .radius(3.0)
-                .fill(dot_color)
-                .a11y_hidden(),
-        )
-        .child(
-            text(label_text)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::mono_tabular(10.0, 600.0))
-                .color(text_color),
-        )
+    Some(
+        row()
+            .key(element_key)
+            .label(a11y_label)
+            .min_w(0.0)
+            .max_w(260.0)
+            .shrink()
+            .items_center()
+            .gap(6.0)
+            .child(
+                text(item.name)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate()
+                    .font(DirectionCTheme::sans(12.0, 600.0))
+                    .color(t.text_primary),
+            )
+            .child(
+                text(kind_label)
+                    .font(DirectionCTheme::sans(11.0, 500.0))
+                    .color(kind_color),
+            ),
+    )
 }
