@@ -28,6 +28,8 @@ const MAX_STEPS_PER_TURN: usize = 512;
 const MAX_KEY_PART_BYTES: usize = 64;
 /// Most permission questions kept waiting at once, across all threads.
 const MAX_PENDING_PERMISSIONS: usize = 64;
+/// Maximum number of attachments that can be staged on one outbound prompt.
+pub const MAX_ATTACHMENTS: usize = 12;
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IHDR_TAG: [u8; 4] = *b"IHDR";
@@ -72,6 +74,289 @@ impl ChatAgentProfile {
             Self::Codex => "chat-agent-codex",
             Self::Mock => "chat-agent-mock",
         }
+    }
+}
+
+/// Prompt content capabilities advertised by the selected chat agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPromptCapabilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
+
+/// Semantic category of a chat session configuration option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSessionConfigCategory {
+    Model,
+    ThoughtLevel,
+    Mode,
+    Other,
+}
+
+/// Which mechanism updates a chat session configuration option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSessionConfigMechanism {
+    ConfigOption,
+    LegacyModel,
+    LegacyMode,
+}
+
+/// One selectable value offered by a [`ChatSessionConfigOption`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// One bounded session configuration option reported by a chat agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionConfigOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub category: ChatSessionConfigCategory,
+    pub mechanism: ChatSessionConfigMechanism,
+    pub current_value: String,
+    #[serde(default)]
+    pub options: Vec<ChatSessionConfigChoice>,
+}
+
+/// Snapshot of all session configuration options reported by a chat agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionConfigState {
+    #[serde(default)]
+    pub options: Vec<ChatSessionConfigOption>,
+}
+
+impl ChatSessionConfigState {
+    /// Returns the active model option, if the agent exposes one.
+    pub fn model_option(&self) -> Option<&ChatSessionConfigOption> {
+        self.options
+            .iter()
+            .find(|option| option.category == ChatSessionConfigCategory::Model)
+    }
+
+    /// Returns the active reasoning/thought-level effort option, if present.
+    pub fn effort_option(&self) -> Option<&ChatSessionConfigOption> {
+        self.options
+            .iter()
+            .find(|option| option.category == ChatSessionConfigCategory::ThoughtLevel)
+    }
+
+    /// Returns the active mode option, if the agent exposes one.
+    pub fn mode_option(&self) -> Option<&ChatSessionConfigOption> {
+        self.options
+            .iter()
+            .find(|option| option.category == ChatSessionConfigCategory::Mode)
+    }
+
+    /// Looks up an option by its config ID.
+    pub fn find_option(&self, config_id: &str) -> Option<&ChatSessionConfigOption> {
+        self.options.iter().find(|option| option.id == config_id)
+    }
+}
+
+/// What Zonda does when an agent asks for permission and no explicit answer exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatFallbackPermissionPolicy {
+    #[default]
+    Ask,
+    AutoApprove,
+}
+
+impl<'de> Deserialize<'de> for ChatFallbackPermissionPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Fail closed: any missing, malformed, or future policy value means "ask the person".
+        let value = Value::deserialize(deserializer).unwrap_or(Value::Null);
+        Ok(match value.as_str() {
+            Some("auto_approve") => Self::AutoApprove,
+            _ => Self::Ask,
+        })
+    }
+}
+
+impl ChatFallbackPermissionPolicy {
+    /// Stable wire/value identifier for this policy.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AutoApprove => "auto_approve",
+        }
+    }
+}
+
+/// Persisted per-thread composer preferences for model, effort, mode, and fallback permissions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThreadPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default)]
+    pub fallback_permission_policy: ChatFallbackPermissionPolicy,
+}
+
+impl ChatThreadPreferences {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Where a chat attachment originated inside Zonda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAttachmentSourceKind {
+    LocalFile,
+    ProjectSmartMedia,
+    ProjectCopyDoc,
+}
+
+/// Which chat prompt content block was produced for an attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAttachmentBlockKind {
+    Image,
+    Audio,
+    Resource,
+    ResourceLink,
+}
+
+/// Persisted metadata for one attachment sent with a chat turn. Never contains base64 data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachmentRecord {
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub source_kind: ChatAttachmentSourceKind,
+    pub block_kind: ChatAttachmentBlockKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<String>,
+}
+
+/// An attachment staged in the chat composer, before the prompt is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedChatAttachment {
+    LocalFile { path: PathBuf, name: String },
+    ProjectSmartMedia {
+        asset_id: String,
+        name: String,
+        kind_label: String,
+    },
+    ProjectCopyDoc {
+        doc_id: String,
+        title: String,
+        path: String,
+    },
+}
+
+impl StagedChatAttachment {
+    /// Human-readable name shown on the composer attachment chip.
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::LocalFile { name, .. } => name.as_str(),
+            Self::ProjectSmartMedia { name, .. } => name.as_str(),
+            Self::ProjectCopyDoc { title, path, .. } => {
+                if title.trim().is_empty() {
+                    path.as_str()
+                } else {
+                    title.as_str()
+                }
+            }
+        }
+    }
+
+    /// Stable non-localized kind tag for grouping and element keys.
+    pub fn kind_tag(&self) -> &str {
+        match self {
+            Self::LocalFile { .. } => "file",
+            Self::ProjectSmartMedia { kind_label, .. } => {
+                if kind_label.trim().is_empty() {
+                    "smart-media"
+                } else {
+                    kind_label.as_str()
+                }
+            }
+            Self::ProjectCopyDoc { .. } => "copy-doc",
+        }
+    }
+}
+
+/// A project-owned asset offered in the composer's attach picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectAttachableAsset {
+    SmartMedia {
+        asset_id: String,
+        name: String,
+        kind_label: String,
+    },
+    CopyDoc {
+        doc_id: String,
+        title: String,
+        path: String,
+    },
+}
+
+impl ProjectAttachableAsset {
+    /// Converts this project asset into a staged composer attachment.
+    pub fn into_staged(self) -> StagedChatAttachment {
+        match self {
+            Self::SmartMedia {
+                asset_id,
+                name,
+                kind_label,
+            } => StagedChatAttachment::ProjectSmartMedia {
+                asset_id,
+                name,
+                kind_label,
+            },
+            Self::CopyDoc {
+                doc_id,
+                title,
+                path,
+            } => StagedChatAttachment::ProjectCopyDoc {
+                doc_id,
+                title,
+                path,
+            },
+        }
+    }
+}
+
+fn same_staged_attachment(a: &StagedChatAttachment, b: &StagedChatAttachment) -> bool {
+    match (a, b) {
+        (StagedChatAttachment::LocalFile { path: left, .. }, StagedChatAttachment::LocalFile { path: right, .. }) => left == right,
+        (
+            StagedChatAttachment::ProjectSmartMedia { asset_id: left, .. },
+            StagedChatAttachment::ProjectSmartMedia { asset_id: right, .. },
+        ) => left == right,
+        (
+            StagedChatAttachment::ProjectCopyDoc { doc_id: left, .. },
+            StagedChatAttachment::ProjectCopyDoc { doc_id: right, .. },
+        ) => left == right,
+        _ => false,
     }
 }
 
@@ -366,6 +651,8 @@ pub struct ChatTurn {
     pub thought_text: Option<String>,
     #[serde(default)]
     pub steps: Vec<ChatToolCallRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachmentRecord>,
     pub status: ChatTurnStatus,
     #[serde(default)]
     pub stop_reason: Option<ChatStopReason>,
@@ -386,6 +673,8 @@ pub struct ChatThread {
     pub profile: ChatAgentProfile,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "ChatThreadPreferences::is_default")]
+    pub preferences: ChatThreadPreferences,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -1055,6 +1344,17 @@ pub struct ChatPaneState {
     cancel_requested: bool,
     chat_error: Option<String>,
     agent_status: HashMap<ChatAgentProfile, ChatAgentStatus>,
+    /// Latest session configuration reported by each agent profile.
+    pub session_config: HashMap<ChatAgentProfile, ChatSessionConfigState>,
+    /// Live session configuration of the active thread, when the daemon reported one.
+    pub thread_session_config: Option<ChatSessionConfigState>,
+    /// Latest prompt content capabilities reported by each agent profile.
+    pub prompt_capabilities: HashMap<ChatAgentProfile, ChatPromptCapabilities>,
+    /// Attachments staged in the composer, in insertion order.
+    pub staged_attachments: Vec<StagedChatAttachment>,
+    /// Whether a file drag is currently hovering the composer drop target.
+    pub drop_hovered: bool,
+    fallback_permission_policy: ChatFallbackPermissionPolicy,
     /// Questions agents are waiting on, oldest first.
     pending_permissions: Vec<ChatPermissionPrompt>,
     revision: u64,
@@ -1073,6 +1373,12 @@ impl ChatPaneState {
             cancel_requested: false,
             chat_error: None,
             agent_status: HashMap::new(),
+            session_config: HashMap::new(),
+            thread_session_config: None,
+            prompt_capabilities: HashMap::new(),
+            staged_attachments: Vec::new(),
+            drop_hovered: false,
+            fallback_permission_policy: ChatFallbackPermissionPolicy::Ask,
             pending_permissions: Vec::new(),
             revision: 0,
         }
@@ -1094,12 +1400,259 @@ impl ChatPaneState {
         self.selected_profile
     }
 
+
     pub fn set_selected_profile(&mut self, profile: ChatAgentProfile) {
         self.selected_profile = profile;
+        self.thread_session_config = None;
         if let Some(thread) = self.active_thread.as_mut() {
             thread.profile = profile;
         }
         self.bump_revision();
+    }
+
+    /// Active session configuration: the live thread's options when known, otherwise the
+    /// selected profile's latest advertised options.
+    pub fn active_session_config(&self) -> Option<&ChatSessionConfigState> {
+        self.thread_session_config
+            .as_ref()
+            .or_else(|| self.session_config.get(&self.selected_profile))
+    }
+
+    /// Prompt content capabilities advertised by the selected profile (fail-closed default).
+    pub fn active_prompt_capabilities(&self) -> ChatPromptCapabilities {
+        self.prompt_capabilities
+            .get(&self.selected_profile)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Fallback permission policy for the active thread.
+    pub fn active_fallback_policy(&self) -> ChatFallbackPermissionPolicy {
+        self.fallback_permission_policy
+    }
+
+    /// Effective composer preferences for the active thread or the next new thread.
+    pub fn active_preferences(&self) -> ChatThreadPreferences {
+        let config = self.active_session_config();
+        let model_id = config
+            .and_then(ChatSessionConfigState::model_option)
+            .map(|option| option.current_value.clone())
+            .filter(|value| !value.is_empty());
+        let effort_id = config
+            .and_then(ChatSessionConfigState::effort_option)
+            .map(|option| option.current_value.clone())
+            .filter(|value| !value.is_empty());
+        let mode_id = config
+            .and_then(ChatSessionConfigState::mode_option)
+            .map(|option| option.current_value.clone())
+            .filter(|value| !value.is_empty());
+        let stored = self.active_thread.as_ref().map(|thread| &thread.preferences);
+        ChatThreadPreferences {
+            model_id: model_id.or_else(|| stored.and_then(|p| p.model_id.clone())),
+            effort_id: effort_id.or_else(|| stored.and_then(|p| p.effort_id.clone())),
+            mode_id: mode_id.or_else(|| stored.and_then(|p| p.mode_id.clone())),
+            fallback_permission_policy: self.fallback_permission_policy,
+        }
+    }
+
+    /// Applies the session configuration and prompt capabilities returned with an agent status
+    /// check. `None` configuration clears any previously advertised options for that profile.
+    pub fn apply_agent_status_config(
+        &mut self,
+        profile: ChatAgentProfile,
+        config: Option<ChatSessionConfigState>,
+        capabilities: Option<ChatPromptCapabilities>,
+    ) {
+        match config {
+            Some(config) => {
+                self.session_config.insert(profile, config);
+            }
+            None => {
+                let _ = self.session_config.remove(&profile);
+            }
+        }
+        if let Some(caps) = capabilities {
+            self.prompt_capabilities.insert(profile, caps);
+        }
+        self.bump_revision();
+    }
+
+    /// Applies a live session configuration update for the active thread.
+    pub fn apply_session_config_update(&mut self, config: ChatSessionConfigState) {
+        self.session_config
+            .insert(self.selected_profile, config.clone());
+        if let Some(thread) = self.active_thread.as_mut() {
+            if let Some(option) = config.model_option()
+                && !option.current_value.is_empty()
+            {
+                thread.preferences.model_id = Some(option.current_value.clone());
+            }
+            if let Some(option) = config.effort_option()
+                && !option.current_value.is_empty()
+            {
+                thread.preferences.effort_id = Some(option.current_value.clone());
+            }
+            if let Some(option) = config.mode_option()
+                && !option.current_value.is_empty()
+            {
+                thread.preferences.mode_id = Some(option.current_value.clone());
+            }
+        }
+        self.thread_session_config = Some(config);
+        self.bump_revision();
+    }
+
+    /// Optimistically applies a picked configuration choice by option id and value.
+    pub fn apply_config_choice(&mut self, option_id: &str, value: &str) -> bool {
+        let category = {
+            let target = match self.thread_session_config.as_mut() {
+                Some(config) => config,
+                None => match self.session_config.get_mut(&self.selected_profile) {
+                    Some(config) => config,
+                    None => return false,
+                },
+            };
+            let Some(option) = target.options.iter_mut().find(|opt| opt.id == option_id) else {
+                return false;
+            };
+            if !option.options.iter().any(|choice| choice.value == value) {
+                return false;
+            }
+            option.current_value = value.to_string();
+            option.category
+        };
+        if let Some(config) = self.thread_session_config.clone() {
+            self.session_config
+                .insert(self.selected_profile, config);
+        }
+        if let Some(thread) = self.active_thread.as_mut() {
+            match category {
+                ChatSessionConfigCategory::Model => {
+                    thread.preferences.model_id = Some(value.to_string());
+                }
+                ChatSessionConfigCategory::ThoughtLevel => {
+                    thread.preferences.effort_id = Some(value.to_string());
+                }
+                ChatSessionConfigCategory::Mode => {
+                    thread.preferences.mode_id = Some(value.to_string());
+                }
+                ChatSessionConfigCategory::Other => {}
+            }
+        }
+        self.bump_revision();
+        true
+    }
+
+    /// Sets the fallback permission policy used when an agent advertises no modes.
+    pub fn set_fallback_permission_policy(&mut self, policy: ChatFallbackPermissionPolicy) {
+        let thread_changed = self
+            .active_thread
+            .as_ref()
+            .is_some_and(|thread| thread.preferences.fallback_permission_policy != policy);
+        if self.fallback_permission_policy != policy || thread_changed {
+            self.fallback_permission_policy = policy;
+            if let Some(thread) = self.active_thread.as_mut() {
+                thread.preferences.fallback_permission_policy = policy;
+            }
+            self.bump_revision();
+        }
+    }
+
+    /// Staged composer attachments.
+    pub fn staged_attachments(&self) -> &[StagedChatAttachment] {
+        &self.staged_attachments
+    }
+
+    /// Whether a file drag is hovering the composer drop target.
+    pub fn drop_hovered(&self) -> bool {
+        self.drop_hovered
+    }
+
+    /// Updates the composer drop-hover highlight.
+    pub fn set_drop_hovered(&mut self, hovered: bool) {
+        if self.drop_hovered != hovered {
+            self.drop_hovered = hovered;
+            self.bump_revision();
+        }
+    }
+
+    /// Stages local filesystem attachments, deduplicating by path and capping at
+    /// [`MAX_ATTACHMENTS`].
+    pub fn stage_local_files(&mut self, paths: &[PathBuf]) {
+        let mut changed = false;
+        for path in paths {
+            if self.staged_attachments.len() >= MAX_ATTACHMENTS {
+                break;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| path.to_string_lossy().trim().to_string());
+            if name.is_empty() {
+                continue;
+            }
+            let candidate = StagedChatAttachment::LocalFile {
+                path: path.clone(),
+                name,
+            };
+            if !self
+                .staged_attachments
+                .iter()
+                .any(|item| same_staged_attachment(item, &candidate))
+            {
+                self.staged_attachments.push(candidate);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+    }
+
+    /// Stages a project Smart Media or Copy Doc asset, deduplicating and capping at
+    /// [`MAX_ATTACHMENTS`].
+    pub fn stage_project_asset(&mut self, asset: ProjectAttachableAsset) {
+        if self.staged_attachments.len() >= MAX_ATTACHMENTS {
+            return;
+        }
+        let candidate = asset.into_staged();
+        if self
+            .staged_attachments
+            .iter()
+            .any(|item| same_staged_attachment(item, &candidate))
+        {
+            return;
+        }
+        self.staged_attachments.push(candidate);
+        self.bump_revision();
+    }
+
+    /// Removes the staged attachment at `idx`, returning it when present.
+    pub fn remove_staged_attachment(&mut self, idx: usize) -> Option<StagedChatAttachment> {
+        if idx >= self.staged_attachments.len() {
+            return None;
+        }
+        let removed = self.staged_attachments.remove(idx);
+        self.bump_revision();
+        Some(removed)
+    }
+
+    /// Clears all staged composer attachments and any drag hover state.
+    pub fn clear_staged_attachments(&mut self) {
+        if self.staged_attachments.is_empty() && !self.drop_hovered {
+            return;
+        }
+        self.staged_attachments.clear();
+        self.drop_hovered = false;
+        self.bump_revision();
+    }
+
+    /// Whether the composer can submit with `text`: prompts may be attachments-only.
+    pub fn can_submit_prompt(&self, text: &str) -> bool {
+        !text.trim().is_empty() || !self.staged_attachments.is_empty()
     }
 
     /// Last known reachability of `profile`; `None` until it has been checked.
@@ -1252,10 +1805,14 @@ impl ChatPaneState {
     pub fn reset_for_project(&mut self) {
         self.threads.clear();
         self.active_thread = None;
+        self.thread_session_config = None;
         self.active_skills.clear();
         self.expanded_steps.clear();
         self.last_sequences.clear();
         self.pending_permissions.clear();
+        self.staged_attachments.clear();
+        self.drop_hovered = false;
+        self.fallback_permission_policy = ChatFallbackPermissionPolicy::Ask;
         self.cancel_requested = false;
         self.chat_error = None;
         self.bump_revision();
@@ -1283,6 +1840,7 @@ impl ChatPaneState {
 
     pub fn clear_active_thread(&mut self) {
         self.active_thread = None;
+        self.thread_session_config = None;
         self.expanded_steps.clear();
         self.cancel_requested = false;
         self.chat_error = None;
@@ -1297,7 +1855,9 @@ impl ChatPaneState {
         if !same_thread {
             self.expanded_steps.clear();
             self.cancel_requested = false;
+            self.thread_session_config = None;
         }
+        self.fallback_permission_policy = thread.preferences.fallback_permission_policy;
         self.selected_profile = thread.profile;
         self.preferred_thread_id = Some(thread.id.clone());
         self.active_thread = Some(thread);
@@ -1347,6 +1907,7 @@ impl ChatPaneState {
             assistant_text: String::new(),
             thought_text: None,
             steps: Vec::new(),
+            attachments: Vec::new(),
             status: ChatTurnStatus::Running,
             stop_reason: None,
             error: None,
@@ -1410,6 +1971,7 @@ impl ChatPaneState {
                     assistant_text: String::new(),
                     thought_text: None,
                     steps: Vec::new(),
+                    attachments: Vec::new(),
                     status: ChatTurnStatus::Running,
                     stop_reason: None,
                     error: None,
@@ -2060,6 +2622,7 @@ mod tests {
             project_dir: "/tmp/proj".to_string(),
             profile: ChatAgentProfile::Mock,
             title: None,
+            preferences: ChatThreadPreferences::default(),
             created_at: "2026-12-15T00:00:00Z".to_string(),
             updated_at: "2026-12-15T00:00:00Z".to_string(),
             turns: Vec::new(),
@@ -2288,6 +2851,7 @@ mod tests {
             project_dir: "/tmp/proj".to_string(),
             profile: ChatAgentProfile::Mock,
             title: Some("QA".to_string()),
+            preferences: ChatThreadPreferences::default(),
             created_at: "2026-12-15T00:00:00Z".to_string(),
             updated_at: "2026-12-15T00:00:00Z".to_string(),
             turns: Vec::new(),
@@ -2314,6 +2878,7 @@ mod tests {
             project_dir: "/tmp/proj".to_string(),
             profile: ChatAgentProfile::Mock,
             title: None,
+            preferences: ChatThreadPreferences::default(),
             created_at: "2026-12-15T00:00:00Z".to_string(),
             updated_at: "2026-12-15T00:00:00Z".to_string(),
             turns: Vec::new(),
@@ -2390,6 +2955,7 @@ mod tests {
                     make_step(&format!("{long_prefix}-alpha")),
                     make_step(&format!("{long_prefix}-beta")),
                 ],
+                attachments: Vec::new(),
                 status: ChatTurnStatus::Completed,
                 stop_reason: Some(ChatStopReason::EndTurn),
                 error: None,
@@ -2403,6 +2969,7 @@ mod tests {
                 assistant_text: String::new(),
                 thought_text: None,
                 steps: vec![make_step("tc-1-render-frame")],
+                attachments: Vec::new(),
                 status: ChatTurnStatus::Completed,
                 stop_reason: Some(ChatStopReason::EndTurn),
                 error: None,
@@ -2557,6 +3124,7 @@ mod tests {
             project_dir: "/tmp/proj".to_string(),
             profile: ChatAgentProfile::ClaudeCode,
             title: Some("Campaign".to_string()),
+            preferences: ChatThreadPreferences::default(),
             created_at: "2026-12-16T00:00:00Z".to_string(),
             updated_at: "2026-12-16T00:00:00Z".to_string(),
             turns: Vec::new(),
@@ -2625,4 +3193,245 @@ mod tests {
         cache.clear_all();
         assert_bumped(cache.revision(), &mut cprev, "cache.clear_all");
     }
+    fn make_config() -> ChatSessionConfigState {
+        ChatSessionConfigState {
+            options: vec![
+                ChatSessionConfigOption {
+                    id: "model".to_string(),
+                    name: "Model".to_string(),
+                    description: None,
+                    category: ChatSessionConfigCategory::Model,
+                    mechanism: ChatSessionConfigMechanism::ConfigOption,
+                    current_value: "sonnet-4".to_string(),
+                    options: vec![
+                        ChatSessionConfigChoice {
+                            value: "sonnet-4".to_string(),
+                            name: "Sonnet 4".to_string(),
+                            description: None,
+                            group: None,
+                        },
+                        ChatSessionConfigChoice {
+                            value: "flash-lite".to_string(),
+                            name: "Flash Lite".to_string(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                },
+                ChatSessionConfigOption {
+                    id: "effort".to_string(),
+                    name: "Effort".to_string(),
+                    description: None,
+                    category: ChatSessionConfigCategory::ThoughtLevel,
+                    mechanism: ChatSessionConfigMechanism::ConfigOption,
+                    current_value: "high".to_string(),
+                    options: vec![ChatSessionConfigChoice {
+                        value: "high".to_string(),
+                        name: "High".to_string(),
+                        description: None,
+                        group: None,
+                    }],
+                },
+                ChatSessionConfigOption {
+                    id: "mode".to_string(),
+                    name: "Mode".to_string(),
+                    description: None,
+                    category: ChatSessionConfigCategory::Mode,
+                    mechanism: ChatSessionConfigMechanism::ConfigOption,
+                    current_value: "code".to_string(),
+                    options: vec![
+                        ChatSessionConfigChoice {
+                            value: "code".to_string(),
+                            name: "Code".to_string(),
+                            description: None,
+                            group: None,
+                        },
+                        ChatSessionConfigChoice {
+                            value: "plan".to_string(),
+                            name: "Plan".to_string(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn session_config_helpers_find_categories_and_active_config_falls_back_per_profile() {
+        let config = make_config();
+        assert_eq!(
+            config.model_option().map(|o| o.id.as_str()),
+            Some("model")
+        );
+        assert_eq!(
+            config.effort_option().map(|o| o.id.as_str()),
+            Some("effort")
+        );
+        assert_eq!(config.mode_option().map(|o| o.id.as_str()), Some("mode"));
+        assert!(config.find_option("effort").is_some());
+        assert!(config.find_option("missing").is_none());
+
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        assert!(state.active_session_config().is_none());
+
+        let before = state.revision();
+        state.apply_agent_status_config(
+            ChatAgentProfile::Mock,
+            Some(config.clone()),
+            Some(ChatPromptCapabilities {
+                image: true,
+                audio: false,
+                embedded_context: true,
+            }),
+        );
+        assert!(state.revision() > before);
+        assert_eq!(
+            state
+                .active_session_config()
+                .and_then(ChatSessionConfigState::model_option)
+                .map(|o| o.current_value.as_str()),
+            Some("sonnet-4")
+        );
+        let caps = state.active_prompt_capabilities();
+        assert!(caps.image && caps.embedded_context && !caps.audio);
+
+        state.apply_session_config_update(config);
+        assert!(state.thread_session_config.is_some());
+
+        state.apply_config_choice("model", "flash-lite");
+        assert_eq!(
+            state
+                .active_session_config()
+                .and_then(ChatSessionConfigState::model_option)
+                .map(|o| o.current_value.as_str()),
+            Some("flash-lite")
+        );
+        state.apply_config_choice("mode", "plan");
+        assert_eq!(
+            state
+                .active_session_config()
+                .and_then(ChatSessionConfigState::mode_option)
+                .map(|o| o.current_value.as_str()),
+            Some("plan")
+        );
+        state.set_fallback_permission_policy(ChatFallbackPermissionPolicy::AutoApprove);
+        assert_eq!(
+            state.active_fallback_policy(),
+            ChatFallbackPermissionPolicy::AutoApprove
+        );
+        assert_eq!(
+            state.active_preferences().fallback_permission_policy,
+            ChatFallbackPermissionPolicy::AutoApprove
+        );
+    }
+
+    #[test]
+    fn staged_attachments_deduplicate_cap_and_allow_attachments_only_submit() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        assert!(!state.can_submit_prompt("   "));
+        assert!(state.can_submit_prompt("hello"));
+
+        let paths: Vec<PathBuf> = (0..16)
+            .map(|i| PathBuf::from(format!("/tmp/manual-{i}.png")))
+            .collect();
+        state.stage_local_files(&paths[..2]);
+        let before = state.revision();
+        state.stage_local_files(&paths[..2]);
+        assert_eq!(state.revision(), before, "duplicate paths do not redraw");
+        assert_eq!(state.staged_attachments().len(), 2);
+        state.stage_local_files(&paths[2..]);
+        assert_eq!(state.staged_attachments().len(), MAX_ATTACHMENTS);
+
+        state.stage_project_asset(ProjectAttachableAsset::SmartMedia {
+            asset_id: "media-hero".to_string(),
+            name: "hero.png".to_string(),
+            kind_label: "Image".to_string(),
+        });
+        assert_eq!(state.staged_attachments().len(), MAX_ATTACHMENTS);
+
+        let mut second = ChatPaneState::new(ChatAgentProfile::Mock);
+        second.stage_project_asset(ProjectAttachableAsset::SmartMedia {
+            asset_id: "media-hero".to_string(),
+            name: "hero.png".to_string(),
+            kind_label: "Image".to_string(),
+        });
+        second.stage_project_asset(ProjectAttachableAsset::SmartMedia {
+            asset_id: "media-hero".to_string(),
+            name: "hero.png".to_string(),
+            kind_label: "Image".to_string(),
+        });
+        second.stage_project_asset(ProjectAttachableAsset::CopyDoc {
+            doc_id: "copy-brief".to_string(),
+            title: "Brief".to_string(),
+            path: "docs/brief.md".to_string(),
+        });
+        assert_eq!(second.staged_attachments().len(), 2);
+        assert_eq!(second.staged_attachments()[0].kind_tag(), "Image");
+        assert_eq!(second.staged_attachments()[1].display_name(), "Brief");
+        assert_eq!(second.staged_attachments()[1].kind_tag(), "copy-doc");
+
+        assert!(second.remove_staged_attachment(0).is_some());
+        assert_eq!(second.staged_attachments().len(), 1);
+        assert!(second.remove_staged_attachment(99).is_none());
+        assert!(second.can_submit_prompt("   "));
+        second.clear_staged_attachments();
+        assert!(second.staged_attachments().is_empty());
+        assert!(!second.can_submit_prompt("   "));
+    }
+
+    #[test]
+    fn thread_and_turn_serde_defaults_accept_legacy_json_without_new_fields() {
+        let thread: ChatThread = serde_json::from_value(json!({
+            "schema_version": 1,
+            "id": "thread-1",
+            "project_dir": "/tmp/proj",
+            "profile": "mock",
+            "title": null,
+            "created_at": "2026-12-15T00:00:00Z",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "turns": [{
+                "turn_id": "turn-1",
+                "turn_index": 1,
+                "prompt": "hello",
+                "assistant_text": "hi",
+                "status": "completed",
+                "started_at": "2026-12-15T00:00:00Z"
+            }]
+        }))
+        .expect("decode legacy thread");
+        assert_eq!(
+            thread.preferences,
+            ChatThreadPreferences::default()
+        );
+        assert!(thread.turns[0].attachments.is_empty());
+        assert_eq!(
+            serde_json::from_value::<ChatFallbackPermissionPolicy>(json!("future_policy"))
+                .expect("unknown policy falls back to Ask"),
+            ChatFallbackPermissionPolicy::Ask
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatFallbackPermissionPolicy>(Value::Null)
+                .expect("null policy falls back to Ask"),
+            ChatFallbackPermissionPolicy::Ask
+        );
+
+        let config: ChatSessionConfigState = serde_json::from_value(json!({
+            "options": [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "mechanism": "config_option",
+                "current_value": "sonnet-4",
+                "options": [{ "value": "sonnet-4", "name": "Sonnet 4" }]
+            }]
+        }))
+        .expect("decode config state");
+        assert_eq!(
+            config.model_option().map(|o| o.current_value.as_str()),
+            Some("sonnet-4")
+        );
+    }
+
 }
