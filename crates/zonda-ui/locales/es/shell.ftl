@@ -350,6 +350,7 @@ deliverables-err-protocol = No se pudo construir una transacción de protocolo v
 chat-agent-claude-code = Claude Code
 chat-agent-gemini-cli = Gemini CLI
 chat-agent-codex = Codex
+chat-agent-opencode = OpenCode
 chat-agent-mock = Agente simulado
 chat-agent-label = Agente
 chat-agent-status-checking = Conectando…

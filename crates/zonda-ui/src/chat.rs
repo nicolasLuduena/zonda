@@ -40,17 +40,26 @@ pub enum ChatAgentProfile {
     ClaudeCode,
     GeminiCli,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
     Mock,
 }
 
 impl ChatAgentProfile {
-    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::GeminiCli, Self::Codex, Self::Mock];
+    pub const ALL: [Self; 5] = [
+        Self::ClaudeCode,
+        Self::GeminiCli,
+        Self::Codex,
+        Self::OpenCode,
+        Self::Mock,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::GeminiCli => "gemini-cli",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
             Self::Mock => "mock",
         }
     }
@@ -60,6 +69,7 @@ impl ChatAgentProfile {
             "claude-code" => Some(Self::ClaudeCode),
             "gemini-cli" => Some(Self::GeminiCli),
             "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::OpenCode),
             "mock" => Some(Self::Mock),
             _ => None,
         }
@@ -70,6 +80,7 @@ impl ChatAgentProfile {
             Self::ClaudeCode => "chat-agent-claude-code",
             Self::GeminiCli => "chat-agent-gemini-cli",
             Self::Codex => "chat-agent-codex",
+            Self::OpenCode => "chat-agent-opencode",
             Self::Mock => "chat-agent-mock",
         }
     }
@@ -2624,5 +2635,29 @@ mod tests {
         assert_bumped(cache.revision(), &mut cprev, "cache.insert_failed");
         cache.clear_all();
         assert_bumped(cache.revision(), &mut cprev, "cache.clear_all");
+    }
+
+    #[test]
+    fn opencode_profile_wire_and_cli_roundtrip() {
+        assert_eq!(ChatAgentProfile::ALL.len(), 5);
+        assert!(ChatAgentProfile::ALL.contains(&ChatAgentProfile::OpenCode));
+        assert_eq!(ChatAgentProfile::OpenCode.as_str(), "opencode");
+        assert_eq!(
+            ChatAgentProfile::from_cli_arg("opencode"),
+            Some(ChatAgentProfile::OpenCode)
+        );
+        assert_eq!(ChatAgentProfile::OpenCode.label_key(), "chat-agent-opencode");
+
+        let wire = serde_json::to_string(&ChatAgentProfile::OpenCode).expect("serialize");
+        assert_eq!(wire, "\"opencode\"");
+        let parsed: ChatAgentProfile = serde_json::from_str(&wire).expect("deserialize");
+        assert_eq!(parsed, ChatAgentProfile::OpenCode);
+
+        let mut state = ChatPaneState::new(ChatAgentProfile::OpenCode);
+        assert!(state.begin_agent_check(ChatAgentProfile::OpenCode, false));
+        assert_eq!(
+            state.agent_status(ChatAgentProfile::OpenCode),
+            Some(&ChatAgentStatus::Checking)
+        );
     }
 }

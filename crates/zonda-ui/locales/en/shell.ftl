@@ -350,6 +350,7 @@ deliverables-err-protocol = Could not construct valid protocol transaction: { $r
 chat-agent-claude-code = Claude Code
 chat-agent-gemini-cli = Gemini CLI
 chat-agent-codex = Codex
+chat-agent-opencode = OpenCode
 chat-agent-mock = Mock Agent
 chat-agent-label = Agent
 chat-agent-status-checking = Connecting…

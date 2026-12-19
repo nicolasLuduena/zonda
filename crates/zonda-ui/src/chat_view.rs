@@ -340,7 +340,9 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
 
     let mut profile_switcher = row()
         .key("chat-profile-switcher")
+        .grow(1.0)
         .min_w(0.0)
+        .flex_wrap()
         .items_center();
 
     for profile in ChatAgentProfile::ALL {
@@ -390,33 +392,50 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
 
     let agent_status = chat.agent_status(active_profile);
 
-    let mut agent_row = row()
+    // One word beside the choice says whether the chosen agent can be reached. Keeping it in the
+    // same wrapping row places it directly beside the last choice (row 1 in Chat-First, or beside
+    // the wrapped choice on row 2 in Editor-First) without dropping to an orphan row or floating
+    // vertically between rows.
+    if let Some(status) = agent_status {
+        profile_switcher = profile_switcher.child(
+            row()
+                .key("chat-agent-status-wrap")
+                .h(24.0)
+                .pl(8.0)
+                .min_w(0.0)
+                .items_center()
+                .child(
+                    text(catalog.lookup(status.label_key()))
+                        .key(format!("chat-agent-status-{}", status.as_key_str()))
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.5, 500.0))
+                        .color(agent_status_color(status, t)),
+                ),
+        );
+    }
+
+    let agent_row = row()
         .key("chat-agent-row")
         .w_full()
         .min_w(0.0)
-        .items_center()
+        .items_start()
         .gap(10.0)
         .child(
-            text(agent_label)
-                .key("chat-active-agent-badge")
-                .label(agent_badge_text)
-                .w(CONTEXT_LABEL_W)
-                .truncate()
-                .font(DirectionCTheme::sans(11.5, 500.0))
-                .color(t.text_muted),
+            el().w(CONTEXT_LABEL_W)
+                .h(24.0)
+                .items_center()
+                .child(
+                    text(agent_label)
+                        .key("chat-active-agent-badge")
+                        .label(agent_badge_text)
+                        .w(CONTEXT_LABEL_W)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.5, 500.0))
+                        .color(t.text_muted),
+                ),
         )
         .child(profile_switcher);
-    // One word beside the choice says whether the chosen agent can be reached.
-    if let Some(status) = agent_status {
-        agent_row = agent_row.child(
-            text(catalog.lookup(status.label_key()))
-                .key(format!("chat-agent-status-{}", status.as_key_str()))
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(11.5, 500.0))
-                .color(agent_status_color(status, t)),
-        );
-    }
 
     // Skills read as a two-column list of names under the same label gutter as the agent row.
     let skills_label = catalog.lookup("chat-skills-label");

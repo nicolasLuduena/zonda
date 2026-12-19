@@ -92,7 +92,7 @@ async fn a_long_stderr_excerpt_is_cut_short() {
 #[test]
 fn real_agents_launch_through_the_programs_that_speak_the_protocol() {
     // Claude Code and Codex are driven through adapters; `claude --acp` and `codex acp` do not
-    // exist. Gemini CLI speaks the protocol itself under `--acp`.
+    // exist. Gemini CLI speaks the protocol itself under `--acp`, and OpenCode under `acp`.
     let claude = AgentProfile::for_kind(AgentProfileKind::ClaudeCode).expect("claude profile");
     let claude_program = claude.program.to_string_lossy().into_owned();
     assert!(
@@ -108,6 +108,29 @@ fn real_agents_launch_through_the_programs_that_speak_the_protocol() {
     let codex = AgentProfile::for_kind(AgentProfileKind::Codex).expect("codex profile");
     assert_eq!(codex.program, PathBuf::from("codex-acp"));
     assert!(codex.args.is_empty());
+
+    let opencode = AgentProfile::for_kind(AgentProfileKind::OpenCode).expect("opencode profile");
+    assert_eq!(opencode.program, PathBuf::from("opencode"));
+    assert_eq!(opencode.args, vec!["acp".to_string()]);
+    assert!(opencode.validate().is_ok());
+    assert_eq!(AgentProfileKind::OpenCode.as_str(), "opencode");
+    assert_eq!(
+        "opencode".parse::<AgentProfileKind>().expect("parse opencode"),
+        AgentProfileKind::OpenCode
+    );
+    let unknown_err = "unknown"
+        .parse::<AgentProfileKind>()
+        .expect_err("unknown profile must fail");
+    assert!(
+        unknown_err.to_string().contains("opencode"),
+        "invalid profile error should list opencode: {unknown_err}"
+    );
+    let wire = serde_json::to_string(&AgentProfileKind::OpenCode).expect("serialize opencode");
+    assert_eq!(wire, "\"opencode\"");
+    assert_eq!(
+        serde_json::from_str::<AgentProfileKind>(&wire).expect("deserialize opencode"),
+        AgentProfileKind::OpenCode
+    );
 }
 
 #[test]
