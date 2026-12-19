@@ -120,6 +120,24 @@ impl SecurityState {
         guard.retain(|e| !(e.project_dir == project_dir && e.thread_id == thread_id));
     }
 
+    /// Returns true if any active per-session MCP bearer token is currently bound to `project_dir`.
+    pub fn has_active_mcp_token_for_project(&self, project_dir: &Path) -> bool {
+        let guard = self
+            .mcp_tokens
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.iter().any(|e| e.project_dir == project_dir)
+    }
+
+    /// Revokes all active per-session MCP bearer tokens bound to `project_dir`.
+    pub fn revoke_mcp_session_tokens_for_project(&self, project_dir: &Path) {
+        let mut guard = self
+            .mcp_tokens
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|e| e.project_dir != project_dir);
+    }
+
     /// Revokes every per-session MCP bearer token (called during daemon shutdown).
     pub fn revoke_all_mcp_session_tokens(&self) {
         let mut guard = self
@@ -341,5 +359,27 @@ mod tests {
             sec.verify_request_headers(&bad_auth).map_err(|(s, _)| s),
             Err(StatusCode::UNAUTHORIZED)
         );
+    }
+
+    #[test]
+    fn project_scoped_mcp_token_presence_and_revocation_are_isolated() {
+        let sec = SecurityState::new(4321, "0123456789abcdef");
+        let proj_a = PathBuf::from("/tmp/zonda-proj-a");
+        let proj_b = PathBuf::from("/tmp/zonda-proj-b");
+        assert!(!sec.has_active_mcp_token_for_project(&proj_a));
+
+        let _tok_a = sec
+            .issue_mcp_session_token(proj_a.clone(), "thread-a".to_string())
+            .expect("issue token a");
+        let _tok_b = sec
+            .issue_mcp_session_token(proj_b.clone(), "thread-b".to_string())
+            .expect("issue token b");
+
+        assert!(sec.has_active_mcp_token_for_project(&proj_a));
+        assert!(sec.has_active_mcp_token_for_project(&proj_b));
+
+        sec.revoke_mcp_session_tokens_for_project(&proj_a);
+        assert!(!sec.has_active_mcp_token_for_project(&proj_a));
+        assert!(sec.has_active_mcp_token_for_project(&proj_b));
     }
 }

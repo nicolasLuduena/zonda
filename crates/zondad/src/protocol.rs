@@ -389,8 +389,8 @@ pub struct TranscribeMediaResponse {
 }
 
 /// WebSocket message streamed from `zondad` to authenticated subscribers (ADR-0002).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerMessage {
     Hello {
         protocol_version: u32,
@@ -434,6 +434,147 @@ pub enum WsServerMessage {
         sequence: u64,
         job: ExportJobRecord,
     },
+    /// Requests connected UI clients to switch their active Project to `project_dir`.
+    SwitchProjectRequested {
+        project_dir: String,
+    },
+    /// Notifies connected clients that the `ProjectRegistry` (`projects.json`) changed.
+    ProjectsListUpdated,
+}
+
+/// Wire mirror for [`WsServerMessage`] deserialization so empty variants (`ProjectsListUpdated {}`)
+/// enforce `deny_unknown_fields` strictly even under serde's internally-tagged enum representation.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum WsServerMessageWire {
+    Hello {
+        protocol_version: u32,
+        subscribed_project: Option<String>,
+    },
+    Diff {
+        project_dir: String,
+        base_revision: u64,
+        revision: u64,
+        diff: DocumentDiff,
+    },
+    ResyncRequired {
+        project_dir: String,
+        latest_revision: u64,
+    },
+    AgentEvent {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        sequence: u64,
+        event: AgentEvent,
+    },
+    PermissionRequest {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        request: PermissionRequest,
+    },
+    ChatSessionConfigUpdated {
+        project_dir: String,
+        thread_id: String,
+        session_config: SessionConfigState,
+        preferences: ChatThreadPreferences,
+        prompt_capabilities: PromptCapabilities,
+    },
+    ExportJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: ExportJobRecord,
+    },
+    SwitchProjectRequested {
+        project_dir: String,
+    },
+    ProjectsListUpdated {},
+}
+
+impl<'de> Deserialize<'de> for WsServerMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match WsServerMessageWire::deserialize(deserializer)? {
+            WsServerMessageWire::Hello {
+                protocol_version,
+                subscribed_project,
+            } => Ok(Self::Hello {
+                protocol_version,
+                subscribed_project,
+            }),
+            WsServerMessageWire::Diff {
+                project_dir,
+                base_revision,
+                revision,
+                diff,
+            } => Ok(Self::Diff {
+                project_dir,
+                base_revision,
+                revision,
+                diff,
+            }),
+            WsServerMessageWire::ResyncRequired {
+                project_dir,
+                latest_revision,
+            } => Ok(Self::ResyncRequired {
+                project_dir,
+                latest_revision,
+            }),
+            WsServerMessageWire::AgentEvent {
+                project_dir,
+                thread_id,
+                turn_id,
+                sequence,
+                event,
+            } => Ok(Self::AgentEvent {
+                project_dir,
+                thread_id,
+                turn_id,
+                sequence,
+                event,
+            }),
+            WsServerMessageWire::PermissionRequest {
+                project_dir,
+                thread_id,
+                turn_id,
+                request,
+            } => Ok(Self::PermissionRequest {
+                project_dir,
+                thread_id,
+                turn_id,
+                request,
+            }),
+            WsServerMessageWire::ChatSessionConfigUpdated {
+                project_dir,
+                thread_id,
+                session_config,
+                preferences,
+                prompt_capabilities,
+            } => Ok(Self::ChatSessionConfigUpdated {
+                project_dir,
+                thread_id,
+                session_config,
+                preferences,
+                prompt_capabilities,
+            }),
+            WsServerMessageWire::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            } => Ok(Self::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            }),
+            WsServerMessageWire::SwitchProjectRequested { project_dir } => {
+                Ok(Self::SwitchProjectRequested { project_dir })
+            }
+            WsServerMessageWire::ProjectsListUpdated {} => Ok(Self::ProjectsListUpdated),
+        }
+    }
 }
 
 /// Tracked state of a single Export Job coordinated by `zondad`.

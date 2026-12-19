@@ -86,9 +86,19 @@ pub const MCP_TOOL_LIST_SNAPSHOTS: &str = "list_snapshots";
 pub const MCP_TOOL_CREATE_SNAPSHOT: &str = "create_snapshot";
 /// Canonical MCP tool name for restoring a Time Travel Snapshot by ID.
 pub const MCP_TOOL_RESTORE_SNAPSHOT: &str = "restore_snapshot";
+/// Canonical MCP tool name for listing recent Zonda Projects from the Project registry.
+pub const MCP_TOOL_LIST_PROJECTS: &str = "list_projects";
+/// Canonical MCP tool name for creating a new Zonda Project inside the daemon's default Projects root.
+pub const MCP_TOOL_CREATE_PROJECT: &str = "create_project";
+/// Canonical MCP tool name for opening an existing Zonda Project directory and recording it in the registry.
+pub const MCP_TOOL_OPEN_PROJECT: &str = "open_project";
+/// Canonical MCP tool name for opening a Zonda Project and requesting the UI to switch to it.
+pub const MCP_TOOL_SWITCH_PROJECT: &str = "switch_project";
+/// Canonical MCP tool name for non-destructively trashing an idle registered Zonda Project.
+pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 30] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 35] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -119,6 +129,11 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 30] = [
     MCP_TOOL_LIST_SNAPSHOTS,
     MCP_TOOL_CREATE_SNAPSHOT,
     MCP_TOOL_RESTORE_SNAPSHOT,
+    MCP_TOOL_LIST_PROJECTS,
+    MCP_TOOL_CREATE_PROJECT,
+    MCP_TOOL_OPEN_PROJECT,
+    MCP_TOOL_SWITCH_PROJECT,
+    MCP_TOOL_DELETE_PROJECT,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -353,6 +368,35 @@ pub struct CreateSnapshotHostRequest {
 #[serde(deny_unknown_fields)]
 pub struct RestoreSnapshotHostRequest {
     pub snapshot_id: String,
+}
+
+/// Request payload for [`AgentHost::create_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectHostRequest {
+    pub name: String,
+}
+
+/// Request payload for [`AgentHost::open_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenProjectHostRequest {
+    pub project_dir: String,
+}
+
+/// Request payload for [`AgentHost::switch_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchProjectHostRequest {
+    pub project_dir: String,
+}
+
+/// Request payload for [`AgentHost::delete_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteProjectHostRequest {
+    pub project_dir: String,
+    pub confirm_title: String,
 }
 
 /// Host capability boundary defined in L5 `zonda-acp` and implemented by L5 `zondad` (ADR-0001 §3),
@@ -606,9 +650,34 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Lists recent Zonda Projects from `ProjectRegistry` (metadata only).
+    fn list_projects<'a>(&'a self) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Creates a new Zonda Project strictly inside the daemon's default Projects root.
+    fn create_project<'a>(&'a self, _request: CreateProjectHostRequest) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Validates and opens an existing Zonda Project directory, recording it in `ProjectRegistry`.
+    fn open_project<'a>(&'a self, _request: OpenProjectHostRequest) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Opens a registered or valid existing Zonda Project and broadcasts a UI switch request.
+    fn switch_project<'a>(&'a self, _request: SwitchProjectHostRequest) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Non-destructively moves an idle registered Zonda Project into daemon-managed trash.
+    fn delete_project<'a>(&'a self, _request: DeleteProjectHostRequest) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 30 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 35 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1119,6 +1188,85 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     "snapshot_id": { "type": "string" }
                 },
                 "required": ["snapshot_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_LIST_PROJECTS.to_string(),
+            description: "List recent Zonda Projects from the Project registry (metadata only: project_dir, title, last_opened; newest first). Does not read Project contents or Copy Docs of other Projects; the current chat thread remains bound to its current Project.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Optional canonical project directory path (accepted per session scoping conventions)."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_CREATE_PROJECT.to_string(),
+            description: "Create a new Zonda Project strictly inside the daemon's default Projects root (validating the name with zonda-doc rules), register it in ProjectRegistry, and open a daemon session. Does not rebind the current chat thread to the new Project; call `switch_project` (or ask the user to switch in the Zonda UI and start a new chat there) to work inside it.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Project display and folder name validated by zonda-doc rules (created strictly under the daemon's default Projects root; no arbitrary path)."
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_OPEN_PROJECT.to_string(),
+            description: "Validate and open an existing Zonda Project directory containing zonda.json, cache its daemon session, and record it in ProjectRegistry. The current chat thread stays bound to its original Project; call `switch_project` to switch the Zonda UI to it for new chats.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to an existing Zonda Project directory containing zonda.json (traversal and symlinks are rejected)."
+                    }
+                },
+                "required": ["project_dir"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_SWITCH_PROJECT.to_string(),
+            description: "Open a registered or valid existing Zonda Project and request the Zonda UI to switch its active workspace to it. The current chat thread remains bound to its original Project and is not rebound mid-flight; once the Zonda UI switches, start or continue chat in the switched Project to receive a fresh project-scoped MCP token.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to a registered or valid existing Zonda Project directory to switch the Zonda UI to."
+                    }
+                },
+                "required": ["project_dir"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_DELETE_PROJECT.to_string(),
+            description: "Non-destructively delete an idle registered Zonda Project by atomically moving its directory into daemon-managed trash (`<config_dir>/trash/...`) and removing it from ProjectRegistry. Refuses to delete the current chat thread's bound Project or any Project with an active chat turn, session, or export job; requires `confirm_title` to exactly match the registered Project title.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to the registered idle Zonda Project directory to move to trash (traversal and symlinks are rejected)."
+                    },
+                    "confirm_title": {
+                        "type": "string",
+                        "description": "Exact registered Project title required to confirm moving the Project to trash."
+                    }
+                },
+                "required": ["project_dir", "confirm_title"],
                 "additionalProperties": false
             }),
         },

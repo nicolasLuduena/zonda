@@ -14,20 +14,24 @@ use serde_json::{Value, json};
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateSnapshotHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_SNAPSHOT,
-    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
-    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA,
-    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT,
-    MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, RelinkMediaHostRequest,
+    ConsolidateMediaHostRequest, CreateProjectHostRequest, CreateSnapshotHostRequest,
+    DeleteProjectHostRequest, DescribeCommandsRequest, EvaluateCopyGuideHostRequest,
+    ExportStartHostRequest, HostFuture, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest,
+    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
+    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER,
+    MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT,
+    MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION,
+    MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START,
+    MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA, MCP_TOOL_INSPECT_COPY_DOCS,
+    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
+    MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS,
+    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
+    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
+    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
     RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
-    TranscribeMediaHostRequest, TurnSnapshotContext, zonda_mcp_tool_descriptors,
+    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
+    zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene, INTERNALS_DIR_NAME,
@@ -853,6 +857,51 @@ impl AgentHost for DaemonAgentHost {
                 project_dir,
                 &request.snapshot_id,
                 turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn list_projects<'a>(&'a self) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_projects::list_projects_tool(&self.state)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn create_project<'a>(&'a self, request: CreateProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_projects::create_project_tool(&self.state, &request.name)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn open_project<'a>(&'a self, request: OpenProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_projects::open_project_tool(&self.state, &request.project_dir)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn switch_project<'a>(&'a self, request: SwitchProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_projects::switch_project_tool(&self.state, &request.project_dir)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn delete_project<'a>(&'a self, request: DeleteProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_projects::delete_project_tool(
+                &self.state,
+                &request.project_dir,
+                &request.confirm_title,
+                None,
             )
             .await
             .map_err(map_daemon_error)
@@ -2104,6 +2153,64 @@ async fn dispatch_mcp_tool_call(
                 RestoreSnapshotHostRequest { snapshot_id },
                 turn_ctx,
             )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_LIST_PROJECTS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let _ = resolve_optional_authorized_project_dir(auth, raw_project_dir)?;
+            host.list_projects()
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_CREATE_PROJECT => {
+            reject_unknown_arg_keys(&args_obj, &["name"])?;
+            let name = required_str_arg(&args_obj, "name")?.to_string();
+            host.create_project(CreateProjectHostRequest { name })
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_OPEN_PROJECT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let project_dir = required_str_arg(&args_obj, "project_dir")?.to_string();
+            host.open_project(OpenProjectHostRequest { project_dir })
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_SWITCH_PROJECT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let project_dir = required_str_arg(&args_obj, "project_dir")?.to_string();
+            host.switch_project(SwitchProjectHostRequest { project_dir })
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_DELETE_PROJECT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "confirm_title"])?;
+            let project_dir = required_str_arg(&args_obj, "project_dir")?.to_string();
+            let confirm_title = required_str_arg(&args_obj, "confirm_title")?.to_string();
+            if let RequestAuth::McpSession {
+                project_dir: scoped_dir,
+                thread_id: _,
+            } = auth
+            {
+                let canonical_target =
+                    crate::mcp_projects::validate_existing_project_dir_no_symlinks(&project_dir)
+                        .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+                if canonical_target == *scoped_dir {
+                    return Err(McpCallFailure::ToolError(
+                        "cannot delete the MCP session token's own bound Project".to_string(),
+                    ));
+                }
+            }
+            host.delete_project(DeleteProjectHostRequest {
+                project_dir,
+                confirm_title,
+            })
             .await
             .map(McpToolPayload::Structured)
             .map_err(|e| McpCallFailure::ToolError(e.to_string()))

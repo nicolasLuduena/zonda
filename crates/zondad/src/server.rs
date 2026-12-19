@@ -20,10 +20,10 @@ use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, ParseLimits,
-    SmartMedia, init_project_in_dir, init_project_in_root, inspect_missing_media, load_project_dir,
-    load_project_dir_with_limits, read_bounded_file, read_copy_docs, sha256_bytes,
-    validate_asset_file_name, validate_bcp47_language_tag, validate_identifier, validate_label,
-    validate_no_traversal, verify_existing_child_within_root,
+    SmartMedia, inspect_missing_media, load_project_dir, load_project_dir_with_limits,
+    read_bounded_file, read_copy_docs, sha256_bytes, validate_asset_file_name,
+    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
+    verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
@@ -171,7 +171,7 @@ pub(crate) struct ProjectSession {
 }
 
 impl ProjectSession {
-    fn open(canonical_dir: &Path) -> Result<Self, DaemonError> {
+    pub(crate) fn open(canonical_dir: &Path) -> Result<Self, DaemonError> {
         let engine = ProjectEngine::open(canonical_dir)?;
         let (last_doc_sha256, last_history_sha256, last_copy_docs_sha256) =
             compute_project_hashes(canonical_dir)?;
@@ -265,11 +265,13 @@ pub(crate) struct AppState {
     pid: u32,
     default_config_dir: Option<PathBuf>,
     default_projects_dir: Option<PathBuf>,
-    sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
+    pub(crate) sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
     plugins: PluginCache,
     project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
+    pub(crate) registry_lock: Arc<Mutex<()>>,
+    pub(crate) security: SecurityState,
     pub(crate) chats: Arc<ChatManager>,
     pub(crate) exports: Arc<ExportJobManager>,
     command_registry: Arc<CommandRegistry>,
@@ -292,7 +294,10 @@ impl AppState {
         }
     }
 
-    fn resolve_effective_projects_dir(&self, req_override: Option<&str>) -> Result<PathBuf, DaemonError> {
+    pub(crate) fn resolve_effective_projects_dir(
+        &self,
+        req_override: Option<&str>,
+    ) -> Result<PathBuf, DaemonError> {
         match req_override {
             Some(raw) => {
                 let path = PathBuf::from(raw);
@@ -300,6 +305,35 @@ impl AppState {
                 Ok(path)
             }
             None => resolve_projects_dir(self.default_projects_dir.clone()),
+        }
+    }
+
+    pub(crate) async fn drop_idle_session(&self, canonical_dir: &Path) {
+        let removed = {
+            let mut map = self.sessions.lock().await;
+            map.remove(canonical_dir)
+        };
+        if let Some(session_lock) = removed {
+            // Acquire and drop to ensure no in-flight holder keeps SQLite open during rename.
+            let _guard = session_lock.lock().await;
+        }
+    }
+
+    pub(crate) async fn invalidate_project_caches(&self, canonical_dir: &Path) {
+        {
+            let mut map = self.sessions.lock().await;
+            let _ = map.remove(canonical_dir);
+        }
+        {
+            let mut cache = self.plugins.lock().await;
+            cache.generation = cache.generation.saturating_add(1);
+            cache
+                .entries
+                .retain(|(_, proj), _| proj.as_deref() != Some(canonical_dir));
+        }
+        {
+            let mut cfg_map = self.project_plugin_configs.lock().await;
+            let _ = cfg_map.remove(canonical_dir);
         }
     }
 
@@ -699,6 +733,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
+                    registry_lock: Arc::new(Mutex::new(())),
+                    security: security.clone(),
                     chats,
                     exports,
                     command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
@@ -1032,8 +1068,8 @@ async fn handle_list_projects(
     State(state): State<AppState>,
     Query(query): Query<ListProjectsQuery>,
 ) -> Result<Json<ProjectRegistry>, ApiError> {
-    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
-    let registry = ProjectRegistry::load(&cfg_dir)?;
+    let registry =
+        crate::mcp_projects::list_projects_registry(&state, query.config_dir.as_deref()).await?;
     Ok(Json(registry))
 }
 
@@ -1042,42 +1078,16 @@ async fn handle_new_project(
     body: Body,
 ) -> Result<Json<ProjectInfoResponse>, ApiError> {
     let req: ProjectNewRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-
-    // Load and validate registry BEFORE touching project files on disk (preserves atomic behavior).
-    let mut registry = ProjectRegistry::load(&cfg_dir)?;
-    let now = now_rfc3339();
-
-    let (canonical_dir, project) = match req.dir {
-        Some(raw_dir) => {
-            let target = PathBuf::from(&raw_dir);
-            validate_no_traversal(&target)?;
-            init_project_in_dir(&target, &req.name, &now)?
-        }
-        None => {
-            let projects_dir =
-                state.resolve_effective_projects_dir(req.projects_dir.as_deref())?;
-            init_project_in_root(&projects_dir, &req.name, &now)?
-        }
-    };
-
-    registry.record_opened(&canonical_dir, &project.title, &now);
-    let _ = registry.save(&cfg_dir)?;
-
-    // Open session in memory so immediate snapshots/txs work seamlessly.
-    let session = ProjectSession::open(&canonical_dir)?;
-    let revision = session.engine.revision();
-    let mut map = state.sessions.lock().await;
-    map.insert(canonical_dir.clone(), Arc::new(Mutex::new(session)));
-    drop(map);
-
-    Ok(Json(ProjectInfoResponse {
-        project_dir: canonical_dir.to_string_lossy().into_owned(),
-        title: project.title.clone(),
-        revision,
-        project,
-        missing_media: Vec::new(),
-    }))
+    let info = crate::mcp_projects::create_project_in_state(
+        &state,
+        &req.name,
+        req.dir.as_deref(),
+        req.config_dir.as_deref(),
+        req.projects_dir.as_deref(),
+        false,
+    )
+    .await?;
+    Ok(Json(info))
 }
 
 async fn handle_open_project(
@@ -1085,28 +1095,14 @@ async fn handle_open_project(
     body: Body,
 ) -> Result<Json<ProjectInfoResponse>, ApiError> {
     let req: ProjectOpenRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let mut registry = ProjectRegistry::load(&cfg_dir)?;
-
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.path).await?;
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-    let project = session.engine.project().clone();
-    let revision = session.engine.revision();
-    let missing_media = inspect_missing_media(&canonical_dir, &project)?;
-    drop(session);
-
-    let now = now_rfc3339();
-    registry.record_opened(&canonical_dir, &project.title, &now);
-    let _ = registry.save(&cfg_dir)?;
-
-    Ok(Json(ProjectInfoResponse {
-        project_dir: canonical_dir.to_string_lossy().into_owned(),
-        title: project.title.clone(),
-        revision,
-        project,
-        missing_media,
-    }))
+    let info = crate::mcp_projects::open_project_in_state(
+        &state,
+        &req.path,
+        req.config_dir.as_deref(),
+        false,
+    )
+    .await?;
+    Ok(Json(info))
 }
 
 async fn handle_snapshot_get(
@@ -2550,7 +2546,9 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ChatSessionConfigUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
-                            (Some(_), WsServerMessage::Hello { .. }) => true,
+                            (Some(_), WsServerMessage::Hello { .. })
+                            | (Some(_), WsServerMessage::SwitchProjectRequested { .. })
+                            | (Some(_), WsServerMessage::ProjectsListUpdated) => true,
                         };
                         if matches
                             && let Ok(text) = serde_json::to_string(&msg)
@@ -2791,6 +2789,7 @@ impl IntoResponse for ApiError {
             )
             | DaemonError::InvalidChatPrompt { .. }
             | DaemonError::InvalidExportRequest { .. }
+            | DaemonError::InvalidProjectLifecycle { .. }
             | DaemonError::NotAFile { .. }
             | DaemonError::MalformedJson { .. }
             | DaemonError::InvalidUtf8 { .. }
@@ -2802,6 +2801,7 @@ impl IntoResponse for ApiError {
             DaemonError::AlreadyRunning { .. }
             | DaemonError::ChatThreadExists { .. }
             | DaemonError::TooManyActiveExports { .. }
+            | DaemonError::ProjectInUse { .. }
             | DaemonError::Acp(AcpError::TurnInProgress) => StatusCode::CONFLICT,
             DaemonError::Acp(
                 AcpError::Protocol { .. }
@@ -2842,7 +2842,7 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zonda_doc::{MediaKind, sha256_file};
+    use zonda_doc::{MediaKind, init_project_in_dir, sha256_file};
 
     #[test]
     fn commit_imported_smart_media_rolls_back_orphan_asset_on_failure_and_preserves_referenced() {

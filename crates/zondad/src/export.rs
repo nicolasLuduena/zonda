@@ -443,6 +443,27 @@ impl ExportJobManager {
         })
     }
 
+    /// Returns true if `canonical_dir` currently has any non-terminal (`Queued` or `Running`) export job.
+    pub fn has_active_export_for_project(&self, canonical_dir: &Path) -> bool {
+        let store = lock_store(&self.store);
+        store
+            .by_project
+            .get(canonical_dir)
+            .is_some_and(|entries| entries.iter().any(|e| !e.record.progress.is_terminal()))
+    }
+
+    /// Removes completed/cancelled/failed export job records for `canonical_dir` when no jobs are active.
+    pub fn clear_terminal_exports_for_project(&self, canonical_dir: &Path) {
+        let mut store = lock_store(&self.store);
+        let all_terminal = store
+            .by_project
+            .get(canonical_dir)
+            .is_some_and(|entries| entries.iter().all(|e| e.record.progress.is_terminal()));
+        if all_terminal {
+            let _ = store.by_project.remove(canonical_dir);
+        }
+    }
+
     /// Cancels all active and queued Export Jobs during graceful daemon shutdown.
     pub fn cancel_all(&self) {
         let mut store = lock_store(&self.store);
