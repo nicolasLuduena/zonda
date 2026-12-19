@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
-use zonda_acp::{RenderedSessionContext, SessionContextLimits};
+use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
 use zonda_doc::{
     ASSETS_DIR_NAME, CompositionKind, DocError, INTERNALS_DIR_NAME, MediaStorage,
     PROJECT_FILE_NAME, ParseLimits, SmartMedia, init_project_in_dir, init_project_in_root,
@@ -47,7 +47,7 @@ use zonda_time::Ticks;
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
 use crate::client::DaemonClient;
 use crate::commands::{CommandRegistry, CommandRegistryResponse, SearchableProject};
-use crate::context::assemble_project_session_context;
+use crate::context::assemble_project_session_context_with_workspace;
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
     generate_bearer_token, remove_discovery_if_owned, resolve_agents_dir, resolve_config_dir,
@@ -565,6 +565,7 @@ impl AppState {
         &self,
         canonical_dir: &Path,
         session_lock: &Arc<Mutex<ProjectSession>>,
+        workspace_context: Option<&ActiveWorkspaceContext>,
     ) -> Result<RenderedSessionContext, DaemonError> {
         let project = {
             let mut session = session_lock.lock().await;
@@ -577,7 +578,12 @@ impl AppState {
         let project_ext = read_project_skills_ext(&project).ok().flatten();
         registry.apply_project_disable_state(project_ext.as_ref());
 
-        assemble_project_session_context(&project, &registry, SessionContextLimits::default())
+        assemble_project_session_context_with_workspace(
+            &project,
+            &registry,
+            SessionContextLimits::default(),
+            workspace_context,
+        )
     }
 
     async fn capture_post_turn_snapshot(
@@ -2878,10 +2884,15 @@ async fn handle_chat_prompt(
         drop(session);
         resolve_chat_attachments(&canonical_dir, &project, &copy_docs, &req.attachments)?
     };
-    let session_context = state
-        .assemble_acp_session_context(&canonical_dir, &session_lock)
-        .await
-        .ok();
+    let session_context = Some(
+        state
+            .assemble_acp_session_context(
+                &canonical_dir,
+                &session_lock,
+                req.workspace_context.as_ref(),
+            )
+            .await?,
+    );
     let hook_state = state.clone();
     let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
         let st = hook_state.clone();
