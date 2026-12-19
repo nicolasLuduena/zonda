@@ -369,7 +369,7 @@ fn workspace_crate_dag_enforces_downward_layers_and_transitive_bounds() {
         );
 
         let direct: BTreeSet<&'static str> = metadata
-            .direct_deps(crate_name, true)
+            .direct_deps(crate_name, false)
             .into_iter()
             .filter(|dep| workspace.contains(dep))
             .map(|dep| {
@@ -386,7 +386,7 @@ fn workspace_crate_dag_enforces_downward_layers_and_transitive_bounds() {
             .collect();
         assert!(
             forbidden_direct.is_empty(),
-            "{crate_name} has forbidden direct normal workspace dependencies {forbidden_direct:?} \
+            "{crate_name} has forbidden direct workspace dependencies {forbidden_direct:?} \
              (allowed: {allowed_direct:?})"
         );
 
@@ -394,7 +394,7 @@ fn workspace_crate_dag_enforces_downward_layers_and_transitive_bounds() {
         theoretical_closure(crate_name, &allowed, &mut allowed_transitive);
 
         let actual_transitive: BTreeSet<String> = metadata
-            .transitive_deps(crate_name, true)
+            .transitive_deps(crate_name, false)
             .into_iter()
             .filter(|dep| workspace.contains(dep))
             .collect();
@@ -406,40 +406,6 @@ fn workspace_crate_dag_enforces_downward_layers_and_transitive_bounds() {
             forbidden_transitive.is_empty(),
             "{crate_name} transitively pulls forbidden workspace dependencies \
              {forbidden_transitive:?} (allowed transitive set: {allowed_transitive:?})"
-        );
-    }
-
-    // L0 zonda-time must have zero workspace dependencies, direct or transitive.
-    let time_workspace_deps: Vec<String> = metadata
-        .direct_deps("zonda-time", false)
-        .into_iter()
-        .filter(|dep| workspace.contains(dep))
-        .collect();
-    assert!(
-        time_workspace_deps.is_empty(),
-        "zonda-time must have zero direct workspace dependencies, got {time_workspace_deps:?}"
-    );
-    let time_transitive: Vec<String> = metadata
-        .transitive_deps("zonda-time", false)
-        .into_iter()
-        .filter(|dep| workspace.contains(dep))
-        .collect();
-    assert!(
-        time_transitive.is_empty(),
-        "zonda-time must have zero transitive workspace dependencies, got {time_transitive:?}"
-    );
-
-    // L6 zonda-ui must never depend on engine/daemon/ACP/CLI, directly or transitively.
-    let ui_direct = metadata.direct_deps("zonda-ui", false);
-    let ui_transitive = metadata.transitive_deps("zonda-ui", false);
-    for forbidden in ["zonda-engine", "zondad", "zonda-acp", "zonda"] {
-        assert!(
-            !ui_direct.contains(forbidden),
-            "zonda-ui must never depend directly on {forbidden} (ADR-0001)"
-        );
-        assert!(
-            !ui_transitive.contains(forbidden),
-            "zonda-ui must never pull {forbidden} transitively (ADR-0001)"
         );
     }
 }
@@ -554,7 +520,7 @@ fn forbidden_external_crates_and_substrate_bans_are_enforced() {
         }
     }
 
-    let substrate_bans: [(&str, &[&str]); 8] = [
+    let substrate_bans: [(&str, &[&str]); 9] = [
         ("zonda-render", &["rusqlite", "ffmpeg-next"]),
         ("zonda-media", &["rusqlite", "wgpu"]),
         ("zonda-doc", &["rusqlite", "wgpu", "ffmpeg-next"]),
@@ -563,10 +529,12 @@ fn forbidden_external_crates_and_substrate_bans_are_enforced() {
         ("zonda-plugin", &["rusqlite", "wgpu", "ffmpeg-next"]),
         ("zonda-acp", &["rusqlite", "wgpu", "ffmpeg-next"]),
         ("zonda-engine", &["wgpu", "ffmpeg-next"]),
+        ("zonda-ui", &["rusqlite"]),
     ];
 
     for (crate_name, banned) in substrate_bans {
         let direct = metadata.direct_deps(crate_name, false);
+        let transitive = metadata.transitive_deps(crate_name, false);
         for forbidden in banned {
             assert!(
                 !direct
@@ -574,7 +542,6 @@ fn forbidden_external_crates_and_substrate_bans_are_enforced() {
                     .any(|dep| matches_banned_package(dep, &[*forbidden])),
                 "{crate_name} must not depend directly on {forbidden}"
             );
-            let transitive = metadata.transitive_deps(crate_name, false);
             assert!(
                 !transitive
                     .iter()
@@ -607,13 +574,23 @@ fn zonda_doc_sources_never_reference_marketing_or_brand_kit_concepts() {
     files.sort();
     assert!(!files.is_empty(), "zonda-doc/src must contain Rust sources");
 
-    let forbidden_patterns = ["brand_kit", "BrandKit", "brand-kit", "Brand Kit"];
+    let forbidden_patterns = [
+        "brand_kit",
+        "brandkit",
+        "brand-kit",
+        "brand kit",
+        "campaign_pack",
+        "campaignpack",
+        "campaign-pack",
+        "zonda_marketing",
+    ];
     for path in files {
         let content = fs::read_to_string(&path).expect("read zonda-doc source");
         for (index, line) in content.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
             for pattern in forbidden_patterns {
                 assert!(
-                    !line.contains(pattern),
+                    !lower.contains(pattern),
                     "forbidden marketing/Brand Kit reference `{pattern}` in {}:{}: {line}",
                     path.display(),
                     index + 1

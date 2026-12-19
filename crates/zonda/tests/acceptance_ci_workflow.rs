@@ -273,8 +273,12 @@ fn ci_workflow_runs_pinned_verus_trust_gate_and_removes_ael() {
         "verus-trust-gate must discover crates declaring [package.metadata.verus]"
     );
     assert!(
-        ci_yaml.contains("verus!|vstd::"),
+        ci_yaml.contains(concat!("verus", "!|", "vstd", "::")),
         "verus-trust-gate must reject Verus code outside a [package.metadata.verus] crate"
+    );
+    assert!(
+        ci_yaml.contains("[ -n \"$crates\" ]"),
+        "verus-trust-gate must fail if no [package.metadata.verus] crates are discovered"
     );
 }
 
