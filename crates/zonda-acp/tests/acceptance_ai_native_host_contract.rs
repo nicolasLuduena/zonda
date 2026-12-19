@@ -1,5 +1,5 @@
-//! Frozen acceptance tests for Issue #114 (`zonda-acp` public contract):
-//! - 30 canonical MCP tool names + strict ordered descriptors, enums, and descriptions.
+//! Frozen acceptance tests for Issues #114 & #116 (`zonda-acp` public contract):
+//! - 35 canonical MCP tool names + strict ordered descriptors, enums, and descriptions.
 //! - Typed, strict, serde-roundtrippable host request structs and full `AgentHost` trait surface
 //!   with default `HostRejected` implementations preserving frozen stub hosts.
 //! - `ActiveWorkspaceContext` serde, sanitization, rendering, fingerprinting, validation, and
@@ -18,22 +18,26 @@ use zonda_acp::context::ActiveWorkspaceContext;
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateSnapshotHostRequest,
-    DescribeCommandsRequest, EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture,
-    ImportMediaHostRequest, InstantiateCopyTemplateHostRequest, ListPluginsRequest,
-    MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION,
-    MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA,
-    MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DESCRIBE_COMMANDS,
+    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
+    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
+    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
+    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
+    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
+    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
+    MCP_TOOL_DESCRIBE_COMMANDS,
     MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
     MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA,
-    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT,
-    MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
+    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
+    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
     RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderedSessionContext,
-    RestoreSnapshotHostRequest, SessionContextInput, TranscribeMediaHostRequest,
-    TurnSnapshotContext, ZONDA_MCP_TOOL_NAMES, zonda_mcp_tool_descriptors,
+    RestoreSnapshotHostRequest, SessionContextInput, SwitchProjectHostRequest,
+    TranscribeMediaHostRequest, TurnSnapshotContext, ZONDA_MCP_TOOL_NAMES,
+    zonda_mcp_tool_descriptors,
 };
 use zonda_proto::{DiffKind, DiffOp, DocumentDiff, Transaction};
 
@@ -485,6 +489,46 @@ impl AgentHost for FullStubHost {
             }))
         })
     }
+
+    fn list_projects<'a>(&'a self) -> HostFuture<'a, Value> {
+        Box::pin(async move { Ok(json!({ "method": "list_projects", "projects": [] })) })
+    }
+
+    fn create_project<'a>(&'a self, request: CreateProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            Ok(json!({
+                "method": "create_project",
+                "request": serde_json::to_value(&request).unwrap_or(Value::Null),
+            }))
+        })
+    }
+
+    fn open_project<'a>(&'a self, request: OpenProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            Ok(json!({
+                "method": "open_project",
+                "request": serde_json::to_value(&request).unwrap_or(Value::Null),
+            }))
+        })
+    }
+
+    fn switch_project<'a>(&'a self, request: SwitchProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            Ok(json!({
+                "method": "switch_project",
+                "request": serde_json::to_value(&request).unwrap_or(Value::Null),
+            }))
+        })
+    }
+
+    fn delete_project<'a>(&'a self, request: DeleteProjectHostRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            Ok(json!({
+                "method": "delete_project",
+                "request": serde_json::to_value(&request).unwrap_or(Value::Null),
+            }))
+        })
+    }
 }
 
 struct MinimalHost;
@@ -574,7 +618,7 @@ impl AgentHost for MinimalHost {
 }
 
 #[test]
-fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
+fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
     assert_eq!(
         ZONDA_MCP_TOOL_NAMES,
         [
@@ -609,6 +653,11 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
             MCP_TOOL_CREATE_SNAPSHOT,
             MCP_TOOL_RESTORE_SNAPSHOT,
             MCP_TOOL_CREATE_BRAND_KIT,
+            MCP_TOOL_LIST_PROJECTS,
+            MCP_TOOL_CREATE_PROJECT,
+            MCP_TOOL_OPEN_PROJECT,
+            MCP_TOOL_SWITCH_PROJECT,
+            MCP_TOOL_DELETE_PROJECT,
         ]
     );
 
@@ -636,14 +685,19 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
         "create_snapshot",
         "restore_snapshot",
         "create_brand_kit",
+        "list_projects",
+        "create_project",
+        "open_project",
+        "switch_project",
+        "delete_project",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 31);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 36);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 31);
+    assert_eq!(descriptors.len(), 36);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -693,6 +747,11 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
         ("create_snapshot", &[]),
         ("restore_snapshot", &["snapshot_id"]),
         ("create_brand_kit", &["id", "name", "version", "palette"]),
+        ("list_projects", &[]),
+        ("create_project", &["name"]),
+        ("open_project", &["project_dir"]),
+        ("switch_project", &["project_dir"]),
+        ("delete_project", &["project_dir", "confirm_title"]),
     ];
 
     for desc in &descriptors {
@@ -726,15 +785,24 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
             .unwrap_or_else(|| panic!("missing descriptor `{name}`"))
     };
 
-    // Project-independent describe_commands may omit project_dir; all others accept optional project_dir.
+    // Project-independent describe_commands and create_project omit project_dir;
+    // create_project must NOT accept any arbitrary filesystem path argument.
+    // All other tools accept project_dir.
     for desc in &descriptors {
         let props = desc.input_schema["properties"]
             .as_object()
             .expect("schema properties object");
-        if desc.name != "describe_commands" {
+        if desc.name == "create_project" {
+            for forbidden_path_prop in ["project_dir", "dir", "path", "projects_dir"] {
+                assert!(
+                    props.get(forbidden_path_prop).is_none(),
+                    "create_project must NOT accept arbitrary path property `{forbidden_path_prop}`"
+                );
+            }
+        } else if desc.name != "describe_commands" {
             assert!(
                 props.get("project_dir").is_some(),
-                "descriptor `{}` must accept optional project_dir",
+                "descriptor `{}` must accept project_dir",
                 desc.name
             );
         }
@@ -806,6 +874,23 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
             || create_brand_kit_desc_lower.contains("not apply")
             || create_brand_kit_desc_lower.contains("not auto-apply"),
         "create_brand_kit description must explain that it does not automatically apply the kit: {create_brand_kit_desc}"
+    );
+
+    let create_proj_desc = &by_name("create_project").description;
+    assert!(
+        create_proj_desc.contains("switch_project"),
+        "create_project descriptor must instruct agent to call switch_project (or ask user to switch): {create_proj_desc}"
+    );
+    let switch_proj_desc = by_name("switch_project").description.to_ascii_lowercase();
+    assert!(
+        switch_proj_desc.contains("switch")
+            && (switch_proj_desc.contains("thread") || switch_proj_desc.contains("chat")),
+        "switch_project descriptor must document UI switching and chat thread project binding: {switch_proj_desc}"
+    );
+    let delete_proj_desc = by_name("delete_project").description.to_ascii_lowercase();
+    assert!(
+        delete_proj_desc.contains("trash") || delete_proj_desc.contains("confirm_title"),
+        "delete_project descriptor must document confirmation/trash semantics: {delete_proj_desc}"
     );
 
     let expected_properties: &[(&str, &[&str])] = &[
@@ -890,6 +975,11 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_30_tool_contract() {
                 "overwrite",
             ],
         ),
+        ("list_projects", &["project_dir"]),
+        ("create_project", &["name"]),
+        ("open_project", &["project_dir"]),
+        ("switch_project", &["project_dir"]),
+        ("delete_project", &["project_dir", "confirm_title"]),
     ];
     for (name, expected_props) in expected_properties {
         let props = by_name(name).input_schema["properties"]
@@ -1171,6 +1261,48 @@ fn host_request_structs_are_strict_typed_and_default_optional_fields() {
         }))
         .is_err(),
         "palette is required"
+    );
+
+    assert_serde_strict(CreateProjectHostRequest {
+        name: "Launch Spot".to_string(),
+    });
+    assert!(serde_json::from_value::<CreateProjectHostRequest>(json!({})).is_err());
+    assert!(
+        serde_json::from_value::<CreateProjectHostRequest>(json!({
+            "name": "Launch Spot",
+            "project_dir": "/tmp/forbidden"
+        }))
+        .is_err(),
+        "CreateProjectHostRequest must reject arbitrary path fields"
+    );
+
+    assert_serde_strict(OpenProjectHostRequest {
+        project_dir: "/tmp/zonda-proj".to_string(),
+    });
+    assert!(serde_json::from_value::<OpenProjectHostRequest>(json!({})).is_err());
+
+    assert_serde_strict(SwitchProjectHostRequest {
+        project_dir: "/tmp/zonda-proj".to_string(),
+    });
+    assert!(serde_json::from_value::<SwitchProjectHostRequest>(json!({})).is_err());
+
+    assert_serde_strict(DeleteProjectHostRequest {
+        project_dir: "/tmp/zonda-proj".to_string(),
+        confirm_title: "Launch Spot".to_string(),
+    });
+    assert!(
+        serde_json::from_value::<DeleteProjectHostRequest>(json!({
+            "project_dir": "/tmp/zonda-proj"
+        }))
+        .is_err(),
+        "confirm_title is required"
+    );
+    assert!(
+        serde_json::from_value::<DeleteProjectHostRequest>(json!({
+            "confirm_title": "Launch Spot"
+        }))
+        .is_err(),
+        "project_dir is required"
     );
 }
 
@@ -1471,6 +1603,46 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert_eq!(value["project_dir"], dir_str);
     assert_eq!(value["request"]["id"], "acme.brand.stub");
 
+    let value = host.list_projects().await.expect("list_projects");
+    assert_eq!(value["method"], "list_projects");
+
+    let value = host
+        .create_project(CreateProjectHostRequest {
+            name: "Launch Spot".to_string(),
+        })
+        .await
+        .expect("create_project");
+    assert_eq!(value["method"], "create_project");
+    assert_eq!(value["request"]["name"], "Launch Spot");
+
+    let value = host
+        .open_project(OpenProjectHostRequest {
+            project_dir: dir_str.clone(),
+        })
+        .await
+        .expect("open_project");
+    assert_eq!(value["method"], "open_project");
+    assert_eq!(value["request"]["project_dir"], dir_str);
+
+    let value = host
+        .switch_project(SwitchProjectHostRequest {
+            project_dir: dir_str.clone(),
+        })
+        .await
+        .expect("switch_project");
+    assert_eq!(value["method"], "switch_project");
+    assert_eq!(value["request"]["project_dir"], dir_str);
+
+    let value = host
+        .delete_project(DeleteProjectHostRequest {
+            project_dir: dir_str.clone(),
+            confirm_title: "Launch Spot".to_string(),
+        })
+        .await
+        .expect("delete_project");
+    assert_eq!(value["method"], "delete_project");
+    assert_eq!(value["request"]["confirm_title"], "Launch Spot");
+
     // Existing minimal implementations remain source-compatible and new methods fail closed.
     let minimal: Arc<dyn AgentHost> = Arc::new(MinimalHost);
     let err = minimal
@@ -1508,6 +1680,43 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
         matches!(err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
         "unexpected default create_brand_kit error: {err:?}"
     );
+
+    for err in [
+        minimal
+            .list_projects()
+            .await
+            .expect_err("default list_projects must fail closed"),
+        minimal
+            .create_project(CreateProjectHostRequest {
+                name: "Stub".to_string(),
+            })
+            .await
+            .expect_err("default create_project must fail closed"),
+        minimal
+            .open_project(OpenProjectHostRequest {
+                project_dir: dir_str.clone(),
+            })
+            .await
+            .expect_err("default open_project must fail closed"),
+        minimal
+            .switch_project(SwitchProjectHostRequest {
+                project_dir: dir_str.clone(),
+            })
+            .await
+            .expect_err("default switch_project must fail closed"),
+        minimal
+            .delete_project(DeleteProjectHostRequest {
+                project_dir: dir_str,
+                confirm_title: "Stub".to_string(),
+            })
+            .await
+            .expect_err("default delete_project must fail closed"),
+    ] {
+        assert!(
+            matches!(err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
+            "unexpected default lifecycle error: {err:?}"
+        );
+    }
 }
 
 fn workspace_input(workspace_context: Option<ActiveWorkspaceContext>) -> SessionContextInput {

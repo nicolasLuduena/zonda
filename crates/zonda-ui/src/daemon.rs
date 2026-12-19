@@ -692,8 +692,8 @@ struct ChatCancelWireResponse {
     cancelled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsEvent {
     Hello {
         protocol_version: u32,
@@ -736,6 +736,145 @@ pub enum WsEvent {
         sequence: u64,
         job: ExportJobRecord,
     },
+    /// Daemon requested the UI to switch its active Project to `project_dir`.
+    SwitchProjectRequested {
+        project_dir: String,
+    },
+    /// Daemon notified that the ProjectRegistry (`projects.json`) changed.
+    ProjectsListUpdated,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum WsEventWire {
+    Hello {
+        protocol_version: u32,
+        subscribed_project: Option<String>,
+    },
+    Diff {
+        project_dir: String,
+        base_revision: u64,
+        revision: u64,
+        diff: DocumentDiff,
+    },
+    ResyncRequired {
+        project_dir: String,
+        latest_revision: u64,
+    },
+    AgentEvent {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        sequence: u64,
+        event: serde_json::Value,
+    },
+    PermissionRequest {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        request: serde_json::Value,
+    },
+    ChatSessionConfigUpdated {
+        project_dir: String,
+        thread_id: String,
+        session_config: ChatSessionConfigState,
+        preferences: ChatThreadPreferences,
+        prompt_capabilities: ChatPromptCapabilities,
+    },
+    ExportJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: ExportJobRecord,
+    },
+    SwitchProjectRequested {
+        project_dir: String,
+    },
+    ProjectsListUpdated {},
+}
+
+impl<'de> Deserialize<'de> for WsEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match WsEventWire::deserialize(deserializer)? {
+            WsEventWire::Hello {
+                protocol_version,
+                subscribed_project,
+            } => Ok(Self::Hello {
+                protocol_version,
+                subscribed_project,
+            }),
+            WsEventWire::Diff {
+                project_dir,
+                base_revision,
+                revision,
+                diff,
+            } => Ok(Self::Diff {
+                project_dir,
+                base_revision,
+                revision,
+                diff,
+            }),
+            WsEventWire::ResyncRequired {
+                project_dir,
+                latest_revision,
+            } => Ok(Self::ResyncRequired {
+                project_dir,
+                latest_revision,
+            }),
+            WsEventWire::AgentEvent {
+                project_dir,
+                thread_id,
+                turn_id,
+                sequence,
+                event,
+            } => Ok(Self::AgentEvent {
+                project_dir,
+                thread_id,
+                turn_id,
+                sequence,
+                event,
+            }),
+            WsEventWire::PermissionRequest {
+                project_dir,
+                thread_id,
+                turn_id,
+                request,
+            } => Ok(Self::PermissionRequest {
+                project_dir,
+                thread_id,
+                turn_id,
+                request,
+            }),
+            WsEventWire::ChatSessionConfigUpdated {
+                project_dir,
+                thread_id,
+                session_config,
+                preferences,
+                prompt_capabilities,
+            } => Ok(Self::ChatSessionConfigUpdated {
+                project_dir,
+                thread_id,
+                session_config,
+                preferences,
+                prompt_capabilities,
+            }),
+            WsEventWire::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            } => Ok(Self::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            }),
+            WsEventWire::SwitchProjectRequested { project_dir } => {
+                Ok(Self::SwitchProjectRequested { project_dir })
+            }
+            WsEventWire::ProjectsListUpdated {} => Ok(Self::ProjectsListUpdated),
+        }
+    }
 }
 
 /// Response returned by `POST /v1/projects/media/status`.
@@ -2378,7 +2517,9 @@ impl ReadOnlyMirror {
             | WsEvent::AgentEvent { .. }
             | WsEvent::PermissionRequest { .. }
             | WsEvent::ChatSessionConfigUpdated { .. }
-            | WsEvent::ExportJobEvent { .. } => Ok(None),
+            | WsEvent::ExportJobEvent { .. }
+            | WsEvent::SwitchProjectRequested { .. }
+            | WsEvent::ProjectsListUpdated => Ok(None),
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -5010,6 +5151,39 @@ impl DaemonBridge {
                                             },
                                         );
                                     }
+                                    Some(Ok(WsEvent::SwitchProjectRequested { project_dir })) => {
+                                        recent_local_tx_echoes.clear();
+                                        let target_path = PathBuf::from(project_dir);
+                                        let (response_ev, transport_lost) =
+                                            open_and_switch_project_in_bridge(
+                                                &mut conn,
+                                                &paths,
+                                                &target_path,
+                                                &mut active_mirror,
+                                                &mut ws_stream,
+                                            )
+                                            .await;
+                                        if let Some(disconnected_reason) = transport_lost {
+                                            push_event(
+                                                &inbox_bg,
+                                                &waker_bg,
+                                                BridgeEvent::Disconnected {
+                                                    reason: disconnected_reason,
+                                                },
+                                            );
+                                        }
+                                        push_event(&inbox_bg, &waker_bg, response_ev);
+                                    }
+                                    Some(Ok(WsEvent::ProjectsListUpdated)) => {
+                                        let response_ev = refresh_projects_in_bridge(
+                                            &mut conn,
+                                            &paths,
+                                            &active_mirror,
+                                            &mut ws_stream,
+                                        )
+                                        .await;
+                                        push_event(&inbox_bg, &waker_bg, response_ev);
+                                    }
                                     Some(Ok(ws_ev)) => {
                                         if consume_local_tx_echo(&mut recent_local_tx_echoes, &ws_ev)
                                         {
@@ -5326,7 +5500,9 @@ fn ws_event_touches_media(ev: &WsEvent) -> bool {
         | WsEvent::AgentEvent { .. }
         | WsEvent::PermissionRequest { .. }
         | WsEvent::ChatSessionConfigUpdated { .. }
-        | WsEvent::ExportJobEvent { .. } => false,
+        | WsEvent::ExportJobEvent { .. }
+        | WsEvent::SwitchProjectRequested { .. }
+        | WsEvent::ProjectsListUpdated => false,
     }
 }
 
@@ -5383,6 +5559,124 @@ async fn reconcile_local_tx(
     Ok(fresh)
 }
 
+async fn finish_project_activation_in_bridge(
+    c: &DaemonConnection,
+    paths: &DaemonPaths,
+    info: ProjectInfo,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+) -> BridgeEvent {
+    let mirror = baseline_or_fallback(c, info).await;
+    *active_mirror = Some(mirror.clone());
+    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
+    let recent_projects = c
+        .list_projects(Some(&paths.config_dir))
+        .await
+        .map(|r| r.projects)
+        .unwrap_or_default();
+    let command_registry = c
+        .list_commands(
+            active_mirror.as_ref().map(|m| m.project_dir()),
+            Some(&paths.config_dir),
+        )
+        .await
+        .ok();
+    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
+        .list_plugins_bundle(
+            active_mirror.as_ref().map(|m| m.project_dir()),
+            Some(&paths.config_dir),
+        )
+        .await
+    {
+        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+        Err(_) => (None, None, None),
+    };
+    let snapshots = fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
+    BridgeEvent::ProjectsUpdated {
+        recent_projects,
+        active_mirror: active_mirror.clone(),
+        ws_live: ws_stream.is_some(),
+        command_registry,
+        plugins_catalog,
+        social_copy_catalog,
+        skills_catalog,
+        snapshots,
+    }
+}
+
+async fn open_and_switch_project_in_bridge(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    path: &Path,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+) -> (BridgeEvent, Option<String>) {
+    let Some(c) = conn.as_ref() else {
+        return (
+            BridgeEvent::Disconnected {
+                reason: "zondad is not connected".to_string(),
+            },
+            None,
+        );
+    };
+    match c.open_project(path, Some(&paths.config_dir)).await {
+        Ok(info) => (
+            finish_project_activation_in_bridge(c, paths, info, active_mirror, ws_stream).await,
+            None,
+        ),
+        Err(err) => bridge_action_error(conn, ws_stream, BridgeActionErrorKind::OpenProject, err),
+    }
+}
+
+async fn refresh_projects_in_bridge(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    active_mirror: &Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+) -> BridgeEvent {
+    let Some(c) = conn.as_ref() else {
+        return BridgeEvent::Disconnected {
+            reason: "zondad is not connected".to_string(),
+        };
+    };
+    match c.list_projects(Some(&paths.config_dir)).await {
+        Ok(reg) => {
+            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let command_registry = c
+                .list_commands(active_dir, Some(&paths.config_dir))
+                .await
+                .ok();
+            let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
+                .list_plugins_bundle(active_dir, Some(&paths.config_dir))
+                .await
+            {
+                Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+                Err(_) => (None, None, None),
+            };
+            let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
+            BridgeEvent::ProjectsUpdated {
+                recent_projects: reg.projects,
+                active_mirror: active_mirror.clone(),
+                ws_live: ws_stream.is_some(),
+                command_registry,
+                plugins_catalog,
+                social_copy_catalog,
+                skills_catalog,
+                snapshots,
+            }
+        }
+        Err(err) => {
+            if matches!(err, DaemonError::Transport { .. }) {
+                *conn = None;
+                *ws_stream = None;
+            }
+            BridgeEvent::Disconnected {
+                reason: err.to_string(),
+            }
+        }
+    }
+}
+
 async fn handle_bridge_command(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
@@ -5412,44 +5706,16 @@ async fn handle_bridge_command(
                 .await
             {
                 Ok(info) => {
-                    let mirror = baseline_or_fallback(c, info).await;
-                    *active_mirror = Some(mirror.clone());
-                    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
-                    let recent_projects = c
-                        .list_projects(Some(&paths.config_dir))
-                        .await
-                        .map(|r| r.projects)
-                        .unwrap_or_default();
-                    let command_registry = c
-                        .list_commands(
-                            active_mirror.as_ref().map(|m| m.project_dir()),
-                            Some(&paths.config_dir),
-                        )
-                        .await
-                        .ok();
-                    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
-                        .list_plugins_bundle(
-                            active_mirror.as_ref().map(|m| m.project_dir()),
-                            Some(&paths.config_dir),
-                        )
-                        .await
-                    {
-                        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
-                        Err(_) => (None, None, None),
-                    };
-                    let snapshots =
-                        fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
+                    recent_local_tx_echoes.clear();
                     (
-                        BridgeEvent::ProjectsUpdated {
-                            recent_projects,
-                            active_mirror: active_mirror.clone(),
-                            ws_live: ws_stream.is_some(),
-                            command_registry,
-                            plugins_catalog,
-                            social_copy_catalog,
-                            skills_catalog,
-                            snapshots,
-                        },
+                        finish_project_activation_in_bridge(
+                            c,
+                            paths,
+                            info,
+                            active_mirror,
+                            ws_stream,
+                        )
+                        .await,
                         None,
                     )
                 }
@@ -5459,99 +5725,13 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::OpenFolder { path } | BridgeCommand::SwitchProject { path } => {
-            match c.open_project(&path, Some(&paths.config_dir)).await {
-                Ok(info) => {
-                    let mirror = baseline_or_fallback(c, info).await;
-                    *active_mirror = Some(mirror.clone());
-                    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
-                    let recent_projects = c
-                        .list_projects(Some(&paths.config_dir))
-                        .await
-                        .map(|r| r.projects)
-                        .unwrap_or_default();
-                    let command_registry = c
-                        .list_commands(
-                            active_mirror.as_ref().map(|m| m.project_dir()),
-                            Some(&paths.config_dir),
-                        )
-                        .await
-                        .ok();
-                    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
-                        .list_plugins_bundle(
-                            active_mirror.as_ref().map(|m| m.project_dir()),
-                            Some(&paths.config_dir),
-                        )
-                        .await
-                    {
-                        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
-                        Err(_) => (None, None, None),
-                    };
-                    let snapshots =
-                        fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
-                    (
-                        BridgeEvent::ProjectsUpdated {
-                            recent_projects,
-                            active_mirror: active_mirror.clone(),
-                            ws_live: ws_stream.is_some(),
-                            command_registry,
-                            plugins_catalog,
-                            social_copy_catalog,
-                            skills_catalog,
-                            snapshots,
-                        },
-                        None,
-                    )
-                }
-                Err(err) => {
-                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::OpenProject, err)
-                }
-            }
+            recent_local_tx_echoes.clear();
+            open_and_switch_project_in_bridge(conn, paths, &path, active_mirror, ws_stream).await
         }
-        BridgeCommand::RefreshProjects => match c.list_projects(Some(&paths.config_dir)).await {
-            Ok(reg) => {
-                let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
-                let command_registry = c
-                    .list_commands(active_dir, Some(&paths.config_dir))
-                    .await
-                    .ok();
-                let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
-                    .list_plugins_bundle(
-                        active_mirror.as_ref().map(|m| m.project_dir()),
-                        Some(&paths.config_dir),
-                    )
-                    .await
-                {
-                    Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
-                    Err(_) => (None, None, None),
-                };
-                let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
-                (
-                    BridgeEvent::ProjectsUpdated {
-                        recent_projects: reg.projects,
-                        active_mirror: active_mirror.clone(),
-                        ws_live: ws_stream.is_some(),
-                        command_registry,
-                        plugins_catalog,
-                        social_copy_catalog,
-                        skills_catalog,
-                        snapshots,
-                    },
-                    None,
-                )
-            }
-            Err(err) => {
-                if matches!(err, DaemonError::Transport { .. }) {
-                    *conn = None;
-                    *ws_stream = None;
-                }
-                (
-                    BridgeEvent::Disconnected {
-                        reason: err.to_string(),
-                    },
-                    None,
-                )
-            }
-        },
+        BridgeCommand::RefreshProjects => (
+            refresh_projects_in_bridge(conn, paths, active_mirror, ws_stream).await,
+            None,
+        ),
         BridgeCommand::FetchCommands => {
             let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
             match c.list_commands(active_dir, Some(&paths.config_dir)).await {

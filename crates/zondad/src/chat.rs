@@ -1086,6 +1086,60 @@ impl ChatManager {
         })
     }
 
+    /// Returns true if any chat thread for `canonical_project` has an active in-flight turn or a
+    /// live ACP subprocess session.
+    pub async fn has_active_session_or_turn_for_project(&self, canonical_project: &Path) -> bool {
+        let runtimes: Vec<Arc<ActiveThreadRuntime>> = {
+            let map = self.threads.lock().await;
+            map.iter()
+                .filter(|((proj, _), _)| proj == canonical_project)
+                .map(|(_, runtime)| Arc::clone(runtime))
+                .collect()
+        };
+        for runtime in runtimes {
+            let has_in_flight = {
+                let guard = runtime.in_flight.lock().await;
+                guard.as_ref().is_some_and(|t| !t.task.is_finished())
+            };
+            if has_in_flight {
+                return true;
+            }
+            if runtime.acp.lock().await.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Removes idle cached thread runtime entries for `canonical_project` (only those with no
+    /// active in-flight turn and no live ACP subprocess).
+    pub async fn cleanup_idle_threads_for_project(&self, canonical_project: &Path) {
+        let candidates: Vec<((PathBuf, String), Arc<ActiveThreadRuntime>)> = {
+            let map = self.threads.lock().await;
+            map.iter()
+                .filter(|((proj, _), _)| proj == canonical_project)
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut removable = Vec::new();
+        for (key, runtime) in candidates {
+            let has_in_flight = {
+                let guard = runtime.in_flight.lock().await;
+                guard.as_ref().is_some_and(|t| !t.task.is_finished())
+            };
+            let has_acp = runtime.acp.lock().await.is_some();
+            if !has_in_flight && !has_acp {
+                removable.push(key);
+            }
+        }
+        if !removable.is_empty() {
+            let mut map = self.threads.lock().await;
+            for key in removable {
+                let _ = map.remove(&key);
+            }
+        }
+    }
+
     /// Cancels and reaps every live ACP subprocess and revokes all session MCP tokens when
     /// `zondad` shuts down cleanly.
     pub async fn shutdown_all(&self) {

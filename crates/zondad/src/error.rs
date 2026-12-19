@@ -73,6 +73,12 @@ pub enum DaemonError {
     #[error("too many active export jobs (limit {limit})")]
     TooManyActiveExports { limit: usize },
 
+    #[error("project lifecycle request rejected: {reason}")]
+    InvalidProjectLifecycle { reason: String },
+
+    #[error("project `{project_dir}` is currently active and cannot be deleted: {reason}")]
+    ProjectInUse { project_dir: String, reason: String },
+
     #[error("non-loopback bind address rejected: {addr} (zondad binds strictly to 127.0.0.1 or [::1])")]
     NonLoopbackBind { addr: SocketAddr },
 

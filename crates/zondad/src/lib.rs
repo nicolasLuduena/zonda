@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod mcp_history;
 pub mod mcp_media_export;
 pub mod mcp_plugins;
+pub mod mcp_projects;
 pub mod media_tool;
 pub mod mirror;
 pub mod protocol;
