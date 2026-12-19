@@ -961,10 +961,9 @@ async fn scripted_ai_native_mcp_turn_full_workflow_persists_state_docs_snapshots
     );
 
     // Exactly one automatic pre-turn + post-turn snapshot, plus the named checkpoint snapshot.
-    let mut snapshots = Vec::new();
     let snap_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        snapshots = client
+    let snapshots = loop {
+        let snapshots = client
             .list_time_travel_snapshots(&project_dir)
             .await
             .expect("list snapshots")
@@ -974,10 +973,10 @@ async fn scripted_ai_native_mcp_turn_full_workflow_persists_state_docs_snapshots
             .filter(|s| s.kind == SnapshotKind::Auto)
             .count();
         if auto_count == 2 || Instant::now() >= snap_deadline {
-            break;
+            break snapshots;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     let autos: Vec<_> = snapshots
         .iter()
         .filter(|s| s.kind == SnapshotKind::Auto)
