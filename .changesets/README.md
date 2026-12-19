@@ -32,4 +32,4 @@ Merging any PR with `.changesets/*.md` into `main` automatically runs the **Prep
 python3 scripts/release-changeset.py prepare
 ```
 
-This bumps `[workspace.package].version` in `Cargo.toml`, updates `CHANGELOG.md`, and consumes the applied `.changesets/*.md` files. Once the release commit is merged to `main`, push the matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) to build and publish the GitHub Release and signed `latest.json` manifest with the changelog notes.
+This bumps `[workspace.package].version` in `Cargo.toml`, updates `CHANGELOG.md`, and consumes the applied `.changesets/*.md` files. Merging the release PR into `main` automatically creates and pushes tag `vX.Y.Z` and invokes `.github/workflows/windows-bundle.yml` to build and publish the GitHub Release and signed `latest.json` manifest with the changelog notes.
