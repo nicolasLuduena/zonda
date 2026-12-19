@@ -1286,10 +1286,9 @@ async fn turn_scoped_mcp_session_token_mutating_tools_capture_exact_pre_and_post
     assert_eq!(thread.turns[0].status, zonda_acp::TurnStatus::Completed);
     assert_eq!(thread.turns[0].steps.len(), 7);
 
-    let mut snapshots = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        snapshots = client
+    let snapshots = loop {
+        let snapshots = client
             .list_time_travel_snapshots(&project_dir)
             .await
             .expect("list snapshots")
@@ -1299,10 +1298,10 @@ async fn turn_scoped_mcp_session_token_mutating_tools_capture_exact_pre_and_post
             .filter(|s| s.kind == SnapshotKind::Auto)
             .count();
         if auto_count == 2 || tokio::time::Instant::now() >= deadline {
-            break;
+            break snapshots;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     let autos: Vec<_> = snapshots
         .iter()
         .filter(|s| s.kind == SnapshotKind::Auto)
