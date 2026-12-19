@@ -49,7 +49,7 @@ pub(crate) trait ChatHost: 'static {
 /// Renders the full ACP Chat Pane body (active agent & Skill badges, persisted `.zonda/chats/`
 /// thread switcher, streaming conversation turns, collapsible tool-call step cards, and inline
 /// `render_frame` visual QA thumbnails).
-pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
+pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S, _overlays: &mut Vec<El>) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
@@ -89,7 +89,7 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
 }
 
 /// Renders the interactive ACP Chat composer dock with `text_input` and Send / Cancel button.
-pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
+pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S, _overlays: &mut Vec<El>) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();

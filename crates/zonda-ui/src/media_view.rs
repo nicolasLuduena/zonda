@@ -12,7 +12,10 @@ use crate::theme::DirectionCTheme;
 /// Missing Media and Consolidate Into Project controls), the Smart Media Import form, a
 /// Consolidate Into Project shortcut for healthy linked assets, and the live Smart Media list with
 /// each asset's localized storage mode (`Copied` / `Reflinked` / `Linked`).
-pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
+pub(crate) fn view_smart_media_sidebar_panel(
+    s: &ShellState,
+    _overlays: &mut Vec<El>,
+) -> El {
     let t = s.theme;
     let Some(mirror) = s.active_mirror.as_ref() else {
         return col().key("smart-media-sidebar-panel").w_full().min_w(0.0);

@@ -8,7 +8,7 @@ use crate::theme::DirectionCTheme;
 /// Renders the Left Sidebar Skills panel: the persistence scope switch and manual Reload control
 /// on one line, then each Skill with its enable/disable switch and its localized provenance
 /// (`built-in`, `global`, `project override`).
-pub(crate) fn view_skills_sidebar_panel(s: &ShellState) -> El {
+pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     let has_project = s.active_mirror.is_some();
     let is_connected = s.is_daemon_connected();

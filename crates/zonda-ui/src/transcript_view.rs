@@ -33,7 +33,11 @@ pub(crate) trait TranscriptHost: 'static {
 ///
 /// The panel sits on the chat pane's `bg_canvas`, so quiet controls and unselected rows are
 /// filled with `bg_canvas`.
-pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge: Option<El>) -> El {
+pub(crate) fn view_transcript_panel<S: TranscriptHost>(
+    s: &S,
+    deliverable_badge: Option<El>,
+    _overlays: &mut Vec<El>,
+) -> El {
     let t = s.transcript_theme();
     let catalog = s.transcript_catalog();
     let state = s.transcript_state();

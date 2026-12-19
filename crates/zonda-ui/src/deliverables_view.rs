@@ -8,7 +8,10 @@ use crate::theme::DirectionCTheme;
 /// Renders the interactive Left Sidebar Deliverables panel (create static/timed form, full
 /// Project Deliverables list with localized static/timed indicators, inline rename, and active
 /// switching).
-pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
+pub(crate) fn view_deliverables_sidebar_panel(
+    s: &ShellState,
+    _overlays: &mut Vec<El>,
+) -> El {
     let t = s.theme;
     let create_placeholder = s.catalog.lookup("deliverables-create-name-placeholder");
     let create_static_label = s.catalog.lookup("deliverables-create-static");

@@ -1023,7 +1023,11 @@ pub(crate) fn is_copy_doc_save_shortcut(ev: &KeyEvent) -> bool {
 /// Renders the Studio Markdown Copy Doc editor: the Deliverable's Copy Docs as a list, the editing
 /// surface for the selected one, live Social Copy Helper character-limit meters and 1-click
 /// starter template actions. It sits in the chat pane's scrolling content, on `bg_canvas`.
-pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El {
+pub(crate) fn view_copy_doc_editor_pane(
+    s: &ShellState,
+    mirror: &ReadOnlyMirror,
+    _overlays: &mut Vec<El>,
+) -> El {
     let t = s.theme;
     let catalog = &s.catalog;
     let editor = &s.copy_doc_editor;

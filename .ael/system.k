@@ -835,7 +835,7 @@ ael.Component("zonda_ui") {
 # --- Implementation & verifier bindings ---
 
 impl.Bind(ref.component("rune")) {
-    packages = ["rune"]
+    packages = ["rune" "rune_kit_core"]
 }
 
 impl.Bind(ref.component("git_internals")) {
@@ -1133,7 +1133,11 @@ impl.Bind(ref.component("zonda_cli")) {
 }
 
 impl.Bind(ref.component("zonda_ui")) {
-    owns = [impl.glob("crates/zonda-ui/src/**")]
+    # The brace keeps the simulated workspace copy (which omits scripts/) free of
+    # bind/broken-anchor while still owning scripts/ftl-set.py in the real repo.
+    owns = [
+        impl.glob("{crates/zonda-ui/src/**,scripts/ftl-set.py}")
+    ]
     code = [
         impl.symbol("brand_presets::BrandKitItem")
         impl.symbol("brand_presets::BrandPresetsCatalog")

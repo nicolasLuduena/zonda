@@ -136,7 +136,7 @@ const NAME_X: f32 = ROW_INSET + TOGGLE_W + NAME_GAP;
 /// Renders the interactive Left Sidebar hierarchical Layers tree panel for the active Composition
 /// (collapsible Page/Track containers, front-to-back stacking order, move up/down reorder,
 /// visibility toggle, lock toggle, and bidirectional selection sync).
-pub(crate) fn view_layers_sidebar_panel(s: &ShellState) -> El {
+pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>) -> El {
     let t = s.theme;
 
     let selected_layer_or_clip = s

@@ -26,7 +26,7 @@ pub(crate) fn is_time_travel_shortcut(ev: &KeyEvent) -> bool {
 ///
 /// The drawer panel is `bg_surface`, so quiet controls and unselected rows inside it are filled
 /// with `bg_surface`.
-pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
+pub(crate) fn view_time_travel_drawer(s: &ShellState, _overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     let drawer_title = s.catalog.lookup("time-travel-drawer-title");
 

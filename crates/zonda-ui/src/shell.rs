@@ -333,6 +333,7 @@ enum PendingCopyNotice {
 pub(crate) struct ShellState {
     pub(crate) catalog: I18nCatalog,
     pub(crate) theme: DirectionCTheme,
+    pub(crate) kit: rune_kit_core::Kit,
     bridge: DaemonBridge,
     projects_dir: Option<PathBuf>,
     status: DaemonStatus,
@@ -541,9 +542,13 @@ impl ShellState {
             chat_input.text = prompt;
         }
 
+        let theme = DirectionCTheme::default();
+        let kit = crate::kit::zonda_kit(&theme);
+
         let mut state = Self {
             catalog,
-            theme: DirectionCTheme::default(),
+            theme,
+            kit,
             bridge,
             projects_dir,
             status: DaemonStatus::Connecting,
@@ -4726,7 +4731,7 @@ fn view_projects_switcher(s: &ShellState) -> El {
         .child(recent_list)
 }
 
-fn view_resource_sections(s: &ShellState) -> El {
+fn view_resource_sections(s: &ShellState, overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     let active_section = s.layout.selection().active_resource_section;
     let deliv_count = s
@@ -4817,12 +4822,12 @@ fn view_resource_sections(s: &ShellState) -> El {
                 ResourceSection::Deliverables => s
                     .active_mirror
                     .is_some()
-                    .then(|| view_deliverables_sidebar_panel(s)),
-                ResourceSection::Layers => Some(view_layers_sidebar_panel(s)),
+                    .then(|| view_deliverables_sidebar_panel(s, overlays)),
+                ResourceSection::Layers => Some(view_layers_sidebar_panel(s, overlays)),
                 ResourceSection::Media => s
                     .active_mirror
                     .is_some()
-                    .then(|| view_smart_media_sidebar_panel(s)),
+                    .then(|| view_smart_media_sidebar_panel(s, overlays)),
                 ResourceSection::BrandPresets => {
                     let active_comp_id = s.active_composition_id();
                     let vm = BrandPresetsViewModel {
@@ -4841,7 +4846,7 @@ fn view_resource_sections(s: &ShellState) -> El {
                         |s: &mut ShellState| s.trigger_reload_plugins(),
                     ))
                 }
-                ResourceSection::Skills => Some(view_skills_sidebar_panel(s)),
+                ResourceSection::Skills => Some(view_skills_sidebar_panel(s, overlays)),
             }
         };
         if let Some(panel) = panel {
@@ -4861,7 +4866,7 @@ fn view_resource_sections(s: &ShellState) -> El {
     sections
 }
 
-fn view_resources_pane(s: &ShellState, width: f32) -> El {
+fn view_resources_pane(s: &ShellState, width: f32, overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     let title = s
         .catalog
@@ -4895,7 +4900,7 @@ fn view_resources_pane(s: &ShellState, width: f32) -> El {
             || view_projects_switcher(s),
         ));
     }
-    scroll_body = scroll_body.child(view_resource_sections(s));
+    scroll_body = scroll_body.child(view_resource_sections(s, overlays));
 
     col()
         .key(PaneSlot::Resources.element_key())
@@ -4907,7 +4912,7 @@ fn view_resources_pane(s: &ShellState, width: f32) -> El {
         .child(scroll_body)
 }
 
-fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
+fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     let mode = s.layout.mode();
     let pane_label = s.catalog.lookup(PaneSlot::Chat.title_key(mode));
@@ -5079,25 +5084,15 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     }
 
     if show_acp_chat {
-        let widths = s.layout.resolved_widths();
-        let chat_memo_key = (
-            s.chat.revision(),
-            s.chat_preview_cache.revision(),
-            s.catalog.active_locale(),
-            s.active_mirror.as_ref().map(|m| m.project_dir()),
-            s.layout.mode(),
-            s.layout.viewport_width().to_bits(),
-            widths.left.to_bits(),
-            widths.right.to_bits(),
-        );
-        content = content.child(rune::memo("slot-chat-acp-body", chat_memo_key, || {
-            view_acp_chat_body(s)
-        }));
+        // Kept unmemoized so overlays pushed by `view_acp_chat_body` are rebuilt every view.
+        // Keep the chat revision accessors referenced for future memoized chat panes.
+        let _ = (s.chat.revision(), s.chat_preview_cache.revision());
+        content = content.child(view_acp_chat_body(s, overlays));
     } else if show_transcript {
-        content = content.child(view_transcript_panel(s, None));
+        content = content.child(view_transcript_panel(s, None, overlays));
     } else if let Some(mirror) = &s.active_mirror {
         if active_tab == ChatPaneTab::CopyDoc {
-            content = content.child(view_copy_doc_editor_pane(s, mirror));
+            content = content.child(view_copy_doc_editor_pane(s, mirror, overlays));
         } else {
             // Inspector: the open Project's facts, stated once and plainly.
             let proj = mirror.project();
@@ -5186,7 +5181,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
     }
     pane = pane.child(content);
     if show_acp_chat {
-        pane = pane.child(view_acp_chat_composer(s));
+        pane = pane.child(view_acp_chat_composer(s, overlays));
     }
 
     pane = match fixed_width {
@@ -6487,13 +6482,19 @@ fn view_splitter(s: &ShellState, handle: SplitterHandle, width: f32) -> El {
         )
 }
 
-fn view_slot_pane(s: &ShellState, slot: PaneSlot, fixed_width: Option<f32>) -> El {
+fn view_slot_pane(
+    s: &ShellState,
+    slot: PaneSlot,
+    fixed_width: Option<f32>,
+    overlays: &mut Vec<El>,
+) -> El {
     match slot {
         PaneSlot::Resources => view_resources_pane(
             s,
             fixed_width.unwrap_or_else(|| s.layout.resolved_widths().left),
+            overlays,
         ),
-        PaneSlot::Chat => view_chat_pane(s, fixed_width),
+        PaneSlot::Chat => view_chat_pane(s, fixed_width, overlays),
         PaneSlot::Canvas => view_canvas_pane(s, fixed_width),
     }
 }
@@ -6735,11 +6736,19 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
         .child(dialog)
 }
 
-fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
+fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let rebuilds = s.view_rebuilds.record_rebuild();
     let t = s.theme;
+    cx.help_look(
+        crate::kit::zonda_tooltip_style(
+            &s.kit,
+            rune_kit_core::TooltipAppearance::Compact,
+        )
+        .help_look(),
+    );
     let widths = s.layout.resolved_widths();
     let [left_slot, center_slot, right_slot] = s.layout.pane_order();
+    let mut overlays: Vec<El> = Vec::new();
 
     let body = row()
         .key("workspace-body")
@@ -6754,19 +6763,19 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
                 tx.live_only();
             }
         })
-        .child(view_slot_pane(s, left_slot, Some(widths.left)))
+        .child(view_slot_pane(s, left_slot, Some(widths.left), &mut overlays))
         .child(view_splitter(
             s,
             SplitterHandle::LeftCenter,
             widths.splitter,
         ))
-        .child(view_slot_pane(s, center_slot, None))
+        .child(view_slot_pane(s, center_slot, None, &mut overlays))
         .child(view_splitter(
             s,
             SplitterHandle::CenterRight,
             widths.splitter,
         ))
-        .child(view_slot_pane(s, right_slot, Some(widths.right)));
+        .child(view_slot_pane(s, right_slot, Some(widths.right), &mut overlays));
 
     let mut root = col()
         .key("zonda-shell-root")
@@ -6909,7 +6918,7 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         .child(body);
 
     if s.time_travel.is_open() {
-        root = root.child(view_time_travel_drawer(s));
+        root = root.child(view_time_travel_drawer(s, &mut overlays));
     }
 
     if s.export_drawer.is_open() {
@@ -6977,7 +6986,7 @@ fn view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
         root = root.child(view_command_palette_overlay(s));
     }
 
-    root
+    rune_kit_core::root(root, overlays)
 }
 
 /// Launches the native 120Hz `anomalyco/rune` Zonda desktop shell (or headless tooling run).
