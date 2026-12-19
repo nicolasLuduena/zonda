@@ -1,9 +1,28 @@
-use rune::{El, Spring, Tx, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit_core::{
+    Button, CalloutVariant, ControlSize, ListRow, ScrollBar, Switch,
+};
 
 use crate::i18n::FluentArgs;
+use crate::kit::{
+    zonda_button_quiet, zonda_button_secondary, zonda_callout_banner, zonda_scroll_bar_style,
+};
 use crate::shell::ShellState;
 use crate::skills::{SkillToggleScope, allocate_unique_skill_key_segments};
 use crate::theme::DirectionCTheme;
+
+fn ellipsize_button(button: Button, label: String, color: Option<Color>) -> Button {
+    button.label_with(move |font, ink| {
+        text(label)
+            .min_w(0.0)
+            .truncate()
+            .font(font)
+            .color(match color {
+                Some(color) => color,
+                None => ink,
+            })
+    })
+}
 
 /// Renders the Left Sidebar Skills panel: the persistence scope switch and manual Reload control
 /// on one line, then each Skill with its enable/disable switch and its localized provenance
@@ -24,31 +43,13 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
     let reload_tooltip = s.catalog.lookup("skills-reload-tooltip");
     let can_reload = is_connected && !reloading;
 
-    let mut reload_btn = el()
-        .key("btn-reload-skills")
-        .role("button")
-        .label(reload_label.clone())
-        .help(reload_tooltip)
-        .focusable(can_reload)
-        .h(24.0)
-        .px(8.0)
-        .fill(t.bg_surface)
-        .hover_fill(if can_reload {
-            t.bg_surface_hover
-        } else {
-            t.bg_surface
-        })
-        .center()
-        .motion(Spring::NONE)
-        .child(
-            text(reload_label)
-                .font(DirectionCTheme::sans(11.5, 500.0))
-                .color(if can_reload {
-                    t.text_secondary
-                } else {
-                    t.text_muted
-                }),
-        );
+    let mut reload_btn = ellipsize_button(
+        zonda_button_quiet(reload_label.clone(), &s.kit),
+        reload_label,
+        (!can_reload).then_some(t.text_muted),
+    )
+    .help(reload_tooltip)
+    .disabled(!can_reload);
 
     if can_reload {
         reload_btn = reload_btn.on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -56,6 +57,12 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             s.trigger_reload_plugins();
         });
     }
+
+    let reload_btn = reload_btn
+        .build(&s.kit)
+        .key("btn-reload-skills")
+        .shrink()
+        .min_w(0.0);
 
     let active_scope = s.skills_panel.toggle_scope();
     let global_label = s.catalog.lookup(SkillToggleScope::Global.label_key());
@@ -66,82 +73,47 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
     let global_selected = active_scope == SkillToggleScope::Global;
     let project_selected = active_scope == SkillToggleScope::Project && has_project;
 
-    let scope_global_btn = el()
-        .key("btn-skills-scope-global")
-        .role("button")
-        .label(global_label.clone())
-        .help(global_tip)
-        .focusable(true)
-        .focus_selected(global_selected)
-        .shrink()
-        .h(24.0)
-        .px(8.0)
-        .fill(if global_selected {
-            t.bg_surface_raised
-        } else {
-            t.bg_surface
-        })
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
-        .on_press(|s: &mut ShellState, tx: &mut Tx| {
-            tx.instant();
-            s.set_skills_toggle_scope(SkillToggleScope::Global);
-        })
-        .child(
-            text(global_label)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(
-                    11.5,
-                    if global_selected { 600.0 } else { 500.0 },
-                ))
-                .color(if global_selected {
-                    t.accent_amber
-                } else {
-                    t.text_secondary
-                }),
-        );
-
-    let project_fill = if project_selected {
-        t.bg_surface_raised
+    let scope_global_base = if global_selected {
+        zonda_button_secondary(global_label.clone(), &s.kit)
     } else {
-        t.bg_surface
+        zonda_button_quiet(global_label.clone(), &s.kit)
     };
-    let mut scope_project_btn = el()
-        .key("btn-skills-scope-project")
-        .role("button")
-        .label(project_label.clone())
-        .help(project_tip)
-        .focusable(has_project)
-        .focus_selected(project_selected)
-        .shrink()
-        .h(24.0)
-        .px(8.0)
-        .fill(project_fill)
-        .hover_fill(if has_project {
-            t.bg_surface_hover
-        } else {
-            project_fill
-        })
-        .center()
-        .motion(Spring::NONE)
-        .child(
-            text(project_label)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(
-                    11.5,
-                    if project_selected { 600.0 } else { 500.0 },
-                ))
-                .color(if project_selected {
-                    t.accent_amber
-                } else if has_project {
-                    t.text_secondary
-                } else {
-                    t.text_muted
-                }),
-        );
+    let scope_global_btn = ellipsize_button(
+        scope_global_base,
+        global_label,
+        global_selected.then_some(t.accent_amber),
+    )
+    .help(global_tip)
+    .pressed(global_selected)
+    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+        tx.instant();
+        s.set_skills_toggle_scope(SkillToggleScope::Global);
+    })
+    .build(&s.kit)
+    .key("btn-skills-scope-global")
+    .shrink()
+    .min_w(0.0);
+
+    let scope_project_base = if project_selected {
+        zonda_button_secondary(project_label.clone(), &s.kit)
+    } else {
+        zonda_button_quiet(project_label.clone(), &s.kit)
+    };
+    let scope_project_color = if project_selected {
+        Some(t.accent_amber)
+    } else if has_project {
+        None
+    } else {
+        Some(t.text_muted)
+    };
+    let mut scope_project_btn = ellipsize_button(
+        scope_project_base,
+        project_label,
+        scope_project_color,
+    )
+    .help(project_tip)
+    .pressed(project_selected)
+    .disabled(!has_project);
 
     if has_project {
         scope_project_btn = scope_project_btn.on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -150,11 +122,18 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
         });
     }
 
+    let scope_project_btn = scope_project_btn
+        .build(&s.kit)
+        .key("btn-skills-scope-project")
+        .shrink()
+        .min_w(0.0);
+
     let scope_bar = row()
         .key("skills-scope-bar")
         .grow(1.0)
         .min_w(0.0)
         .items_center()
+        .gap(2.0)
         .child(scope_global_btn)
         .child(scope_project_btn);
 
@@ -177,39 +156,19 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
         .child(header);
 
     if let Some(err_msg) = s.skills_panel.error_message() {
-        panel = panel.child(
-            el().key("skills-error-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(t.status_error_soft)
-                .child(
-                    text(err_msg.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "skills-error-banner",
+            CalloutVariant::Danger,
+            err_msg.to_string(),
+            &s.kit,
+        ));
     } else if let Some(notice) = s.skills_panel.status_notice() {
-        panel = panel.child(
-            el().key("skills-status-notice")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(t.status_ok_soft)
-                .child(
-                    text(notice.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "skills-status-notice",
+            CalloutVariant::Success,
+            notice.to_string(),
+            &s.kit,
+        ));
     }
 
     let warning_count = s.skills_panel.warning_count();
@@ -217,22 +176,12 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
         let mut warn_args = FluentArgs::new();
         warn_args.set("count", warning_count as i64);
         let warn_text = s.catalog.lookup_args("skills-warnings-count", &warn_args);
-        panel = panel.child(
-            el().key("skills-warnings-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(t.accent_amber_soft)
-                .child(
-                    text(warn_text)
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "skills-warnings-banner",
+            CalloutVariant::Warning,
+            warn_text,
+            &s.kit,
+        ));
     }
 
     let skills = s.skills_panel.skills();
@@ -264,6 +213,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
         .key("skills-list")
         .w_full()
         .min_w(0.0)
+        .max_h(360.0)
         .gap(8.0);
 
     for (skill, seg) in skills.iter().zip(segments) {
@@ -291,50 +241,21 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
 
         // The switch reads as on while the Skill is enabled, and as unavailable while its change
         // is being saved.
-        let (toggle_fill, toggle_fg) = if is_pending {
-            (t.bg_surface, t.text_muted)
-        } else if skill.enabled {
-            (t.bg_surface_raised, t.text_primary)
-        } else {
-            (t.bg_surface, t.text_muted)
-        };
-
-        let mut toggle_btn = row()
-            .key(format!("skill-toggle-{seg}"))
-            .role("switch")
-            .label(toggle_text.clone())
-            .help(toggle_tip)
-            .focusable(can_toggle)
-            .focus_selected(skill.enabled)
-            .h(24.0)
-            .px(8.0)
-            .fill(toggle_fill)
-            .hover_fill(if can_toggle {
-                t.bg_surface_hover
-            } else {
-                toggle_fill
-            })
-            .items_center()
-            .motion(Spring::NONE)
-            // Keyed placeholder kept in the element tree; it draws nothing.
-            .child(
-                el().key(format!("skill-toggle-dot-{seg}"))
-                    .size(0.0, 0.0)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(toggle_text)
-                    .font(DirectionCTheme::sans(11.0, 500.0))
-                    .color(toggle_fg),
-            );
-
+        let mut toggle = Switch::new(skill.enabled)
+            .label(toggle_text)
+            .flat()
+            .disabled(!can_toggle);
         if can_toggle {
             let toggle_skill_id = skill.id.clone();
-            toggle_btn = toggle_btn.on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            toggle = toggle.on_toggle_tx(move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
                 s.trigger_toggle_skill(toggle_skill_id.clone());
             });
         }
+        let toggle_btn = toggle
+            .build(&s.kit)
+            .key(format!("skill-toggle-{seg}"))
+            .help(toggle_tip);
 
         let title_row = row()
             .key(format!("skill-title-row-{seg}"))
@@ -344,7 +265,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             .justify_between()
             .gap(6.0)
             .child(
-                text(display_name)
+                text(display_name.clone())
                     .key(format!("skill-name-{seg}"))
                     .grow(1.0)
                     .min_w(0.0)
@@ -355,17 +276,19 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
                     } else {
                         t.text_muted
                     }),
-            )
-            .child(toggle_btn);
+            );
 
         let provenance_label = s.catalog.lookup(skill.source.badge_key());
-        let provenance_badge = el().key(format!("skill-source-{seg}")).shrink().child(
-            text(provenance_label)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(11.0, 400.0))
-                .color(t.text_muted),
-        );
+        let provenance_badge = el()
+            .key(format!("skill-source-{seg}"))
+            .shrink()
+            .child(
+                text(provenance_label)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.0, 400.0))
+                    .color(t.text_muted),
+            );
 
         let meta_row = row()
             .key(format!("skill-meta-row-{seg}"))
@@ -374,15 +297,26 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             .items_center()
             .child(provenance_badge);
 
-        let entry = col()
-            .key(format!("skill-item-{seg}"))
+        let title_block = col()
             .w_full()
             .min_w(0.0)
+            .gap(2.0)
             .child(title_row)
             .child(meta_row);
 
+        let entry = ListRow::new(display_name)
+            .key(format!("skill-item-{seg}"))
+            .control_size(ControlSize::Small)
+            .title_with(move |_font, _ink| title_block)
+            .trailing(toggle_btn)
+            .build(&s.kit);
+
         list_col = list_col.child(entry);
     }
+
+    let list_col = list_col
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
 
     panel.child(list_col)
 }
