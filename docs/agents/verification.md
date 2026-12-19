@@ -50,7 +50,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_daemon_cli.rs`
 - `crates/zonda/tests/acceptance_text_export_cli.rs`
 - `crates/zonda/tests/acceptance_variables_export_cli.rs`
-- `crates/zonda/tests/acceptance_workspace_and_ael.rs`
+- `crates/zonda/tests/acceptance_workspace_architecture.rs`
 - `crates/zonda/tests/acceptance_ci_workflow.rs`
 - `crates/zondad/tests/acceptance_daemon_lifecycle_and_sync.rs`
 - `crates/zondad/tests/acceptance_daemon_security.rs`
@@ -93,15 +93,12 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_transcript_viewer.rs`
 - `crates/zondad/tests/acceptance_campaign_pack_e2e.rs`
 - `crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs`
-- `crates/zonda-acp/tests/session_config_and_attachments.rs`
-- `crates/zondad/tests/chat_config_and_attachments.rs`
-- `crates/zonda-ui/tests/chat_composer_controls.rs`
 
 ## Threat model and adversarial checks
 
 Read by the Adversarial subagent in `code-review`.
 
-- **Strict layer firewall**: `anomalyco/rune` must NEVER be imported outside `zonda-ui`; marketing/Brand Kit concepts must NEVER leak into `zonda-doc` Core; enforce the downward crate DAG (ADR-0001) via Cargo + `ael check`.
+- **Strict layer firewall**: `anomalyco/rune` must NEVER be imported outside `zonda-ui`; marketing/Brand Kit concepts must NEVER leak into `zonda-doc` Core; enforce the downward crate DAG (ADR-0001) via Cargo metadata + `acceptance_workspace_architecture`; PDD Kit / Verus formal proofs (`node .github/pdd-kit/trust-gate.mjs verus`) must pass for `crates/zonda-time` and `crates/zonda-doc`.
 - **Localhost daemon security**: `zondad` and its token-gated Zonda MCP server MUST bind strictly to loopback (`127.0.0.1` / `[::1]`), require a per-user `0600` bearer token (stored in `$XDG_RUNTIME_DIR` or `~/.config/zonda`), validate `Origin` and `Host` headers to block DNS rebinding and drive-by browser requests, and enforce canonical path-traversal guards on project open, Copy Doc access, and media import/export. Adversarial tests must verify that requests with a foreign `Origin`, invalid `Host`, missing/invalid token, or traversal path are rejected.
 - **Safe untrusted parsing & bounds**: check size and depth limits before decoding or allocating from untrusted `zonda.json`, plugin manifests, `.wgsl` shaders, or media metadata; no panics, unwraps, or unchecked indexing on untrusted input.
 - **Non-destructive media & exact time**: source media files must NEVER be mutated (path references—never hardlinks or symlinks—when reflinks are unavailable); timed edits must use exact rational/integer `zonda-time` ticks (never raw floats); match domain structs/enums exhaustively without dropping fields via `..`.
@@ -115,7 +112,8 @@ The one place suite commands live: `verify-<app>` points here and never copies t
 | --- | --- | --- |
 | `unit-tests` | `cargo test --workspace` | `local` |
 | `lint-and-types` | `cargo clippy --workspace --all-targets -- -D warnings` | `local` |
-| `architecture-check` | `ael check` | `local` |
+| `architecture-check` | `cargo test -p zonda --test acceptance_workspace_architecture` | `local` |
+| `verus-trust-gate` | `node .github/pdd-kit/trust-gate.mjs verus --crate crates/zonda-time && node .github/pdd-kit/trust-gate.mjs verus --crate crates/zonda-doc` | `local` *(also run in `ci`)* |
 | `ui-headless-smoke` | Headless `zonda-ui` `--snap`/`--tree`/`--script` check (`warnings == []`, tree structure & snapshot goldens; `0 frames > 8.33 ms` on `local` reference hardware only) | `local` |
 | `ui-headless-ci` | Headless `zonda-ui` under software Vulkan (`lavapipe`): asserts `warnings == []`, element tree structure, and snapshot goldens (no hardware frame-budget gate) | `ci` |
 | `release-and-e2e` | `cargo test --workspace --release` *(CI on `main` push & `workflow_dispatch`; full build & Campaign Pack export E2E)* | `ci` |

@@ -263,12 +263,219 @@ async fn a_missing_npm_and_the_mock_agent_are_named_as_such() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn is_musl_linux() -> bool {
+    cfg!(target_env = "musl")
+        || Path::new("/etc/alpine-release").exists()
+        || fs::read_dir("/lib")
+            .ok()
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|s| s.starts_with("ld-musl-") && s.ends_with(".so.1"))
+                })
+            })
+            .unwrap_or(false)
+}
+
+/// The primary optional-dependency sub-package directory `@opencode/cli` unpacks on this target,
+/// plus a secondary lower-priority candidate when one exists (to verify tie-breaking).
+fn current_opencode_platform_pkgs() -> Option<(&'static str, Option<&'static str>)> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let musl = is_musl_linux();
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        Some(match (musl, avx2) {
+            (false, true) => ("cli-linux-x64", Some("cli-linux-x64-baseline")),
+            (false, false) => ("cli-linux-x64-baseline", Some("cli-linux-x64-baseline-musl")),
+            (true, true) => ("cli-linux-x64-musl", Some("cli-linux-x64-baseline-musl")),
+            (true, false) => ("cli-linux-x64-baseline-musl", Some("cli-linux-x64-baseline")),
+        })
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some(if is_musl_linux() {
+            ("cli-linux-arm64-musl", Some("cli-linux-arm64"))
+        } else {
+            ("cli-linux-arm64", Some("cli-linux-arm64-musl"))
+        })
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(("cli-darwin-arm64", Some("cli-darwin-x64-baseline")))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some(if std::arch::is_x86_feature_detected!("avx2") {
+            ("cli-darwin-x64", Some("cli-darwin-x64-baseline"))
+        } else {
+            ("cli-darwin-x64-baseline", None)
+        })
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+    )))]
+    {
+        None
+    }
+}
+
+/// Mimics `npm install @opencode/cli --ignore-scripts`: records npm args, unpacks the
+/// un-postinstalled stub at `node_modules/.bin/opencode`, and unpacks the given platform packages
+/// under `node_modules/@opencode/<pkg>/bin/opencode`.
+fn providing_opencode_npm(dir: &Path, platform_pkgs: &[&str]) -> PathBuf {
+    let record = dir.join("npm-call");
+    let mut script = format!(
+        "{{ pwd; cat package.json; printf '%s\\n' \"$@\"; }} > '{record}'\n\
+         mkdir -p node_modules/.bin node_modules/@opencode/cli/bin\n\
+         printf '#!/bin/sh\\necho \"postinstall script was not run\" >&2\\nexit 1\\n' > node_modules/@opencode/cli/bin/opencode.exe\n\
+         chmod +x node_modules/@opencode/cli/bin/opencode.exe\n\
+         ln -s ../@opencode/cli/bin/opencode.exe node_modules/.bin/opencode\n",
+        record = record.display(),
+    );
+    for pkg in platform_pkgs {
+        script.push_str(&format!(
+            "mkdir -p node_modules/@opencode/{pkg}/bin\n\
+             printf '#!/bin/sh\\nexit 0\\n' > node_modules/@opencode/{pkg}/bin/opencode\n\
+             chmod +x node_modules/@opencode/{pkg}/bin/opencode\n"
+        ));
+    }
+    fake_npm(dir, &script)
+}
+
+#[tokio::test]
+async fn opencode_resolves_its_platform_binary_under_ignore_scripts_and_launches_with_acp_subcommand() {
+    let Some((primary_pkg, secondary_pkg)) = current_opencode_platform_pkgs() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let agents = tmp.path().join("agents");
+    // Unpack both primary and secondary candidates (as npm does on x64 hosts) to verify precedence.
+    let mut pkgs = vec![primary_pkg];
+    if let Some(secondary) = secondary_pkg {
+        pkgs.push(secondary);
+    }
+    let npm = providing_opencode_npm(tmp.path(), &pkgs);
+
+    let program = install_managed_agent(&agents, AgentProfileKind::OpenCode, Some(&npm), TIMEOUT)
+        .await
+        .expect("install opencode");
+    let expected = agents.join(format!(
+        "opencode/2.6.4/node_modules/@opencode/{primary_pkg}/bin/opencode"
+    ));
+    assert_eq!(program, expected);
+    assert!(program.is_file());
+    assert_eq!(
+        managed_agent_program(&agents, AgentProfileKind::OpenCode),
+        Some(expected.clone())
+    );
+
+    // Verify exact npm argv passed for @opencode/cli@2.6.4 with --ignore-scripts.
+    let record = fs::read_to_string(tmp.path().join("npm-call")).expect("npm was called");
+    let mut lines = record.lines();
+    let cwd = lines.next().expect("cwd line");
+    assert!(
+        cwd.contains("/agents/opencode/.staging-2.6.4-"),
+        "npm ran in {cwd}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("{\"name\":\"zonda-managed-agent\",\"private\":true}")
+    );
+    assert_eq!(
+        lines.collect::<Vec<_>>(),
+        [
+            "install",
+            "@opencode/cli@2.6.4",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--loglevel=error",
+        ]
+    );
+
+    let profile =
+        AgentProfile::for_kind_in(AgentProfileKind::OpenCode, Some(&agents)).expect("profile");
+    assert_eq!(profile.program, expected);
+    assert_eq!(profile.args, ["acp"]);
+    assert_eq!(profile.locate_program(), Some(expected));
+}
+
+#[tokio::test]
+async fn opencode_install_rejects_escaping_symlink_binary() {
+    let Some((primary_pkg, _)) = current_opencode_platform_pkgs() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let agents = tmp.path().join("agents");
+    let outside = tmp.path().join("outside-opencode");
+    fs::write(&outside, "#!/bin/sh\nexit 0\n").expect("write outside");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod outside");
+
+    let npm = fake_npm(
+        tmp.path(),
+        &format!(
+            "mkdir -p node_modules/@opencode/{primary_pkg}/bin\n\
+             ln -s '{}' node_modules/@opencode/{primary_pkg}/bin/opencode",
+            outside.display()
+        ),
+    );
+
+    let err = install_managed_agent(&agents, AgentProfileKind::OpenCode, Some(&npm), TIMEOUT)
+        .await
+        .expect_err("escaping symlink must be rejected");
+    assert!(
+        matches!(
+            err,
+            AgentInstallError::BinMissing {
+                bin: "opencode",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        managed_agent_program(&agents, AgentProfileKind::OpenCode),
+        None
+    );
+}
+
+#[tokio::test]
+async fn opencode_install_with_only_the_postinstall_stub_is_rejected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let agents = tmp.path().join("agents");
+    // Unpacks only the stub under node_modules/.bin/opencode, without any platform package.
+    let npm = providing_npm(tmp.path(), "opencode");
+
+    let err = install_managed_agent(&agents, AgentProfileKind::OpenCode, Some(&npm), TIMEOUT)
+        .await
+        .expect_err("stub-only opencode install must not be promoted");
+    assert!(
+        matches!(
+            err,
+            AgentInstallError::BinMissing {
+                bin: "opencode",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        managed_agent_program(&agents, AgentProfileKind::OpenCode),
+        None
+    );
+}
+
 #[test]
 fn every_real_agent_has_a_pinned_release() {
     for kind in [
         AgentProfileKind::ClaudeCode,
         AgentProfileKind::GeminiCli,
         AgentProfileKind::Codex,
+        AgentProfileKind::OpenCode,
     ] {
         let package = managed_agent_package(kind).expect("pinned package");
         let spec = package.spec();

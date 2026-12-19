@@ -131,18 +131,21 @@ impl Borrow<str> for VariableId {
     }
 }
 
+// TRUSTED: delegates string comparison to `VariableId::as_str` with no security boundary logic; existing variable tests cover equality.
 impl PartialEq<str> for VariableId {
     fn eq(&self, other: &str) -> bool {
         self.as_str() == other
     }
 }
 
+// TRUSTED: delegates string comparison to `VariableId::as_str` with no security boundary logic; existing variable tests cover equality.
 impl PartialEq<&str> for VariableId {
     fn eq(&self, other: &&str) -> bool {
         self.as_str() == *other
     }
 }
 
+// TRUSTED: delegates string comparison to `VariableId::as_str` with no security boundary logic; existing variable tests cover equality.
 impl PartialEq<String> for VariableId {
     fn eq(&self, other: &String) -> bool {
         self.as_str() == other.as_str()

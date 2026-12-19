@@ -46,7 +46,7 @@ fn npm_providing_mock_agent(dir: &Path, bin: &str) -> PathBuf {
     fs::write(
         &path,
         format!(
-            "#!/bin/sh\nmkdir -p node_modules/.bin\nln -s '{}' node_modules/.bin/{bin}\n",
+            "#!/bin/sh\nmkdir -p node_modules/.bin\nprintf '#!/bin/sh\\nexec \"{}\" \"$@\"\\n' > node_modules/.bin/{bin}\nchmod +x node_modules/.bin/{bin}\n",
             mock.display()
         ),
     )
@@ -95,6 +95,77 @@ async fn installing_an_agent_makes_it_ready_and_it_is_launched_from_zondas_folde
             &ChatAgentStatusRequest {
                 project_dir: project.to_string_lossy().into_owned(),
                 profile: AgentProfileKind::ClaudeCode,
+                program: None,
+                args: None,
+            },
+        )
+        .await;
+    assert_eq!(checked.state, ChatAgentState::Ready, "{checked:?}");
+    assert_eq!(checked.program, program.to_string_lossy());
+}
+
+#[tokio::test]
+async fn installing_opencode_uses_its_platform_binary_and_reaches_ready() {
+    let tmp = TempDir::new().expect("tempdir");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).expect("project dir");
+    let agents = tmp.path().join("agents");
+    let mock = ensure_mock_acp_binary();
+
+    let platform_pkg = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "cli-linux-x64-baseline"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "cli-linux-arm64"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "cli-darwin-arm64"
+    } else {
+        "cli-darwin-x64-baseline"
+    };
+
+    // Fake npm mimics `@opencode/cli --ignore-scripts`: a failing stub at `.bin/opencode` and the
+    // real executable (here a wrapper around `zonda-mock-acp` that asserts the `acp` subcommand)
+    // inside `node_modules/@opencode/<platform_pkg>/bin/opencode`.
+    let fake_npm = tmp.path().join("fake-npm");
+    fs::write(
+        &fake_npm,
+        format!(
+            "#!/bin/sh\n\
+             mkdir -p node_modules/.bin node_modules/@opencode/{platform_pkg}/bin\n\
+             printf '#!/bin/sh\\necho \"postinstall script was not run\" >&2\\nexit 1\\n' > node_modules/.bin/opencode\n\
+             chmod +x node_modules/.bin/opencode\n\
+             printf '#!/bin/sh\\n[ \"$1\" = \"acp\" ] || exit 2\\nexec \"{}\"\\n' > node_modules/@opencode/{platform_pkg}/bin/opencode\n\
+             chmod +x node_modules/@opencode/{platform_pkg}/bin/opencode\n",
+            mock.display()
+        ),
+    )
+    .expect("write fake npm");
+    fs::set_permissions(&fake_npm, fs::Permissions::from_mode(0o755)).expect("chmod fake npm");
+
+    let chats = ChatManager::new()
+        .with_agents_dir(agents.clone())
+        .with_npm_program(fake_npm);
+
+    let installed = chats
+        .install_agent(
+            &project,
+            &install_request(&project, AgentProfileKind::OpenCode),
+        )
+        .await;
+    let program = agents.join(format!(
+        "opencode/2.6.4/node_modules/@opencode/{platform_pkg}/bin/opencode"
+    ));
+    assert_eq!(installed.state, ChatAgentState::Ready, "{installed:?}");
+    assert_eq!(installed.profile, AgentProfileKind::OpenCode);
+    assert_eq!(installed.program, program.to_string_lossy());
+    assert!(installed.agent_name.is_some());
+    assert_eq!(installed.package, None);
+
+    let checked = chats
+        .agent_status(
+            &project,
+            &ChatAgentStatusRequest {
+                project_dir: project.to_string_lossy().into_owned(),
+                profile: AgentProfileKind::OpenCode,
                 program: None,
                 args: None,
             },

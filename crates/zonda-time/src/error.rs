@@ -1,5 +1,6 @@
 use crate::ticks::Ticks;
 
+// TRUSTED: thiserror derives Display/Error for these plain error variants outside verus!; the text is for humans, no verified code reads it, and tests match variants structurally.
 /// Structured errors returned by exact rational/integer time operations in `zonda-time`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TimeError {

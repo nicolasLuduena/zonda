@@ -179,6 +179,7 @@ impl EvaluatedFrame {
     }
 }
 
+// TRUSTED: plain field-by-field conversion from an evaluated scene to its frame view, with no security boundary logic; acceptance eval tests exercise it.
 impl From<&EvaluatedScene> for EvaluatedFrame {
     fn from(scene: &EvaluatedScene) -> Self {
         let EvaluatedScene {

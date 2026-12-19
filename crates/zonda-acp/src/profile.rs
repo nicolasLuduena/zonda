@@ -17,6 +17,8 @@ pub enum AgentProfileKind {
     ClaudeCode,
     GeminiCli,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
     Mock,
 }
 
@@ -26,6 +28,7 @@ impl AgentProfileKind {
             Self::ClaudeCode => "claude-code",
             Self::GeminiCli => "gemini-cli",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
             Self::Mock => "mock",
         }
     }
@@ -45,10 +48,11 @@ impl FromStr for AgentProfileKind {
             "claude-code" => Ok(Self::ClaudeCode),
             "gemini-cli" => Ok(Self::GeminiCli),
             "codex" => Ok(Self::Codex),
+            "opencode" => Ok(Self::OpenCode),
             "mock" => Ok(Self::Mock),
             _ => Err(AcpError::InvalidProfile {
                 field: "kind",
-                reason: "expected one of claude-code, gemini-cli, codex, or mock",
+                reason: "expected one of claude-code, gemini-cli, codex, opencode, or mock",
             }),
         }
     }
@@ -74,7 +78,8 @@ impl AgentProfile {
     /// Returns the default OS argv profile for a supported ACP agent harness.
     ///
     /// Claude Code and Codex do not speak ACP themselves: each is driven through its adapter
-    /// (`claude-agent-acp`, `codex-acp`). Gemini CLI speaks it natively under `--acp`.
+    /// (`claude-agent-acp`, `codex-acp`). Gemini CLI speaks it natively under `--acp`, and
+    /// OpenCode speaks it natively under `acp`.
     ///
     /// The release Zonda installed under `agents_dir` wins, since it is the one Zonda pins.
     /// Otherwise the first launch candidate found on `PATH` is used, and when none is installed
@@ -87,7 +92,8 @@ impl AgentProfile {
             AgentProfileKind::Mock => (find_mock_acp_binary()?, Vec::new()),
             AgentProfileKind::ClaudeCode
             | AgentProfileKind::GeminiCli
-            | AgentProfileKind::Codex => {
+            | AgentProfileKind::Codex
+            | AgentProfileKind::OpenCode => {
                 let managed = agents_dir.and_then(|dir| {
                     let program = managed_agent_program(dir, kind)?;
                     let package = managed_agent_package(kind)?;
@@ -241,6 +247,10 @@ fn launch_candidates(kind: AgentProfileKind) -> &'static [LaunchCandidate] {
         AgentProfileKind::Codex => &[LaunchCandidate {
             program: "codex-acp",
             args: &[],
+        }],
+        AgentProfileKind::OpenCode => &[LaunchCandidate {
+            program: "opencode",
+            args: &["acp"],
         }],
         AgentProfileKind::Mock => &[],
     }
