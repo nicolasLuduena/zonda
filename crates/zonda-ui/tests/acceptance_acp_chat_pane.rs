@@ -491,7 +491,7 @@ fn launch_config_parses_chat_cli_flags_safely() {
     let bad_cfg = LaunchConfig::from_extra_args(&bad_args);
     assert_eq!(bad_cfg.chat_profile, None);
 
-    assert_eq!(ChatAgentProfile::ALL.len(), 4);
+    assert_eq!(ChatAgentProfile::ALL.len(), 5);
     for profile in ChatAgentProfile::ALL {
         assert_eq!(
             ChatAgentProfile::from_cli_arg(profile.as_str()),
