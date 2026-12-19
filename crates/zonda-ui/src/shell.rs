@@ -5603,7 +5603,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
                 .fill(t.status_error_soft)
                 .items_center()
                 .gap(8.0)
-                .child(
+                .child(crate::kit::zonda_selectable(
                     text(err_msg.clone())
                         .grow(1.0)
                         .min_w(0.0)
@@ -5611,7 +5611,8 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
                         .wrap()
                         .font(DirectionCTheme::sans(12.0, 500.0))
                         .color(t.text_primary),
-                )
+                    &s.kit,
+                ))
                 .child(
                     el().key("shell-error-banner-dismiss")
                         .role("button")

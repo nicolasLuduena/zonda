@@ -18,7 +18,7 @@ use crate::daemon::ExportJobRecord;
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
-    zonda_kit, zonda_scroll_bar_style,
+    zonda_kit, zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::theme::DirectionCTheme;
 
@@ -1225,26 +1225,29 @@ fn view_jobs_section<S: 'static>(
             .min_w(0.0)
             .items_center()
             .gap(8.0)
-            .child(
+            .child(zonda_selectable(
                 text(job.deliverable_name.clone())
                     .grow(1.0)
                     .min_w(0.0)
                     .truncate()
                     .font(DirectionCTheme::sans(12.0, 600.0))
                     .color(t.text_primary),
-            )
-            .child(
+                kit,
+            ))
+            .child(zonda_selectable(
                 text(format_tag)
                     .font(DirectionCTheme::mono_tabular(10.5, 500.0))
                     .color(t.text_muted),
-            )
+                kit,
+            ))
             .child(
                 el().key(format!("export-job-state-{idx}"))
-                    .child(
+                    .child(zonda_selectable(
                         text(state_label)
                             .font(DirectionCTheme::sans(11.0, 600.0))
                             .color(state_color),
-                    ),
+                        kit,
+                    )),
             );
 
         let mut progress_row = row()
@@ -1254,7 +1257,7 @@ fn view_jobs_section<S: 'static>(
             .items_center()
             .justify_between()
             .gap(8.0)
-            .child(
+            .child(zonda_selectable(
                 text(progress_label)
                     .key(format!("export-job-progress-{idx}"))
                     .grow(1.0)
@@ -1262,7 +1265,8 @@ fn view_jobs_section<S: 'static>(
                     .truncate()
                     .font(DirectionCTheme::mono_tabular(10.5, 500.0))
                     .color(t.text_secondary),
-            );
+                kit,
+            ));
 
         if !job.progress.is_terminal() {
             let job_id_cancel = job.job_id.clone();
@@ -1294,6 +1298,7 @@ fn view_jobs_section<S: 'static>(
             .w_full()
             .min_w(0.0)
             .gap(4.0)
+            .selection_group(true)
             .child(top_row)
             .child(progress_row)
             .child(progress_bar);
@@ -1332,6 +1337,7 @@ fn view_jobs_section<S: 'static>(
                 .build(kit)
                 .key(btn_key);
 
+                let selection_color = kit.selection();
                 let output_row = ListRow::new(display_path)
                     .control_size(ControlSize::Small)
                     .title_with(move |_font, _ink| {
@@ -1342,6 +1348,8 @@ fn view_jobs_section<S: 'static>(
                             .truncate()
                             .font(DirectionCTheme::mono_tabular(10.5, 500.0))
                             .color(t.text_secondary)
+                            .selectable(true)
+                            .selection_color(selection_color)
                     })
                     .trailing(reveal_btn)
                     .build(kit);

@@ -22,7 +22,7 @@ use crate::chat::{
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_danger, zonda_button_primary, zonda_button_quiet, zonda_button_secondary,
-    zonda_callout_banner, zonda_markdown_style, zonda_scroll_bar_style,
+    zonda_callout_banner, zonda_markdown_style, zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::theme::DirectionCTheme;
 
@@ -1071,7 +1071,7 @@ fn view_permission_prompt<S: ChatHost>(
                 question,
                 kit,
             )
-            .child(
+            .child(zonda_selectable(
                 text(action)
                     .key("chat-permission-action")
                     .w_full()
@@ -1079,7 +1079,8 @@ fn view_permission_prompt<S: ChatHost>(
                     .wrap()
                     .font(DirectionCTheme::sans(12.0, 400.0).lh(17.0))
                     .color(t.text_primary),
-            )
+                kit,
+            ))
             .child(options),
         )
 }
@@ -1090,6 +1091,7 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
     /// Shared label gutter so the agent and skills lines align.
     const CONTEXT_LABEL_W: f32 = 72.0;
     let t = s.chat_theme();
+    let kit = s.chat_kit();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
     let active_profile = chat.active_profile();
@@ -1233,7 +1235,7 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
         for skill in pair {
             let safe_id = disambiguate_element_key(&mut used_skill_keys, &skill.id, skill_global_idx);
             skill_global_idx = skill_global_idx.saturating_add(1);
-            skill_row = skill_row.child(
+            skill_row = skill_row.child(zonda_selectable(
                 text(skill.name.clone())
                     .key(format!("chat-skill-badge-{safe_id}"))
                     .grow(1.0)
@@ -1241,7 +1243,8 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
                     .truncate()
                     .font(DirectionCTheme::sans(11.5, 400.0))
                     .color(t.text_secondary),
-            );
+                &kit,
+            ));
         }
         skills_col = skills_col.child(skill_row);
     }
@@ -1255,6 +1258,7 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
     if let Some(help) = agent_status.and_then(|status| {
         view_agent_problem::<S>(
             t,
+            &kit,
             catalog,
             &catalog.lookup(active_profile.label_key()),
             status,
@@ -1274,6 +1278,7 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
 /// again" unless an install is running. `None` when the agent is ready or being checked.
 fn view_agent_problem<S: ChatHost>(
     t: DirectionCTheme,
+    kit: &Kit,
     catalog: &I18nCatalog,
     agent_name: &str,
     status: &ChatAgentStatus,
@@ -1335,7 +1340,7 @@ fn view_agent_problem<S: ChatHost>(
         .min_w(0.0)
         .items_start()
         .gap(6.0)
-        .child(
+        .child(zonda_selectable(
             text(catalog.lookup_args(sentence_key, &args))
                 .key("chat-agent-problem-text")
                 .w_full()
@@ -1343,7 +1348,8 @@ fn view_agent_problem<S: ChatHost>(
                 .wrap()
                 .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(t.text_secondary),
-        );
+            kit,
+        ));
     if !installing {
         detail = detail.child(actions);
     }
@@ -1576,11 +1582,11 @@ fn view_messages<S: ChatHost>(
         .gap(14.0);
 
     let Some(thread) = chat.active_thread() else {
-        return list.child(view_empty_thread_card(catalog, t));
+        return list.child(view_empty_thread_card(catalog, t, kit));
     };
 
     if thread.turns.is_empty() {
-        return list.child(view_empty_thread_card(catalog, t));
+        return list.child(view_empty_thread_card(catalog, t, kit));
     }
 
     let step_keys = compute_unique_step_keys(&thread.turns);
@@ -1594,15 +1600,18 @@ fn view_messages<S: ChatHost>(
     list
 }
 
-fn view_empty_thread_card(catalog: &I18nCatalog, t: DirectionCTheme) -> El {
+fn view_empty_thread_card(catalog: &I18nCatalog, t: DirectionCTheme, kit: &Kit) -> El {
     let hint = catalog.lookup("chat-empty-thread");
-    text(hint)
-        .key("chat-thread-empty")
-        .w_full()
-        .min_w(0.0)
-        .wrap()
-        .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
-        .color(t.text_muted)
+    zonda_selectable(
+        text(hint)
+            .key("chat-thread-empty")
+            .w_full()
+            .min_w(0.0)
+            .wrap()
+            .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
+            .color(t.text_muted),
+        kit,
+    )
 }
 
 /// One conversation turn, read top to bottom: the person's prompt, the tool-call steps the agent
@@ -1631,14 +1640,15 @@ fn view_turn<S: ChatHost>(
                 .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.accent_blush),
         )
-        .child(
+        .child(zonda_selectable(
             text(turn.prompt.clone())
                 .w_full()
                 .min_w(0.0)
                 .wrap()
                 .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
                 .color(t.text_primary),
-        );
+            kit,
+        ));
     if !turn.attachments.is_empty() {
         let attachment_names = turn
             .attachments
@@ -1646,7 +1656,7 @@ fn view_turn<S: ChatHost>(
             .map(|attachment| attachment.name.as_str())
             .collect::<Vec<_>>()
             .join(" · ");
-        prompt_col = prompt_col.child(
+        prompt_col = prompt_col.child(zonda_selectable(
             text(attachment_names)
                 .key(format!("chat-turn-attachments-{turn_idx}"))
                 .w_full()
@@ -1654,7 +1664,8 @@ fn view_turn<S: ChatHost>(
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 400.0))
                 .color(t.text_muted),
-        );
+            kit,
+        ));
     }
     let prompt_header = row()
         .key(format!("chat-turn-header-{turn_idx}"))
@@ -1667,6 +1678,7 @@ fn view_turn<S: ChatHost>(
         .w_full()
         .min_w(0.0)
         .gap(8.0)
+        .selection_group(true)
         .child(prompt_header);
 
     if !turn.steps.is_empty() {
@@ -1717,8 +1729,13 @@ fn view_turn<S: ChatHost>(
                     .map(|k| k.element_key.as_str())
                     .unwrap_or(fallback_key.as_str());
                 for (preview_idx, preview) in previews.iter().enumerate() {
-                    turn_col =
-                        turn_col.child(view_preview_card(s, safe_step_id, preview_idx, preview));
+                    turn_col = turn_col.child(view_preview_card(
+                        s,
+                        kit,
+                        safe_step_id,
+                        preview_idx,
+                        preview,
+                    ));
                 }
             }
         }
@@ -1765,6 +1782,7 @@ fn view_turn<S: ChatHost>(
     if !turn.assistant_text.is_empty() {
         reply = reply.child(
             Markdown::new(turn.assistant_text.clone())
+                .selectable(true)
                 .wrap_anywhere(true)
                 .key(format!("chat-turn-markdown-{turn_idx}"))
                 .style(zonda_markdown_style(kit, &t))
@@ -1773,7 +1791,7 @@ fn view_turn<S: ChatHost>(
                 .min_w(0.0),
         );
     } else if let Some(body) = reply_body {
-        reply = reply.child(
+        reply = reply.child(zonda_selectable(
             text(body)
                 .key(format!("chat-turn-error-{turn_idx}"))
                 .w_full()
@@ -1781,7 +1799,8 @@ fn view_turn<S: ChatHost>(
                 .wrap()
                 .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
                 .color(t.status_error),
-        );
+            kit,
+        ));
     }
 
     turn_col.child(reply)
@@ -1866,7 +1885,8 @@ fn view_step_card<S: ChatHost>(
             .px(8.0)
             .py(6.0)
             .fill(t.bg_input)
-            .gap(4.0);
+            .gap(4.0)
+            .selection_group(true);
 
         if let Some(raw_in) = step.raw_input.as_ref() {
             let input_heading = catalog.lookup("chat-step-input-label");
@@ -1880,7 +1900,7 @@ fn view_step_card<S: ChatHost>(
                         .font(DirectionCTheme::sans(11.0, 600.0))
                         .color(t.text_muted),
                 )
-                .child(
+                .child(zonda_selectable(
                     text(formatted)
                         .key(format!("chat-step-input-{safe_id}"))
                         .w_full()
@@ -1888,7 +1908,8 @@ fn view_step_card<S: ChatHost>(
                         .wrap()
                         .font(DirectionCTheme::mono_tabular(9.5, 400.0).lh(13.0))
                         .color(t.text_secondary),
-                );
+                    kit,
+                ));
         }
 
         if let Some(raw_out) = step.raw_output.as_ref() {
@@ -1903,7 +1924,7 @@ fn view_step_card<S: ChatHost>(
                         .font(DirectionCTheme::sans(11.0, 600.0))
                         .color(t.text_muted),
                 )
-                .child(
+                .child(zonda_selectable(
                     text(formatted)
                         .key(format!("chat-step-output-{safe_id}"))
                         .w_full()
@@ -1911,7 +1932,8 @@ fn view_step_card<S: ChatHost>(
                         .wrap()
                         .font(DirectionCTheme::mono_tabular(9.5, 400.0).lh(13.0))
                         .color(t.text_secondary),
-                );
+                    kit,
+                ));
         }
 
         details = details.scroll_bar_styled(zonda_scroll_bar_style(kit, &t));
@@ -1927,6 +1949,7 @@ fn view_step_card<S: ChatHost>(
 /// beside it. Indented to line up with the step rows it came from.
 fn view_preview_card<S: ChatHost>(
     s: &S,
+    kit: &Kit,
     safe_step_id: &str,
     preview_idx: usize,
     preview: &RenderFramePreviewRef,
@@ -1960,13 +1983,14 @@ fn view_preview_card<S: ChatHost>(
             .size(PREVIEW_THUMB_W, 44.0)
             .fill(t.status_error_soft)
             .center()
-            .child(
+            .child(zonda_selectable(
                 text(unavailable)
                     .px(6.0)
                     .truncate()
                     .font(DirectionCTheme::sans(11.5, 500.0))
                     .color(t.text_primary),
-            )
+                kit,
+            ))
     } else {
         let loading = catalog.lookup("chat-preview-loading");
         el().key(format!("chat-preview-loading-{safe_step_id}-{preview_idx}"))
@@ -1997,6 +2021,7 @@ fn view_preview_card<S: ChatHost>(
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
+        .selection_group(true)
         .child(
             text(heading)
                 .w_full()
@@ -2007,25 +2032,27 @@ fn view_preview_card<S: ChatHost>(
         );
 
     if let Some(deliv_id) = preview.deliverable_id.as_deref() {
-        meta_col = meta_col.child(
+        meta_col = meta_col.child(zonda_selectable(
             text(deliv_id.to_string())
                 .w_full()
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::mono_tabular(11.0, 400.0))
                 .color(t.text_secondary),
-        );
+            kit,
+        ));
     }
 
     if let Some(dims) = dims_text {
-        meta_col = meta_col.child(
+        meta_col = meta_col.child(zonda_selectable(
             text(dims)
                 .w_full()
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                 .color(t.text_muted),
-        );
+            kit,
+        ));
     }
 
     row()

@@ -182,14 +182,15 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
         .items_center()
         .justify_between()
         .gap(6.0)
-        .child(
+        .child(crate::kit::zonda_selectable(
             text(tree.composition_name)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(12.0, 600.0))
                 .color(t.text_primary),
-        )
+            &s.kit,
+        ))
         .child(
             text(total_count_label)
                 .truncate()
