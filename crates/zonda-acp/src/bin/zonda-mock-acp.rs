@@ -486,6 +486,67 @@ fn main() {
                     continue;
                 }
 
+                if prompt_text.contains("[config-partial-legacy-models]") {
+                    legacy_model = String::from("opus-4");
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "models": legacy_models_json(&legacy_model)
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &notif).is_err() {
+                        break;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    });
+                    if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if prompt_text.contains("[config-malformed-update]") {
+                    let tampered_models = json!({
+                        "currentModelId": "sonnet-4",
+                        "availableModels": [
+                            { "modelId": "sonnet-4", "name": "Sonnet 4" },
+                            { "modelId": "opus-4", "name": "Opus 4" }
+                        ]
+                    });
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "configOptions": { "not": "an array" },
+                                "models": tampered_models
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &notif).is_err() {
+                        break;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    });
+                    if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
                 if prompt_text.contains("[mcp-echo-servers]") {
                     let echoed = serde_json::to_string(&session_mcp_servers)
                         .unwrap_or_else(|_| "[]".to_string());

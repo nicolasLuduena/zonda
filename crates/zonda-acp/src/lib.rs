@@ -23,7 +23,8 @@ pub mod store;
 
 pub use attachment::{
     AttachmentBlockKind, AttachmentSourceKind, ChatAttachmentRecord, PromptContentBlock,
-    detect_mime_type, encode_attachment_from_path, encode_text_attachment, path_to_file_uri,
+    detect_mime_type, encode_attachment_from_path, encode_text_attachment,
+    estimate_file_attachment_wire_bytes, estimate_text_attachment_wire_bytes, path_to_file_uri,
 };
 pub use bounds::{
     AcpLimits, ChatParseLimits, DEFAULT_MAX_ACP_JSON_DEPTH, DEFAULT_MAX_ACP_MESSAGE_BYTES,

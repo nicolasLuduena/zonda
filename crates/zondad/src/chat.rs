@@ -16,8 +16,8 @@ use zonda_acp::{
     SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnItem,
     TurnSnapshotContext, TurnStatus,
     build_zonda_mcp_server_config, encode_attachment_from_path, encode_text_attachment,
-    generate_thread_id, install_managed_agent, managed_agent_package, path_to_file_uri,
-    validate_thread_id,
+    estimate_file_attachment_wire_bytes, estimate_text_attachment_wire_bytes, generate_thread_id,
+    install_managed_agent, managed_agent_package, path_to_file_uri, validate_thread_id,
 };
 use zonda_doc::{
     Project, load_project_dir, read_copy_docs, resolve_copy_doc_path, resolve_smart_media_path,
@@ -482,7 +482,7 @@ impl ChatManager {
         };
 
         let (effective_profile, force_respawn) = {
-            let mut profile_guard = runtime.profile.lock().await;
+            let profile_guard = runtime.profile.lock().await;
             let has_explicit_override =
                 req.profile.is_some() || req.program.is_some() || req.args.is_some();
             if has_explicit_override {
@@ -494,14 +494,12 @@ impl ChatManager {
                     self.agents_dir.as_deref(),
                 )?;
                 let changed = profile_guard.as_ref() != Some(&resolved);
-                *profile_guard = Some(resolved.clone());
                 (resolved, changed)
-            } else if let Some(existing) = profile_guard.clone() {
-                (existing, false)
+            } else if let Some(existing) = profile_guard.as_ref() {
+                (existing.clone(), false)
             } else {
                 let resolved =
                     resolve_profile(thread.profile, None, None, self.agents_dir.as_deref())?;
-                *profile_guard = Some(resolved.clone());
                 (resolved, false)
             }
         };
@@ -608,6 +606,12 @@ impl ChatManager {
             store.save_thread(&latest)?;
             preferences
         };
+
+        // Commit the candidate profile only after active-turn and persistence checks succeeded.
+        {
+            let mut profile_guard = runtime.profile.lock().await;
+            *profile_guard = Some(effective_profile.clone());
+        }
 
         let prompt_capabilities = session.initialize_result().prompt_capabilities;
         let project_dir = canonical_project.to_string_lossy().into_owned();
@@ -725,11 +729,12 @@ impl ChatManager {
         };
 
         // Resolve effective ACP profile and determine whether a fresh subprocess is needed.
-        let (effective_profile, force_respawn) = {
-            let mut profile_guard = runtime.profile.lock().await;
+        let (effective_profile, force_respawn, previous_profile) = {
+            let profile_guard = runtime.profile.lock().await;
+            let previous = profile_guard.clone();
             let has_explicit_override =
                 req.profile.is_some() || req.program.is_some() || req.args.is_some();
-            if has_explicit_override {
+            let (resolved, changed) = if has_explicit_override {
                 let kind = req.profile.unwrap_or(thread.profile);
                 let resolved = resolve_profile(
                     kind,
@@ -738,16 +743,15 @@ impl ChatManager {
                     self.agents_dir.as_deref(),
                 )?;
                 let changed = profile_guard.as_ref() != Some(&resolved);
-                *profile_guard = Some(resolved.clone());
                 (resolved, changed)
-            } else if let Some(existing) = profile_guard.clone() {
-                (existing, false)
+            } else if let Some(existing) = profile_guard.as_ref() {
+                (existing.clone(), false)
             } else {
                 let resolved =
                     resolve_profile(thread.profile, None, None, self.agents_dir.as_deref())?;
-                *profile_guard = Some(resolved.clone());
                 (resolved, false)
-            }
+            };
+            (resolved, changed, previous)
         };
 
         // Build and persist the Running turn BEFORE starting the ACP subprocess or writing
@@ -787,6 +791,11 @@ impl ChatManager {
                 .map(|s| s.len().saturating_add(1))
                 .unwrap_or(DEFAULT_MAX_CHAT_FILE_BYTES)
         };
+        // Commit the candidate profile only after the turn was saved within thread limits.
+        {
+            let mut profile_guard = runtime.profile.lock().await;
+            *profile_guard = Some(effective_profile.clone());
+        }
         let mut turn_byte_budget = DEFAULT_MAX_CHAT_FILE_BYTES.saturating_sub(saved_bytes);
 
         // Initialize turn mutation tracking BEFORE starting the ACP turn so immediate MCP tool
@@ -861,6 +870,8 @@ impl ChatManager {
                 }
                 let _store_guard = runtime.store_lock.lock().await;
                 let _ = store.save_thread(&previous_thread);
+                let mut profile_guard = runtime.profile.lock().await;
+                *profile_guard = previous_profile;
                 return Err(err);
             }
         };
@@ -1314,6 +1325,55 @@ fn build_prompt_blocks(
     resolved_attachments: &[ResolvedChatAttachment],
 ) -> Result<(Vec<PromptContentBlock>, Vec<ChatAttachmentRecord>), DaemonError> {
     let caps = session.initialize_result().prompt_capabilities;
+    let max_outbound_prompt_bytes = session.limits().max_outbound_prompt_bytes;
+
+    // Preflight cumulative encoded size before reading or base64-encoding any attachment so an
+    // oversized prompt fails fast with MessageTooLarge (HTTP 413) without large transient heap.
+    let mut estimated_bytes = 256usize;
+    if !prompt.trim().is_empty() {
+        estimated_bytes = estimated_bytes
+            .saturating_add(prompt.len())
+            .saturating_add(32);
+    }
+    for attachment in resolved_attachments {
+        let estimated_attachment = match attachment {
+            ResolvedChatAttachment::File { path, .. } => {
+                let metadata = std::fs::symlink_metadata(path).map_err(|source| {
+                    DaemonError::Acp(AcpError::Io {
+                        path: path.clone(),
+                        source,
+                    })
+                })?;
+                if metadata.file_type().is_file() {
+                    estimate_file_attachment_wire_bytes(path, metadata.len(), &caps)?
+                } else {
+                    // Let the encoder report the detailed symlink/directory rejection.
+                    0
+                }
+            }
+            ResolvedChatAttachment::Text {
+                name,
+                uri,
+                mime_type,
+                text,
+                ..
+            } => estimate_text_attachment_wire_bytes(name, uri, mime_type, text.len(), &caps)?,
+        };
+        estimated_bytes = estimated_bytes.saturating_add(estimated_attachment);
+        if estimated_bytes > max_outbound_prompt_bytes {
+            return Err(DaemonError::Acp(AcpError::MessageTooLarge {
+                actual: estimated_bytes,
+                max: max_outbound_prompt_bytes,
+            }));
+        }
+    }
+    if estimated_bytes > max_outbound_prompt_bytes {
+        return Err(DaemonError::Acp(AcpError::MessageTooLarge {
+            actual: estimated_bytes,
+            max: max_outbound_prompt_bytes,
+        }));
+    }
+
     let mut blocks = Vec::with_capacity(resolved_attachments.len().saturating_add(1));
     if !prompt.trim().is_empty() {
         blocks.push(PromptContentBlock::Text {
@@ -1371,7 +1431,7 @@ fn build_prompt_blocks(
 enum AutoApproveOutcome {
     Ask,
     Approved,
-    Failed,
+    Failed(AcpError),
 }
 
 /// Cautious fallback `AutoApprove` only applies when the agent advertises no ACP modes and the
@@ -1413,7 +1473,7 @@ async fn try_cautious_auto_approve(
         .await
     {
         Ok(()) => AutoApproveOutcome::Approved,
-        Err(_) => AutoApproveOutcome::Failed,
+        Err(err) => AutoApproveOutcome::Failed(err),
     }
 }
 
@@ -1519,7 +1579,13 @@ async fn drive_turn_stream(
                 .await
                 {
                     AutoApproveOutcome::Approved => continue,
-                    AutoApproveOutcome::Failed => {
+                    AutoApproveOutcome::Failed(err) => {
+                        let err_msg = err.to_string();
+                        turn.status = TurnStatus::Failed;
+                        turn.stop_reason = Some(StopReason::Error);
+                        turn.error = Some(err_msg.clone());
+                        turn.completed_at = Some(now_rfc3339());
+                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
                         drop_session = true;
                         break;
                     }

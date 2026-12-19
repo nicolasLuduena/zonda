@@ -163,36 +163,14 @@ pub(crate) fn parse_session_update(update: &Value) -> Option<AgentEvent> {
             }))
         }
         "config_option_update" => {
-            // Ignore malformed updates that carry no usable config payload instead of wiping
-            // cached state. An explicit empty `configOptions: []` array is still a valid clear.
-            let has_config_array = obj.get("configOptions").is_some_and(Value::is_array)
-                || obj
-                    .get("config")
-                    .and_then(Value::as_object)
-                    .and_then(|config| {
-                        config.get("configOptions").or_else(|| config.get("options"))
-                    })
-                    .is_some_and(Value::is_array);
-            let has_legacy_map = obj
-                .get("models")
-                .and_then(Value::as_object)
-                .is_some_and(|models| {
-                    models
-                        .get("availableModels")
-                        .is_some_and(Value::is_array)
-                })
-                || obj
-                    .get("modes")
-                    .and_then(Value::as_object)
-                    .is_some_and(|modes| {
-                        modes.get("availableModes").is_some_and(Value::is_array)
-                    });
-            if !has_config_array && !has_legacy_map {
-                return None;
-            }
-            Some(AgentEvent::ConfigOptionsUpdated {
-                config: crate::session_config::SessionConfigState::parse_from_update(update),
-            })
+            // Ignore malformed updates (including a present-but-non-array `configOptions`
+            // key, even alongside legacy maps) instead of wiping cached state. An explicit
+            // empty `configOptions: []` array is still a valid clear.
+            let config = match crate::session_config::SessionConfigState::parse_update(update)? {
+                crate::session_config::ParsedConfigUpdate::Replace(config)
+                | crate::session_config::ParsedConfigUpdate::Merge(config) => config,
+            };
+            Some(AgentEvent::ConfigOptionsUpdated { config })
         }
         "current_mode_update" => {
             let mode_id = obj
@@ -326,6 +304,29 @@ mod tests {
             "configOptions": "not-an-array"
         });
         assert!(parse_session_update(&malformed_config).is_none());
+
+        let malformed_with_legacy = json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": { "bad": true },
+            "models": {
+                "currentModelId": "opus-4",
+                "availableModels": [{ "modelId": "opus-4", "name": "Opus 4" }]
+            }
+        });
+        assert!(parse_session_update(&malformed_with_legacy).is_none());
+
+        let partial_legacy = json!({
+            "sessionUpdate": "config_option_update",
+            "models": {
+                "currentModelId": "opus-4",
+                "availableModels": [{ "modelId": "opus-4", "name": "Opus 4" }]
+            }
+        });
+        assert!(matches!(
+            parse_session_update(&partial_legacy),
+            Some(AgentEvent::ConfigOptionsUpdated { config })
+                if config.model_option().is_some() && config.mode_option().is_none()
+        ));
     }
 
     #[test]

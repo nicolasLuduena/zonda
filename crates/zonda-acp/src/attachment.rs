@@ -43,6 +43,7 @@ pub enum AttachmentBlockKind {
 
 /// Persisted metadata for one attachment sent with a chat turn. Never contains base64 data.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatAttachmentRecord {
     pub name: String,
     pub mime_type: String,
@@ -189,10 +190,49 @@ pub fn detect_mime_type(path: &Path) -> &'static str {
     }
 }
 
-/// Converts a path into a percent-encoded `file://` URI, rejecting empty, NUL, and traversal
-/// paths.
+/// Converts a path into a percent-encoded `file://` URI, rejecting empty, NUL, oversized, and
+/// traversal paths. Windows drive paths are formatted as RFC 8089 `file:///C:/...` URIs with
+/// forward slashes even when running on non-Windows hosts.
 pub fn path_to_file_uri(path: &Path) -> Result<String, AcpError> {
     validate_no_traversal(path)?;
+    let Some(text) = path.to_str() else {
+        return Err(AcpError::AttachmentRejected {
+            reason: "path is not valid UTF-8".to_string(),
+        });
+    };
+    if text.len().saturating_add(7) > MAX_URI_BYTES {
+        return Err(AcpError::AttachmentRejected {
+            reason: format!("attachment path exceeds maximum URI length ({MAX_URI_BYTES} bytes)"),
+        });
+    }
+    if let Some((drive, rest_after_sep)) = windows_drive_path(text) {
+        if rest_after_sep
+            .split(['/', '\\'])
+            .any(|segment| segment == "..")
+        {
+            return Err(AcpError::PathTraversal {
+                path: path.to_path_buf(),
+            });
+        }
+        let mut uri = String::with_capacity(text.len() + 10);
+        uri.push_str("file:///");
+        uri.push(drive);
+        uri.push_str(":/");
+        for byte in rest_after_sep
+            .bytes()
+            .map(|byte| if byte == b'\\' { b'/' } else { byte })
+        {
+            push_percent_encoded_byte(&mut uri, byte);
+        }
+        if uri.len() > MAX_URI_BYTES {
+            return Err(AcpError::AttachmentRejected {
+                reason: format!(
+                    "attachment URI exceeds maximum length ({MAX_URI_BYTES} bytes)"
+                ),
+            });
+        }
+        return Ok(uri);
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -208,18 +248,50 @@ pub fn path_to_file_uri(path: &Path) -> Result<String, AcpError> {
             reason: "path is not valid UTF-8".to_string(),
         });
     };
+    if text.len().saturating_add(7) > MAX_URI_BYTES {
+        return Err(AcpError::AttachmentRejected {
+            reason: format!("attachment path exceeds maximum URI length ({MAX_URI_BYTES} bytes)"),
+        });
+    }
     let mut uri = String::with_capacity(text.len() + 8);
     uri.push_str("file://");
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
-            uri.push(char::from(byte));
-        } else {
-            uri.push('%');
-            uri.push(hex_digit(byte >> 4));
-            uri.push(hex_digit(byte & 0x0f));
-        }
+        push_percent_encoded_byte(&mut uri, byte);
+    }
+    if uri.len() > MAX_URI_BYTES {
+        return Err(AcpError::AttachmentRejected {
+            reason: format!("attachment URI exceeds maximum length ({MAX_URI_BYTES} bytes)"),
+        });
     }
     Ok(uri)
+}
+
+fn push_percent_encoded_byte(uri: &mut String, byte: u8) {
+    if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+        uri.push(char::from(byte));
+    } else {
+        uri.push('%');
+        uri.push(hex_digit(byte >> 4));
+        uri.push(hex_digit(byte & 0x0f));
+    }
+}
+
+fn windows_drive_path(text: &str) -> Option<(char, &str)> {
+    let mut chars = text.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    let rest = chars.as_str();
+    let mut rest_chars = rest.chars();
+    if rest_chars.next()? != ':' {
+        return None;
+    }
+    let separator = rest_chars.next()?;
+    if separator != '\\' && separator != '/' {
+        return None;
+    }
+    Some((drive, rest_chars.as_str()))
 }
 
 fn hex_digit(nibble: u8) -> char {
@@ -227,6 +299,114 @@ fn hex_digit(nibble: u8) -> char {
         0..=9 => char::from(b'0' + nibble),
         _ => char::from(b'A' + (nibble - 10)),
     }
+}
+
+/// Estimated JSON envelope overhead for one ACP prompt content block.
+const ATTACHMENT_BLOCK_JSON_OVERHEAD_BYTES: usize = 96;
+
+/// Returns the base64 encoded byte length for `size_bytes` raw bytes.
+fn encoded_base64_len(size_bytes: u64) -> usize {
+    let encoded = size_bytes
+        .saturating_add(2)
+        .div_euclid(3)
+        .saturating_mul(4);
+    usize::try_from(encoded).unwrap_or(usize::MAX)
+}
+
+fn json_string_len(raw: &str) -> usize {
+    serde_json::to_string(raw)
+        .map(|encoded| encoded.len())
+        .unwrap_or_else(|_| raw.len().saturating_add(2))
+}
+
+/// Estimates the ACP JSON wire size in bytes of a filesystem attachment without reading it.
+///
+/// Embeddable image/audio payloads include base64 expansion (`(size + 2) / 3 * 4`) and embeddable
+/// text includes its text bytes; URI, label, and JSON field overhead are added too. Used to reject
+/// oversized prompts before allocating large transient encodings.
+pub fn estimate_file_attachment_wire_bytes(
+    path: &Path,
+    size_bytes: u64,
+    caps: &PromptCapabilities,
+) -> Result<usize, AcpError> {
+    let mime_type = detect_mime_type(path);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|raw| bounded_text(raw, MAX_ATTACHMENT_NAME_BYTES))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "attachment".to_string());
+    let uri = path_to_file_uri(path)?;
+    let overhead = ATTACHMENT_BLOCK_JSON_OVERHEAD_BYTES;
+    let estimate = if mime_type.starts_with("image/")
+        && caps.image
+        && size_bytes <= MAX_IMAGE_ATTACHMENT_BYTES as u64
+    {
+        encoded_base64_len(size_bytes)
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(json_string_len(&uri))
+            .saturating_add(overhead)
+    } else if mime_type.starts_with("audio/")
+        && caps.audio
+        && size_bytes <= MAX_AUDIO_ATTACHMENT_BYTES as u64
+    {
+        encoded_base64_len(size_bytes)
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(overhead)
+    } else if is_textual_mime(mime_type)
+        && caps.embedded_context
+        && size_bytes <= MAX_TEXT_ATTACHMENT_BYTES as u64
+    {
+        usize::try_from(size_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(json_string_len(&uri))
+            .saturating_add(overhead)
+    } else {
+        json_string_len(&uri)
+            .saturating_add(json_string_len(&name))
+            .saturating_add(json_string_len(mime_type))
+            .saturating_add(24)
+            .saturating_add(overhead)
+    };
+    Ok(estimate)
+}
+
+/// Estimates the ACP JSON wire size in bytes of an in-memory text attachment.
+pub fn estimate_text_attachment_wire_bytes(
+    name: &str,
+    uri: &str,
+    mime_type: &str,
+    text_bytes: usize,
+    caps: &PromptCapabilities,
+) -> Result<usize, AcpError> {
+    validate_uri(uri)?;
+    let name = bounded_text(name, MAX_ATTACHMENT_NAME_BYTES);
+    let name = if name.is_empty() {
+        "attachment".to_string()
+    } else {
+        name
+    };
+    let mime_type = bounded_text(mime_type, MAX_CONFIG_ID_BYTES);
+    let mime_type = if mime_type.is_empty() {
+        detect_mime_type(Path::new(&name)).to_string()
+    } else {
+        mime_type
+    };
+    let overhead = ATTACHMENT_BLOCK_JSON_OVERHEAD_BYTES;
+    let estimate = if caps.embedded_context && text_bytes <= MAX_TEXT_ATTACHMENT_BYTES {
+        json_string_len(uri)
+            .saturating_add(json_string_len(&mime_type))
+            .saturating_add(text_bytes)
+            .saturating_add(overhead)
+    } else {
+        json_string_len(uri)
+            .saturating_add(json_string_len(&name))
+            .saturating_add(json_string_len(&mime_type))
+            .saturating_add(24)
+            .saturating_add(overhead)
+    };
+    Ok(estimate)
 }
 
 /// Reads, capability-gates, and encodes a filesystem attachment.
@@ -643,5 +823,36 @@ mod tests {
         let uri = path_to_file_uri(Path::new("/tmp/hero shot.png")).expect("uri");
         assert!(uri.contains("hero%20shot.png"), "got {uri}");
         assert!(path_to_file_uri(Path::new("/tmp/../escape")).is_err());
+    }
+
+    #[test]
+    fn windows_drive_paths_format_as_rfc8089_file_uris() {
+        assert_eq!(
+            path_to_file_uri(Path::new("C:\\foo\\bar.md")).expect("backslash uri"),
+            "file:///C:/foo/bar.md"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("C:/foo/bar.md")).expect("forward slash uri"),
+            "file:///C:/foo/bar.md"
+        );
+        let spaced =
+            path_to_file_uri(Path::new("C:\\foo\\hero shot.png")).expect("spaced windows uri");
+        assert_eq!(spaced, "file:///C:/foo/hero%20shot.png");
+        assert!(validate_uri(&spaced).is_ok());
+        assert!(path_to_file_uri(Path::new("C:\\foo\\..\\escape.md")).is_err());
+    }
+
+    #[test]
+    fn path_to_file_uri_enforces_max_uri_bytes() {
+        let long = format!("/tmp/{}", "a".repeat(MAX_URI_BYTES));
+        assert!(matches!(
+            path_to_file_uri(Path::new(&long)),
+            Err(AcpError::AttachmentRejected { .. })
+        ));
+        let long_windows = format!("C:\\{}", "a".repeat(MAX_URI_BYTES));
+        assert!(matches!(
+            path_to_file_uri(Path::new(&long_windows)),
+            Err(AcpError::AttachmentRejected { .. })
+        ));
     }
 }

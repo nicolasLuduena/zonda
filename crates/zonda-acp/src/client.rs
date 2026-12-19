@@ -405,6 +405,11 @@ impl AcpSession {
         state.session_config.clone()
     }
 
+    /// Returns the resource limits this session enforces on outbound and inbound messages.
+    pub fn limits(&self) -> AcpLimits {
+        self.limits
+    }
+
     /// Sets a session configuration option (modern `configOptions` or legacy `models`/`modes`),
     /// validating the option and value against the agent's advertised choices first, and returns
     /// the refreshed session config snapshot.
@@ -468,12 +473,19 @@ impl AcpSession {
         };
 
         let result = self.send_rpc(method, params).await?;
+        if let Some(config_options) = result.get("configOptions")
+            && !config_options.is_array()
+        {
+            return Err(AcpError::Protocol {
+                reason: "ACP session config response had non-array configOptions".to_string(),
+            });
+        }
 
         // Apply the response to the latest cached state under one lock so a notification or
         // concurrent config read cannot be clobbered by a stale pre-RPC snapshot.
         let mut state = self.reader_state.lock().await;
         let mut next = state.session_config.clone();
-        if let Some(config_options) = result.get("configOptions").filter(|v| v.is_array()) {
+        if let Some(config_options) = result.get("configOptions") {
             next = SessionConfigState {
                 options: SessionConfigState::parse_config_options_array(config_options),
             };
@@ -1282,7 +1294,11 @@ async fn handle_incoming_json(
                     let mut guard = state.lock().await;
                     match &event {
                         AgentEvent::ConfigOptionsUpdated { config } => {
-                            guard.session_config = config.clone();
+                            if SessionConfigState::update_replaces_config(update) {
+                                guard.session_config = config.clone();
+                            } else {
+                                merge_config_state(&mut guard.session_config, config.clone());
+                            }
                         }
                         AgentEvent::CurrentModeUpdated { mode_id } => {
                             guard

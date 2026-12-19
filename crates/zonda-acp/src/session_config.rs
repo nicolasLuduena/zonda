@@ -70,6 +70,14 @@ pub struct SessionConfigState {
     pub options: Vec<SessionConfigOption>,
 }
 
+/// How a parsed `config_option_update` payload applies to cached session configuration.
+pub(crate) enum ParsedConfigUpdate {
+    /// A complete `configOptions` array replaces all cached options.
+    Replace(SessionConfigState),
+    /// A legacy `models`/`modes` payload merges into cached options without wiping siblings.
+    Merge(SessionConfigState),
+}
+
 /// What Zonda does when an agent asks for permission and no explicit user answer exists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FallbackPermissionPolicy {
@@ -154,9 +162,13 @@ impl SessionConfigState {
 
     /// Parses a `session/new` (or legacy agent response) JSON object, preferring modern
     /// `configOptions` over legacy `models`/`modes` for the same category.
+    ///
+    /// A present `configOptions` key must be a JSON array; a malformed value is rejected rather
+    /// than silently falling back to legacy maps in the same payload.
     pub fn parse_from_session_new(result: &Value) -> Self {
         let mut options = match result.get("configOptions") {
-            Some(value) => Self::parse_config_options_array(value),
+            Some(value) if value.is_array() => Self::parse_config_options_array(value),
+            Some(_) => return Self { options: Vec::new() },
             None => Vec::new(),
         };
 
@@ -183,23 +195,75 @@ impl SessionConfigState {
         Self { options }
     }
 
-    /// Parses a `config_option_update` notification or config response object.
-    pub(crate) fn parse_from_update(update: &Value) -> Self {
+    /// Parses a `config_option_update` payload, returning `None` when it is malformed (including
+    /// a present but non-array `configOptions` key, even alongside legacy maps) or carries no
+    /// usable configuration.
+    pub(crate) fn parse_update(update: &Value) -> Option<ParsedConfigUpdate> {
         if let Some(options_value) = update.get("configOptions") {
-            return Self {
+            if !options_value.is_array() {
+                return None;
+            }
+            return Some(ParsedConfigUpdate::Replace(Self {
                 options: Self::parse_config_options_array(options_value),
-            };
+            }));
         }
-        if let Some(config) = update.get("config")
-            && let Some(options_value) = config
-                .get("configOptions")
-                .or_else(|| config.get("options"))
-        {
-            return Self {
-                options: Self::parse_config_options_array(options_value),
-            };
+        if let Some(config) = update.get("config") {
+            if let Some(options_value) = config.get("configOptions") {
+                if !options_value.is_array() {
+                    return None;
+                }
+                return Some(ParsedConfigUpdate::Replace(Self {
+                    options: Self::parse_config_options_array(options_value),
+                }));
+            }
+            if let Some(options_value) = config.get("options") {
+                if !options_value.is_array() {
+                    return None;
+                }
+                return Some(ParsedConfigUpdate::Replace(Self {
+                    options: Self::parse_config_options_array(options_value),
+                }));
+            }
         }
-        Self::parse_from_session_new(update)
+        let has_legacy_map = update
+            .get("models")
+            .and_then(Value::as_object)
+            .is_some_and(|models| {
+                models
+                    .get("availableModels")
+                    .is_some_and(Value::is_array)
+            })
+            || update
+                .get("modes")
+                .and_then(Value::as_object)
+                .is_some_and(|modes| {
+                    modes.get("availableModes").is_some_and(Value::is_array)
+                });
+        if !has_legacy_map {
+            return None;
+        }
+        let parsed = Self::parse_from_session_new(update);
+        if parsed.options.is_empty() {
+            return None;
+        }
+        Some(ParsedConfigUpdate::Merge(parsed))
+    }
+
+    /// Returns `true` when an update carries a complete `configOptions` array that must replace
+    /// (rather than merge into) cached session configuration.
+    pub(crate) fn update_replaces_config(update: &Value) -> bool {
+        if let Some(options_value) = update.get("configOptions") {
+            return options_value.is_array();
+        }
+        if let Some(config) = update.get("config") {
+            if let Some(options_value) = config.get("configOptions") {
+                return options_value.is_array();
+            }
+            if let Some(options_value) = config.get("options") {
+                return options_value.is_array();
+            }
+        }
+        false
     }
 
     /// Parses an ACP `configOptions` array with strict count, byte-length, and UTF-8 bounds.
@@ -570,6 +634,49 @@ mod tests {
         assert_eq!(
             option.options.first().map(|c| c.name.as_str()),
             Some("SafeName")
+        );
+    }
+
+    #[test]
+    fn update_parsing_distinguishes_full_config_options_from_legacy_merge() {
+        let full = json!({
+            "configOptions": [
+                { "id": "model", "name": "Model", "currentValue": "opus-4", "options": [] }
+            ]
+        });
+        assert!(matches!(
+            SessionConfigState::parse_update(&full),
+            Some(ParsedConfigUpdate::Replace(_))
+        ));
+        assert!(SessionConfigState::update_replaces_config(&full));
+
+        let models_only = json!({
+            "models": {
+                "currentModelId": "opus-4",
+                "availableModels": [{ "modelId": "opus-4", "name": "Opus 4" }]
+            }
+        });
+        assert!(matches!(
+            SessionConfigState::parse_update(&models_only),
+            Some(ParsedConfigUpdate::Merge(_))
+        ));
+        assert!(!SessionConfigState::update_replaces_config(&models_only));
+
+        let malformed_with_legacy = json!({
+            "configOptions": { "not": "array" },
+            "models": {
+                "currentModelId": "opus-4",
+                "availableModels": [{ "modelId": "opus-4", "name": "Opus 4" }]
+            }
+        });
+        assert!(SessionConfigState::parse_update(&malformed_with_legacy).is_none());
+
+        let malformed_session_new = SessionConfigState::parse_from_session_new(
+            &malformed_with_legacy,
+        );
+        assert!(
+            malformed_session_new.options.is_empty(),
+            "non-array configOptions must not fall back to legacy maps"
         );
     }
 
