@@ -44,7 +44,7 @@ use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
 use zonda_time::Ticks;
 
-use crate::chat::{ChatManager, PostTurnSnapshotCallback};
+use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
 use crate::client::DaemonClient;
 use crate::commands::{CommandRegistry, CommandRegistryResponse, SearchableProject};
 use crate::context::assemble_project_session_context;
@@ -62,7 +62,8 @@ use crate::protocol::{
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
     ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
     ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
-    ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
+    ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
+    ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
@@ -782,6 +783,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/list", post(handle_chat_list))
                     .route("/v1/chats/get", post(handle_chat_get))
                     .route("/v1/chats/prompt", post(handle_chat_prompt))
+                    .route("/v1/chats/config", post(handle_chat_config))
                     .route("/v1/chats/cancel", post(handle_chat_cancel))
                     .route("/v1/chats/close", post(handle_chat_close))
                     .route("/v1/chats/agent-status", post(handle_chat_agent_status))
@@ -2866,6 +2868,16 @@ async fn handle_chat_prompt(
 ) -> Result<Json<ChatPromptResponse>, ApiError> {
     let req: ChatPromptRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let resolved_attachments = if req.attachments.is_empty() {
+        Vec::new()
+    } else {
+        let mut session = session_lock.lock().await;
+        let _ = state.reload_session_and_notify(&canonical_dir, &mut session);
+        let project = session.engine.project().clone();
+        let copy_docs = session.engine.copy_docs().clone();
+        drop(session);
+        resolve_chat_attachments(&canonical_dir, &project, &copy_docs, &req.attachments)?
+    };
     let session_context = state
         .assemble_acp_session_context(&canonical_dir, &session_lock)
         .await
@@ -2884,9 +2896,23 @@ async fn handle_chat_prompt(
             &canonical_dir,
             &req,
             state.ws_tx.clone(),
+            resolved_attachments,
             session_context,
             Some(post_turn_hook),
         )
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_config(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatSetConfigResponse>, ApiError> {
+    let req: ChatSetConfigRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state
+        .chats
+        .set_config(&canonical_dir, &req, state.ws_tx.clone())
         .await?;
     Ok(Json(resp))
 }
@@ -3064,6 +3090,7 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::ResyncRequired { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::AgentEvent { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::ChatSessionConfigUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. }) => true,
                         };
@@ -3300,6 +3327,8 @@ impl IntoResponse for ApiError {
                 | AcpError::InvalidUtf8 { .. }
                 | AcpError::MalformedJson { .. }
                 | AcpError::PermissionOptionNotOffered { .. }
+                | AcpError::InvalidConfigOption { .. }
+                | AcpError::AttachmentRejected { .. }
                 | AcpError::HostRejected { .. },
             )
             | DaemonError::InvalidChatPrompt { .. }

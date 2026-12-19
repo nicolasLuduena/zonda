@@ -9,20 +9,30 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use zonda_acp::{
     AGENT_INSTALL_TIMEOUT, AcpError, AcpSession, AgentEvent, AgentInstallError, AgentProfile,
-    AgentProfileKind, ChatStore, ChatThread, ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES,
-    DEFAULT_MAX_CHAT_FILE_BYTES, PermissionDecision, RenderedSessionContext, StopReason,
-    ToolCallRecord, ToolCallStatus, TurnItem, TurnSnapshotContext, TurnStatus,
-    build_zonda_mcp_server_config,
-    generate_thread_id, install_managed_agent, managed_agent_package, validate_thread_id,
+    AgentProfileKind, AttachmentSourceKind, ChatAttachmentRecord, ChatStore, ChatThread,
+    ChatThreadPreferences, ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES,
+    FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, PermissionDecision, PermissionOptionKind,
+    PermissionRequest, PromptContentBlock, RenderedSessionContext, SessionConfigCategory,
+    SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnItem,
+    TurnSnapshotContext, TurnStatus,
+    build_zonda_mcp_server_config, encode_attachment_from_path, encode_text_attachment,
+    generate_thread_id, install_managed_agent, managed_agent_package, path_to_file_uri,
+    validate_thread_id,
 };
+use zonda_doc::{
+    Project, load_project_dir, read_copy_docs, resolve_copy_doc_path, resolve_smart_media_path,
+    validate_copy_doc_content, validate_copy_doc_path, validate_no_traversal,
+};
+use zonda_media::MediaError;
 
 use crate::error::DaemonError;
 use crate::mcp::MCP_ENDPOINT_PATH;
 use crate::protocol::{
     ChatAgentInstallRequest, ChatAgentState, ChatAgentStatusRequest, ChatAgentStatusResponse,
-    ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
-    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatStartRequest,
-    ChatThreadListResponse, ChatThreadResponse, WsServerMessage,
+    ChatAttachmentInput, ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
+    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
+    ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadResponse,
+    WsServerMessage,
 };
 use crate::security::SecurityState;
 use crate::time::now_rfc3339;
@@ -35,6 +45,27 @@ const MAX_STEPS_PER_TURN: usize = 512;
 pub(crate) type PostTurnSnapshotCallback = Arc<
     dyn Fn(PathBuf, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;
+
+/// Resolved attachment source ready to be capability-gated and encoded into ACP prompt blocks.
+/// Base64 payloads are only formed in memory when encoding and are never persisted.
+pub(crate) enum ResolvedChatAttachment {
+    File {
+        path: PathBuf,
+        source_kind: AttachmentSourceKind,
+        asset_id: Option<String>,
+        doc_id: Option<String>,
+        display_path: Option<String>,
+    },
+    Text {
+        name: String,
+        uri: String,
+        mime_type: String,
+        text: String,
+        source_kind: AttachmentSourceKind,
+        doc_id: Option<String>,
+        display_path: Option<String>,
+    },
+}
 
 struct TurnMutationState {
     turn_id: String,
@@ -213,6 +244,8 @@ impl ChatManager {
             agent_name: None,
             agent_version: None,
             detail,
+            session_config: None,
+            prompt_capabilities: None,
         };
 
         // Zonda can install the agent only when it is the one choosing the program.
@@ -255,10 +288,14 @@ impl ChatManager {
         match AcpSession::spawn(&profile, canonical_project, Vec::new()).await {
             Ok(session) => {
                 let init = session.initialize_result().clone();
+                let session_config = session.session_config().await;
+                let prompt_capabilities = init.prompt_capabilities;
                 let _ = session.close().await;
                 ChatAgentStatusResponse {
                     agent_name: init.agent_name,
                     agent_version: init.agent_version,
+                    session_config: Some(session_config),
+                    prompt_capabilities: Some(prompt_capabilities),
                     ..report(ChatAgentState::Ready, program, None)
                 }
             }
@@ -289,6 +326,8 @@ impl ChatManager {
             agent_name: None,
             agent_version: None,
             detail,
+            session_config: None,
+            prompt_capabilities: None,
         };
         let Some(agents_dir) = self.agents_dir.as_deref() else {
             return problem(
@@ -399,14 +438,211 @@ impl ChatManager {
         })
     }
 
+    /// Updates a thread's live ACP session config option and/or fallback permission policy,
+    /// persists the resulting preferences on the chat thread, and broadcasts a
+    /// [`WsServerMessage::ChatSessionConfigUpdated`] snapshot.
+    pub async fn set_config(
+        &self,
+        canonical_project: &Path,
+        req: &ChatSetConfigRequest,
+        ws_tx: broadcast::Sender<WsServerMessage>,
+    ) -> Result<ChatSetConfigResponse, DaemonError> {
+        validate_thread_id(&req.thread_id)?;
+        match (&req.config_id, &req.value) {
+            (Some(id), Some(value)) => {
+                if id.is_empty() || value.is_empty() {
+                    return Err(DaemonError::Acp(AcpError::InvalidConfigOption {
+                        reason: "config_id and value must be non-empty".to_string(),
+                    }));
+                }
+            }
+            (Some(_), None) => {
+                return Err(DaemonError::Acp(AcpError::InvalidConfigOption {
+                    reason: "value is required when config_id is provided".to_string(),
+                }));
+            }
+            (None, Some(_)) => {
+                return Err(DaemonError::Acp(AcpError::InvalidConfigOption {
+                    reason: "config_id is required when value is provided".to_string(),
+                }));
+            }
+            (None, None) => {}
+        }
+
+        let store = ChatStore::new(canonical_project)?;
+        let runtime = self
+            .get_or_insert_runtime(canonical_project, &req.thread_id, None)
+            .await;
+        // Serialize config updates with prompt setup and other config updates on this thread.
+        let _start_guard = runtime.turn_start_lock.lock().await;
+
+        let thread = {
+            let _store_guard = runtime.store_lock.lock().await;
+            store.load_thread(&req.thread_id)?
+        };
+
+        let (effective_profile, force_respawn) = {
+            let mut profile_guard = runtime.profile.lock().await;
+            let has_explicit_override =
+                req.profile.is_some() || req.program.is_some() || req.args.is_some();
+            if has_explicit_override {
+                let kind = req.profile.unwrap_or(thread.profile);
+                let resolved = resolve_profile(
+                    kind,
+                    req.program.as_deref(),
+                    req.args.as_ref(),
+                    self.agents_dir.as_deref(),
+                )?;
+                let changed = profile_guard.as_ref() != Some(&resolved);
+                *profile_guard = Some(resolved.clone());
+                (resolved, changed)
+            } else if let Some(existing) = profile_guard.clone() {
+                (existing, false)
+            } else {
+                let resolved =
+                    resolve_profile(thread.profile, None, None, self.agents_dir.as_deref())?;
+                *profile_guard = Some(resolved.clone());
+                (resolved, false)
+            }
+        };
+
+        if force_respawn && has_active_turn(&runtime).await {
+            return Err(DaemonError::Acp(AcpError::TurnInProgress));
+        }
+
+        // Replays saved preferences when this call has to spawn (or respawn) the live session.
+        let mut session = ensure_live_session(
+            &runtime,
+            &effective_profile,
+            canonical_project,
+            &req.thread_id,
+            self.mcp_security.as_ref(),
+            None,
+            &thread.preferences,
+            force_respawn,
+        )
+        .await?;
+        // Idle agents may have exited while cached; probe without disturbing an active turn.
+        if !has_active_turn(&runtime).await && session.cancel().await.is_err() {
+            session = ensure_live_session(
+                &runtime,
+                &effective_profile,
+                canonical_project,
+                &req.thread_id,
+                self.mcp_security.as_ref(),
+                None,
+                &thread.preferences,
+                true,
+            )
+            .await?;
+        }
+
+        let mut config_update: Option<(SessionConfigCategory, String)> = None;
+        let session_config = match (req.config_id.as_deref(), req.value.as_deref()) {
+            (Some(config_id), Some(value)) => {
+                let prior_config = session.session_config().await;
+                let category = prior_config
+                    .find_option(config_id)
+                    .map(|option| option.category);
+                let mut result = session.set_config_option(config_id, value).await;
+                if matches!(result, Err(AcpError::SessionClosed))
+                    && !has_active_turn(&runtime).await
+                {
+                    session = ensure_live_session(
+                        &runtime,
+                        &effective_profile,
+                        canonical_project,
+                        &req.thread_id,
+                        self.mcp_security.as_ref(),
+                        None,
+                        &thread.preferences,
+                        true,
+                    )
+                    .await?;
+                    result = session.set_config_option(config_id, value).await;
+                }
+                let updated = result?;
+                if let Some(category) = category {
+                    config_update = Some((category, value.to_string()));
+                }
+                updated
+            }
+            _ => session.session_config().await,
+        };
+
+        // Reload the latest thread under the store lock and merge only this call's changed
+        // fields so concurrent turn persistence never loses updates or resurrects old policy.
+        let preferences = {
+            let _store_guard = runtime.store_lock.lock().await;
+            let mut latest = store.load_thread(&req.thread_id)?;
+            let mut preferences = latest.preferences.clone();
+            if let Some((category, value)) = config_update.as_ref() {
+                match category {
+                    SessionConfigCategory::Model => {
+                        preferences.model_id = Some(value.clone());
+                        let effort_still_valid =
+                            preferences.effort_id.as_deref().is_some_and(|effort| {
+                                session_config.effort_option().is_some_and(|option| {
+                                    option.options.iter().any(|choice| choice.value == effort)
+                                })
+                            });
+                        if !effort_still_valid {
+                            preferences.effort_id = None;
+                        }
+                    }
+                    SessionConfigCategory::ThoughtLevel => {
+                        preferences.effort_id = Some(value.clone());
+                    }
+                    SessionConfigCategory::Mode => {
+                        preferences.mode_id = Some(value.clone());
+                    }
+                    SessionConfigCategory::Other => {}
+                }
+            }
+            if let Some(policy) = req.fallback_permission_policy {
+                preferences.fallback_permission_policy = policy;
+            }
+            latest.profile = effective_profile.kind;
+            latest.preferences = preferences.clone();
+            latest.updated_at = now_rfc3339();
+            store.save_thread(&latest)?;
+            preferences
+        };
+
+        let prompt_capabilities = session.initialize_result().prompt_capabilities;
+        let project_dir = canonical_project.to_string_lossy().into_owned();
+        let _ = ws_tx.send(WsServerMessage::ChatSessionConfigUpdated {
+            project_dir: project_dir.clone(),
+            thread_id: req.thread_id.clone(),
+            session_config: session_config.clone(),
+            preferences: preferences.clone(),
+            prompt_capabilities,
+        });
+
+        Ok(ChatSetConfigResponse {
+            project_dir,
+            thread_id: req.thread_id.clone(),
+            session_config,
+            preferences,
+            prompt_capabilities,
+        })
+    }
+
     pub async fn send_prompt(
         &self,
         canonical_project: &Path,
         req: &ChatPromptRequest,
         ws_tx: broadcast::Sender<WsServerMessage>,
     ) -> Result<ChatPromptResponse, DaemonError> {
-        self.send_prompt_with_snapshot_hook(canonical_project, req, ws_tx, None)
-            .await
+        let resolved_attachments = resolve_attachments_from_disk(canonical_project, &req.attachments)?;
+        self.send_prompt_with_snapshot_hook(
+            canonical_project,
+            req,
+            ws_tx,
+            resolved_attachments,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn send_prompt_with_snapshot_hook(
@@ -414,12 +650,14 @@ impl ChatManager {
         canonical_project: &Path,
         req: &ChatPromptRequest,
         ws_tx: broadcast::Sender<WsServerMessage>,
+        resolved_attachments: Vec<ResolvedChatAttachment>,
         post_turn_snapshot: Option<PostTurnSnapshotCallback>,
     ) -> Result<ChatPromptResponse, DaemonError> {
         self.send_prompt_with_context_and_snapshot_hook(
             canonical_project,
             req,
             ws_tx,
+            resolved_attachments,
             None,
             post_turn_snapshot,
         )
@@ -431,13 +669,27 @@ impl ChatManager {
         canonical_project: &Path,
         req: &ChatPromptRequest,
         ws_tx: broadcast::Sender<WsServerMessage>,
+        resolved_attachments: Vec<ResolvedChatAttachment>,
         session_context: Option<RenderedSessionContext>,
         post_turn_snapshot: Option<PostTurnSnapshotCallback>,
     ) -> Result<ChatPromptResponse, DaemonError> {
         validate_thread_id(&req.thread_id)?;
-        if req.prompt.trim().is_empty() {
+        if req.attachments.len() > MAX_ATTACHMENTS_PER_PROMPT
+            || resolved_attachments.len() > MAX_ATTACHMENTS_PER_PROMPT
+        {
+            let actual = req
+                .attachments
+                .len()
+                .max(resolved_attachments.len());
+            return Err(DaemonError::Acp(AcpError::AttachmentRejected {
+                reason: format!(
+                    "prompt has {actual} attachments, exceeding maximum of {MAX_ATTACHMENTS_PER_PROMPT}"
+                ),
+            }));
+        }
+        if req.prompt.trim().is_empty() && req.attachments.is_empty() {
             return Err(DaemonError::InvalidChatPrompt {
-                reason: "prompt cannot be empty or whitespace",
+                reason: "prompt cannot be empty without attachments",
             });
         }
         if req.prompt.len() > DEFAULT_MAX_ACP_MESSAGE_BYTES {
@@ -517,6 +769,7 @@ impl ChatManager {
             assistant_text: String::new(),
             thought_text: None,
             steps: Vec::new(),
+            attachments: Vec::new(),
             status: TurnStatus::Running,
             stop_reason: None,
             error: None,
@@ -534,7 +787,7 @@ impl ChatManager {
                 .map(|s| s.len().saturating_add(1))
                 .unwrap_or(DEFAULT_MAX_CHAT_FILE_BYTES)
         };
-        let turn_byte_budget = DEFAULT_MAX_CHAT_FILE_BYTES.saturating_sub(saved_bytes);
+        let mut turn_byte_budget = DEFAULT_MAX_CHAT_FILE_BYTES.saturating_sub(saved_bytes);
 
         // Initialize turn mutation tracking BEFORE starting the ACP turn so immediate MCP tool
         // calls correlate cleanly with this turn.
@@ -548,48 +801,57 @@ impl ChatManager {
         }
 
         // Ensure live ACP subprocess session and start the prompt; roll back the saved turn if
-        // spawning or sending `session/prompt` fails so no dangling Running turn persists.
-        let start_result: Result<(Arc<AcpSession>, zonda_acp::PromptTurnHandle), DaemonError> =
-            async {
-                let session = ensure_live_session(
-                    &runtime,
-                    &effective_profile,
-                    canonical_project,
-                    &req.thread_id,
-                    self.mcp_security.as_ref(),
-                    session_context.as_ref(),
-                    force_respawn,
-                )
-                .await?;
+        // spawning, encoding attachments, or sending `session/prompt` fails so no dangling
+        // Running turn persists.
+        let start_result: Result<
+            (Arc<AcpSession>, zonda_acp::PromptTurnHandle, Vec<ChatAttachmentRecord>),
+            DaemonError,
+        > = async {
+            let session = ensure_live_session(
+                &runtime,
+                &effective_profile,
+                canonical_project,
+                &req.thread_id,
+                self.mcp_security.as_ref(),
+                session_context.as_ref(),
+                &thread.preferences,
+                force_respawn,
+            )
+            .await?;
+            let (blocks, records) =
+                build_prompt_blocks(&session, &req.prompt, &resolved_attachments)?;
 
-                match session
-                    .start_prompt_with_context(&req.prompt, session_context.as_ref())
-                    .await
-                {
-                    Ok(handle) => Ok((session, handle)),
-                    Err(AcpError::SessionClosed) => {
-                        let fresh = ensure_live_session(
-                            &runtime,
-                            &effective_profile,
-                            canonical_project,
-                            &req.thread_id,
-                            self.mcp_security.as_ref(),
-                            session_context.as_ref(),
-                            true,
-                        )
+            match session
+                .start_prompt_blocks_with_context(blocks, session_context.as_ref())
+                .await
+            {
+                Ok(handle) => Ok((session, handle, records)),
+                Err(AcpError::SessionClosed) => {
+                    let fresh = ensure_live_session(
+                        &runtime,
+                        &effective_profile,
+                        canonical_project,
+                        &req.thread_id,
+                        self.mcp_security.as_ref(),
+                        session_context.as_ref(),
+                        &thread.preferences,
+                        true,
+                    )
+                    .await?;
+                    let (blocks, records) =
+                        build_prompt_blocks(&fresh, &req.prompt, &resolved_attachments)?;
+                    let handle = fresh
+                        .start_prompt_blocks_with_context(blocks, session_context.as_ref())
                         .await?;
-                        let handle = fresh
-                            .start_prompt_with_context(&req.prompt, session_context.as_ref())
-                            .await?;
-                        Ok((fresh, handle))
-                    }
-                    Err(err) => Err(DaemonError::Acp(err)),
+                    Ok((fresh, handle, records))
                 }
+                Err(err) => Err(DaemonError::Acp(err)),
             }
-            .await;
+        }
+        .await;
 
-        let (session, turn_handle) = match start_result {
-            Ok(pair) => pair,
+        let (session, turn_handle, attachment_records) = match start_result {
+            Ok(triple) => triple,
             Err(err) => {
                 {
                     let mut mut_guard = runtime.turn_mutation.lock().await;
@@ -602,6 +864,10 @@ impl ChatManager {
                 return Err(err);
             }
         };
+        let mut initial_turn = initial_turn;
+        turn_byte_budget =
+            turn_byte_budget.saturating_sub(json_pretty_byte_cost(&attachment_records));
+        initial_turn.attachments = attachment_records;
 
         let runtime_bg = Arc::clone(&runtime);
         let session_bg = Arc::clone(&session);
@@ -818,6 +1084,7 @@ fn resolve_profile(
     Ok(profile)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_live_session(
     runtime: &ActiveThreadRuntime,
     profile: &AgentProfile,
@@ -825,6 +1092,7 @@ async fn ensure_live_session(
     thread_id: &str,
     mcp_security: Option<&SecurityState>,
     initial_context: Option<&RenderedSessionContext>,
+    preferences: &ChatThreadPreferences,
     force_respawn: bool,
 ) -> Result<Arc<AcpSession>, DaemonError> {
     let old_session = {
@@ -866,6 +1134,7 @@ async fn ensure_live_session(
             return Err(DaemonError::Acp(err));
         }
     };
+    replay_saved_preferences(&spawned, preferences).await;
     if !spawned.initialize_result().supports_mcp_http
         && let Some(sec) = mcp_security
     {
@@ -874,6 +1143,305 @@ async fn ensure_live_session(
     let mut guard = runtime.acp.lock().await;
     *guard = Some(Arc::clone(&spawned));
     Ok(spawned)
+}
+
+/// Replays persisted thread preferences onto a freshly spawned ACP session in the exact order
+/// model -> effort -> mode. Values the agent no longer offers are skipped without aborting spawn.
+async fn replay_saved_preferences(session: &AcpSession, preferences: &ChatThreadPreferences) {
+    if let Some(model_id) = preferences.model_id.as_deref() {
+        replay_one_saved_option(session, SessionConfigCategory::Model, model_id).await;
+    }
+    if let Some(effort_id) = preferences.effort_id.as_deref() {
+        replay_one_saved_option(session, SessionConfigCategory::ThoughtLevel, effort_id).await;
+    }
+    if let Some(mode_id) = preferences.mode_id.as_deref() {
+        replay_one_saved_option(session, SessionConfigCategory::Mode, mode_id).await;
+    }
+}
+
+async fn replay_one_saved_option(
+    session: &AcpSession,
+    category: SessionConfigCategory,
+    value: &str,
+) {
+    let config = session.session_config().await;
+    let option_id = config
+        .options
+        .iter()
+        .find(|option| {
+            option.category == category
+                && option.options.iter().any(|choice| choice.value == value)
+        })
+        .map(|option| option.id.clone());
+    let Some(option_id) = option_id else {
+        return;
+    };
+    let _ = session.set_config_option(&option_id, value).await;
+}
+
+async fn has_active_turn(runtime: &ActiveThreadRuntime) -> bool {
+    let guard = runtime.in_flight.lock().await;
+    guard.as_ref().is_some_and(|turn| !turn.task.is_finished())
+}
+
+async fn load_thread_preferences(
+    runtime: &ActiveThreadRuntime,
+    store: &ChatStore,
+    thread_id: &str,
+) -> ChatThreadPreferences {
+    let _store_guard = runtime.store_lock.lock().await;
+    store
+        .load_thread(thread_id)
+        .map(|thread| thread.preferences)
+        .unwrap_or_default()
+}
+
+/// Resolves request attachments against the open Project state into filesystem/text sources.
+/// Missing project Smart Media / Copy Docs are reported as 404-class `DaemonError`s.
+pub(crate) fn resolve_chat_attachments(
+    canonical_project: &Path,
+    project: &Project,
+    copy_docs: &BTreeMap<String, String>,
+    inputs: &[ChatAttachmentInput],
+) -> Result<Vec<ResolvedChatAttachment>, DaemonError> {
+    if inputs.len() > MAX_ATTACHMENTS_PER_PROMPT {
+        return Err(DaemonError::Acp(AcpError::AttachmentRejected {
+            reason: format!(
+                "prompt has {} attachments, exceeding maximum of {MAX_ATTACHMENTS_PER_PROMPT}",
+                inputs.len()
+            ),
+        }));
+    }
+
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        match input {
+            ChatAttachmentInput::LocalFile { path } => {
+                let path = PathBuf::from(path);
+                validate_no_traversal(&path)?;
+                let metadata = std::fs::symlink_metadata(&path).map_err(|source| {
+                    DaemonError::Acp(AcpError::Io {
+                        path: path.clone(),
+                        source,
+                    })
+                })?;
+                if metadata.file_type().is_symlink() {
+                    return Err(DaemonError::Acp(AcpError::AttachmentRejected {
+                        reason: "attachment paths must not be symlinks".to_string(),
+                    }));
+                }
+                if !metadata.file_type().is_file() {
+                    return Err(DaemonError::Acp(AcpError::NotAFile { path }));
+                }
+                resolved.push(ResolvedChatAttachment::File {
+                    path,
+                    source_kind: AttachmentSourceKind::LocalFile,
+                    asset_id: None,
+                    doc_id: None,
+                    display_path: None,
+                });
+            }
+            ChatAttachmentInput::ProjectSmartMedia { asset_id } => {
+                let Some(media) = project.media.get(asset_id) else {
+                    return Err(DaemonError::Media(MediaError::MediaNotFound {
+                        media_id: asset_id.clone(),
+                    }));
+                };
+                let path = resolve_smart_media_path(canonical_project, media)?;
+                resolved.push(ResolvedChatAttachment::File {
+                    path,
+                    source_kind: AttachmentSourceKind::ProjectSmartMedia,
+                    asset_id: Some(media.id.clone()),
+                    doc_id: None,
+                    display_path: Some(media.asset_path.clone()),
+                });
+            }
+            ChatAttachmentInput::ProjectCopyDoc { doc_id } => {
+                let Some(doc) = project
+                    .deliverables
+                    .values()
+                    .flat_map(|deliverable| deliverable.copy_docs.iter())
+                    .find(|doc| doc.id == *doc_id)
+                else {
+                    return Err(DaemonError::CopyDocNotFound {
+                        target: doc_id.clone(),
+                    });
+                };
+                let rel_path = validate_copy_doc_path(&doc.path)?;
+                let resolved_path = resolve_copy_doc_path(canonical_project, &rel_path)?;
+                let Some(content) = copy_docs.get(&rel_path).cloned() else {
+                    return Err(DaemonError::CopyDocNotFound {
+                        target: doc_id.clone(),
+                    });
+                };
+                validate_copy_doc_content(&content)?;
+                let uri = path_to_file_uri(&resolved_path)?;
+                let name = resolved_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| doc.title.clone());
+                resolved.push(ResolvedChatAttachment::Text {
+                    name,
+                    uri,
+                    mime_type: "text/markdown".to_string(),
+                    text: content,
+                    source_kind: AttachmentSourceKind::ProjectCopyDoc,
+                    doc_id: Some(doc.id.clone()),
+                    display_path: Some(rel_path),
+                });
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_attachments_from_disk(
+    canonical_project: &Path,
+    inputs: &[ChatAttachmentInput],
+) -> Result<Vec<ResolvedChatAttachment>, DaemonError> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, project) = load_project_dir(canonical_project)?;
+    let copy_docs = read_copy_docs(canonical_project)?;
+    resolve_chat_attachments(canonical_project, &project, &copy_docs, inputs)
+}
+
+fn build_prompt_blocks(
+    session: &AcpSession,
+    prompt: &str,
+    resolved_attachments: &[ResolvedChatAttachment],
+) -> Result<(Vec<PromptContentBlock>, Vec<ChatAttachmentRecord>), DaemonError> {
+    let caps = session.initialize_result().prompt_capabilities;
+    let mut blocks = Vec::with_capacity(resolved_attachments.len().saturating_add(1));
+    if !prompt.trim().is_empty() {
+        blocks.push(PromptContentBlock::Text {
+            text: prompt.to_string(),
+        });
+    }
+    let mut records = Vec::with_capacity(resolved_attachments.len());
+    for attachment in resolved_attachments {
+        match attachment {
+            ResolvedChatAttachment::File {
+                path,
+                source_kind,
+                asset_id,
+                doc_id,
+                display_path,
+            } => {
+                let (block, mut record) = encode_attachment_from_path(
+                    path,
+                    *source_kind,
+                    &caps,
+                    asset_id.clone(),
+                    display_path.clone(),
+                )?;
+                record.doc_id = doc_id.clone();
+                blocks.push(block);
+                records.push(record);
+            }
+            ResolvedChatAttachment::Text {
+                name,
+                uri,
+                mime_type,
+                text,
+                source_kind,
+                doc_id,
+                display_path,
+            } => {
+                let (block, record) = encode_text_attachment(
+                    name,
+                    uri,
+                    mime_type,
+                    text,
+                    *source_kind,
+                    &caps,
+                    doc_id.clone(),
+                    display_path.clone(),
+                )?;
+                blocks.push(block);
+                records.push(record);
+            }
+        }
+    }
+    Ok((blocks, records))
+}
+
+enum AutoApproveOutcome {
+    Ask,
+    Approved,
+    Failed,
+}
+
+/// Cautious fallback `AutoApprove` only applies when the agent advertises no ACP modes and the
+/// thread policy is `AutoApprove`. It selects the first allow option unless a refusal option was
+/// listed first or no allow option exists, in which case the person must still be asked.
+async fn try_cautious_auto_approve(
+    runtime: &ActiveThreadRuntime,
+    store: &ChatStore,
+    session: &AcpSession,
+    thread_id: &str,
+    request: &PermissionRequest,
+) -> AutoApproveOutcome {
+    let preferences = load_thread_preferences(runtime, store, thread_id).await;
+    if preferences.fallback_permission_policy != FallbackPermissionPolicy::AutoApprove {
+        return AutoApproveOutcome::Ask;
+    }
+    let config = session.session_config().await;
+    if config.mode_option().is_some() {
+        return AutoApproveOutcome::Ask;
+    }
+    let Some(first) = request.options.first() else {
+        return AutoApproveOutcome::Ask;
+    };
+    let option_id = match first.kind {
+        PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => {
+            first.option_id.as_str()
+        }
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => {
+            return AutoApproveOutcome::Ask;
+        }
+    };
+    match session
+        .respond_permission(
+            &request.request_id,
+            &PermissionDecision::Selected {
+                option_id: option_id.to_string(),
+            },
+        )
+        .await
+    {
+        Ok(()) => AutoApproveOutcome::Approved,
+        Err(_) => AutoApproveOutcome::Failed,
+    }
+}
+
+async fn sync_preferences_from_session_config(
+    runtime: &ActiveThreadRuntime,
+    store: &ChatStore,
+    thread_id: &str,
+    config: &SessionConfigState,
+) -> ChatThreadPreferences {
+    let _store_guard = runtime.store_lock.lock().await;
+    let Ok(mut thread) = store.load_thread(thread_id) else {
+        return ChatThreadPreferences::default();
+    };
+    thread.preferences.model_id = config
+        .model_option()
+        .map(|option| option.current_value.clone())
+        .filter(|value| !value.is_empty());
+    thread.preferences.effort_id = config
+        .effort_option()
+        .map(|option| option.current_value.clone())
+        .filter(|value| !value.is_empty());
+    thread.preferences.mode_id = config
+        .mode_option()
+        .map(|option| option.current_value.clone())
+        .filter(|value| !value.is_empty());
+    thread.updated_at = now_rfc3339();
+    let _ = store.save_thread(&thread);
+    thread.preferences
 }
 
 async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
@@ -940,6 +1508,22 @@ async fn drive_turn_stream(
                         .iter()
                         .find(|step| step.tool_call_id == request.tool_call_id)
                         .map(|step| step.title.clone());
+                }
+                match try_cautious_auto_approve(
+                    runtime.as_ref(),
+                    &store,
+                    session.as_ref(),
+                    &thread_id,
+                    &request,
+                )
+                .await
+                {
+                    AutoApproveOutcome::Approved => continue,
+                    AutoApproveOutcome::Failed => {
+                        drop_session = true;
+                        break;
+                    }
+                    AutoApproveOutcome::Ask => {}
                 }
                 let _ = ws_tx.send(WsServerMessage::PermissionRequest {
                     project_dir: project_dir.clone(),
@@ -1136,6 +1720,33 @@ async fn drive_turn_stream(
                         turn_id: turn_id.clone(),
                         sequence,
                         event,
+                    });
+                }
+                AgentEvent::ConfigOptionsUpdated { .. } | AgentEvent::CurrentModeUpdated { .. } => {
+                    let session_config = session.session_config().await;
+                    let preferences = sync_preferences_from_session_config(
+                        &runtime,
+                        &store,
+                        &thread_id,
+                        &session_config,
+                    )
+                    .await;
+                    let prompt_capabilities =
+                        session.initialize_result().prompt_capabilities;
+                    sequence = sequence.saturating_add(1);
+                    let _ = ws_tx.send(WsServerMessage::AgentEvent {
+                        project_dir: project_dir.clone(),
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        sequence,
+                        event: event.clone(),
+                    });
+                    let _ = ws_tx.send(WsServerMessage::ChatSessionConfigUpdated {
+                        project_dir: project_dir.clone(),
+                        thread_id: thread_id.clone(),
+                        session_config,
+                        preferences,
+                        prompt_capabilities,
                     });
                 }
                 AgentEvent::TurnCompleted { stop_reason } => {

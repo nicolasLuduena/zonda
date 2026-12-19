@@ -161,6 +161,7 @@ impl DocumentMirror {
             WsServerMessage::Hello { .. }
             | WsServerMessage::AgentEvent { .. }
             | WsServerMessage::PermissionRequest { .. }
+            | WsServerMessage::ChatSessionConfigUpdated { .. }
             | WsServerMessage::ExportJobEvent { .. } => Ok(None),
             WsServerMessage::Diff {
                 project_dir,

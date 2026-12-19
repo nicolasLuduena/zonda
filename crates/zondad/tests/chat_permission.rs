@@ -103,6 +103,7 @@ impl Harness {
                 project_dir: self.project_dir.clone(),
                 thread_id: THREAD.to_string(),
                 prompt: prompt.to_string(),
+                attachments: Vec::new(),
                 profile: None,
                 program: None,
                 args: None,
@@ -149,7 +150,9 @@ impl Harness {
                     AgentEvent::TurnFailed { error } => panic!("turn failed: {error}"),
                     AgentEvent::ThoughtChunk { .. }
                     | AgentEvent::ToolCall(_)
-                    | AgentEvent::ToolCallUpdate(_) => {}
+                    | AgentEvent::ToolCallUpdate(_)
+                    | AgentEvent::ConfigOptionsUpdated { .. }
+                    | AgentEvent::CurrentModeUpdated { .. } => {}
                 },
                 WsServerMessage::PermissionRequest { request, .. } => {
                     panic!("unexpected second question: {request:?}")

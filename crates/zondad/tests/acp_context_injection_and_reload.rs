@@ -103,6 +103,7 @@ async fn run_echo_context_turn(
             project_dir: project_dir.to_string(),
             thread_id: thread_id.to_string(),
             prompt: "[acp-echo-context]".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
