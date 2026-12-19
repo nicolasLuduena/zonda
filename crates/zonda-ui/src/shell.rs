@@ -7,7 +7,8 @@ use std::time::Duration;
 use rune::tok::motion;
 use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
-    ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx, Waker, col, effect, el, row, text, text_input,
+    ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx, Waker, col, effect, el, row, text,
+    text_input,
 };
 use zonda_doc::{EvaluatedScene, Page, Transform2D};
 use zonda_proto::TranscriptCutMode;
@@ -16,7 +17,7 @@ use zonda_time::Ticks;
 
 use crate::brand_presets::{
     BrandPresetsCatalog, BrandPresetsViewModel, resolve_active_composition_id,
-    view_brand_presets_panel,
+    view_brand_presets_panel_with_overlays,
 };
 use crate::canvas_transform::{
     CanvasManipulationState, CanvasViewportTransform, DEFAULT_HANDLE_HIT_RADIUS, DragCommitOutcome,
@@ -25,17 +26,20 @@ use crate::canvas_transform::{
     compute_selected_layer_overlay, hit_test_scale_handle, layer_natural_size,
 };
 use crate::chat::{
-    BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatPaneState, ChatPreviewKey,
-    ChatPreviewWorker,
+    BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatAttachmentBlockKind,
+    ChatAttachmentRecord, ChatAttachmentSourceKind, ChatPaneState, ChatPreviewKey,
+    ChatPreviewWorker, ProjectAttachableAsset, StagedChatAttachment,
 };
-use crate::chat_view::{ChatHost, view_acp_chat_body, view_acp_chat_composer};
+use crate::chat_view::{
+    ChatComposerUiState, ChatHost, view_acp_chat_body, view_acp_chat_composer,
+};
 use crate::copy_doc_editor::{
     CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, is_copy_doc_save_shortcut,
     resolve_active_deliverable_id, view_copy_doc_editor_pane,
 };
 use crate::daemon::{
-    BridgeActionErrorKind, BridgeCommand, BridgeEvent, CommandRegistryResponse, DaemonBridge,
-    DaemonPaths, ReadOnlyMirror, RegistryEntry,
+    BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
+    CommandRegistryResponse, DaemonBridge, DaemonPaths, ReadOnlyMirror, RegistryEntry,
 };
 use crate::deliverables::{
     DeliverableActionError, DeliverableCompositionKind, DeliverableListItem,
@@ -46,8 +50,8 @@ use crate::deliverables::{
 use crate::deliverables_view::{view_active_deliverable_badge, view_deliverables_sidebar_panel};
 use crate::export::{
     ExportDrawerCallbacks, ExportDrawerState, ExportDrawerViewModel, ExportProfile, RevealStatus,
-    display_export_path, reveal_export_path_in_os, validate_reveal_export_path, view_export_drawer,
-    view_export_trigger_button,
+    display_export_path, reveal_export_path_in_os, validate_reveal_export_path,
+    view_export_drawer_with_overlays, view_export_trigger_button,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::layers::{
@@ -60,18 +64,20 @@ use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
-use crate::media::{SmartMediaPanelState, validate_media_input_path};
+use crate::media::{SmartMediaPanelState, media_kind_label_key, validate_media_input_path};
 use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
-    PaletteAction, PaletteState, build_palette_items_with_snapshots, format_shortcut_display,
+    PaletteAction, PaletteMatch, PaletteState, build_palette_items_with_snapshots,
+    format_shortcut_display,
 };
+use crate::palette_view::{PaletteHost, view_command_palette_overlay};
 use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
 use crate::safe_zones::{
     ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
-    view_safe_zone_indicator, view_safe_zone_toggle_button,
+    view_safe_zone_indicator, view_safe_zone_toggle_button_with_overlays,
 };
 use crate::skills::{
     SkillToggleScope, SkillsPanelState, localize_skill_error_reason, validate_skill_id,
@@ -118,8 +124,6 @@ const TIMELINE_LANE_H: f32 = 26.0;
 const PLAYHEAD_NEEDLE_W: f32 = 3.0;
 const KEYBOARD_SPLITTER_STEP: f32 = 16.0;
 const PALETTE_INPUT_KEY: &str = "command-palette-input";
-const PALETTE_DIALOG_W: f32 = 580.0;
-const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest a scripted headless run waits for an agent check: the daemon allows the agent ten
 /// seconds for each of the two handshake steps.
@@ -412,14 +416,20 @@ pub(crate) struct ShellState {
     active_safe_zone_preset: Option<ResolvedSafeZonePreset>,
     chat: ChatPaneState,
     chat_input: TextEdit,
+    chat_composer_ui: ChatComposerUiState,
     chat_bootstrapped: bool,
     chat_agent_checks_enabled: bool,
+    chat_mock_config_check_pending: bool,
     chat_submit_pending: bool,
     chat_pending_prompt: Option<String>,
+    chat_pending_attachments: Vec<StagedChatAttachment>,
     chat_preview_wakeup: WakeupSlot,
     chat_preview_worker: ChatPreviewWorker,
     chat_preview_cache: BoundedPreviewCache<Pixels>,
     transcript_panel: TranscriptPanelState,
+    transcript_find_open: bool,
+    transcript_find_input: TextEdit,
+    transcript_find_active_match: Option<usize>,
     next_transcript_cut_request_id: u64,
     pending_transcript_cut: Option<(u64, PathBuf)>,
     transcript_undo_pending: bool,
@@ -627,10 +637,13 @@ impl ShellState {
             active_safe_zone_preset: None,
             chat,
             chat_input,
+            chat_composer_ui: ChatComposerUiState::default(),
             chat_bootstrapped: false,
             chat_agent_checks_enabled: !headless || config.check_agents,
+            chat_mock_config_check_pending: false,
             chat_submit_pending: false,
             chat_pending_prompt: None,
+            chat_pending_attachments: Vec::new(),
             chat_preview_wakeup,
             chat_preview_worker,
             chat_preview_cache: BoundedPreviewCache::new(
@@ -638,6 +651,9 @@ impl ShellState {
                 MAX_FAILED_CHAT_PREVIEWS,
             ),
             transcript_panel: TranscriptPanelState::new(),
+            transcript_find_open: false,
+            transcript_find_input: TextEdit::default(),
+            transcript_find_active_match: None,
             next_transcript_cut_request_id: 1,
             pending_transcript_cut: None,
             transcript_undo_pending: false,
@@ -658,14 +674,35 @@ impl ShellState {
     /// found out. `force` re-checks an agent last seen ready (after a failed request, or when
     /// the person asks). The answer arrives as [`BridgeEvent::ChatAgentStatusChecked`].
     fn request_chat_agent_check(&mut self, force: bool) {
-        if !self.chat_agent_checks_enabled
-            || self.active_mirror.is_none()
+        if self.active_mirror.is_none()
             || !matches!(self.status, DaemonStatus::Connected { .. })
         {
             return;
         }
         let profile = self.chat.selected_profile();
-        if !self.chat.begin_agent_check(profile, force) {
+        if profile == ChatAgentProfile::Mock {
+            // The mock agent ships with Zonda and never shows a reachability badge, but its
+            // handshake still advertises the session configuration options the composer renders.
+            if self.chat.session_config.contains_key(&profile)
+                || self.chat_mock_config_check_pending
+            {
+                return;
+            }
+            let cmd = BridgeCommand::CheckChatAgent { profile };
+            if self.headless {
+                match self.bridge.send_blocking(cmd, AGENT_CHECK_TIMEOUT) {
+                    Some(ev) => self.apply_bridge_event(ev),
+                    None => self
+                        .chat
+                        .set_chat_error(Some(self.catalog.lookup("chat-agent-status-timeout"))),
+                }
+            } else {
+                self.chat_mock_config_check_pending = true;
+                self.bridge.send_async(cmd);
+            }
+            return;
+        }
+        if !self.chat_agent_checks_enabled || !self.chat.begin_agent_check(profile, force) {
             return;
         }
         let cmd = BridgeCommand::CheckChatAgent { profile };
@@ -810,6 +847,7 @@ impl ShellState {
                 self.error_banner = None;
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
+                self.chat_pending_attachments.clear();
                 self.chat_preview_cache.clear_in_flight();
                 self.transcript_panel.set_cut_pending(false);
                 self.pending_transcript_cut = None;
@@ -875,6 +913,11 @@ impl ShellState {
             BridgeEvent::Disconnected { reason } => {
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
+                self.chat_pending_attachments.clear();
+                self.chat_mock_config_check_pending = false;
+                self.transcript_find_open = false;
+                self.transcript_find_input = TextEdit::default();
+                self.transcript_find_active_match = None;
                 self.chat_preview_cache.clear_in_flight();
                 self.chat.mark_disconnected(Some(reason.clone()));
                 self.transcript_panel.reset();
@@ -973,8 +1016,13 @@ impl ShellState {
                     self.layout.selection_mut().selected_layer_id = None;
                     self.chat.reset_for_project();
                     self.chat.set_preferred_thread_id(None);
+                    self.transcript_find_open = false;
+                    self.transcript_find_input = TextEdit::default();
+                    self.transcript_find_active_match = None;
                     self.chat_submit_pending = false;
                     self.chat_pending_prompt = None;
+                    self.chat_pending_attachments.clear();
+                    self.chat_mock_config_check_pending = false;
                     self.chat_preview_cache.clear_all();
                     if next_dir.is_some() {
                         self.bridge.send_async(BridgeCommand::LoadChatState {
@@ -1319,8 +1367,52 @@ impl ShellState {
                 }
                 return;
             }
-            BridgeEvent::ChatAgentStatusChecked { profile, status } => {
-                self.chat.set_agent_status(profile, status);
+            BridgeEvent::ChatAgentStatusChecked {
+                profile,
+                status,
+                session_config,
+                prompt_capabilities,
+            } => {
+                if profile == ChatAgentProfile::Mock {
+                    self.chat_mock_config_check_pending = false;
+                    self.chat
+                        .apply_agent_status_config(profile, session_config, prompt_capabilities);
+                } else {
+                    self.chat.set_agent_status(profile, status);
+                    self.chat
+                        .apply_agent_status_config(profile, session_config, prompt_capabilities);
+                }
+                return;
+            }
+            BridgeEvent::ChatSessionConfigUpdated {
+                project_dir,
+                thread_id,
+                profile,
+                session_config,
+                preferences,
+                prompt_capabilities,
+            } => {
+                let matches_thread = match self.chat.active_thread() {
+                    Some(active) => active.id == thread_id,
+                    None => self.chat.preferred_thread_id() == Some(thread_id.as_str()),
+                };
+                let matches_profile = profile
+                    .is_none_or(|profile| profile == self.chat.selected_profile());
+                if matches_thread
+                    && matches_profile
+                    && self
+                        .active_mirror
+                        .as_ref()
+                        .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                {
+                    let selected_profile = self.chat.selected_profile();
+                    self.chat.apply_session_config_update(session_config);
+                    self.chat
+                        .prompt_capabilities
+                        .insert(selected_profile, prompt_capabilities);
+                    self.chat
+                        .set_fallback_permission_policy(preferences.fallback_permission_policy);
+                }
                 return;
             }
             BridgeEvent::ChatThreadSelected {
@@ -1346,6 +1438,7 @@ impl ShellState {
                 ack,
                 prompt,
             } => {
+                let pending_attachments = std::mem::take(&mut self.chat_pending_attachments);
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 if self
@@ -1353,12 +1446,13 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    self.chat.set_threads(threads);
-                    if self
+                    let has_ack_turn = thread.turns.iter().any(|turn| turn.turn_id == ack.turn_id);
+                    let needs_select = self
                         .chat
                         .active_thread()
-                        .is_none_or(|existing| existing.id != thread.id)
-                    {
+                        .is_none_or(|existing| existing.id != thread.id);
+                    self.chat.set_threads(threads);
+                    if needs_select || has_ack_turn {
                         self.chat.select_loaded_thread(thread);
                     }
                     self.chat.begin_optimistic_turn(
@@ -1368,6 +1462,14 @@ impl ShellState {
                         prompt,
                         String::new(),
                     );
+                    if !pending_attachments.is_empty() {
+                        let records: Vec<ChatAttachmentRecord> = pending_attachments
+                            .iter()
+                            .map(optimistic_attachment_record)
+                            .collect();
+                        self.chat
+                            .fill_optimistic_turn_attachments(&ack.turn_id, records);
+                    }
                     self.sync_chat_previews(false);
                 }
                 return;
@@ -1594,6 +1696,11 @@ impl ShellState {
                     }
                     return;
                 }
+                if kind == BridgeActionErrorKind::ChatConfig {
+                    self.chat
+                        .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
+                    return;
+                }
                 if kind == BridgeActionErrorKind::Chat {
                     // A failed chat request is the moment a stale "ready" would mislead.
                     self.request_chat_agent_check(true);
@@ -1604,6 +1711,36 @@ impl ShellState {
                         self.chat_input = TextEdit::default();
                         self.chat_input.text = pending;
                     }
+                    if self.chat.staged_attachments().is_empty() {
+                        let pending_attachments =
+                            std::mem::take(&mut self.chat_pending_attachments);
+                        for attachment in pending_attachments {
+                            match attachment {
+                                StagedChatAttachment::LocalFile { path, .. } => {
+                                    self.chat.stage_local_files(std::slice::from_ref(&path));
+                                }
+                                StagedChatAttachment::ProjectSmartMedia {
+                                    asset_id,
+                                    name,
+                                    kind_label,
+                                } => self.chat.stage_project_asset(
+                                    ProjectAttachableAsset::SmartMedia {
+                                        asset_id,
+                                        name,
+                                        kind_label,
+                                    },
+                                ),
+                                StagedChatAttachment::ProjectCopyDoc {
+                                    doc_id,
+                                    title,
+                                    path,
+                                } => self.chat.stage_project_asset(
+                                    ProjectAttachableAsset::CopyDoc { doc_id, title, path },
+                                ),
+                            }
+                        }
+                    }
+                    self.chat_pending_attachments.clear();
                     self.chat.set_cancel_requested(false);
                     self.chat
                         .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
@@ -1628,6 +1765,7 @@ impl ShellState {
                     BridgeActionErrorKind::RestoreSnapshot => "time-travel-restore-failed",
                     BridgeActionErrorKind::ExportJob => "export-action-failed",
                     BridgeActionErrorKind::Chat => "chat-action-failed",
+                    BridgeActionErrorKind::ChatConfig => "chat-action-failed",
                     BridgeActionErrorKind::ImportMedia => "media-import-failed",
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
@@ -3820,6 +3958,27 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
     }
+    if !s.palette.is_open()
+        && s.transcript_find_open
+        && matches!(&ev.key, Key::Escape)
+    {
+        tx.instant();
+        s.transcript_close_find();
+        return true;
+    }
+    if !s.palette.is_open()
+        && !s.time_travel.is_open()
+        && !s.export_drawer.is_open()
+        && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
+        && !ev.mods.alt
+        && (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+        && matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("f"))
+    {
+        tx.instant();
+        s.transcript_find_open = true;
+        s.transcript_find_active_match = None;
+        return true;
+    }
     if !s.palette.is_open() && is_time_travel_shortcut(ev) && s.active_mirror.is_some() {
         tx.instant();
         s.toggle_time_travel_drawer(tx);
@@ -3888,6 +4047,48 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+impl PaletteHost for ShellState {
+    fn palette_filtered(&self) -> &[PaletteMatch] {
+        self.palette.filtered()
+    }
+
+    fn palette_selected_index(&self) -> usize {
+        self.palette.selected_index()
+    }
+
+    fn palette_input(&self) -> &TextEdit {
+        &self.palette_input
+    }
+
+    fn palette_input_mut(&mut self) -> &mut TextEdit {
+        &mut self.palette_input
+    }
+
+    fn palette_catalog(&self) -> &I18nCatalog {
+        &self.catalog
+    }
+
+    fn palette_theme(&self) -> DirectionCTheme {
+        self.theme
+    }
+
+    fn palette_kit(&self) -> &rune_kit_core::Kit {
+        &self.kit
+    }
+
+    fn palette_handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        handle_palette_key(self, ev, tx)
+    }
+
+    fn palette_close(&mut self) {
+        self.close_palette();
+    }
+
+    fn palette_confirm_action(&mut self, action: PaletteAction, tx: &mut Tx) {
+        self.confirm_palette_action(action, tx);
+    }
 }
 
 impl TranscriptHost for ShellState {
@@ -4025,6 +4226,178 @@ impl TranscriptHost for ShellState {
         self.transcript_undo_pending = true;
         self.bridge.send_async(BridgeCommand::Undo);
     }
+
+    fn transcript_kit(&self) -> rune_kit_core::Kit {
+        self.kit.clone()
+    }
+
+    fn transcript_find_input(&self) -> Option<&TextEdit> {
+        self.transcript_find_open
+            .then_some(&self.transcript_find_input)
+    }
+
+    fn transcript_find_input_mut(&mut self) -> Option<&mut TextEdit> {
+        self.transcript_find_open
+            .then_some(&mut self.transcript_find_input)
+    }
+
+    fn transcript_find_query(&self) -> &str {
+        if self.transcript_find_open {
+            &self.transcript_find_input.text
+        } else {
+            ""
+        }
+    }
+
+    fn transcript_find_matches(&self) -> (Option<usize>, usize) {
+        let total = transcript_find_match_indices(self).len();
+        let active = self.transcript_find_active_match.filter(|&idx| idx < total);
+        (active, total)
+    }
+
+    fn transcript_step_find(&mut self, forward: bool) {
+        let total = transcript_find_match_indices(self).len();
+        if total == 0 {
+            self.transcript_find_active_match = None;
+            return;
+        }
+        let next = match self.transcript_find_active_match {
+            Some(current) if current < total => {
+                if forward {
+                    (current + 1) % total
+                } else if current == 0 {
+                    total - 1
+                } else {
+                    current - 1
+                }
+            }
+            _ => {
+                if forward {
+                    0
+                } else {
+                    total - 1
+                }
+            }
+        };
+        self.transcript_find_active_match = Some(next);
+    }
+
+    fn transcript_close_find(&mut self) {
+        self.transcript_find_open = false;
+        self.transcript_find_input = TextEdit::default();
+        self.transcript_find_active_match = None;
+    }
+}
+
+fn transcript_find_match_indices(s: &ShellState) -> Vec<usize> {
+    let query = s.transcript_find_input.text.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Some(view) = s.transcript_active_view() else {
+        return Vec::new();
+    };
+    view.words
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| word.text.to_lowercase().contains(&query))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn chat_attachment_input(attachment: &StagedChatAttachment) -> ChatAttachmentInput {
+    match attachment {
+        StagedChatAttachment::LocalFile { path, .. } => ChatAttachmentInput::LocalFile {
+            path: path.to_string_lossy().into_owned(),
+        },
+        StagedChatAttachment::ProjectSmartMedia { asset_id, .. } => {
+            ChatAttachmentInput::ProjectSmartMedia {
+                asset_id: asset_id.clone(),
+            }
+        }
+        StagedChatAttachment::ProjectCopyDoc { doc_id, .. } => {
+            ChatAttachmentInput::ProjectCopyDoc {
+                doc_id: doc_id.clone(),
+            }
+        }
+    }
+}
+
+fn optimistic_attachment_record(attachment: &StagedChatAttachment) -> ChatAttachmentRecord {
+    match attachment {
+        StagedChatAttachment::LocalFile { path, name } => ChatAttachmentRecord {
+            name: name.clone(),
+            mime_type: String::new(),
+            size_bytes: 0,
+            source_kind: ChatAttachmentSourceKind::LocalFile,
+            block_kind: ChatAttachmentBlockKind::Resource,
+            asset_id: None,
+            doc_id: None,
+            display_path: Some(path.to_string_lossy().into_owned()),
+        },
+        StagedChatAttachment::ProjectSmartMedia { asset_id, name, .. } => ChatAttachmentRecord {
+            name: name.clone(),
+            mime_type: String::new(),
+            size_bytes: 0,
+            source_kind: ChatAttachmentSourceKind::ProjectSmartMedia,
+            block_kind: ChatAttachmentBlockKind::Resource,
+            asset_id: Some(asset_id.clone()),
+            doc_id: None,
+            display_path: None,
+        },
+        StagedChatAttachment::ProjectCopyDoc {
+            doc_id,
+            title,
+            path,
+        } => ChatAttachmentRecord {
+            name: if title.trim().is_empty() {
+                path.clone()
+            } else {
+                title.clone()
+            },
+            mime_type: String::new(),
+            size_bytes: 0,
+            source_kind: ChatAttachmentSourceKind::ProjectCopyDoc,
+            block_kind: ChatAttachmentBlockKind::Resource,
+            asset_id: None,
+            doc_id: Some(doc_id.clone()),
+            display_path: Some(path.clone()),
+        },
+    }
+}
+
+fn send_chat_config_update(
+    s: &mut ShellState,
+    config_id: Option<String>,
+    value: Option<String>,
+    fallback_permission_policy: Option<crate::chat::ChatFallbackPermissionPolicy>,
+) {
+    if s.active_mirror.is_none() || !matches!(s.status, DaemonStatus::Connected { .. }) {
+        return;
+    }
+    let thread_id = s
+        .chat
+        .active_thread()
+        .map(|t| t.id.clone())
+        .or_else(|| s.chat.preferred_thread_id().map(ToOwned::to_owned));
+    let Some(thread_id) = thread_id else {
+        return;
+    };
+    let profile = s.chat.selected_profile();
+    let cmd = BridgeCommand::SetChatConfig {
+        thread_id,
+        profile,
+        config_id,
+        value,
+        fallback_permission_policy,
+    };
+    if s.headless {
+        if let Some(ev) = s.bridge.send_blocking(cmd, AGENT_CHECK_TIMEOUT) {
+            s.apply_bridge_event(ev);
+        }
+    } else {
+        s.bridge.send_async(cmd);
+    }
 }
 
 impl ChatHost for ShellState {
@@ -4068,6 +4441,128 @@ impl ChatHost for ShellState {
         self.chat_preview_cache.is_failed(key)
     }
 
+    fn chat_kit(&self) -> rune_kit_core::Kit {
+        self.kit.clone()
+    }
+
+    fn chat_composer_ui(&self) -> Option<&ChatComposerUiState> {
+        Some(&self.chat_composer_ui)
+    }
+
+    fn chat_composer_ui_mut(&mut self) -> Option<&mut ChatComposerUiState> {
+        Some(&mut self.chat_composer_ui)
+    }
+
+    fn chat_project_attachable_assets(&self) -> Vec<ProjectAttachableAsset> {
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return Vec::new();
+        };
+        let project = mirror.project();
+        let mut assets = Vec::new();
+        for (id, media) in &project.media {
+            let name = Path::new(&media.asset_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id.as_str())
+                .to_string();
+            let kind_label = self.catalog.lookup(media_kind_label_key(media.kind));
+            assets.push(ProjectAttachableAsset::SmartMedia {
+                asset_id: id.clone(),
+                name,
+                kind_label,
+            });
+        }
+        let mut seen_docs = HashSet::new();
+        for deliverable in project.deliverables.values() {
+            for doc in &deliverable.copy_docs {
+                if !seen_docs.insert(doc.id.clone()) {
+                    continue;
+                }
+                assets.push(ProjectAttachableAsset::CopyDoc {
+                    doc_id: doc.id.clone(),
+                    title: doc.title.clone(),
+                    path: doc.path.clone(),
+                });
+            }
+        }
+        assets
+    }
+
+    fn chat_stage_local_files(&mut self, paths: &[PathBuf]) {
+        self.chat.stage_local_files(paths);
+    }
+
+    fn chat_stage_project_asset(&mut self, asset: ProjectAttachableAsset) {
+        self.chat.stage_project_asset(asset);
+    }
+
+    fn chat_remove_staged_attachment(&mut self, index: usize) {
+        let _ = self.chat.remove_staged_attachment(index);
+    }
+
+    fn chat_set_drop_hovered(&mut self, hovered: bool) {
+        self.chat.set_drop_hovered(hovered);
+    }
+
+    fn chat_choose_model(&mut self, value: String) {
+        let Some(option_id) = self
+            .chat
+            .active_session_config()
+            .and_then(|config| config.model_option())
+            .and_then(|option| {
+                option
+                    .options
+                    .iter()
+                    .any(|choice| choice.value == value)
+                    .then(|| option.id.clone())
+            })
+        else {
+            return;
+        };
+        send_chat_config_update(self, Some(option_id), Some(value), None);
+    }
+
+    fn chat_choose_effort(&mut self, value: String) {
+        let Some(option_id) = self
+            .chat
+            .active_session_config()
+            .and_then(|config| config.effort_option())
+            .and_then(|option| {
+                option
+                    .options
+                    .iter()
+                    .any(|choice| choice.value == value)
+                    .then(|| option.id.clone())
+            })
+        else {
+            return;
+        };
+        send_chat_config_update(self, Some(option_id), Some(value), None);
+    }
+
+    fn chat_choose_mode(&mut self, value: String) {
+        let Some(option_id) = self
+            .chat
+            .active_session_config()
+            .and_then(|config| config.mode_option())
+            .and_then(|option| {
+                option
+                    .options
+                    .iter()
+                    .any(|choice| choice.value == value)
+                    .then(|| option.id.clone())
+            })
+        else {
+            return;
+        };
+        send_chat_config_update(self, Some(option_id), Some(value), None);
+    }
+
+    fn chat_choose_fallback_policy(&mut self, policy: crate::chat::ChatFallbackPermissionPolicy) {
+        send_chat_config_update(self, None, None, Some(policy));
+    }
+
     fn chat_select_profile(&mut self, profile: ChatAgentProfile) {
         self.chat.set_selected_profile(profile);
         self.request_chat_agent_check(false);
@@ -4105,13 +4600,18 @@ impl ChatHost for ShellState {
             return;
         }
         let trimmed = self.chat_input.text.trim().to_string();
-        if trimmed.is_empty() {
+        if !self.chat.can_submit_prompt(&self.chat_input.text) {
             return;
         }
+        let staged = self.chat.staged_attachments().to_vec();
+        let attachments: Vec<ChatAttachmentInput> =
+            staged.iter().map(chat_attachment_input).collect();
         self.chat_input = TextEdit::default();
         self.chat_submit_pending = true;
         self.chat_pending_prompt = Some(trimmed.clone());
+        self.chat_pending_attachments = staged;
         self.chat.set_chat_error(None);
+        self.chat.clear_staged_attachments();
         let existing_thread_id = self.chat.active_thread().map(|t| t.id.clone());
         let create_thread_id = if existing_thread_id.is_none() {
             self.chat.preferred_thread_id().map(ToOwned::to_owned)
@@ -4124,6 +4624,7 @@ impl ChatHost for ShellState {
             create_thread_id,
             profile,
             prompt: trimmed,
+            attachments,
         });
     }
 
@@ -4837,8 +5338,10 @@ fn view_resource_sections(s: &ShellState, overlays: &mut Vec<El>) -> El {
                         active_project: s.active_mirror.as_ref().map(ReadOnlyMirror::project),
                         active_composition_id: active_comp_id.as_deref(),
                     };
-                    Some(view_brand_presets_panel(
+                    Some(view_brand_presets_panel_with_overlays(
                         &vm,
+                        &s.kit,
+                        overlays,
                         |s: &mut ShellState, kit_id| s.trigger_apply_brand_kit(kit_id),
                         |s: &mut ShellState, comp_id, preset_id| {
                             s.trigger_apply_platform_preset(comp_id, preset_id);
@@ -5191,7 +5694,11 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
     pane
 }
 
-fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
+fn view_static_gpu_viewport(
+    s: &ShellState,
+    active: &ActiveStaticCanvas,
+    overlays: &mut Vec<El>,
+) -> El {
     let t = s.theme;
     let aria_label = s.catalog.lookup("viewport-gpu-aria-label");
     // A static composition is always evaluated at t = 0; say so to assistive tech instead of
@@ -5211,7 +5718,7 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
     let page_pos_label = s.catalog.lookup_args("viewport-page-position", &pos_args);
 
     let preset = s.active_safe_zone_preset();
-    let safe_zone_btn = view_safe_zone_toggle_button(
+    let safe_zone_btn = view_safe_zone_toggle_button_with_overlays(
         t,
         &s.catalog,
         s.safe_zones_enabled,
@@ -5219,6 +5726,9 @@ fn view_static_gpu_viewport(s: &ShellState, active: &ActiveStaticCanvas) -> El {
             s.toggle_safe_zones();
             tx.instant();
         },
+        &s.kit,
+        overlays,
+        false,
     );
 
     let mut bar_left = row()
@@ -5653,7 +6163,11 @@ fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page])
         .child(cards_row)
 }
 
-fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> El {
+fn view_video_gpu_viewport(
+    s: &ShellState,
+    video: &VideoPlaybackController,
+    overlays: &mut Vec<El>,
+) -> El {
     let t = s.theme;
     let meta = video.meta();
     let playing = video.is_playing();
@@ -5681,7 +6195,7 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
     frame_args.set("frame", format!("{:04}", video.current_frame_index()));
     let frame_initial = s.catalog.lookup_args("video-hud-frame-badge", &frame_args);
     let preset = s.active_safe_zone_preset();
-    let safe_zone_btn = view_safe_zone_toggle_button(
+    let safe_zone_btn = view_safe_zone_toggle_button_with_overlays(
         t,
         &s.catalog,
         s.safe_zones_enabled,
@@ -5689,6 +6203,9 @@ fn view_video_gpu_viewport(s: &ShellState, video: &VideoPlaybackController) -> E
             s.toggle_safe_zones();
             tx.instant();
         },
+        &s.kit,
+        overlays,
+        false,
     );
 
     let mut bar_left = row()
@@ -6343,7 +6860,7 @@ fn view_video_transport_dock(
         .child(tracks_col)
 }
 
-fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
+fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     // The pane has no visible title; its accessible name says what it currently holds.
     let pane_label = if s.active_static_canvas.is_some() {
@@ -6370,12 +6887,12 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
         )
     {
         pane = pane
-            .child(view_static_gpu_viewport(s, active))
+            .child(view_static_gpu_viewport(s, active, overlays))
             .child(view_slide_strip(s, active, pages));
     } else if let Some(video) = &s.video_playback {
         let resolved_pane_w = fixed_width.unwrap_or_else(|| s.layout.resolved_widths().center);
         pane = pane
-            .child(view_video_gpu_viewport(s, video))
+            .child(view_video_gpu_viewport(s, video, overlays))
             .child(view_video_transport_dock(s, video, resolved_pane_w));
     } else {
         // Nothing to draw yet: say so once, without a stand-in viewport or a mock timeline.
@@ -6495,245 +7012,8 @@ fn view_slot_pane(
             overlays,
         ),
         PaneSlot::Chat => view_chat_pane(s, fixed_width, overlays),
-        PaneSlot::Canvas => view_canvas_pane(s, fixed_width),
+        PaneSlot::Canvas => view_canvas_pane(s, fixed_width, overlays),
     }
-}
-
-fn view_command_palette_overlay(s: &ShellState) -> El {
-    let t = s.theme;
-    let dialog_label = s.catalog.lookup("palette-dialog-label");
-    let placeholder = s.catalog.lookup("palette-search-placeholder");
-    let no_results = s.catalog.lookup("palette-no-results");
-    let footer_hints = s.catalog.lookup("palette-footer-hints");
-    let disabled_badge = s.catalog.lookup("palette-disabled-badge");
-
-    let matches = s.palette.filtered();
-    let selected = s.palette.selected_index();
-
-    let mut count_args = FluentArgs::new();
-    count_args.set("count", matches.len() as i64);
-    let results_count = s.catalog.lookup_args("palette-results-count", &count_args);
-
-    let search_row = row()
-        .key("command-palette-search-row")
-        .w_full()
-        .h(40.0)
-        .px(16.0)
-        .fill(t.bg_input)
-        .items_center()
-        .child(
-            text_input(&s.palette_input, DirectionCTheme::sans(12.5, 400.0))
-                .key(PALETTE_INPUT_KEY)
-                .label(placeholder.clone())
-                .single_line()
-                .grow(1.0)
-                .color(t.text_primary)
-                .placeholder(placeholder, t.text_muted)
-                .on_edit(|s: &mut ShellState| &mut s.palette_input)
-                .chain_on_input_key(handle_palette_key),
-        );
-
-    let mut results_col = col()
-        .key("command-palette-results")
-        .w_full()
-        .py(4.0);
-
-    if matches.is_empty() {
-        results_col = results_col.child(
-            el().key("command-palette-empty")
-                .w_full()
-                .h(40.0)
-                .center()
-                .child(
-                    text(no_results)
-                        .font(DirectionCTheme::sans(12.0, 400.0))
-                        .color(t.text_muted),
-                ),
-        );
-    } else {
-        let total = matches.len();
-        let window_start =
-            if total <= MAX_VISIBLE_PALETTE_ITEMS || selected < MAX_VISIBLE_PALETTE_ITEMS {
-                0
-            } else {
-                selected + 1 - MAX_VISIBLE_PALETTE_ITEMS
-            };
-        let window_end = (window_start + MAX_VISIBLE_PALETTE_ITEMS).min(total);
-
-        for (slot_idx, item_idx) in (window_start..window_end).enumerate() {
-            let Some(entry) = matches.get(item_idx) else {
-                continue;
-            };
-            let item = &entry.item;
-            let is_selected = item_idx == selected;
-
-            let title_color = if !item.enabled {
-                t.text_muted
-            } else if is_selected {
-                t.text_primary
-            } else {
-                t.text_secondary
-            };
-
-            let mut label_col = col()
-                .key(format!("palette-item-labels-{slot_idx}"))
-                .w(312.0)
-                .gap(2.0)
-                .child(
-                    text(item.title.clone())
-                        .w(312.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(
-                            12.5,
-                            if is_selected { 600.0 } else { 500.0 },
-                        ))
-                        .color(title_color),
-                );
-
-            if let Some(sub) = &item.subtitle {
-                label_col = label_col.child(
-                    text(sub.clone())
-                        .w(312.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(10.5, 400.0))
-                        .color(t.text_muted),
-                );
-            }
-
-            let right_slot = if !item.enabled {
-                el().key(format!("palette-item-disabled-{slot_idx}"))
-                    .child(
-                        text(disabled_badge.clone())
-                            .font(DirectionCTheme::sans(11.0, 500.0))
-                            .color(t.text_muted),
-                    )
-            } else if let Some(sc) = &item.shortcut {
-                el().key(format!("palette-item-shortcut-{slot_idx}"))
-                    .child(
-                        text(sc.clone())
-                            .font(DirectionCTheme::sans(11.0, 500.0))
-                            .color(if is_selected {
-                                t.text_secondary
-                            } else {
-                                t.text_muted
-                            }),
-                    )
-            } else {
-                el().key(format!("palette-item-spacer-{slot_idx}"))
-                    .size(1.0, 1.0)
-                    .a11y_hidden()
-            };
-
-            let row_action = item.action.clone();
-            let row_enabled = item.enabled;
-
-            let row_el = row()
-                .key(format!("palette-item-{slot_idx}"))
-                .role("option")
-                .label(item.title.clone())
-                .w_full()
-                .h(40.0)
-                .pl(6.0)
-                .pr(14.0)
-                .fill(if is_selected {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_surface
-                })
-                .hover_fill(t.bg_surface_hover)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .motion(Spring::NONE)
-                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    if row_enabled {
-                        tx.instant();
-                        s.confirm_palette_action(row_action.clone(), tx);
-                    }
-                })
-                .child(
-                    row()
-                        .key(format!("palette-item-left-{slot_idx}"))
-                        .items_center()
-                        .gap(8.0)
-                        .child(
-                            el().key(format!("palette-item-bar-{slot_idx}"))
-                                .size(0.0, 0.0)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            el().key(format!("palette-item-cat-{slot_idx}"))
-                                .w(72.0)
-                                .child(
-                                    text(item.category.clone())
-                                        .w(72.0)
-                                        .truncate()
-                                        .font(DirectionCTheme::sans(11.0, 500.0))
-                                        .color(t.text_muted),
-                                ),
-                        )
-                        .child(label_col),
-                )
-                .child(right_slot);
-
-            results_col = results_col.child(row_el);
-        }
-    }
-
-    let footer = row()
-        .key("command-palette-footer")
-        .w_full()
-        .h(28.0)
-        .px(16.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
-        .items_center()
-        .justify_between()
-        .child(
-            text(footer_hints)
-                .w(360.0)
-                .truncate()
-                .font(DirectionCTheme::sans(11.0, 400.0))
-                .color(t.text_muted),
-        )
-        .child(
-            text(results_count)
-                .font(DirectionCTheme::sans(11.0, 500.0))
-                .color(t.text_secondary),
-        );
-
-    let dialog = col()
-        .key("command-palette-dialog")
-        .role("dialog")
-        .label(dialog_label)
-        .w(PALETTE_DIALOG_W)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_strong)
-        .motion(Spring::NONE)
-        .instant_changes()
-        .instant_entrances()
-        .on_press(|_: &mut ShellState| {})
-        .child(search_row)
-        .child(results_col)
-        .child(footer);
-
-    col()
-        .key("command-palette-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(72.0)
-        .items_center()
-        .fill(t.bg_canvas.alpha(0.68))
-        .raise()
-        .modal_trap()
-        .motion(Spring::NONE)
-        .instant_changes()
-        .instant_entrances()
-        .on_press(|s: &mut ShellState, tx: &mut Tx| {
-            tx.instant();
-            s.close_palette();
-        })
-        .child(dialog)
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
@@ -6979,11 +7259,16 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 s.trigger_reveal_export_output(raw_path);
             },
         };
-        root = root.child(view_export_drawer(&vm, cb));
+        root = root.child(view_export_drawer_with_overlays(
+            &vm,
+            cb,
+            &s.kit,
+            &mut overlays,
+        ));
     }
 
     if s.palette.is_open() {
-        root = root.child(view_command_palette_overlay(s));
+        root = root.child(view_command_palette_overlay(s, &mut overlays));
     }
 
     rune_kit_core::root(root, overlays)
@@ -7053,6 +7338,7 @@ mod tests {
             project_dir: project_dir.to_string_lossy().into_owned(),
             profile,
             title: Some("QA Thread".to_string()),
+            preferences: Default::default(),
             created_at: "2026-12-15T00:00:00Z".to_string(),
             updated_at: "2026-12-15T00:00:00Z".to_string(),
             turns: Vec::new(),

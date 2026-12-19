@@ -1920,6 +1920,30 @@ impl ChatPaneState {
         self.bump_revision();
     }
 
+    /// Fills optimistic attachment metadata on `turn_id` when the persisted turn has not yet
+    /// synced its attachment records back from disk. Leaves authoritative records untouched.
+    pub(crate) fn fill_optimistic_turn_attachments(
+        &mut self,
+        turn_id: &str,
+        attachments: Vec<ChatAttachmentRecord>,
+    ) -> bool {
+        if attachments.is_empty() {
+            return false;
+        }
+        let Some(thread) = self.active_thread.as_mut() else {
+            return false;
+        };
+        let Some(turn) = thread.turns.iter_mut().find(|t| t.turn_id == turn_id) else {
+            return false;
+        };
+        if !turn.attachments.is_empty() {
+            return false;
+        }
+        turn.attachments = attachments;
+        self.bump_revision();
+        true
+    }
+
     /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
     ///
     /// Returns `true` when state changed; ignores events for other threads or duplicate/stale

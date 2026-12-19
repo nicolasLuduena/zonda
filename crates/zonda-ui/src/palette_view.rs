@@ -18,7 +18,6 @@ const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
 
 /// Host seam implemented by `ShellState` so the Command Palette overlay can live in its own
 /// module while reading the palette state machine and dispatching palette actions.
-#[allow(dead_code)]
 pub(crate) trait PaletteHost: 'static {
     fn palette_filtered(&self) -> &[PaletteMatch];
     fn palette_selected_index(&self) -> usize;
@@ -68,7 +67,6 @@ fn shortcut_keycaps(shortcut: &str) -> Vec<String> {
 /// Renders the Command Palette overlay card: a square 580pt `role="dialog"` on a click-to-close
 /// modal backdrop, with a `rune-kit-core` `TextInput` search field, a 7-slot `ListRow` results
 /// list (with `Keybind` shortcut keycaps), and a footer count/hint line.
-#[allow(dead_code)]
 pub(crate) fn view_command_palette_overlay<S: PaletteHost>(s: &S, _overlays: &mut Vec<El>) -> El {
     let t = s.palette_theme();
     let kit = s.palette_kit();

@@ -35,9 +35,9 @@ use zonda_proto::{
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
 use crate::chat::{
-    ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatAgentStatus, ChatPermissionRequest,
-    ChatThread,
-    ChatThreadSummary,
+    ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatAgentStatus,
+    ChatFallbackPermissionPolicy, ChatPermissionRequest, ChatPromptCapabilities,
+    ChatSessionConfigState, ChatThread, ChatThreadPreferences, ChatThreadSummary,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
 use crate::skills::{SkillToggleScope, SkillsCatalog, validate_skill_id};
@@ -472,6 +472,49 @@ struct MarkdownSkillWire {
     name: String,
 }
 
+/// Input reference to one attachment sent with `POST /v1/chats/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatAttachmentInput {
+    /// Absolute or relative path to a regular file on this machine.
+    LocalFile { path: String },
+    /// Project-scoped Smart Media asset identifier.
+    ProjectSmartMedia { asset_id: String },
+    /// Project-scoped Markdown Copy Doc identifier.
+    ProjectCopyDoc { doc_id: String },
+}
+
+/// Request payload for `POST /v1/chats/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSetConfigRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub config_id: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub fallback_permission_policy: Option<ChatFallbackPermissionPolicy>,
+    #[serde(default)]
+    pub profile: Option<ChatAgentProfile>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+}
+
+/// Response returned by `POST /v1/chats/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSetConfigResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub session_config: ChatSessionConfigState,
+    pub preferences: ChatThreadPreferences,
+    pub prompt_capabilities: ChatPromptCapabilities,
+}
+
 #[derive(Debug, Serialize)]
 struct ChatStartBody {
     project_dir: String,
@@ -517,6 +560,10 @@ struct ChatAgentStatusWireResponse {
     agent_version: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    session_config: Option<ChatSessionConfigState>,
+    #[serde(default)]
+    prompt_capabilities: Option<ChatPromptCapabilities>,
 }
 
 impl ChatAgentStatusWireResponse {
@@ -535,6 +582,18 @@ impl ChatAgentStatusWireResponse {
                 reason: self.detail.unwrap_or(self.program),
             },
         }
+    }
+
+    fn into_report(
+        self,
+    ) -> (
+        ChatAgentStatus,
+        Option<ChatSessionConfigState>,
+        Option<ChatPromptCapabilities>,
+    ) {
+        let session_config = self.session_config.clone();
+        let prompt_capabilities = self.prompt_capabilities;
+        (self.into_status(), session_config, prompt_capabilities)
     }
 }
 
@@ -569,6 +628,8 @@ struct ChatPromptBody {
     project_dir: String,
     thread_id: String,
     prompt: String,
+    #[serde(default)]
+    attachments: Vec<ChatAttachmentInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<ChatAgentProfile>,
 }
@@ -629,6 +690,14 @@ pub enum WsEvent {
         thread_id: String,
         turn_id: String,
         request: serde_json::Value,
+    },
+    /// The agent changed its session configuration options or active mode.
+    ChatSessionConfigUpdated {
+        project_dir: String,
+        thread_id: String,
+        session_config: ChatSessionConfigState,
+        preferences: ChatThreadPreferences,
+        prompt_capabilities: ChatPromptCapabilities,
     },
     ExportJobEvent {
         project_dir: String,
@@ -1748,14 +1817,60 @@ impl DaemonConnection {
         prompt: &str,
         profile: Option<ChatAgentProfile>,
     ) -> Result<ChatPromptAck, DaemonError> {
+        self.send_chat_prompt_with_attachments(
+            project_dir,
+            thread_id,
+            prompt,
+            profile,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Submits a conversational prompt turn with staged attachments to `zondad`.
+    pub async fn send_chat_prompt_with_attachments(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        prompt: &str,
+        profile: Option<ChatAgentProfile>,
+        attachments: Vec<ChatAttachmentInput>,
+    ) -> Result<ChatPromptAck, DaemonError> {
         validate_no_traversal(project_dir)?;
         let body = ChatPromptBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
             thread_id: thread_id.to_string(),
             prompt: prompt.to_string(),
+            attachments,
             profile,
         };
         self.request_json(Method::POST, "/v1/chats/prompt", &body)
+            .await
+    }
+
+    /// Updates a chat thread's live session config option and/or fallback permission policy
+    /// via `POST /v1/chats/config`.
+    pub async fn set_chat_config(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        config_id: Option<&str>,
+        value: Option<&str>,
+        fallback_permission_policy: Option<ChatFallbackPermissionPolicy>,
+        profile: Option<ChatAgentProfile>,
+    ) -> Result<ChatSetConfigResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatSetConfigRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+            config_id: config_id.map(ToOwned::to_owned),
+            value: value.map(ToOwned::to_owned),
+            fallback_permission_policy,
+            profile,
+            program: None,
+            args: None,
+        };
+        self.request_json(Method::POST, "/v1/chats/config", &body)
             .await
     }
 
@@ -1767,6 +1882,26 @@ impl DaemonConnection {
         project_dir: &Path,
         profile: ChatAgentProfile,
     ) -> Result<ChatAgentStatus, DaemonError> {
+        let (status, _, _) = self
+            .chat_agent_status_with_config(project_dir, profile)
+            .await?;
+        Ok(status)
+    }
+
+    /// Like [`Self::chat_agent_status`], also returning the session configuration and prompt
+    /// capabilities advertised during the handshake.
+    pub async fn chat_agent_status_with_config(
+        &self,
+        project_dir: &Path,
+        profile: ChatAgentProfile,
+    ) -> Result<
+        (
+            ChatAgentStatus,
+            Option<ChatSessionConfigState>,
+            Option<ChatPromptCapabilities>,
+        ),
+        DaemonError,
+    > {
         validate_no_traversal(project_dir)?;
         let body = ChatAgentStatusBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
@@ -1775,7 +1910,7 @@ impl DaemonConnection {
         let resp: ChatAgentStatusWireResponse = self
             .request_json(Method::POST, "/v1/chats/agent-status", &body)
             .await?;
-        Ok(resp.into_status())
+        Ok(resp.into_report())
     }
 
     /// Asks `zondad` to install `profile` into Zonda's own folder and report whether it can
@@ -1786,6 +1921,26 @@ impl DaemonConnection {
         project_dir: &Path,
         profile: ChatAgentProfile,
     ) -> Result<ChatAgentStatus, DaemonError> {
+        let (status, _, _) = self
+            .chat_agent_install_with_config(project_dir, profile)
+            .await?;
+        Ok(status)
+    }
+
+    /// Like [`Self::chat_agent_install`], also returning the session configuration and prompt
+    /// capabilities advertised after installation.
+    pub async fn chat_agent_install_with_config(
+        &self,
+        project_dir: &Path,
+        profile: ChatAgentProfile,
+    ) -> Result<
+        (
+            ChatAgentStatus,
+            Option<ChatSessionConfigState>,
+            Option<ChatPromptCapabilities>,
+        ),
+        DaemonError,
+    > {
         validate_no_traversal(project_dir)?;
         let body = ChatAgentStatusBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
@@ -1794,7 +1949,7 @@ impl DaemonConnection {
         let resp: ChatAgentStatusWireResponse = self
             .request_json(Method::POST, "/v1/chats/agent-install", &body)
             .await?;
-        Ok(resp.into_status())
+        Ok(resp.into_report())
     }
 
     /// Cancels an in-flight ACP turn on `thread_id` (`POST /v1/chats/cancel`).
@@ -2173,6 +2328,7 @@ impl ReadOnlyMirror {
             WsEvent::Hello { .. }
             | WsEvent::AgentEvent { .. }
             | WsEvent::PermissionRequest { .. }
+            | WsEvent::ChatSessionConfigUpdated { .. }
             | WsEvent::ExportJobEvent { .. } => Ok(None),
             WsEvent::Diff {
                 project_dir,
@@ -3515,6 +3671,15 @@ pub enum BridgeCommand {
         create_thread_id: Option<String>,
         profile: ChatAgentProfile,
         prompt: String,
+        attachments: Vec<ChatAttachmentInput>,
+    },
+    /// Updates a chat thread's live session config option and/or fallback permission policy.
+    SetChatConfig {
+        thread_id: String,
+        profile: ChatAgentProfile,
+        config_id: Option<String>,
+        value: Option<String>,
+        fallback_permission_policy: Option<ChatFallbackPermissionPolicy>,
     },
     CancelChatTurn { thread_id: String },
     /// Answers an agent's permission question with one of the options it offered, or with
@@ -3673,6 +3838,17 @@ pub enum BridgeEvent {
     ChatAgentStatusChecked {
         profile: ChatAgentProfile,
         status: ChatAgentStatus,
+        session_config: Option<ChatSessionConfigState>,
+        prompt_capabilities: Option<ChatPromptCapabilities>,
+    },
+    /// The daemon accepted a chat session configuration or fallback policy update.
+    ChatSessionConfigUpdated {
+        project_dir: PathBuf,
+        thread_id: String,
+        profile: Option<ChatAgentProfile>,
+        session_config: ChatSessionConfigState,
+        preferences: ChatThreadPreferences,
+        prompt_capabilities: ChatPromptCapabilities,
     },
     ActiveSkillsLoaded {
         active_skills: Vec<ActiveSkillBadge>,
@@ -3723,6 +3899,7 @@ pub enum BridgeActionErrorKind {
     RestoreSnapshot,
     ExportJob,
     Chat,
+    ChatConfig,
     ImportMedia,
     RelinkMedia,
     ConsolidateMedia,
@@ -4061,6 +4238,26 @@ impl DaemonBridge {
                                             );
                                         }
                                     }
+                                    Some(Ok(WsEvent::ChatSessionConfigUpdated {
+                                        project_dir,
+                                        thread_id,
+                                        session_config,
+                                        preferences,
+                                        prompt_capabilities,
+                                    })) => {
+                                        push_event(
+                                            &inbox_bg,
+                                            &waker_bg,
+                                            BridgeEvent::ChatSessionConfigUpdated {
+                                                project_dir: PathBuf::from(project_dir),
+                                                thread_id,
+                                                profile: None,
+                                                session_config,
+                                                preferences,
+                                                prompt_capabilities,
+                                            },
+                                        );
+                                    }
                                     Some(Ok(ws_ev)) => {
                                         if consume_local_tx_echo(&mut recent_local_tx_echoes, &ws_ev)
                                         {
@@ -4172,7 +4369,7 @@ impl DaemonBridge {
         (Self { tx, inbox, waker }, initial_event)
     }
 
-    /// Registers an opaque UI wake callback (wrapping `rune::Waker` inside `shell.rs`).
+    /// Registers an opaque UI wake callback (wrapping the UI waker inside `shell.rs`).
     pub fn set_waker(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         if let Ok(mut guard) = self.waker.lock() {
             *guard = Some(cb);
@@ -4376,6 +4573,7 @@ fn ws_event_touches_media(ev: &WsEvent) -> bool {
         | WsEvent::ResyncRequired { .. }
         | WsEvent::AgentEvent { .. }
         | WsEvent::PermissionRequest { .. }
+        | WsEvent::ChatSessionConfigUpdated { .. }
         | WsEvent::ExportJobEvent { .. } => false,
     }
 }
@@ -5284,6 +5482,7 @@ async fn handle_bridge_command(
             create_thread_id,
             profile,
             prompt,
+            attachments,
         } => {
             let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
             else {
@@ -5299,8 +5498,22 @@ async fn handle_bridge_command(
             let thread_res = if let Some(tid) = existing_thread_id.as_deref() {
                 c.get_chat(&project_dir, tid).await
             } else {
-                c.start_chat(&project_dir, profile, create_thread_id.as_deref(), None)
+                match c
+                    .start_chat(&project_dir, profile, create_thread_id.as_deref(), None)
                     .await
+                {
+                    Ok(thread) => Ok(thread),
+                    Err(DaemonError::HttpStatus { status: 409, .. }) => {
+                        match create_thread_id.as_deref() {
+                            Some(tid) => c.get_chat(&project_dir, tid).await,
+                            None => Err(DaemonError::HttpStatus {
+                                status: 409,
+                                message: "chat thread already exists".to_string(),
+                            }),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
             };
 
             let thread = match thread_res {
@@ -5325,10 +5538,22 @@ async fn handle_bridge_command(
             };
 
             match c
-                .send_chat_prompt(&project_dir, &thread.id, &prompt, Some(profile))
+                .send_chat_prompt_with_attachments(
+                    &project_dir,
+                    &thread.id,
+                    &prompt,
+                    Some(profile),
+                    attachments,
+                )
                 .await
             {
                 Ok(ack) => {
+                    // Re-read the thread after the daemon persisted the new turn so the pane
+                    // receives the saved attachment metadata alongside the optimistic turn.
+                    let thread = c
+                        .get_chat(&project_dir, &ack.thread_id)
+                        .await
+                        .unwrap_or(thread);
                     let threads = c.list_chats(&project_dir).await.unwrap_or_default();
                     (
                         BridgeEvent::ChatPromptSubmitted {
@@ -5382,6 +5607,61 @@ async fn handle_bridge_command(
             .await,
             None,
         ),
+        BridgeCommand::SetChatConfig {
+            thread_id,
+            profile,
+            config_id,
+            value,
+            fallback_permission_policy,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::ChatConfig,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            if let Err(err) = ensure_chat_thread(c, &project_dir, profile, &thread_id).await {
+                return bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::ChatConfig,
+                    err,
+                );
+            }
+            match c
+                .set_chat_config(
+                    &project_dir,
+                    &thread_id,
+                    config_id.as_deref(),
+                    value.as_deref(),
+                    fallback_permission_policy,
+                    Some(profile),
+                )
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ChatSessionConfigUpdated {
+                        project_dir,
+                        thread_id: resp.thread_id,
+                        profile: Some(profile),
+                        session_config: resp.session_config,
+                        preferences: resp.preferences,
+                        prompt_capabilities: resp.prompt_capabilities,
+                    },
+                    None,
+                ),
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::ChatConfig,
+                    err,
+                ),
+            }
+        }
         BridgeCommand::CancelChatTurn { thread_id } => {
             let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
             else {
@@ -5978,21 +6258,59 @@ async fn run_chat_agent_task(
     task: ChatAgentTask,
 ) -> BridgeEvent {
     let unreachable = |reason: String| match task {
-        ChatAgentTask::Check => ChatAgentStatus::Failed { reason },
-        ChatAgentTask::Install => ChatAgentStatus::InstallFailed { reason },
+        ChatAgentTask::Check => (
+            ChatAgentStatus::Failed { reason },
+            None,
+            None,
+        ),
+        ChatAgentTask::Install => (
+            ChatAgentStatus::InstallFailed { reason },
+            None,
+            None,
+        ),
     };
-    let status = match (conn, project_dir) {
+    let (status, session_config, prompt_capabilities) = match (conn, project_dir) {
         (Some(c), Some(dir)) => {
             let answer = match task {
-                ChatAgentTask::Check => c.chat_agent_status(dir, profile).await,
-                ChatAgentTask::Install => c.chat_agent_install(dir, profile).await,
+                ChatAgentTask::Check => c.chat_agent_status_with_config(dir, profile).await,
+                ChatAgentTask::Install => c.chat_agent_install_with_config(dir, profile).await,
             };
             answer.unwrap_or_else(|err| unreachable(err.to_string()))
         }
         (None, _) => unreachable("zondad is not connected".to_string()),
         (_, None) => unreachable("no active project".to_string()),
     };
-    BridgeEvent::ChatAgentStatusChecked { profile, status }
+    BridgeEvent::ChatAgentStatusChecked {
+        profile,
+        status,
+        session_config,
+        prompt_capabilities,
+    }
+}
+
+/// Ensures `thread_id` exists on disk before a configuration update references it, creating the
+/// thread (and its live session runtime) when needed so `POST /v1/chats/config` never fails
+/// with thread-not-found for a fresh composer thread.
+async fn ensure_chat_thread(
+    conn: &DaemonConnection,
+    project_dir: &Path,
+    profile: ChatAgentProfile,
+    thread_id: &str,
+) -> Result<(), DaemonError> {
+    match conn.get_chat(project_dir, thread_id).await {
+        Ok(_) => Ok(()),
+        Err(DaemonError::HttpStatus { status: 404, .. }) => {
+            match conn
+                .start_chat(project_dir, profile, Some(thread_id), None)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(DaemonError::HttpStatus { status: 409, .. }) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn push_event(inbox: &Arc<Mutex<Vec<BridgeEvent>>>, waker: &SharedWaker, ev: BridgeEvent) {
