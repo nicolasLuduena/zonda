@@ -1,11 +1,9 @@
-use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
-use rune_kit_core::{ControlSize, ListRow, ScrollBar, TextInput};
+use rune::{El, Key, KeyEvent, Tx, col, el, row, text};
+use rune_kit_core::{ControlSize, ListRow, TextInput};
 
 use crate::deliverables::{DeliverableCompositionKind, list_project_deliverables};
 use crate::i18n::FluentArgs;
-use crate::kit::{
-    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_scroll_bar_style,
-};
+use crate::kit::{zonda_button_primary, zonda_button_quiet, zonda_button_secondary};
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
 
@@ -342,12 +340,6 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
             list_col = list_col.child(item_group);
         }
     }
-
-    // Keep the list a real kit scroll viewport so its scroll bar styling matches the kit
-    // whenever the Resources pane constrains its height.
-    let list_col = list_col
-        .scroll(ScrollSpec::default())
-        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
 
     col()
         .key("deliverables-sidebar-panel")

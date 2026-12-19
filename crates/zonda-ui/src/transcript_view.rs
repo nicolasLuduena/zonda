@@ -1,14 +1,11 @@
-use rune::{El, LiveText, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit_core::{
-    CalloutVariant, ControlSize, FindBar, FindBarAppearance, Kit, ListRow, ScrollBar,
-};
+use rune::{El, LiveText, TextEdit, Tx, col, el, row, text};
+use rune_kit_core::{CalloutVariant, ControlSize, FindBar, FindBarAppearance, Kit, ListRow};
 use zonda_proto::TranscriptCutMode;
 use zonda_time::Ticks;
 
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
-    zonda_scroll_bar_style,
 };
 use crate::theme::DirectionCTheme;
 use crate::transcript::{
@@ -197,7 +194,24 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(
         ));
     }
 
-    root = root.child(view_word_list::<S>(&view, catalog, t, &kit));
+    let find_query = if s.transcript_find_query().trim().is_empty() {
+        String::new()
+    } else {
+        s.transcript_find_query().trim().to_lowercase()
+    };
+    let active_find_match = if find_query.is_empty() {
+        None
+    } else {
+        s.transcript_find_matches().0
+    };
+    root = root.child(view_word_list::<S>(
+        &view,
+        catalog,
+        t,
+        &kit,
+        &find_query,
+        active_find_match,
+    ));
 
     if view.truncated_word_count > 0 {
         let mut trunc_args = FluentArgs::new();
@@ -610,6 +624,8 @@ fn view_word_list<S: TranscriptHost>(
     catalog: &I18nCatalog,
     t: DirectionCTheme,
     kit: &Kit,
+    find_query: &str,
+    active_find_match: Option<usize>,
 ) -> El {
     let mut list = col().key("transcript-word-list").w_full().min_w(0.0);
 
@@ -620,6 +636,7 @@ fn view_word_list<S: TranscriptHost>(
         64.0
     };
 
+    let mut match_cursor: usize = 0;
     for word in &view.words {
         let idx = word.index;
         let seek_tick = word.timeline_start;
@@ -630,6 +647,15 @@ fn view_word_list<S: TranscriptHost>(
         let idx_label = format!("#{idx}");
         let is_selected = word.is_selected;
         let word_text = word.text.clone();
+        let is_active_match = if !find_query.is_empty()
+            && word.text.to_lowercase().contains(find_query)
+        {
+            let ordinal = match_cursor;
+            match_cursor = match_cursor.saturating_add(1);
+            active_find_match == Some(ordinal)
+        } else {
+            false
+        };
         let row_title = format!("{ts_label} {word_text}");
         let word_row = ListRow::new(row_title)
             .key(transcript_word_key(idx))
@@ -655,9 +681,15 @@ fn view_word_list<S: TranscriptHost>(
                             .truncate()
                             .font(DirectionCTheme::sans(
                                 12.0,
-                                if is_selected { 600.0 } else { 500.0 },
+                                if is_selected || is_active_match {
+                                    600.0
+                                } else {
+                                    500.0
+                                },
                             ))
-                            .color(if is_selected {
+                            .color(if is_active_match {
+                                t.accent_amber
+                            } else if is_selected {
                                 t.text_primary
                             } else {
                                 t.text_secondary
@@ -674,7 +706,9 @@ fn view_word_list<S: TranscriptHost>(
                 s.transcript_click_word(idx, seek_tick);
             })
             .build(kit)
-            .fill(if is_selected {
+            .fill(if is_active_match {
+                t.accent_amber_soft
+            } else if is_selected {
                 t.bg_surface_raised
             } else {
                 t.bg_canvas
@@ -686,6 +720,5 @@ fn view_word_list<S: TranscriptHost>(
         list = list.child(word_row);
     }
 
-    list.scroll(ScrollSpec::default())
-        .scroll_bar_styled(zonda_scroll_bar_style(kit, &t))
+    list
 }

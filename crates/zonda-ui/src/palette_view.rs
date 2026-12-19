@@ -67,7 +67,7 @@ fn shortcut_keycaps(shortcut: &str) -> Vec<String> {
 /// Renders the Command Palette overlay card: a square 580pt `role="dialog"` on a click-to-close
 /// modal backdrop, with a `rune-kit-core` `TextInput` search field, a 7-slot `ListRow` results
 /// list (with `Keybind` shortcut keycaps), and a footer count/hint line.
-pub(crate) fn view_command_palette_overlay<S: PaletteHost>(s: &S, _overlays: &mut Vec<El>) -> El {
+pub(crate) fn view_command_palette_overlay<S: PaletteHost>(s: &S, overlays: &mut Vec<El>) -> El {
     let t = s.palette_theme();
     let kit = s.palette_kit();
     let catalog = s.palette_catalog();
@@ -294,7 +294,7 @@ pub(crate) fn view_command_palette_overlay<S: PaletteHost>(s: &S, _overlays: &mu
         .child(results_col)
         .child(footer);
 
-    col()
+    let overlay = col()
         .key("command-palette-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
@@ -311,5 +311,7 @@ pub(crate) fn view_command_palette_overlay<S: PaletteHost>(s: &S, _overlays: &mu
             tx.instant();
             s.palette_close();
         })
-        .child(dialog)
+        .child(dialog);
+    overlays.push(overlay);
+    el().size(0.0, 0.0).a11y_hidden()
 }

@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +31,70 @@ const MAX_KEY_PART_BYTES: usize = 64;
 const MAX_PENDING_PERMISSIONS: usize = 64;
 /// Maximum number of attachments that can be staged on one outbound prompt.
 pub const MAX_ATTACHMENTS: usize = 12;
+
+static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates a path-safe `chat-<16 hex>` thread identifier without extra dependencies.
+fn allocate_thread_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |duration| duration.as_nanos() as u64);
+    let counter = THREAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let mut value = nanos
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ pid.rotate_left(17);
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^= value >> 31;
+    format!("chat-{value:016x}")
+}
+
+/// Overlays persisted thread preferences onto matching advertised config choices, when offered.
+fn overlay_thread_preferences_on_config(
+    config: &mut ChatSessionConfigState,
+    preferences: &ChatThreadPreferences,
+) {
+    fn apply(
+        config: &mut ChatSessionConfigState,
+        category: ChatSessionConfigCategory,
+        preferred: Option<&str>,
+    ) {
+        let Some(preferred) = preferred.filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let Some(option) = config
+            .options
+            .iter_mut()
+            .find(|option| option.category == category)
+        else {
+            return;
+        };
+        if option
+            .options
+            .iter()
+            .any(|choice| choice.value == preferred)
+        {
+            option.current_value = preferred.to_string();
+        }
+    }
+    apply(
+        config,
+        ChatSessionConfigCategory::Model,
+        preferences.model_id.as_deref(),
+    );
+    apply(
+        config,
+        ChatSessionConfigCategory::ThoughtLevel,
+        preferences.effort_id.as_deref(),
+    );
+    apply(
+        config,
+        ChatSessionConfigCategory::Mode,
+        preferences.mode_id.as_deref(),
+    );
+}
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IHDR_TAG: [u8; 4] = *b"IHDR";
@@ -631,6 +696,8 @@ pub enum ChatAgentEvent {
     ThoughtChunk { text: String },
     ToolCall(ChatToolCallStep),
     ToolCallUpdate(ChatToolCallUpdate),
+    ConfigOptionsUpdated { config: ChatSessionConfigState },
+    CurrentModeUpdated { mode_id: String },
     TurnCompleted { stop_reason: ChatStopReason },
     TurnFailed { error: String },
 }
@@ -1349,6 +1416,9 @@ pub struct ChatPaneState {
     preferred_thread_id: Option<String>,
     threads: Vec<ChatThreadSummary>,
     active_thread: Option<ChatThread>,
+    /// Daemon profile of the loaded active thread, preserved across local profile switches so
+    /// stale WebSocket config updates can be scoped to the profile they belong to.
+    active_thread_origin_profile: Option<ChatAgentProfile>,
     active_skills: Vec<ActiveSkillBadge>,
     expanded_steps: HashSet<String>,
     last_sequences: HashMap<(String, String), u64>,
@@ -1378,6 +1448,7 @@ impl ChatPaneState {
             preferred_thread_id: None,
             threads: Vec::new(),
             active_thread: None,
+            active_thread_origin_profile: None,
             active_skills: Vec::new(),
             expanded_steps: HashSet::new(),
             last_sequences: HashMap::new(),
@@ -1476,10 +1547,26 @@ impl ChatPaneState {
     ) {
         match config {
             Some(config) => {
-                self.session_config.insert(profile, config);
+                self.session_config.insert(profile, config.clone());
+                if self.selected_profile == profile
+                    && self.active_thread_origin_profile == Some(profile)
+                    && let Some(preferences) = self
+                        .active_thread
+                        .as_ref()
+                        .map(|thread| thread.preferences.clone())
+                {
+                    let mut effective = config;
+                    overlay_thread_preferences_on_config(&mut effective, &preferences);
+                    self.thread_session_config = Some(effective);
+                }
             }
             None => {
                 let _ = self.session_config.remove(&profile);
+                if self.selected_profile == profile
+                    && self.active_thread_origin_profile == Some(profile)
+                {
+                    self.thread_session_config = None;
+                }
             }
         }
         if let Some(caps) = capabilities {
@@ -1490,8 +1577,6 @@ impl ChatPaneState {
 
     /// Applies a live session configuration update for the active thread.
     pub fn apply_session_config_update(&mut self, config: ChatSessionConfigState) {
-        self.session_config
-            .insert(self.selected_profile, config.clone());
         if let Some(thread) = self.active_thread.as_mut() {
             if let Some(option) = config.model_option()
                 && !option.current_value.is_empty()
@@ -1515,15 +1600,15 @@ impl ChatPaneState {
 
     /// Optimistically applies a picked configuration choice by option id and value.
     pub fn apply_config_choice(&mut self, option_id: &str, value: &str) -> bool {
+        let mut config = match self.thread_session_config.take() {
+            Some(config) => config,
+            None => match self.session_config.get(&self.selected_profile) {
+                Some(config) => config.clone(),
+                None => return false,
+            },
+        };
         let category = {
-            let target = match self.thread_session_config.as_mut() {
-                Some(config) => config,
-                None => match self.session_config.get_mut(&self.selected_profile) {
-                    Some(config) => config,
-                    None => return false,
-                },
-            };
-            let Some(option) = target.options.iter_mut().find(|opt| opt.id == option_id) else {
+            let Some(option) = config.options.iter_mut().find(|opt| opt.id == option_id) else {
                 return false;
             };
             if !option.options.iter().any(|choice| choice.value == value) {
@@ -1532,10 +1617,7 @@ impl ChatPaneState {
             option.current_value = value.to_string();
             option.category
         };
-        if let Some(config) = self.thread_session_config.clone() {
-            self.session_config
-                .insert(self.selected_profile, config);
-        }
+        self.thread_session_config = Some(config);
         if let Some(thread) = self.active_thread.as_mut() {
             match category {
                 ChatSessionConfigCategory::Model => {
@@ -1778,8 +1860,48 @@ impl ChatPaneState {
     }
 
     pub fn set_threads(&mut self, threads: Vec<ChatThreadSummary>) {
+        if let Some(active_id) = self.active_thread.as_ref().map(|thread| thread.id.as_str())
+            && let Some(summary) = threads.iter().find(|summary| summary.id == active_id)
+        {
+            self.active_thread_origin_profile = Some(summary.profile);
+        }
         self.threads = threads;
         self.bump_revision();
+    }
+
+    /// Records the daemon-confirmed profile of the active thread after a prompt submission.
+    pub(crate) fn sync_active_thread_profile(&mut self, profile: ChatAgentProfile) {
+        if let Some(thread) = self.active_thread.as_mut() {
+            thread.profile = profile;
+        }
+        self.active_thread_origin_profile = Some(profile);
+    }
+
+    /// Whether a profile-less WebSocket config update is scoped to the selected profile.
+    pub fn accepts_ws_session_config_update(&self) -> bool {
+        if let Some(origin) = self.active_thread_origin_profile {
+            return origin == self.selected_profile;
+        }
+        if self.active_thread.is_some() {
+            return true;
+        }
+        if let Some(preferred) = self.preferred_thread_id.as_deref()
+            && let Some(summary) = self.threads.iter().find(|thread| thread.id == preferred)
+        {
+            return summary.profile == self.selected_profile;
+        }
+        true
+    }
+
+    /// Returns the preferred thread id, allocating a fresh valid id when none exists yet.
+    pub(crate) fn ensure_preferred_thread_id(&mut self) -> String {
+        if let Some(existing) = self.preferred_thread_id.clone() {
+            return existing;
+        }
+        let allocated = allocate_thread_id();
+        self.preferred_thread_id = Some(allocated.clone());
+        self.bump_revision();
+        allocated
     }
 
     pub fn active_skills(&self) -> &[ActiveSkillBadge] {
@@ -1816,6 +1938,7 @@ impl ChatPaneState {
     pub fn reset_for_project(&mut self) {
         self.threads.clear();
         self.active_thread = None;
+        self.active_thread_origin_profile = None;
         self.thread_session_config = None;
         self.active_skills.clear();
         self.expanded_steps.clear();
@@ -1851,6 +1974,7 @@ impl ChatPaneState {
 
     pub fn clear_active_thread(&mut self) {
         self.active_thread = None;
+        self.active_thread_origin_profile = None;
         self.thread_session_config = None;
         self.expanded_steps.clear();
         self.cancel_requested = false;
@@ -1863,13 +1987,29 @@ impl ChatPaneState {
             .active_thread
             .as_ref()
             .is_some_and(|existing| existing.id == thread.id);
+        let was_preferred_thread =
+            self.preferred_thread_id.as_deref() == Some(thread.id.as_str());
         if !same_thread {
             self.expanded_steps.clear();
             self.cancel_requested = false;
-            self.thread_session_config = None;
+            if !was_preferred_thread {
+                self.thread_session_config = None;
+            }
         }
         self.fallback_permission_policy = thread.preferences.fallback_permission_policy;
-        self.selected_profile = thread.profile;
+        let thread_profile = thread.profile;
+        let preferences = thread.preferences.clone();
+        if same_thread && let Some(config) = self.thread_session_config.as_mut() {
+            overlay_thread_preferences_on_config(config, &preferences);
+        } else if let Some(base) = self.session_config.get(&thread_profile) {
+            let mut effective = base.clone();
+            overlay_thread_preferences_on_config(&mut effective, &preferences);
+            self.thread_session_config = Some(effective);
+        } else if let Some(config) = self.thread_session_config.as_mut() {
+            overlay_thread_preferences_on_config(config, &preferences);
+        }
+        self.selected_profile = thread_profile;
+        self.active_thread_origin_profile = Some(thread_profile);
         self.preferred_thread_id = Some(thread.id.clone());
         self.active_thread = Some(thread);
         self.chat_error = None;
@@ -1955,6 +2095,52 @@ impl ChatPaneState {
         true
     }
 
+    /// Merges authoritative attachment metadata onto an existing turn without replacing turns.
+    pub(crate) fn merge_turn_attachments(
+        &mut self,
+        turn_id: &str,
+        attachments: Vec<ChatAttachmentRecord>,
+    ) -> bool {
+        if attachments.is_empty() {
+            return false;
+        }
+        let Some(thread) = self.active_thread.as_mut() else {
+            return false;
+        };
+        let Some(turn) = thread.turns.iter_mut().find(|turn| turn.turn_id == turn_id) else {
+            return false;
+        };
+        if turn.attachments == attachments {
+            return false;
+        }
+        turn.attachments = attachments;
+        self.bump_revision();
+        true
+    }
+
+    /// Restores pending attachments on failed send, merging with any newly staged ones in order
+    /// and respecting [`MAX_ATTACHMENTS`].
+    pub(crate) fn restore_pending_attachments(&mut self, pending: Vec<StagedChatAttachment>) {
+        if pending.is_empty() {
+            return;
+        }
+        let newly_staged = std::mem::take(&mut self.staged_attachments);
+        let mut merged = Vec::new();
+        for attachment in pending.into_iter().chain(newly_staged) {
+            if merged.len() >= MAX_ATTACHMENTS {
+                break;
+            }
+            if !merged
+                .iter()
+                .any(|item| same_staged_attachment(item, &attachment))
+            {
+                merged.push(attachment);
+            }
+        }
+        self.staged_attachments = merged;
+        self.bump_revision();
+    }
+
     /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
     ///
     /// Returns `true` when state changed; ignores events for other threads or duplicate/stale
@@ -1974,10 +2160,11 @@ impl ChatPaneState {
         ) {
             self.clear_permissions(thread_id, Some(turn_id));
         }
-        let Some(thread) = self.active_thread.as_mut() else {
-            return false;
-        };
-        if thread.id != thread_id {
+        if self
+            .active_thread
+            .as_ref()
+            .is_none_or(|thread| thread.id != thread_id)
+        {
             return false;
         }
         if sequence == 0 {
@@ -1992,6 +2179,16 @@ impl ChatPaneState {
         }
         self.last_sequences.insert(seq_key, sequence);
 
+        if matches!(
+            &event,
+            ChatAgentEvent::ConfigOptionsUpdated { .. } | ChatAgentEvent::CurrentModeUpdated { .. }
+        ) {
+            return false;
+        }
+
+        let Some(thread) = self.active_thread.as_mut() else {
+            return false;
+        };
         let turn = match thread.turns.iter_mut().position(|t| t.turn_id == turn_id) {
             Some(idx) => match thread.turns.get_mut(idx) {
                 Some(t) => t,
@@ -2019,6 +2216,17 @@ impl ChatPaneState {
                 }
             }
         };
+
+        if matches!(
+            &event,
+            ChatAgentEvent::MessageChunk { .. }
+                | ChatAgentEvent::ThoughtChunk { .. }
+                | ChatAgentEvent::ToolCall(_)
+                | ChatAgentEvent::ToolCallUpdate(_)
+        ) && turn.status != ChatTurnStatus::Running
+        {
+            return false;
+        }
 
         match event {
             ChatAgentEvent::MessageChunk { text } => {
@@ -2097,6 +2305,8 @@ impl ChatPaneState {
                 self.cancel_requested = false;
                 self.chat_error = Some(error);
             }
+            ChatAgentEvent::ConfigOptionsUpdated { .. }
+            | ChatAgentEvent::CurrentModeUpdated { .. } => {}
         }
 
         if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {

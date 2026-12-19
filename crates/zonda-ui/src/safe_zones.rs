@@ -646,13 +646,17 @@ pub(crate) fn view_safe_zone_toggle_button_with_overlays<S: 'static>(
         .focus_selected(enabled)
         .motion(Spring::NONE);
 
-    let tooltip_style = zonda_tooltip_style(kit, TooltipAppearance::Compact);
-    Tooltip::new("safe-zone-toggle-tooltip")
-        .trigger(button)
-        .text(kit, tooltip_text)
-        .appearance(TooltipAppearance::Compact)
-        .open(tooltip_open)
-        .render(&tooltip_style, overlays)
+    if tooltip_open {
+        let tooltip_style = zonda_tooltip_style(kit, TooltipAppearance::Compact);
+        Tooltip::new("safe-zone-toggle-tooltip")
+            .trigger(button)
+            .text(kit, tooltip_text)
+            .appearance(TooltipAppearance::Compact)
+            .open(true)
+            .render(&tooltip_style, overlays)
+    } else {
+        button
+    }
 }
 
 /// Formats the localized HUD heading for the active safe-zone preset, falling back to the

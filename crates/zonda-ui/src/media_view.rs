@@ -118,22 +118,48 @@ pub(crate) fn view_smart_media_sidebar_panel(
         .w_full()
         .min_w(0.0);
 
-        let banner = zonda_callout_banner(
-            "missing-media-banner",
-            CalloutVariant::Danger,
-            format!("{banner_title} · {banner_count}"),
-            &s.kit,
-        )
-        .child(
-            col()
-                .key("missing-media-banner-actions")
-                .w_full()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(relink_input_box)
-                .child(btn_relink)
-                .child(btn_consolidate),
-        );
+        let banner = col()
+            .key("missing-media-banner")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .fill(t.status_error_soft)
+            .child(
+                row()
+                    .key("missing-media-banner-header")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(
+                        text(banner_title)
+                            .key("missing-media-banner-title")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(12.0, 600.0))
+                            .color(t.text_primary),
+                    )
+                    .child(
+                        text(banner_count)
+                            .key("missing-media-banner-count")
+                            .font(DirectionCTheme::sans(11.0, 600.0))
+                            .color(t.status_error),
+                    ),
+            )
+            .child(
+                col()
+                    .key("missing-media-banner-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(relink_input_box)
+                    .child(btn_relink)
+                    .child(btn_consolidate),
+            );
 
         panel = panel.child(banner);
     }

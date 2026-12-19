@@ -700,7 +700,11 @@ pub fn view_export_drawer<S: 'static>(
 ) -> El {
     let kit = zonda_kit(&vm.theme);
     let mut overlays = Vec::new();
-    view_export_drawer_with_overlays(vm, cb, &kit, &mut overlays)
+    let _ = view_export_drawer_with_overlays(vm, cb, &kit, &mut overlays);
+    match overlays.into_iter().next() {
+        Some(overlay) => overlay,
+        None => el().size(0.0, 0.0).a11y_hidden(),
+    }
 }
 
 /// Renders the Studio Export drawer against an existing `Kit` (and collects any overlay elements
@@ -711,7 +715,6 @@ pub(crate) fn view_export_drawer_with_overlays<S: 'static>(
     kit: &Kit,
     overlays: &mut Vec<El>,
 ) -> El {
-    let _ = overlays;
     let t = vm.theme;
     let title = vm.catalog.lookup("export-drawer-title");
     let close_label = vm.catalog.lookup("export-drawer-close");
@@ -805,7 +808,7 @@ pub(crate) fn view_export_drawer_with_overlays<S: 'static>(
         .child(scroll_body);
 
     let on_close_backdrop = cb.on_close;
-    row()
+    let overlay = row()
         .key("export-drawer-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
@@ -820,7 +823,9 @@ pub(crate) fn view_export_drawer_with_overlays<S: 'static>(
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_close_backdrop(s, tx);
         })
-        .child(panel)
+        .child(panel);
+    overlays.push(overlay);
+    el().size(0.0, 0.0).a11y_hidden()
 }
 
 fn view_deliverables_section<S: 'static>(
@@ -876,22 +881,28 @@ fn view_deliverables_section<S: 'static>(
 
     let Some(project) = vm.active_project else {
         let hint = vm.catalog.lookup("export-no-project");
-        return section.child(zonda_callout_banner(
-            "export-no-project-card",
-            CalloutVariant::Info,
-            hint,
-            kit,
-        ));
+        return section.child(
+            text(hint)
+                .key("export-no-project-card")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
+        );
     };
 
     if project.deliverables.is_empty() {
         let hint = vm.catalog.lookup("export-no-deliverables");
-        return section.child(zonda_callout_banner(
-            "export-no-deliverables-card",
-            CalloutVariant::Info,
-            hint,
-            kit,
-        ));
+        return section.child(
+            text(hint)
+                .key("export-no-deliverables-card")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
+        );
     }
 
     let mut list = col()
@@ -1171,12 +1182,15 @@ fn view_jobs_section<S: 'static>(
 
     if vm.state.jobs().is_empty() {
         let empty = vm.catalog.lookup("export-jobs-empty");
-        return section.child(zonda_callout_banner(
-            "export-jobs-empty-label",
-            CalloutVariant::Info,
-            empty,
-            kit,
-        ));
+        return section.child(
+            text(empty)
+                .key("export-jobs-empty-label")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
+        );
     }
 
     let mut list = col()

@@ -656,10 +656,12 @@ error-banner-dismiss = Dismiss
 # Issue #111 chat composer, attachments, media/copy-doc controls, and transcript find
 chat-attach-button = + Attach
 chat-attach-tooltip = Attach files or project media
-chat-attach-browse = Choose files…
+chat-attach-browse = Browse files…
 chat-attach-project-media = Project Smart Media
 chat-attach-project-docs = Project Copy Docs
 chat-attach-empty-project = This project has no Smart Media or Copy Docs yet.
+chat-attach-search-placeholder = Search Smart Media and Copy Docs…
+chat-attach-chip-copy-doc = Copy Doc
 chat-attach-remove-tooltip = Remove attachment
 chat-attach-drop-hint = Drop files here to attach
 chat-model-label = Model

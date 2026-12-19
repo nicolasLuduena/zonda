@@ -534,6 +534,7 @@ pub(crate) fn view_brand_presets_panel_with_overlays<S: 'static>(
         })
         .build(kit)
         .key("btn-reload-plugins")
+        .px(ROW_PX)
         .shrink();
 
     let brand_kits_header = row()

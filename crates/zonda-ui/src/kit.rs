@@ -257,7 +257,7 @@ fn zonda_button_skin(
         pressed,
         ink,
         icon,
-        disabled_opacity: 0.5,
+        disabled_opacity: 1.0,
     }
 }
 
