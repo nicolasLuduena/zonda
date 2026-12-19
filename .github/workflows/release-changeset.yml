@@ -1,6 +1,9 @@
 name: Prepare Release
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       version:
@@ -18,17 +21,38 @@ concurrency:
 
 jobs:
   prepare-release:
-    name: Consume changesets and open Release PR
+    name: Consume changesets and open/update Release PR
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
+          token: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+
+      - name: Detect pending changesets
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          COUNT="$(python3 -c 'import pathlib; d = pathlib.Path(".changesets"); print(sum(1 for p in d.glob("*.md") if p.name.lower() != "readme.md") if d.is_dir() else 0)')"
+          echo "Pending changesets: ${COUNT}"
+          if [ "${COUNT}" -eq 0 ]; then
+            echo "has_changesets=false" >> "${GITHUB_OUTPUT}"
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "::error::No pending changesets found in .changesets/."
+              exit 1
+            fi
+            echo "No pending changesets in .changesets/; skipping Release PR preparation."
+            exit 0
+          fi
+          echo "has_changesets=true" >> "${GITHUB_OUTPUT}"
 
       - name: Prepare version bump and CHANGELOG.md from .changesets/
+        if: steps.detect.outputs.has_changesets == 'true'
         id: prepare
+        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
@@ -43,38 +67,65 @@ jobs:
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain to refresh Cargo.lock
+        if: steps.detect.outputs.has_changesets == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.1"
 
       - name: Refresh Cargo.lock for bumped workspace version
+        if: steps.detect.outputs.has_changesets == 'true'
         run: cargo metadata --format-version 1 > /dev/null
 
-      - name: Create or update Release PR
+      - name: Create or update rolling Release PR
+        if: steps.detect.outputs.has_changesets == 'true'
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
           VERSION: ${{ steps.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          BRANCH="chore/release-v${VERSION}"
+          BRANCH="chore/release"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git checkout -B "${BRANCH}"
+          HAS_REMOTE_BRANCH=false
+          if git fetch --depth=1 origin "${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null; then
+            HAS_REMOTE_BRANCH=true
+          fi
+
           git add Cargo.toml Cargo.lock CHANGELOG.md .changesets/
-          git commit -m "chore(release): prepare v${VERSION}"
-          git push --force-with-lease origin "${BRANCH}"
+
+          NEEDS_PUSH=true
+          if [ "${HAS_REMOTE_BRANCH}" = "true" ] && git diff --cached --quiet "origin/${BRANCH}" -- Cargo.toml Cargo.lock CHANGELOG.md .changesets/; then
+            echo "Rolling branch ${BRANCH} already matches prepared release v${VERSION}; skipping branch push."
+            NEEDS_PUSH=false
+          fi
+
+          if [ "${NEEDS_PUSH}" = "true" ]; then
+            git checkout -B "${BRANCH}"
+            git commit -m "chore(release): prepare v${VERSION}"
+            if [ "${HAS_REMOTE_BRANCH}" = "true" ]; then
+              git push --force-with-lease origin "${BRANCH}"
+            else
+              git push origin "${BRANCH}"
+            fi
+          fi
 
           NOTES_FILE="$(mktemp)"
+          BODY_FILE="$(mktemp)"
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE" "$BODY_FILE" "$ERR_FILE"' EXIT
+
           python3 scripts/release-changeset.py notes "${VERSION}" > "${NOTES_FILE}"
 
-          BODY_FILE="$(mktemp)"
           {
             echo "## Release v${VERSION}"
             echo ""
             cat "${NOTES_FILE}"
             echo ""
             echo "---"
+            echo "This PR is automatically updated as changesets merge into \`main\`."
+            echo ""
             echo "After merging this PR to \`main\`, push tag \`v${VERSION}\` to build and publish the signed Windows release:"
             echo ""
             echo "\`\`\`bash"
@@ -83,13 +134,19 @@ jobs:
             echo "\`\`\`"
           } > "${BODY_FILE}"
 
-          EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          EXISTING_PR="$(gh pr list --head "${BRANCH}" --base main --state open --json number --jq '.[0].number // empty')"
           if [ -n "${EXISTING_PR}" ]; then
             gh pr edit "${EXISTING_PR}" --title "chore(release): v${VERSION}" --body-file "${BODY_FILE}"
           else
-            gh pr create \
+            if ! gh pr create \
               --base main \
               --head "${BRANCH}" \
               --title "chore(release): v${VERSION}" \
-              --body-file "${BODY_FILE}"
+              --body-file "${BODY_FILE}" 2>"${ERR_FILE}"; then
+              cat "${ERR_FILE}" >&2
+              if grep -qiE "not permitted to create or approve pull requests|Resource not accessible by integration|HTTP 403" "${ERR_FILE}"; then
+                echo "::error::Unable to open Release PR because GitHub Actions is not permitted to create pull requests. Enable 'Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests' OR configure a repository secret named RELEASE_PR_TOKEN (with contents:write and pull-requests:write)."
+              fi
+              exit 1
+            fi
           fi

@@ -26,7 +26,7 @@ python3 scripts/release-changeset.py status
 
 ## Cutting a release
 
-Run the **Prepare Release** GitHub Actions workflow (`.github/workflows/release-changeset.yml`), or run locally:
+Merging any PR with `.changesets/*.md` into `main` automatically runs the **Prepare Release** workflow (`.github/workflows/release-changeset.yml`) to open or update the rolling `chore/release` PR. You can also trigger it manually via `workflow_dispatch` (with an optional explicit SemVer override) or run locally:
 
 ```bash
 python3 scripts/release-changeset.py prepare
