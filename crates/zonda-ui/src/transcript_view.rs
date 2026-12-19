@@ -6,6 +6,7 @@ use zonda_time::Ticks;
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
+    zonda_selectable,
 };
 use crate::theme::DirectionCTheme;
 use crate::transcript::{
@@ -134,7 +135,7 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(
         return root.child(empty_state);
     };
 
-    root = root.child(view_header_card(s, &view, state, catalog, t));
+    root = root.child(view_header_card(s, &view, state, catalog, t, &kit));
 
     if let Some(field) = s.transcript_find_input() {
         let find_label = catalog.lookup("transcript-find-label");
@@ -218,7 +219,7 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(
         trunc_args.set("shown", view.words.len() as i64);
         trunc_args.set("total", i64::from(view.total_word_count));
         let trunc_label = catalog.lookup_args("transcript-truncated-notice", &trunc_args);
-        root = root.child(
+        root = root.child(zonda_selectable(
             text(trunc_label)
                 .key("transcript-truncated-banner")
                 .w_full()
@@ -226,7 +227,8 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(
                 .truncate()
                 .font(DirectionCTheme::sans(11.5, 400.0))
                 .color(t.text_muted),
-        );
+            &kit,
+        ));
     }
 
     root
@@ -239,6 +241,7 @@ fn view_header_card<S: TranscriptHost>(
     state: &TranscriptPanelState,
     catalog: &I18nCatalog,
     t: DirectionCTheme,
+    kit: &Kit,
 ) -> El {
     let mut lang_args = FluentArgs::new();
     lang_args.set("lang", view.language.to_ascii_uppercase());
@@ -271,21 +274,23 @@ fn view_header_card<S: TranscriptHost>(
                 .description(marker)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(
+                .child(zonda_selectable(
                     text(summary_text)
                         .w_full()
                         .min_w(0.0)
                         .truncate()
                         .font(DirectionCTheme::sans(11.5, 500.0))
                         .color(t.text_secondary),
-                ),
+                    kit,
+                )),
         )
-        .child(
+        .child(zonda_selectable(
             text(lang_badge)
                 .key("transcript-lang-badge")
                 .font(DirectionCTheme::sans(11.0, 400.0))
                 .color(t.text_muted),
-        )
+            kit,
+        ))
         .child(
             row()
                 .key("transcript-playhead-chip")
@@ -602,7 +607,7 @@ fn view_action_toolbar<S: TranscriptHost>(
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(
+        .child(zonda_selectable(
             text(summary_text)
                 .key("transcript-selection-summary")
                 .w_full()
@@ -614,7 +619,8 @@ fn view_action_toolbar<S: TranscriptHost>(
                 } else {
                     t.text_muted
                 }),
-        )
+            kit,
+        ))
         .child(mode_and_span_row)
         .child(actions_row)
 }

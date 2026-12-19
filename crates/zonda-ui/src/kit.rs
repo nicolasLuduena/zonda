@@ -224,8 +224,14 @@ pub fn zonda_markdown_style(kit: &Kit, theme: &DirectionCTheme) -> MarkdownStyle
         .rule(theme.border_subtle)
         .table_outline(None)
         .table_rules(theme.border_subtle)
-        .selection(theme.border_strong)
+        .selection(kit.selection())
         .strong_weight(600.0)
+}
+
+/// Enables native text selection and clipboard copy on a read-only `text(...)` element
+/// using the Direction C selection highlight color.
+pub fn zonda_selectable(el: El, kit: &Kit) -> El {
+    el.selectable(true).selection_color(kit.selection())
 }
 
 /// Flat Direction C scroll bar colours and widths.
@@ -339,12 +345,14 @@ pub fn zonda_callout_banner(
         .py(8.0)
         .gap(8.0)
         .fill(fill)
-        .child(
+        .selection_group(true)
+        .child(zonda_selectable(
             text(message.into())
                 .w_full()
                 .min_w(0.0)
                 .wrap()
                 .font(kit.ty.ui)
                 .color(kit.c.text_base),
-        )
+            kit,
+        ))
 }

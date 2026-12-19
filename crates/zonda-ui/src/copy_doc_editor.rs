@@ -1466,6 +1466,7 @@ pub(crate) fn view_copy_doc_editor_pane(
                 Markdown::new(preview_text)
                     .key("copy-doc-markdown-preview")
                     .style(zonda_markdown_style(&s.kit, &t))
+                    .selectable(true)
                     .wrap_anywhere(true)
                     .build(&s.kit)
                     .w_full()
