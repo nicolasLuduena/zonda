@@ -272,6 +272,7 @@ pub(crate) struct AppState {
     skills_state_lock: Arc<Mutex<()>>,
     pub(crate) registry_lock: Arc<Mutex<()>>,
     pub(crate) security: SecurityState,
+    active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
     pub(crate) chats: Arc<ChatManager>,
     pub(crate) exports: Arc<ExportJobManager>,
     command_registry: Arc<CommandRegistry>,
@@ -308,15 +309,12 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn drop_idle_session(&self, canonical_dir: &Path) {
-        let removed = {
-            let mut map = self.sessions.lock().await;
-            map.remove(canonical_dir)
-        };
-        if let Some(session_lock) = removed {
-            // Acquire and drop to ensure no in-flight holder keeps SQLite open during rename.
-            let _guard = session_lock.lock().await;
-        }
+    pub(crate) async fn has_active_ws_subscriber_for_project(&self, canonical_dir: &Path) -> bool {
+        let guard = self
+            .active_ws_projects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(canonical_dir).copied().unwrap_or(0) > 0
     }
 
     pub(crate) async fn invalidate_project_caches(&self, canonical_dir: &Path) {
@@ -735,6 +733,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     skills_state_lock: Arc::new(Mutex::new(())),
                     registry_lock: Arc::new(Mutex::new(())),
                     security: security.clone(),
+                    active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                     chats,
                     exports,
                     command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
@@ -2509,6 +2508,46 @@ async fn handle_ws(
     }))
 }
 
+struct ActiveWsProjectGuard {
+    active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
+    project_dir: PathBuf,
+}
+
+impl ActiveWsProjectGuard {
+    fn register(
+        active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
+        project_dir: PathBuf,
+    ) -> Self {
+        {
+            let mut guard = active_ws_projects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = guard.entry(project_dir.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        Self {
+            active_ws_projects,
+            project_dir,
+        }
+    }
+}
+
+impl Drop for ActiveWsProjectGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_ws_projects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = guard.get_mut(&self.project_dir) {
+            if *count <= 1 {
+                let _ = guard.remove(&self.project_dir);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 async fn run_ws_connection(
     mut socket: WebSocket,
     state: AppState,
@@ -2516,6 +2555,9 @@ async fn run_ws_connection(
     mut rx: broadcast::Receiver<WsServerMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let _ws_project_guard = filter_project.as_ref().map(|dir| {
+        ActiveWsProjectGuard::register(Arc::clone(&state.active_ws_projects), PathBuf::from(dir))
+    });
     let hello = WsServerMessage::Hello {
         protocol_version: DAEMON_PROTOCOL_VERSION,
         subscribed_project: filter_project.clone(),
@@ -2915,5 +2957,21 @@ mod tests {
             existing_file.exists(),
             "referenced asset in persisted zonda.json must stay intact"
         );
+    }
+
+    #[test]
+    fn active_ws_project_guard_refcounts_subscribers_and_clears_on_drop() {
+        let active = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let proj = PathBuf::from("/tmp/ws-guard-proj");
+
+        let g1 = ActiveWsProjectGuard::register(Arc::clone(&active), proj.clone());
+        let g2 = ActiveWsProjectGuard::register(Arc::clone(&active), proj.clone());
+        assert_eq!(active.lock().expect("lock").get(&proj).copied(), Some(2));
+
+        drop(g1);
+        assert_eq!(active.lock().expect("lock").get(&proj).copied(), Some(1));
+
+        drop(g2);
+        assert!(!active.lock().expect("lock").contains_key(&proj));
     }
 }

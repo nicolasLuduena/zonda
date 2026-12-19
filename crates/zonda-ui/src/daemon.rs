@@ -5175,23 +5175,13 @@ impl DaemonBridge {
                                         push_event(&inbox_bg, &waker_bg, response_ev);
                                     }
                                     Some(Ok(WsEvent::ProjectsListUpdated)) => {
-                                        let (response_ev, transport_lost) =
-                                            refresh_projects_in_bridge(
-                                                &mut conn,
-                                                &paths,
-                                                &active_mirror,
-                                                &mut ws_stream,
-                                            )
-                                            .await;
-                                        if let Some(disconnected_reason) = transport_lost {
-                                            push_event(
-                                                &inbox_bg,
-                                                &waker_bg,
-                                                BridgeEvent::Disconnected {
-                                                    reason: disconnected_reason,
-                                                },
-                                            );
-                                        }
+                                        let response_ev = refresh_projects_in_bridge(
+                                            &mut conn,
+                                            &paths,
+                                            &active_mirror,
+                                            &mut ws_stream,
+                                        )
+                                        .await;
                                         push_event(&inbox_bg, &waker_bg, response_ev);
                                     }
                                     Some(Ok(ws_ev)) => {
@@ -5569,6 +5559,51 @@ async fn reconcile_local_tx(
     Ok(fresh)
 }
 
+async fn finish_project_activation_in_bridge(
+    c: &DaemonConnection,
+    paths: &DaemonPaths,
+    info: ProjectInfo,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+) -> BridgeEvent {
+    let mirror = baseline_or_fallback(c, info).await;
+    *active_mirror = Some(mirror.clone());
+    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
+    let recent_projects = c
+        .list_projects(Some(&paths.config_dir))
+        .await
+        .map(|r| r.projects)
+        .unwrap_or_default();
+    let command_registry = c
+        .list_commands(
+            active_mirror.as_ref().map(|m| m.project_dir()),
+            Some(&paths.config_dir),
+        )
+        .await
+        .ok();
+    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
+        .list_plugins_bundle(
+            active_mirror.as_ref().map(|m| m.project_dir()),
+            Some(&paths.config_dir),
+        )
+        .await
+    {
+        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
+        Err(_) => (None, None, None),
+    };
+    let snapshots = fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
+    BridgeEvent::ProjectsUpdated {
+        recent_projects,
+        active_mirror: active_mirror.clone(),
+        ws_live: ws_stream.is_some(),
+        command_registry,
+        plugins_catalog,
+        social_copy_catalog,
+        skills_catalog,
+        snapshots,
+    }
+}
+
 async fn open_and_switch_project_in_bridge(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
@@ -5585,47 +5620,10 @@ async fn open_and_switch_project_in_bridge(
         );
     };
     match c.open_project(path, Some(&paths.config_dir)).await {
-        Ok(info) => {
-            let mirror = baseline_or_fallback(c, info).await;
-            *active_mirror = Some(mirror.clone());
-            *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
-            let recent_projects = c
-                .list_projects(Some(&paths.config_dir))
-                .await
-                .map(|r| r.projects)
-                .unwrap_or_default();
-            let command_registry = c
-                .list_commands(
-                    active_mirror.as_ref().map(|m| m.project_dir()),
-                    Some(&paths.config_dir),
-                )
-                .await
-                .ok();
-            let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
-                .list_plugins_bundle(
-                    active_mirror.as_ref().map(|m| m.project_dir()),
-                    Some(&paths.config_dir),
-                )
-                .await
-            {
-                Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
-                Err(_) => (None, None, None),
-            };
-            let snapshots = fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
-            (
-                BridgeEvent::ProjectsUpdated {
-                    recent_projects,
-                    active_mirror: active_mirror.clone(),
-                    ws_live: ws_stream.is_some(),
-                    command_registry,
-                    plugins_catalog,
-                    social_copy_catalog,
-                    skills_catalog,
-                    snapshots,
-                },
-                None,
-            )
-        }
+        Ok(info) => (
+            finish_project_activation_in_bridge(c, paths, info, active_mirror, ws_stream).await,
+            None,
+        ),
         Err(err) => bridge_action_error(conn, ws_stream, BridgeActionErrorKind::OpenProject, err),
     }
 }
@@ -5635,14 +5633,11 @@ async fn refresh_projects_in_bridge(
     paths: &DaemonPaths,
     active_mirror: &Option<ReadOnlyMirror>,
     ws_stream: &mut Option<WsEventStream>,
-) -> (BridgeEvent, Option<String>) {
+) -> BridgeEvent {
     let Some(c) = conn.as_ref() else {
-        return (
-            BridgeEvent::Disconnected {
-                reason: "zondad is not connected".to_string(),
-            },
-            None,
-        );
+        return BridgeEvent::Disconnected {
+            reason: "zondad is not connected".to_string(),
+        };
     };
     match c.list_projects(Some(&paths.config_dir)).await {
         Ok(reg) => {
@@ -5659,31 +5654,25 @@ async fn refresh_projects_in_bridge(
                 Err(_) => (None, None, None),
             };
             let snapshots = fetch_snapshots_best_effort(c, active_dir).await;
-            (
-                BridgeEvent::ProjectsUpdated {
-                    recent_projects: reg.projects,
-                    active_mirror: active_mirror.clone(),
-                    ws_live: ws_stream.is_some(),
-                    command_registry,
-                    plugins_catalog,
-                    social_copy_catalog,
-                    skills_catalog,
-                    snapshots,
-                },
-                None,
-            )
+            BridgeEvent::ProjectsUpdated {
+                recent_projects: reg.projects,
+                active_mirror: active_mirror.clone(),
+                ws_live: ws_stream.is_some(),
+                command_registry,
+                plugins_catalog,
+                social_copy_catalog,
+                skills_catalog,
+                snapshots,
+            }
         }
         Err(err) => {
             if matches!(err, DaemonError::Transport { .. }) {
                 *conn = None;
                 *ws_stream = None;
             }
-            (
-                BridgeEvent::Disconnected {
-                    reason: err.to_string(),
-                },
-                None,
-            )
+            BridgeEvent::Disconnected {
+                reason: err.to_string(),
+            }
         }
     }
 }
@@ -5717,44 +5706,16 @@ async fn handle_bridge_command(
                 .await
             {
                 Ok(info) => {
-                    let mirror = baseline_or_fallback(c, info).await;
-                    *active_mirror = Some(mirror.clone());
-                    *ws_stream = c.connect_ws(Some(mirror.project_dir())).await.ok();
-                    let recent_projects = c
-                        .list_projects(Some(&paths.config_dir))
-                        .await
-                        .map(|r| r.projects)
-                        .unwrap_or_default();
-                    let command_registry = c
-                        .list_commands(
-                            active_mirror.as_ref().map(|m| m.project_dir()),
-                            Some(&paths.config_dir),
-                        )
-                        .await
-                        .ok();
-                    let (plugins_catalog, social_copy_catalog, skills_catalog) = match c
-                        .list_plugins_bundle(
-                            active_mirror.as_ref().map(|m| m.project_dir()),
-                            Some(&paths.config_dir),
-                        )
-                        .await
-                    {
-                        Ok((bp, sc, sk)) => (Some(bp), Some(sc), Some(sk)),
-                        Err(_) => (None, None, None),
-                    };
-                    let snapshots =
-                        fetch_snapshots_best_effort(c, Some(mirror.project_dir())).await;
+                    recent_local_tx_echoes.clear();
                     (
-                        BridgeEvent::ProjectsUpdated {
-                            recent_projects,
-                            active_mirror: active_mirror.clone(),
-                            ws_live: ws_stream.is_some(),
-                            command_registry,
-                            plugins_catalog,
-                            social_copy_catalog,
-                            skills_catalog,
-                            snapshots,
-                        },
+                        finish_project_activation_in_bridge(
+                            c,
+                            paths,
+                            info,
+                            active_mirror,
+                            ws_stream,
+                        )
+                        .await,
                         None,
                     )
                 }
@@ -5767,9 +5728,10 @@ async fn handle_bridge_command(
             recent_local_tx_echoes.clear();
             open_and_switch_project_in_bridge(conn, paths, &path, active_mirror, ws_stream).await
         }
-        BridgeCommand::RefreshProjects => {
-            refresh_projects_in_bridge(conn, paths, active_mirror, ws_stream).await
-        }
+        BridgeCommand::RefreshProjects => (
+            refresh_projects_in_bridge(conn, paths, active_mirror, ws_stream).await,
+            None,
+        ),
         BridgeCommand::FetchCommands => {
             let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
             match c.list_commands(active_dir, Some(&paths.config_dir)).await {

@@ -152,14 +152,16 @@ impl ProjectRegistry {
         );
     }
 
-    /// Removes any entry matching `canonical_path`, returning the removed entry if present.
+    /// Removes every entry matching `canonical_path`, returning the first removed entry if present.
     pub fn remove_project(&mut self, canonical_path: &Path) -> Option<RegistryEntry> {
         let path_str = canonical_path.to_string_lossy();
         let pos = self
             .projects
             .iter()
             .position(|entry| entry.path == path_str)?;
-        Some(self.projects.remove(pos))
+        let removed = self.projects.remove(pos);
+        self.projects.retain(|entry| entry.path != path_str);
+        Some(removed)
     }
 
     /// Atomically persists the registry to `<config_dir>/projects.json`.
@@ -217,5 +219,16 @@ mod tests {
         assert!(reg.find_by_path(Path::new("/tmp/proj-b")).is_none());
         assert_eq!(reg.projects.len(), 1);
         assert_eq!(reg.projects[0].title, "Alpha");
+
+        // Duplicate entries (e.g. hand-edited projects.json) are all cleared on removal.
+        reg.projects.push(RegistryEntry {
+            path: "/tmp/proj-a".to_string(),
+            title: "Alpha Duplicate".to_string(),
+            last_opened: "2026-12-19T09:00:00Z".to_string(),
+        });
+        assert_eq!(reg.projects.len(), 2);
+        let removed_a = reg.remove_project(Path::new("/tmp/proj-a"));
+        assert_eq!(removed_a.as_ref().map(|e| e.title.as_str()), Some("Alpha"));
+        assert!(reg.projects.is_empty());
     }
 }

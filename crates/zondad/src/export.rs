@@ -1187,4 +1187,71 @@ mod tests {
             Some("social/instagram-story.png")
         );
     }
+
+    #[test]
+    fn active_export_guard_and_terminal_cleanup_are_project_scoped() {
+        let manager = ExportJobManager::new();
+        let proj_a = PathBuf::from("/tmp/zonda-export-a");
+        let proj_b = PathBuf::from("/tmp/zonda-export-b");
+
+        assert!(!manager.has_active_export_for_project(&proj_a));
+
+        let make_entry = |proj: &Path, job_id: &str, progress: ExportJobProgress| TrackedJobEntry {
+            record: ExportJobRecord {
+                job_id: job_id.to_string(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                deliverable_id: "deliv-1".to_string(),
+                deliverable_name: "Poster".to_string(),
+                composition_id: "comp-1".to_string(),
+                format: ExportFormat::Png,
+                progress,
+                output_paths: Vec::new(),
+                created_at: "2026-12-19T10:00:00Z".to_string(),
+                updated_at: "2026-12-19T10:00:00Z".to_string(),
+            },
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            task_handle: None,
+        };
+
+        {
+            let mut store = lock_store(&manager.store);
+            store.insert_job(
+                proj_a.clone(),
+                make_entry(&proj_a, "job-queued", ExportJobProgress::queued(10)),
+            );
+            store.insert_job(
+                proj_b.clone(),
+                make_entry(&proj_b, "job-done", ExportJobProgress::completed(10)),
+            );
+        }
+
+        // Queued job on proj_a counts as active; completed job on proj_b is terminal.
+        assert!(manager.has_active_export_for_project(&proj_a));
+        assert!(!manager.has_active_export_for_project(&proj_b));
+
+        // Cleanup must refuse to drop proj_a while active, and must clear proj_b cleanly.
+        manager.clear_terminal_exports_for_project(&proj_a);
+        assert_eq!(manager.list_exports(&proj_a).jobs.len(), 1);
+
+        manager.clear_terminal_exports_for_project(&proj_b);
+        assert!(manager.list_exports(&proj_b).jobs.is_empty());
+
+        // Transition proj_a to Running -> still active; then Failed -> terminal and clearable.
+        {
+            let mut store = lock_store(&manager.store);
+            let entry = store.find_mut(&proj_a, "job-queued").expect("entry");
+            entry.record.progress = ExportJobProgress::running(3, 10);
+        }
+        assert!(manager.has_active_export_for_project(&proj_a));
+
+        {
+            let mut store = lock_store(&manager.store);
+            let entry = store.find_mut(&proj_a, "job-queued").expect("entry");
+            entry.record.progress = ExportJobProgress::failed(3, 10, "disk full");
+        }
+        assert!(!manager.has_active_export_for_project(&proj_a));
+
+        manager.clear_terminal_exports_for_project(&proj_a);
+        assert!(manager.list_exports(&proj_a).jobs.is_empty());
+    }
 }

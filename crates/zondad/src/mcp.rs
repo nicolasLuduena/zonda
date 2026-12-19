@@ -901,7 +901,6 @@ impl AgentHost for DaemonAgentHost {
                 &self.state,
                 &request.project_dir,
                 &request.confirm_title,
-                None,
             )
             .await
             .map_err(map_daemon_error)

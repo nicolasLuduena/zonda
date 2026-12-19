@@ -34,20 +34,27 @@ pub(crate) fn validate_existing_project_dir_no_symlinks(
     }
     let input = PathBuf::from(raw_path);
     validate_no_traversal(&input)?;
+    // Strip trailing `/` and `/.` so POSIX `lstat` inspects the symlink itself instead of
+    // dereferencing it through a trailing separator.
+    let normalized: PathBuf = input.components().collect();
 
-    let lstat = fs::symlink_metadata(&input).map_err(|source| DaemonError::Io {
-        path: input.clone(),
+    let lstat = fs::symlink_metadata(&normalized).map_err(|source| DaemonError::Io {
+        path: normalized.clone(),
         source,
     })?;
     if lstat.file_type().is_symlink() {
-        return Err(DaemonError::Doc(DocError::PathTraversal { path: input }));
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: normalized,
+        }));
     }
     if !lstat.is_dir() {
-        return Err(DaemonError::Doc(DocError::NotADirectory { path: input }));
+        return Err(DaemonError::Doc(DocError::NotADirectory {
+            path: normalized,
+        }));
     }
 
-    let canonical = fs::canonicalize(&input).map_err(|source| DaemonError::Io {
-        path: input,
+    let canonical = fs::canonicalize(&normalized).map_err(|source| DaemonError::Io {
+        path: normalized,
         source,
     })?;
     if !canonical.is_dir() {
@@ -260,17 +267,9 @@ pub(crate) async fn delete_project_tool(
     state: &AppState,
     raw_path: &str,
     confirm_title: &str,
-    caller_bound_project: Option<&Path>,
 ) -> Result<Value, DaemonError> {
     let _reg_guard = state.registry_lock.lock().await;
     let canonical_target = validate_existing_project_dir_no_symlinks(raw_path)?;
-
-    if caller_bound_project == Some(canonical_target.as_path()) {
-        return Err(DaemonError::ProjectInUse {
-            project_dir: canonical_target.to_string_lossy().into_owned(),
-            reason: "cannot delete the MCP session token's own bound Project".to_string(),
-        });
-    }
 
     let cfg_dir = state.resolve_effective_config_dir(None)?;
     let mut registry = ProjectRegistry::load(&cfg_dir)?;
@@ -315,6 +314,15 @@ pub(crate) async fn delete_project_tool(
             reason: "project has an active MCP session token".to_string(),
         });
     }
+    if state
+        .has_active_ws_subscriber_for_project(&canonical_target)
+        .await
+    {
+        return Err(DaemonError::ProjectInUse {
+            project_dir: canonical_target.to_string_lossy().into_owned(),
+            reason: "project is currently open in a connected WebSocket client session".to_string(),
+        });
+    }
 
     let canonical_trash = ensure_checked_trash_dir(&cfg_dir)?;
     if canonical_trash.starts_with(&canonical_target)
@@ -327,14 +335,19 @@ pub(crate) async fn delete_project_tool(
 
     let trash_dest = allocate_trash_destination(&canonical_trash, &entry.title)?;
 
-    // Release any idle ProjectSession handle (e.g. SQLite history.db) prior to atomic rename.
+    // Hold the sessions map lock while draining any idle ProjectSession handle and executing the
+    // atomic rename so concurrent `get_or_open_session` calls cannot reopen SQLite mid-rename.
     // If rename fails, the Project remains untouched on disk and in ProjectRegistry.
-    state.drop_idle_session(&canonical_target).await;
-
-    fs::rename(&canonical_target, &trash_dest).map_err(|source| DaemonError::Io {
-        path: canonical_target.clone(),
-        source,
-    })?;
+    {
+        let mut sessions_guard = state.sessions.lock().await;
+        if let Some(session_lock) = sessions_guard.remove(&canonical_target) {
+            let _session_guard = session_lock.lock().await;
+        }
+        fs::rename(&canonical_target, &trash_dest).map_err(|source| DaemonError::Io {
+            path: canonical_target.clone(),
+            source,
+        })?;
+    }
 
     let _ = registry.remove_project(&canonical_target);
     let _ = registry.save(&cfg_dir)?;
@@ -498,5 +511,47 @@ mod tests {
         assert!(validate_existing_project_dir_no_symlinks("").is_err());
         assert!(validate_existing_project_dir_no_symlinks("../escape").is_err());
         assert!(validate_existing_project_dir_no_symlinks(&tmp.path().to_string_lossy()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_existing_project_dir_rejects_symlinks_with_trailing_slash_and_curdir() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (real_proj, _) = init_project_in_dir(
+            &tmp.path().join("real-proj"),
+            "Real Project",
+            "2026-12-19T10:00:00Z",
+        )
+        .expect("init real project");
+
+        let link = tmp.path().join("link-proj");
+        std::os::unix::fs::symlink(&real_proj, &link).expect("create dir symlink");
+
+        let bare = link.to_string_lossy().into_owned();
+        let with_slash = format!("{bare}/");
+        let with_curdir = format!("{bare}/.");
+        let with_multi_slash = format!("{bare}///");
+
+        for candidate in [&bare, &with_slash, &with_curdir, &with_multi_slash] {
+            assert!(
+                matches!(
+                    validate_existing_project_dir_no_symlinks(candidate),
+                    Err(DaemonError::Doc(DocError::PathTraversal { .. }))
+                ),
+                "expected PathTraversal for symlink candidate `{candidate}`"
+            );
+        }
+
+        // Real directory (with or without trailing slash) still validates cleanly.
+        let real_str = real_proj.to_string_lossy().into_owned();
+        assert_eq!(
+            validate_existing_project_dir_no_symlinks(&real_str).expect("bare real dir"),
+            real_proj
+        );
+        assert_eq!(
+            validate_existing_project_dir_no_symlinks(&format!("{real_str}/"))
+                .expect("real dir with trailing slash"),
+            real_proj
+        );
     }
 }
