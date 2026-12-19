@@ -151,6 +151,8 @@ async fn acp_session_multi_turn_stream_cancel_and_no_shell_interpolation() {
                 text1.push_str(text);
             }
             AgentEvent::ThoughtChunk { .. }
+            | AgentEvent::ConfigOptionsUpdated { .. }
+            | AgentEvent::CurrentModeUpdated { .. }
             | AgentEvent::TurnCompleted { .. }
             | AgentEvent::TurnFailed { .. } => {}
         }
@@ -244,6 +246,7 @@ async fn adversarial_acp_transport_enforces_message_size_depth_and_json_bounds()
         max_message_bytes: 2048,
         max_json_depth: 16,
         shutdown_grace_ms: 1000,
+        ..AcpLimits::default()
     };
     let session = AcpSession::spawn(&mock_profile_with_limits(small_limits), tmp.path(), Vec::new())
         .await
@@ -329,6 +332,7 @@ fn chat_store_persists_atomically_and_rejects_traversal_symlinks_and_oversize() 
             raw_input: Some(serde_json::json!({ "scope": "deliverables" })),
             raw_output: Some(serde_json::json!({ "count": 1 })),
         }],
+        attachments: Vec::new(),
         status: TurnStatus::Completed,
         stop_reason: Some(StopReason::EndTurn),
         error: None,
