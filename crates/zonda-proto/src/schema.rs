@@ -1012,7 +1012,7 @@ fn all_command_specs() -> Vec<VariantSpec> {
                         "updated_at": "2026-12-19T10:00:00Z",
                     }),
                 )
-                .req(
+                .opt(
                     "copy_docs",
                     json!({"type": "object", "additionalProperties": {"type": "string"}}),
                     json!({}),

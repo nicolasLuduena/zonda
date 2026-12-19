@@ -3,13 +3,33 @@
 
 use std::path::Path;
 
+use serde_json::Value;
 use zonda_acp::TurnSnapshotContext;
 use zonda_proto::{DocumentDiff, Transaction};
 
 use crate::error::DaemonError;
-use crate::protocol::WsServerMessage;
+use crate::protocol::{TxResponse, WsServerMessage};
 use crate::server::{AppState, ProjectSession};
 use crate::time::now_rfc3339;
+
+/// Builds the standard `/v1/projects/tx`-compatible response payload for a committed transaction.
+pub(crate) fn tx_response(canonical_dir: &Path, diff: DocumentDiff) -> TxResponse {
+    TxResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        base_revision: diff.base_revision,
+        revision: diff.revision,
+        diff,
+    }
+}
+
+/// Serializes [`tx_response`] into a JSON [`Value`] for MCP tool responses.
+pub(crate) fn tx_response_value(
+    canonical_dir: &Path,
+    diff: DocumentDiff,
+) -> Result<Value, DaemonError> {
+    serde_json::to_value(tx_response(canonical_dir, diff))
+        .map_err(|source| DaemonError::MalformedJson { source })
+}
 
 /// Commits `transaction` atomically, capturing an automatic pre-turn snapshot when
 /// `turn_context` is present, recording the turn mutation, and broadcasting the resulting diff.

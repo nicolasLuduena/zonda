@@ -46,10 +46,8 @@ use zonda_render::{
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
-use crate::protocol::{PluginsResponse, WsServerMessage};
 use crate::security::RequestAuth;
 use crate::server::{ApiError, AppState, read_bounded_body_json};
-use crate::time::now_rfc3339;
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
 pub const MCP_ENDPOINT_PATH: &str = "/v1/mcp";
@@ -266,40 +264,15 @@ impl AgentHost for DaemonAgentHost {
                 .reload_session_and_notify(&canonical_dir, &mut session)
                 .map_err(map_daemon_error)?;
 
-            let pre_label = match &turn_context {
-                Some(ctx) => {
-                    self.state
-                        .chats
-                        .pre_turn_snapshot_label_if_needed(&canonical_dir, ctx)
-                        .await
-                }
-                None => None,
-            };
-
-            let (diff, pre_snap) = session
-                .engine
-                .commit_with_pre_snapshot(transaction, now_rfc3339(), pre_label.as_deref())
-                .map_err(|err| map_daemon_error(DaemonError::Engine(err)))?;
-            session.refresh_hashes().map_err(map_daemon_error)?;
-
-            if let Some(ctx) = &turn_context {
-                self.state
-                    .chats
-                    .record_turn_mutation(
-                        &canonical_dir,
-                        ctx,
-                        pre_snap.map(|meta| meta.snapshot_id),
-                    )
-                    .await;
-            }
-
-            let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-            let _ = self.state.ws_tx.send(WsServerMessage::Diff {
-                project_dir: project_dir_str,
-                base_revision: diff.base_revision,
-                revision: diff.revision,
-                diff: diff.clone(),
-            });
+            let diff = crate::tx_commit::commit_with_turn_context(
+                &self.state,
+                &canonical_dir,
+                &mut session,
+                transaction,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)?;
             drop(session);
 
             Ok(diff)
@@ -454,9 +427,33 @@ impl AgentHost for DaemonAgentHost {
                         "checksum_match": actual_sha == media.sha256,
                     }))
                 }
+                "transcribe_media" => {
+                    let request: TranscribeMediaHostRequest =
+                        serde_json::from_value(if args.is_null() {
+                            json!({})
+                        } else {
+                            args
+                        })
+                        .map_err(|err| AcpError::HostRejected {
+                            reason: format!("invalid transcribe_media args: {err}"),
+                        })?;
+                    crate::mcp_media_export::transcribe_media_tool(
+                        &self.state,
+                        &canonical_dir,
+                        &request.composition_id,
+                        request.media_id.as_deref(),
+                        request.source_path.as_deref(),
+                        &request.language,
+                        request.tool_id.as_deref(),
+                        request.model_path.as_deref(),
+                        None,
+                    )
+                    .await
+                    .map_err(map_daemon_error)
+                }
                 other => Err(AcpError::HostRejected {
                     reason: format!(
-                        "unsupported media tool `{other}` (expected list_media, verify_media, or probe_media)"
+                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, or transcribe_media)"
                     ),
                 }),
             }
@@ -465,20 +462,14 @@ impl AgentHost for DaemonAgentHost {
 
     fn reload_plugins<'a>(&'a self, project_dir: Option<&'a Path>) -> HostFuture<'a, Value> {
         Box::pin(async move {
-            let cfg_dir = self
-                .state
-                .resolve_effective_config_dir(None)
-                .map_err(map_daemon_error)?;
-            let raw_project = project_dir.map(|p| p.to_string_lossy().into_owned());
-            let canonical_project =
-                AppState::normalize_optional_project_dir(raw_project.as_deref())
-                    .map_err(map_daemon_error)?;
-            let registry = self
-                .state
-                .reload_plugins(&cfg_dir, canonical_project.as_deref())
-                .await
-                .map_err(map_daemon_error)?;
-            let response = PluginsResponse::from(&registry);
+            let response = crate::mcp_plugins::load_plugins_response(
+                &self.state,
+                project_dir,
+                None,
+                true,
+            )
+            .await
+            .map_err(map_daemon_error)?;
             serde_json::to_value(response).map_err(|source| AcpError::MalformedJson { source })
         })
     }
@@ -1514,11 +1505,44 @@ fn resolve_optional_authorized_project_dir(
         None => match auth {
             RequestAuth::McpSession {
                 project_dir: scoped_dir,
-                ..
+                thread_id: _,
             } => Ok(Some(scoped_dir.clone())),
             RequestAuth::Daemon => Ok(None),
         },
     }
+}
+
+/// Restricts session-scoped MCP media source paths to the token's bound Project directory.
+/// Daemon-authenticated calls (trusted local user) may import/relink arbitrary absolute files.
+fn ensure_session_scoped_media_path(
+    auth: &RequestAuth,
+    raw_path: &str,
+    field: &str,
+) -> Result<(), McpCallFailure> {
+    let RequestAuth::McpSession {
+        project_dir: scoped_dir,
+        thread_id: _,
+    } = auth
+    else {
+        return Ok(());
+    };
+    let candidate = PathBuf::from(raw_path);
+    validate_no_traversal(&candidate)
+        .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+    if !candidate.is_absolute() {
+        return Err(McpCallFailure::ToolError(format!(
+            "session-scoped MCP token requires absolute `{field}` inside its bound Project directory"
+        )));
+    }
+    let canonical = fs::canonicalize(&candidate).map_err(|err| {
+        McpCallFailure::ToolError(format!("invalid `{field}` `{}`: {err}", candidate.display()))
+    })?;
+    if !canonical.starts_with(scoped_dir) {
+        return Err(McpCallFailure::ToolError(format!(
+            "MCP session token cannot access media outside its bound Project directory via `{field}`"
+        )));
+    }
+    Ok(())
 }
 
 async fn dispatch_mcp_tool_call(
@@ -1627,6 +1651,9 @@ async fn dispatch_mcp_tool_call(
                     ],
                 )?;
                 let request = parse_transcribe_args(nested)?;
+                if let Some(raw_path) = request.source_path.as_deref() {
+                    ensure_session_scoped_media_path(auth, raw_path, "source_path")?;
+                }
                 let turn_ctx = active_turn_context_for(state, auth).await;
                 return host
                     .transcribe_media(&project_dir, request, turn_ctx)
@@ -1642,9 +1669,13 @@ async fn dispatch_mcp_tool_call(
         MCP_TOOL_RELOAD_PLUGINS => {
             reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
             let project_dir = match (auth, raw_project_dir) {
-                (RequestAuth::McpSession { .. }, _) => {
-                    Some(resolve_authorized_project_dir(auth, raw_project_dir)?)
-                }
+                (
+                    RequestAuth::McpSession {
+                        project_dir: _,
+                        thread_id: _,
+                    },
+                    _,
+                ) => Some(resolve_authorized_project_dir(auth, raw_project_dir)?),
                 (RequestAuth::Daemon, Some(raw)) => {
                     Some(resolve_authorized_project_dir(auth, Some(raw))?)
                 }
@@ -1920,6 +1951,9 @@ async fn dispatch_mcp_tool_call(
             )?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let request = parse_transcribe_args(&args_obj)?;
+            if let Some(raw_path) = request.source_path.as_deref() {
+                ensure_session_scoped_media_path(auth, raw_path, "source_path")?;
+            }
             let turn_ctx = active_turn_context_for(state, auth).await;
             host.transcribe_media(&project_dir, request, turn_ctx)
                 .await
@@ -1930,6 +1964,7 @@ async fn dispatch_mcp_tool_call(
             reject_unknown_arg_keys(&args_obj, &["project_dir", "source_path", "media_id"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let source_path = required_str_arg(&args_obj, "source_path")?.to_string();
+            ensure_session_scoped_media_path(auth, &source_path, "source_path")?;
             let media_id = optional_str_arg(&args_obj, "media_id")?.map(ToOwned::to_owned);
             let turn_ctx = active_turn_context_for(state, auth).await;
             host.import_media(
@@ -1957,6 +1992,7 @@ async fn dispatch_mcp_tool_call(
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let media_id = required_str_arg(&args_obj, "media_id")?.to_string();
             let new_source_path = required_str_arg(&args_obj, "new_source_path")?.to_string();
+            ensure_session_scoped_media_path(auth, &new_source_path, "new_source_path")?;
             let turn_ctx = active_turn_context_for(state, auth).await;
             host.relink_media(
                 &project_dir,
@@ -2671,5 +2707,52 @@ mod tests {
                 "expected error for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn session_scoped_media_path_restricts_access_to_bound_project() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).expect("create project dir");
+        let inside = project.join("asset.png");
+        fs::write(&inside, b"inside").expect("write inside asset");
+        let outside = tmp.path().join("secret.png");
+        fs::write(&outside, b"secret").expect("write outside asset");
+        let canonical_project = fs::canonicalize(&project).expect("canonical project");
+
+        let session_auth = RequestAuth::McpSession {
+            project_dir: canonical_project,
+            thread_id: "thread-1".to_string(),
+        };
+        assert!(
+            ensure_session_scoped_media_path(
+                &session_auth,
+                &inside.to_string_lossy(),
+                "source_path"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_session_scoped_media_path(
+                &session_auth,
+                &outside.to_string_lossy(),
+                "source_path"
+            )
+            .is_err(),
+            "session-scoped token must not read media outside its bound Project"
+        );
+        assert!(
+            ensure_session_scoped_media_path(&session_auth, "relative.png", "source_path").is_err(),
+            "session-scoped token must require absolute paths"
+        );
+        assert!(
+            ensure_session_scoped_media_path(
+                &RequestAuth::Daemon,
+                &outside.to_string_lossy(),
+                "source_path"
+            )
+            .is_ok(),
+            "daemon bearer token may import arbitrary absolute local files"
+        );
     }
 }

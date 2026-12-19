@@ -10,7 +10,7 @@ use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
     CompositionKind, DocError, ExportFormat, MediaStorage, inspect_missing_media,
     resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
-    validate_bcp47_language_tag, validate_identifier, validate_no_traversal,
+    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
 };
 use zonda_engine::EngineError;
 use zonda_media::{
@@ -230,7 +230,6 @@ pub(crate) async fn import_media_tool(
     };
     let base_revision = diff.base_revision;
     let revision = diff.revision;
-    let _ = session.refresh_hashes();
     let missing_media =
         inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
     let project_dir = canonical_dir.to_string_lossy().into_owned();
@@ -360,7 +359,6 @@ pub(crate) async fn relink_media_tool(
         commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
-    let _ = session.refresh_hashes();
     let missing_media =
         inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
     let project_dir = canonical_dir.to_string_lossy().into_owned();
@@ -449,7 +447,6 @@ pub(crate) async fn consolidate_media_tool(
     };
     let base_revision = diff.base_revision;
     let revision = diff.revision;
-    let _ = session.refresh_hashes();
     drop(session);
 
     let response = ConsolidateMediaResponse {
@@ -463,38 +460,69 @@ pub(crate) async fn consolidate_media_tool(
     serialize_response(&response)
 }
 
-/// Transcribes a source media file via a configured external Whisper media tool (direct OS argv,
-/// no shell), saves the transcript asset, and commits word-timed caption clips atomically.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn transcribe_media_tool(
-    state: &AppState,
-    canonical_dir: &Path,
-    composition_id: &str,
-    media_id: Option<&str>,
-    source_path: Option<&str>,
-    language: &str,
-    tool_id: Option<&str>,
-    model_path: Option<&str>,
-    turn_context: Option<&TurnSnapshotContext>,
-) -> Result<Value, DaemonError> {
-    validate_identifier(composition_id, "composition_id")?;
-    validate_bcp47_language_tag(language)?;
-
-    let model_path: Option<PathBuf> = match model_path {
-        Some(raw) => {
-            if raw.trim().is_empty() || raw.contains('\0') {
+fn validate_model_path(raw: Option<&str>) -> Result<Option<PathBuf>, DaemonError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "model_path must be a non-empty valid path",
+        });
+    }
+    let path = PathBuf::from(raw);
+    validate_no_traversal(&path)?;
+    if !path.is_absolute() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "model_path must be an absolute path",
+        });
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(sym_meta) => {
+            if sym_meta.file_type().is_symlink() {
+                return Err(DaemonError::Doc(DocError::PathTraversal { path }));
+            }
+            if !sym_meta.is_file() {
                 return Err(DaemonError::InvalidMediaToolRequest {
-                    reason: "model_path must be a non-empty valid path",
+                    reason: "model_path must refer to a regular file",
                 });
             }
-            let path = PathBuf::from(raw);
-            validate_no_traversal(&path)?;
-            Some(path)
+            Ok(Some(
+                fs::canonicalize(&path).map_err(|source| DaemonError::Io { path, source })?,
+            ))
         }
-        None => None,
-    };
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Some(path)),
+        Err(source) => Err(DaemonError::Io { path, source }),
+    }
+}
 
-    match (media_id, source_path) {
+/// Options controlling a single Whisper transcription request shared by HTTP and MCP.
+pub(crate) struct TranscribeMediaOptions<'a> {
+    pub composition_id: &'a str,
+    pub media_id: Option<&'a str>,
+    pub source_path: Option<&'a str>,
+    pub language: &'a str,
+    pub tool_id: Option<&'a str>,
+    pub model_path: Option<&'a str>,
+    pub transcript_id: Option<&'a str>,
+    pub track_id: Option<&'a str>,
+    pub track_name: Option<&'a str>,
+    pub config_dir_override: Option<&'a str>,
+}
+
+/// Transcribes a source media file via a configured external Whisper media tool (direct OS argv,
+/// no shell), saves the transcript asset, and commits word-timed caption clips atomically.
+pub(crate) async fn transcribe_media_response(
+    state: &AppState,
+    project_dir: &Path,
+    options: TranscribeMediaOptions<'_>,
+    turn_context: Option<&TurnSnapshotContext>,
+) -> Result<TranscribeMediaResponse, DaemonError> {
+    validate_identifier(options.composition_id, "composition_id")?;
+    validate_bcp47_language_tag(options.language)?;
+
+    let model_path = validate_model_path(options.model_path)?;
+
+    match (options.media_id, options.source_path) {
         (None, None) => {
             return Err(DaemonError::InvalidMediaToolRequest {
                 reason: "either media_id or source_path must be provided",
@@ -509,7 +537,7 @@ pub(crate) async fn transcribe_media_tool(
         (None, Some(_)) => {}
     }
 
-    let validated_source_path: Option<PathBuf> = match source_path {
+    let validated_source_path: Option<PathBuf> = match options.source_path {
         Some(raw) => {
             if raw.trim().is_empty() || raw.contains('\0') {
                 return Err(DaemonError::InvalidMediaToolRequest {
@@ -538,11 +566,18 @@ pub(crate) async fn transcribe_media_tool(
         None => None,
     };
 
-    let cfg_dir = state.resolve_effective_config_dir(None)?;
-    let raw_dir = canonical_dir.to_string_lossy();
+    let raw_dir = project_dir.to_string_lossy();
     let (canonical_dir, session_lock) = state.get_or_open_session(&raw_dir).await?;
+    let cfg_dir = match options.config_dir_override {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => {
+            state
+                .resolve_project_plugin_config_dir(&canonical_dir)
+                .await?
+        }
+    };
 
-    let tool_id = tool_id.unwrap_or(BUILTIN_WHISPER_TOOL_ID);
+    let tool_id = options.tool_id.unwrap_or(BUILTIN_WHISPER_TOOL_ID);
     validate_identifier(tool_id, "tool_id")?;
 
     let registry = state
@@ -559,9 +594,27 @@ pub(crate) async fn transcribe_media_tool(
         MediaToolKind::Transcribe => {}
     }
 
-    let transcript_id = generate_default_transcript_id(language);
-    let track_id = format!("captions-{transcript_id}");
-    let track_name = format!("Captions ({language})");
+    let transcript_id = match options.transcript_id {
+        Some(explicit) => {
+            validate_identifier(explicit, "transcript_id")?;
+            explicit.to_string()
+        }
+        None => generate_default_transcript_id(options.language),
+    };
+    let track_id = match options.track_id {
+        Some(explicit) => {
+            validate_identifier(explicit, "track_id")?;
+            explicit.to_string()
+        }
+        None => format!("captions-{transcript_id}"),
+    };
+    let track_name = match options.track_name {
+        Some(explicit) => {
+            validate_label(explicit, "track_name")?;
+            explicit.to_string()
+        }
+        None => format!("Captions ({})", options.language),
+    };
 
     // Short-locked pre-flight: verify timed composition, target IDs, and read-only source path.
     let source_media_path: PathBuf = {
@@ -569,17 +622,16 @@ pub(crate) async fn transcribe_media_tool(
         state.reload_session_and_notify(&canonical_dir, &mut session)?;
         let project = session.engine.project();
 
-        let comp =
-            project
-                .compositions
-                .get(composition_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "composition",
-                    id: composition_id.to_string(),
-                })?;
+        let comp = project
+            .compositions
+            .get(options.composition_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "composition",
+                id: options.composition_id.to_string(),
+            })?;
         let timeline = match &comp.body {
             CompositionKind::Timed { timeline } => timeline,
-            CompositionKind::Static { .. } => {
+            CompositionKind::Static { pages: _ } => {
                 return Err(DaemonError::InvalidMediaToolRequest {
                     reason: "transcription requires a timed composition",
                 });
@@ -599,7 +651,7 @@ pub(crate) async fn transcribe_media_tool(
             }));
         }
 
-        if let Some(mid) = media_id {
+        if let Some(mid) = options.media_id {
             let media = project
                 .media
                 .get(mid)
@@ -633,7 +685,7 @@ pub(crate) async fn transcribe_media_tool(
     let stdout_bytes = run_media_tool_subprocess(
         &resolved_tool.tool,
         temp_wav.path(),
-        language,
+        options.language,
         model_path.as_deref(),
     )
     .await?;
@@ -643,9 +695,9 @@ pub(crate) async fn transcribe_media_tool(
     let transcript_doc = parse_whisper_output_bytes(
         &stdout_bytes,
         resolved_tool.tool.max_output_bytes,
-        language,
+        options.language,
         &transcript_id,
-        media_id,
+        options.media_id,
     )?;
     let clip_count = transcript_doc.words.len();
 
@@ -655,17 +707,16 @@ pub(crate) async fn transcribe_media_tool(
 
     let (canvas_width, canvas_height, timeline_duration) = {
         let project = session.engine.project();
-        let comp =
-            project
-                .compositions
-                .get(composition_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "composition",
-                    id: composition_id.to_string(),
-                })?;
+        let comp = project
+            .compositions
+            .get(options.composition_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "composition",
+                id: options.composition_id.to_string(),
+            })?;
         let timeline = match &comp.body {
             CompositionKind::Timed { timeline } => timeline,
-            CompositionKind::Static { .. } => {
+            CompositionKind::Static { pages: _ } => {
                 return Err(DaemonError::InvalidMediaToolRequest {
                     reason: "transcription requires a timed composition",
                 });
@@ -705,7 +756,7 @@ pub(crate) async fn transcribe_media_tool(
         timeline_offset: Ticks::ZERO,
     };
     let tx = match build_transcript_caption_transaction(
-        composition_id,
+        options.composition_id,
         &transcript_asset,
         &transcript_doc,
         &layout,
@@ -734,13 +785,12 @@ pub(crate) async fn transcribe_media_tool(
             return Err(err);
         }
     };
-    let _ = session.refresh_hashes();
     let project_dir = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     drop(session);
 
-    let response = TranscribeMediaResponse {
+    Ok(TranscribeMediaResponse {
         project_dir,
         transcript: transcript_asset,
         track_id,
@@ -748,7 +798,40 @@ pub(crate) async fn transcribe_media_tool(
         base_revision,
         revision,
         diff,
-    };
+    })
+}
+
+/// Transcribes media via MCP and serializes the standard response payload.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transcribe_media_tool(
+    state: &AppState,
+    canonical_dir: &Path,
+    composition_id: &str,
+    media_id: Option<&str>,
+    source_path: Option<&str>,
+    language: &str,
+    tool_id: Option<&str>,
+    model_path: Option<&str>,
+    turn_context: Option<&TurnSnapshotContext>,
+) -> Result<Value, DaemonError> {
+    let response = transcribe_media_response(
+        state,
+        canonical_dir,
+        TranscribeMediaOptions {
+            composition_id,
+            media_id,
+            source_path,
+            language,
+            tool_id,
+            model_path,
+            transcript_id: None,
+            track_id: None,
+            track_name: None,
+            config_dir_override: None,
+        },
+        turn_context,
+    )
+    .await?;
     serialize_response(&response)
 }
 
@@ -876,6 +959,47 @@ mod tests {
             assert!(
                 validate_export_job_id(bad).is_err(),
                 "expected job_id `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn model_path_validation_rejects_relative_traversal_symlinks_and_non_regular_files() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let regular = tmp.path().join("ggml-base.bin");
+        fs::write(&regular, b"model").expect("write model");
+
+        assert_eq!(validate_model_path(None).ok(), Some(None));
+        assert_eq!(
+            validate_model_path(Some(&regular.to_string_lossy())).ok(),
+            Some(Some(
+                fs::canonicalize(&regular).expect("canonical model file")
+            ))
+        );
+        // Nonexistent absolute paths remain valid (models may be provisioned outside the daemon).
+        assert_eq!(
+            validate_model_path(Some("/models/ggml-base.bin")).ok(),
+            Some(Some(PathBuf::from("/models/ggml-base.bin")))
+        );
+        for bad in ["", "   ", "relative-model.bin", "--output-txt", "../escape.bin"] {
+            assert!(
+                validate_model_path(Some(bad)).is_err(),
+                "expected model_path `{bad}` to be rejected"
+            );
+        }
+        let dir = tmp.path().join("models-dir");
+        fs::create_dir_all(&dir).expect("create model dir");
+        assert!(
+            validate_model_path(Some(&dir.to_string_lossy())).is_err(),
+            "directory model_path must be rejected"
+        );
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("model-link.bin");
+            std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+            assert!(
+                validate_model_path(Some(&link.to_string_lossy())).is_err(),
+                "symlink model_path must be rejected"
             );
         }
     }

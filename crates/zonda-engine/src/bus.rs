@@ -1821,8 +1821,13 @@ fn apply_command(
                     layer_id: layer_id.clone(),
                 });
             }
-            let before = project.clone();
-            {
+            let has_pruned_bindings = project.variable_bindings.iter().any(|binding| {
+                binding.composition_id == composition_id
+                    && binding.page_id == page_id
+                    && binding.layer_id == layer_id
+            });
+            let before = has_pruned_bindings.then(|| project.clone());
+            let removed_layer = {
                 let page = find_page_mut(project, &composition_id, &page_id)?;
                 if index >= page.layers.len() {
                     return Err(EngineError::IndexOutOfBounds {
@@ -1830,14 +1835,29 @@ fn apply_command(
                         len: page.layers.len(),
                     });
                 }
-                let _ = page.layers.remove(index);
-            }
-            project.variable_bindings.retain(|binding| {
-                !(binding.composition_id == composition_id
-                    && binding.page_id == page_id
-                    && binding.layer_id == layer_id)
-            });
-            let after = project.clone();
+                page.layers.remove(index)
+            };
+            let inverse = if let Some(before) = before {
+                project.variable_bindings.retain(|binding| {
+                    !(binding.composition_id == composition_id
+                        && binding.page_id == page_id
+                        && binding.layer_id == layer_id)
+                });
+                let after = project.clone();
+                DiffOp::DocumentReplaced {
+                    previous: Box::new(after),
+                    next: Box::new(before),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::LayerAdded {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    index,
+                    layer: removed_layer,
+                }
+            };
             Ok((
                 DiffOp::LayerRemoved {
                     composition_id: composition_id.clone(),
@@ -1845,12 +1865,7 @@ fn apply_command(
                     index,
                     layer_id: layer_id.clone(),
                 },
-                DiffOp::DocumentReplaced {
-                    previous: Box::new(after),
-                    next: Box::new(before),
-                    previous_copy_docs: BTreeMap::new(),
-                    next_copy_docs: BTreeMap::new(),
-                },
+                inverse,
             ))
         }
         Command::RemovePage {
@@ -1889,27 +1904,45 @@ fn apply_command(
                     }
                 }
             };
-            let before = project.clone();
-            {
-                let pages = find_static_pages_mut(project, &composition_id)?;
-                let _ = pages.remove(index);
-            }
-            project.variable_bindings.retain(|binding| {
-                !(binding.composition_id == composition_id && binding.page_id == page_id)
+            let has_pruned_bindings = project.variable_bindings.iter().any(|binding| {
+                binding.composition_id == composition_id && binding.page_id == page_id
             });
-            let after = project.clone();
+            let before = has_pruned_bindings.then(|| project.clone());
+            let removed_page = {
+                let pages = find_static_pages_mut(project, &composition_id)?;
+                if index >= pages.len() {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index,
+                        len: pages.len(),
+                    });
+                }
+                pages.remove(index)
+            };
+            let inverse = if let Some(before) = before {
+                project.variable_bindings.retain(|binding| {
+                    !(binding.composition_id == composition_id && binding.page_id == page_id)
+                });
+                let after = project.clone();
+                DiffOp::DocumentReplaced {
+                    previous: Box::new(after),
+                    next: Box::new(before),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::PageAdded {
+                    composition_id: composition_id.clone(),
+                    index,
+                    page: removed_page,
+                }
+            };
             Ok((
                 DiffOp::PageRemoved {
                     composition_id: composition_id.clone(),
                     index,
                     page_id: page_id.clone(),
                 },
-                DiffOp::DocumentReplaced {
-                    previous: Box::new(after),
-                    next: Box::new(before),
-                    previous_copy_docs: BTreeMap::new(),
-                    next_copy_docs: BTreeMap::new(),
-                },
+                inverse,
             ))
         }
         Command::SetPageBackground {
@@ -2802,23 +2835,38 @@ fn apply_command(
                     reason: "cannot remove composition still referenced by a Deliverable",
                 }));
             }
-            let before = project.clone();
-            let _ = project.compositions.remove(&composition_id);
+            let has_pruned_bindings = project
+                .variable_bindings
+                .iter()
+                .any(|binding| binding.composition_id == composition_id);
+            let has_audio_tracks = project.audio_tracks.contains_key(&composition_id);
+            let before = (has_pruned_bindings || has_audio_tracks).then(|| project.clone());
+            let Some(composition) = project.compositions.remove(&composition_id) else {
+                return Err(EngineError::NotFound {
+                    kind: "composition",
+                    id: composition_id.clone(),
+                });
+            };
             let _ = project.audio_tracks.remove(&composition_id);
             project
                 .variable_bindings
                 .retain(|binding| binding.composition_id != composition_id);
-            let after = project.clone();
-            Ok((
-                DiffOp::CompositionRemoved {
-                    composition_id: composition_id.clone(),
-                },
+            let inverse = if let Some(before) = before {
+                let after = project.clone();
                 DiffOp::DocumentReplaced {
                     previous: Box::new(after),
                     next: Box::new(before),
                     previous_copy_docs: BTreeMap::new(),
                     next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::CompositionCreated { composition }
+            };
+            Ok((
+                DiffOp::CompositionRemoved {
+                    composition_id: composition_id.clone(),
                 },
+                inverse,
             ))
         }
         Command::DeleteVariable { variable_id } => {
@@ -2828,22 +2876,36 @@ fn apply_command(
                     id: variable_id.as_str().to_string(),
                 });
             }
-            let before = project.clone();
-            let _ = project.variables.remove(&variable_id);
+            let has_pruned_bindings = project
+                .variable_bindings
+                .iter()
+                .any(|binding| binding.variable_id == variable_id);
+            let before = has_pruned_bindings.then(|| project.clone());
+            let Some(variable) = project.variables.remove(&variable_id) else {
+                return Err(EngineError::NotFound {
+                    kind: "variable",
+                    id: variable_id.as_str().to_string(),
+                });
+            };
             project
                 .variable_bindings
                 .retain(|binding| binding.variable_id != variable_id);
-            let after = project.clone();
-            Ok((
-                DiffOp::VariableRemoved {
-                    variable_id: variable_id.clone(),
-                },
+            let inverse = if let Some(before) = before {
+                let after = project.clone();
                 DiffOp::DocumentReplaced {
                     previous: Box::new(after),
                     next: Box::new(before),
                     previous_copy_docs: BTreeMap::new(),
                     next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::VariableDefined { variable }
+            };
+            Ok((
+                DiffOp::VariableRemoved {
+                    variable_id: variable_id.clone(),
                 },
+                inverse,
             ))
         }
     }
@@ -3381,7 +3443,7 @@ fn apply_diff_op(
                     Ok(())
                 }
                 (
-                    CompositionKind::Static { .. } | CompositionKind::Timed { .. },
+                    CompositionKind::Static { pages: _ } | CompositionKind::Timed { timeline: _ },
                     CompositionDimensions::Static { .. } | CompositionDimensions::Timed { .. },
                     CompositionDimensions::Static { .. } | CompositionDimensions::Timed { .. },
                 ) => Err(EngineError::CorruptHistory {

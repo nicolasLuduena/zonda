@@ -626,7 +626,7 @@ struct ChatPermissionAnswerWireResponse {
 
 /// Live workspace selection and playhead context forwarded to `zondad` with a chat prompt.
 ///
-/// Kept local to `zonda-ui` (ADR-0001: `zonda-ui` must not depend on `zonda-acp`) while
+/// Kept local to `zonda-ui` (which must not depend on `zonda-acp`) while
 /// serializing to the same wire shape as `zondad`'s prompt request `workspace_context`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3132,8 +3132,14 @@ fn apply_diff_ops(
                         timeline.width = *width;
                         timeline.height = *height;
                     }
-                    (CompositionKind::Static { .. }, CompositionDimensions::Timed { .. })
-                    | (CompositionKind::Timed { .. }, CompositionDimensions::Static { .. }) => {
+                    (
+                        CompositionKind::Static { pages: _ },
+                        CompositionDimensions::Timed { width: _, height: _ },
+                    )
+                    | (
+                        CompositionKind::Timed { timeline: _ },
+                        CompositionDimensions::Static { pages: _ },
+                    ) => {
                         return Err(DaemonError::MirrorApply {
                             reason: format!(
                                 "composition `{composition_id}` kind mismatch during resize"

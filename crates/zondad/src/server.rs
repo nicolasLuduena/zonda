@@ -19,30 +19,23 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
 use zonda_doc::{
-    ASSETS_DIR_NAME, CompositionKind, DocError, INTERNALS_DIR_NAME, MediaStorage,
-    PROJECT_FILE_NAME, ParseLimits, SmartMedia, init_project_in_dir, init_project_in_root,
-    inspect_missing_media, load_project_dir, load_project_dir_with_limits, read_bounded_file,
-    read_copy_docs, resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
-    sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_copy_doc_content,
-    validate_copy_doc_path, validate_identifier, validate_label, validate_no_traversal,
-    verify_existing_child_within_root,
+    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, ParseLimits,
+    SmartMedia, init_project_in_dir, init_project_in_root, inspect_missing_media, load_project_dir,
+    load_project_dir_with_limits, read_bounded_file, read_copy_docs, sha256_bytes,
+    validate_asset_file_name, validate_bcp47_language_tag, validate_identifier, validate_label,
+    validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, consolidate_project_media, extract_audio_to_wav,
+    ImportOptions, MediaError, RelinkOptions, consolidate_project_media,
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    ApplyCaptionStyleOptions, ApplyClipTransitionOptions, ApplyShaderFilterOptions,
-    BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, CopyTemplateInstantiateOptions,
-    GlobalSkillsState, MediaToolKind, PluginError, PluginRegistry, ProjectSkillsExt,
-    SkillStateScope, build_set_project_skill_enabled_transaction,
-    build_transcript_caption_transaction, parse_whisper_output_bytes, read_project_skills_ext,
-    validate_skill_id,
+    GlobalSkillsState, PluginError, PluginRegistry, ProjectSkillsExt, SkillStateScope,
+    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
 };
 use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
-use zonda_time::Ticks;
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
 use crate::client::DaemonClient;
@@ -56,7 +49,6 @@ use crate::discovery::{
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
-use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
@@ -1430,7 +1422,7 @@ pub(crate) fn rollback_imported_asset_file(canonical_project: &Path, created_fil
     }
 }
 
-pub(crate) fn commit_imported_smart_media(
+fn commit_imported_smart_media(
     canonical_project: &Path,
     engine: &mut ProjectEngine,
     imported: &SmartMedia,
@@ -1915,15 +1907,14 @@ async fn handle_list_plugins(
     State(state): State<AppState>,
     Query(query): Query<PluginsQuery>,
 ) -> Result<Json<PluginsResponse>, ApiError> {
-    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
-    let project_dir = AppState::normalize_optional_project_dir(query.project.as_deref())?;
-    let mut registry = state
-        .get_or_load_plugins(&cfg_dir, project_dir.as_deref())
-        .await?;
-    state
-        .refresh_project_skill_state(&mut registry, project_dir.as_deref())
-        .await;
-    Ok(Json(PluginsResponse::from(&registry)))
+    let response = crate::mcp_plugins::load_plugins_response(
+        &state,
+        query.project.as_deref().map(Path::new),
+        query.config_dir.as_deref(),
+        false,
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_reload_plugins(
@@ -1931,15 +1922,14 @@ async fn handle_reload_plugins(
     body: Body,
 ) -> Result<Json<PluginsResponse>, ApiError> {
     let req: PluginReloadRequest = read_bounded_optional_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
-    let mut registry = state
-        .reload_plugins(&cfg_dir, project_dir.as_deref())
-        .await?;
-    state
-        .refresh_project_skill_state(&mut registry, project_dir.as_deref())
-        .await;
-    Ok(Json(PluginsResponse::from(&registry)))
+    let response = crate::mcp_plugins::load_plugins_response(
+        &state,
+        req.project_dir.as_deref().map(Path::new),
+        req.config_dir.as_deref(),
+        true,
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_list_skills(
@@ -2123,41 +2113,16 @@ async fn handle_apply_platform_preset(
     body: Body,
 ) -> Result<Json<TxResponse>, ApiError> {
     let req: ApplyPlatformPresetRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-    let tx = registry
-        .build_apply_platform_preset_transaction(&req.preset_id, &req.composition_id)?;
-
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let diff = session.engine.commit(tx, now_rfc3339())?;
-    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
-    // committed response or diff broadcast (and leaves the session eligible for a later reload).
-    let _ = session.refresh_hashes();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TxResponse {
-        project_dir: project_dir_str,
-        base_revision,
-        revision,
-        diff,
-    }))
+    let response = crate::mcp_plugins::apply_platform_preset_response(
+        &state,
+        Path::new(&req.project_dir),
+        &req.composition_id,
+        &req.preset_id,
+        None,
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_apply_brand_kit(
@@ -2165,41 +2130,15 @@ async fn handle_apply_brand_kit(
     body: Body,
 ) -> Result<Json<TxResponse>, ApiError> {
     let req: ApplyBrandKitRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let tx =
-        registry.build_apply_brand_kit_transaction(&req.brand_kit_id, session.engine.project())?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
-    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
-    // committed response or diff broadcast (and leaves the session eligible for a later reload).
-    let _ = session.refresh_hashes();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TxResponse {
-        project_dir: project_dir_str,
-        base_revision,
-        revision,
-        diff,
-    }))
+    let response = crate::mcp_plugins::apply_brand_kit_response(
+        &state,
+        Path::new(&req.project_dir),
+        &req.brand_kit_id,
+        None,
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_apply_caption_style(
@@ -2207,47 +2146,18 @@ async fn handle_apply_caption_style(
     body: Body,
 ) -> Result<Json<TxResponse>, ApiError> {
     let req: ApplyCaptionStyleRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let options = ApplyCaptionStyleOptions {
-        composition_id: req.composition_id,
-        track_id: req.track_id,
-        clip_ids: req.clip_ids,
-    };
-    let tx = registry.build_apply_caption_style_transaction(
+    let response = crate::mcp_plugins::apply_caption_style_response(
+        &state,
+        Path::new(&req.project_dir),
+        &req.composition_id,
+        &req.track_id,
         &req.preset_id,
-        session.engine.project(),
-        &options,
-    )?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
-    let _ = session.refresh_hashes();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TxResponse {
-        project_dir: project_dir_str,
-        base_revision,
-        revision,
-        diff,
-    }))
+        req.clip_ids.as_deref(),
+        None,
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_apply_shader_filter(
@@ -2255,47 +2165,18 @@ async fn handle_apply_shader_filter(
     body: Body,
 ) -> Result<Json<TxResponse>, ApiError> {
     let req: ApplyShaderFilterRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let options = ApplyShaderFilterOptions {
-        target: req.target,
-        binding_id: req.binding_id,
-        params: req.params,
-    };
-    let tx = registry.build_apply_shader_filter_transaction(
+    let response = crate::mcp_plugins::apply_shader_filter_response(
+        &state,
+        Path::new(&req.project_dir),
         &req.shader_id,
-        session.engine.project(),
-        &options,
-    )?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
-    let _ = session.refresh_hashes();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TxResponse {
-        project_dir: project_dir_str,
-        base_revision,
-        revision,
-        diff,
-    }))
+        req.target,
+        req.binding_id.as_deref(),
+        req.params,
+        None,
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_apply_clip_transition(
@@ -2303,51 +2184,22 @@ async fn handle_apply_clip_transition(
     body: Body,
 ) -> Result<Json<TxResponse>, ApiError> {
     let req: ApplyClipTransitionRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let options = ApplyClipTransitionOptions {
-        composition_id: req.composition_id,
-        from_track_id: req.from_track_id,
-        from_clip_id: req.from_clip_id,
-        to_track_id: req.to_track_id,
-        to_clip_id: req.to_clip_id,
-        transition_id: req.transition_id,
-        params: req.params,
-    };
-    let tx = registry.build_apply_clip_transition_transaction(
+    let response = crate::mcp_plugins::apply_clip_transition_response(
+        &state,
+        Path::new(&req.project_dir),
         &req.shader_id,
-        session.engine.project(),
-        &options,
-    )?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
-    let _ = session.refresh_hashes();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TxResponse {
-        project_dir: project_dir_str,
-        base_revision,
-        revision,
-        diff,
-    }))
+        &req.composition_id,
+        &req.from_track_id,
+        &req.from_clip_id,
+        &req.to_track_id,
+        &req.to_clip_id,
+        req.transition_id.as_deref(),
+        req.params,
+        None,
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_instantiate_copy_template(
@@ -2355,54 +2207,21 @@ async fn handle_instantiate_copy_template(
     body: Body,
 ) -> Result<Json<TxResponse>, ApiError> {
     let req: InstantiateCopyTemplateRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let options = CopyTemplateInstantiateOptions {
-        deliverable_id: req.deliverable_id,
-        copy_doc_id: req.copy_doc_id,
-        title: req.title,
-        path: req.path,
-        language: req.language,
-        overwrite_existing: req.overwrite_existing,
-        occupied_paths: session.engine.copy_docs().keys().cloned().collect(),
-    };
-
-    let tx = registry.build_instantiate_copy_template_transaction(
+    let response = crate::mcp_plugins::instantiate_copy_template_response(
+        &state,
+        Path::new(&req.project_dir),
+        &req.deliverable_id,
         &req.template_id,
-        session.engine.project(),
-        &options,
-    )?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
-    // Post-commit hash refresh is best-effort so a transient read error never suppresses the
-    // committed response or diff broadcast (and leaves the session eligible for a later reload).
-    let _ = session.refresh_hashes();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TxResponse {
-        project_dir: project_dir_str,
-        base_revision,
-        revision,
-        diff,
-    }))
+        req.copy_doc_id.as_deref(),
+        req.title.as_deref(),
+        req.path.as_deref(),
+        req.language.as_deref(),
+        Some(req.overwrite_existing),
+        None,
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_evaluate_copy_guide(
@@ -2410,120 +2229,18 @@ async fn handle_evaluate_copy_guide(
     body: Body,
 ) -> Result<Json<EvaluateCopyGuideResponse>, ApiError> {
     let req: EvaluateCopyGuideRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-
-    let has_content = req.content.is_some();
-    let has_path = req.copy_doc_path.is_some();
-    let has_deliverable = req.deliverable_id.is_some();
-    let has_copy_doc_id = req.copy_doc_id.is_some();
-
-    if has_deliverable != has_copy_doc_id {
-        return Err(DaemonError::InvalidCopyGuideRequest {
-            reason: "deliverable_id and copy_doc_id must be provided together",
-        }
-        .into());
-    }
-    let has_doc_ref = has_deliverable && has_copy_doc_id;
-    let source_count = usize::from(has_content) + usize::from(has_path) + usize::from(has_doc_ref);
-    if source_count != 1 {
-        return Err(DaemonError::InvalidCopyGuideRequest {
-            reason: "provide exactly one of content, copy_doc_path, or (deliverable_id + copy_doc_id)",
-        }
-        .into());
-    }
-
-    let (canonical_project_dir, resolved_copy_doc_path, content) =
-        if let Some(raw_content) = req.content {
-            validate_copy_doc_content(&raw_content)?;
-            let project_dir = AppState::normalize_optional_project_dir(req.project_dir.as_deref())?;
-            (project_dir, None, raw_content)
-        } else if let Some(raw_path) = req.copy_doc_path {
-            let raw_project_dir = req.project_dir.as_deref().ok_or(
-                DaemonError::InvalidCopyGuideRequest {
-                    reason: "project_dir is required when evaluating a Copy Doc by copy_doc_path",
-                },
-            )?;
-            let normalized_path = validate_copy_doc_path(&raw_path)?;
-            let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
-            let mut session = session_lock.lock().await;
-            state.reload_session_and_notify(&canonical_dir, &mut session)?;
-            let text = session
-                .engine
-                .copy_docs()
-                .get(&normalized_path)
-                .cloned()
-                .ok_or_else(|| DaemonError::CopyDocNotFound {
-                    target: normalized_path.clone(),
-                })?;
-            drop(session);
-            (Some(canonical_dir), Some(normalized_path), text)
-        } else {
-            let raw_project_dir = req.project_dir.as_deref().ok_or(
-                DaemonError::InvalidCopyGuideRequest {
-                    reason: "project_dir is required when evaluating a Copy Doc by deliverable_id and copy_doc_id",
-                },
-            )?;
-            let deliverable_id = req.deliverable_id.as_deref().ok_or(
-                DaemonError::InvalidCopyGuideRequest {
-                    reason: "deliverable_id is required",
-                },
-            )?;
-            let copy_doc_id = req.copy_doc_id.as_deref().ok_or(
-                DaemonError::InvalidCopyGuideRequest {
-                    reason: "copy_doc_id is required",
-                },
-            )?;
-            validate_identifier(deliverable_id, "deliverable_id")?;
-            validate_identifier(copy_doc_id, "copy_doc_id")?;
-
-            let (canonical_dir, session_lock) = state.get_or_open_session(raw_project_dir).await?;
-            let mut session = session_lock.lock().await;
-            state.reload_session_and_notify(&canonical_dir, &mut session)?;
-            let deliverable = session
-                .engine
-                .project()
-                .deliverables
-                .get(deliverable_id)
-                .ok_or_else(|| DaemonError::CopyDocNotFound {
-                    target: format!("{deliverable_id}/{copy_doc_id}"),
-                })?;
-            let copy_doc = deliverable
-                .copy_docs
-                .iter()
-                .find(|doc| doc.id == copy_doc_id)
-                .ok_or_else(|| DaemonError::CopyDocNotFound {
-                    target: format!("{deliverable_id}/{copy_doc_id}"),
-                })?;
-            let path = copy_doc.path.clone();
-            let text = session
-                .engine
-                .copy_docs()
-                .get(&path)
-                .cloned()
-                .ok_or_else(|| DaemonError::CopyDocNotFound {
-                    target: path.clone(),
-                })?;
-            drop(session);
-            (Some(canonical_dir), Some(path), text)
-        };
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, canonical_project_dir.as_deref())
-        .await?;
-
-    let evaluations = match req.platform_id.as_deref() {
-        Some(platform_id) => {
-            validate_identifier(platform_id, "platform_id")?;
-            vec![registry.evaluate_copy_guide(platform_id, &content)?]
-        }
-        None => registry.evaluate_all_copy_guides(&content)?,
-    };
-
-    Ok(Json(EvaluateCopyGuideResponse {
-        project_dir: canonical_project_dir.map(|p| p.to_string_lossy().into_owned()),
-        copy_doc_path: resolved_copy_doc_path,
-        evaluations,
-    }))
+    let response = crate::mcp_plugins::evaluate_copy_guide_response(
+        &state,
+        req.project_dir.as_deref().map(Path::new),
+        req.deliverable_id.as_deref(),
+        req.copy_doc_id.as_deref(),
+        req.copy_doc_path.as_deref(),
+        req.content.as_deref(),
+        req.platform_id.as_deref(),
+        req.config_dir.as_deref(),
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 async fn handle_transcribe_media(
@@ -2531,295 +2248,25 @@ async fn handle_transcribe_media(
     body: Body,
 ) -> Result<Json<TranscribeMediaResponse>, ApiError> {
     let req: TranscribeMediaRequest = read_bounded_body_json(body).await?;
-
-    validate_identifier(&req.composition_id, "composition_id")?;
-    validate_bcp47_language_tag(&req.language)?;
-
-    let model_path: Option<PathBuf> = match &req.model_path {
-        Some(raw) => {
-            let path = PathBuf::from(raw);
-            validate_no_traversal(&path)?;
-            Some(path)
-        }
-        None => None,
-    };
-
-    if req.media_id.is_none() && req.source_path.is_none() {
-        return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "either media_id or source_path must be provided",
-        }
-        .into());
-    }
-    if req.media_id.is_some() && req.source_path.is_some() {
-        return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "provide either media_id or source_path, not both",
-        }
-        .into());
-    }
-    if let Some(media_id) = &req.media_id {
-        validate_identifier(media_id, "media_id")?;
-    }
-
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-
-    let tool_id = req
-        .tool_id
-        .as_deref()
-        .unwrap_or(BUILTIN_WHISPER_TOOL_ID);
-    validate_identifier(tool_id, "tool_id")?;
-
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
-    let resolved_tool =
-        registry
-            .media_tool(tool_id)
-            .cloned()
-            .ok_or_else(|| PluginError::ToolNotFound {
-                tool_id: tool_id.to_string(),
-            })?;
-    match resolved_tool.tool.kind {
-        MediaToolKind::Transcribe => {}
-    }
-
-    let transcript_id = match &req.transcript_id {
-        Some(explicit) => {
-            validate_identifier(explicit, "transcript_id")?;
-            explicit.clone()
-        }
-        None => generate_default_transcript_id(&req.language),
-    };
-    let track_id = match &req.track_id {
-        Some(explicit) => {
-            validate_identifier(explicit, "track_id")?;
-            explicit.clone()
-        }
-        None => format!("captions-{transcript_id}"),
-    };
-    let track_name = match &req.track_name {
-        Some(explicit) => {
-            validate_label(explicit, "track_name")?;
-            explicit.clone()
-        }
-        None => format!("Captions ({})", req.language),
-    };
-
-    // Short-locked pre-flight: verify timed composition, target IDs, and read-only source media path.
-    let source_media_path: PathBuf = {
-        let mut session = session_lock.lock().await;
-        state.reload_session_and_notify(&canonical_dir, &mut session)?;
-        let project = session.engine.project();
-
-        let comp =
-            project
-                .compositions
-                .get(&req.composition_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "composition",
-                    id: req.composition_id.clone(),
-                })?;
-        let timeline = match &comp.body {
-            CompositionKind::Timed { timeline } => timeline,
-            CompositionKind::Static { .. } => {
-                return Err(DaemonError::InvalidMediaToolRequest {
-                    reason: "transcription requires a timed composition",
-                }
-                .into());
-            }
-        };
-
-        if project.transcripts.contains_key(&transcript_id) {
-            return Err(EngineError::DuplicateId {
-                kind: "transcript",
-                id: transcript_id,
-            }
-            .into());
-        }
-        if timeline.tracks.iter().any(|t| t.id == track_id) {
-            return Err(EngineError::DuplicateId {
-                kind: "track",
-                id: track_id,
-            }
-            .into());
-        }
-
-        if let Some(media_id) = &req.media_id {
-            let media = project
-                .media
-                .get(media_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "smart_media",
-                    id: media_id.clone(),
-                })?;
-            resolve_smart_media_path(&canonical_dir, media)?
-        } else if let Some(raw_source) = &req.source_path {
-            let path = PathBuf::from(raw_source);
-            validate_no_traversal(&path)?;
-            let sym_meta = fs::symlink_metadata(&path).map_err(|source| DaemonError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if sym_meta.file_type().is_symlink() {
-                return Err(DaemonError::Doc(DocError::PathTraversal { path }).into());
-            }
-            if !sym_meta.is_file() {
-                return Err(DaemonError::NotAFile { path }.into());
-            }
-            fs::canonicalize(&path).map_err(|source| DaemonError::Io { path, source })?
-        } else {
-            return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "either media_id or source_path must be provided",
-            }
-            .into());
-        }
-    };
-
-    // Extract read-only 16kHz mono PCM16 WAV into `<project>/.zonda/cache/audio/` (RAII cleaned up).
-    let temp_wav = allocate_temp_audio_wav_path(&canonical_dir, &source_media_path)?;
-    let extract_src = source_media_path.clone();
-    let extract_dst = temp_wav.path().to_path_buf();
-    let _extract_report =
-        tokio::task::spawn_blocking(move || extract_audio_to_wav(&extract_src, &extract_dst))
-            .await
-            .map_err(|err| DaemonError::Transport {
-                reason: format!("audio extraction task failed: {err}"),
-            })?
-            .map_err(DaemonError::Media)?;
-
-    // Execute external Whisper binary directly via OS argv (no shell), bounded timeout & stdout.
-    let stdout_bytes = run_media_tool_subprocess(
-        &resolved_tool.tool,
-        temp_wav.path(),
-        &req.language,
-        model_path.as_deref(),
+    let response = crate::mcp_media_export::transcribe_media_response(
+        &state,
+        Path::new(&req.project_dir),
+        crate::mcp_media_export::TranscribeMediaOptions {
+            composition_id: &req.composition_id,
+            media_id: req.media_id.as_deref(),
+            source_path: req.source_path.as_deref(),
+            language: &req.language,
+            tool_id: req.tool_id.as_deref(),
+            model_path: req.model_path.as_deref(),
+            transcript_id: req.transcript_id.as_deref(),
+            track_id: req.track_id.as_deref(),
+            track_name: req.track_name.as_deref(),
+            config_dir_override: req.config_dir.as_deref(),
+        },
+        None,
     )
     .await?;
-    drop(temp_wav);
-
-    // Parse bounded JSON output into exact `zonda-time` ticks.
-    let transcript_doc = parse_whisper_output_bytes(
-        &stdout_bytes,
-        resolved_tool.tool.max_output_bytes,
-        &req.language,
-        &transcript_id,
-        req.media_id.as_deref(),
-    )?;
-    let clip_count = transcript_doc.words.len();
-
-    // Commit atomically inside the project session lock; roll back new transcript file on failure.
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let (canvas_width, canvas_height, timeline_duration) = {
-        let project = session.engine.project();
-        let comp =
-            project
-                .compositions
-                .get(&req.composition_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "composition",
-                    id: req.composition_id.clone(),
-                })?;
-        let timeline = match &comp.body {
-            CompositionKind::Timed { timeline } => timeline,
-            CompositionKind::Static { .. } => {
-                return Err(DaemonError::InvalidMediaToolRequest {
-                    reason: "transcription requires a timed composition",
-                }
-                .into());
-            }
-        };
-        if project.transcripts.contains_key(&transcript_id) {
-            return Err(EngineError::DuplicateId {
-                kind: "transcript",
-                id: transcript_id,
-            }
-            .into());
-        }
-        if timeline.tracks.iter().any(|t| t.id == track_id) {
-            return Err(EngineError::DuplicateId {
-                kind: "track",
-                id: track_id,
-            }
-            .into());
-        }
-        (timeline.width, timeline.height, timeline.duration)
-    };
-
-    if transcript_doc.duration() > timeline_duration {
-        return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "transcript word timestamps exceed composition timeline duration",
-        }
-        .into());
-    }
-
-    let expected_rel_path = format!("assets/transcripts/{transcript_id}.json");
-    let existed_before = resolve_project_asset_path(&canonical_dir, &expected_rel_path).is_ok();
-    let transcript_asset = save_transcript_asset(&canonical_dir, &transcript_doc, None)?;
-
-    let layout = CaptionLayoutOptions {
-        track_id: track_id.clone(),
-        track_name,
-        clip_id_prefix: format!("cap-{transcript_id}"),
-        canvas_width,
-        canvas_height,
-        timeline_offset: Ticks::ZERO,
-    };
-    let tx_result = build_transcript_caption_transaction(
-        &req.composition_id,
-        &transcript_asset,
-        &transcript_doc,
-        &layout,
-    );
-    let tx = match tx_result {
-        Ok(tx) => tx,
-        Err(err) => {
-            if !existed_before
-                && let Ok(saved_path) =
-                    resolve_project_asset_path(&canonical_dir, &transcript_asset.asset_path)
-            {
-                let _ = fs::remove_file(saved_path);
-            }
-            return Err(err.into());
-        }
-    };
-
-    let diff = match session.engine.commit(tx, now_rfc3339()) {
-        Ok(diff) => diff,
-        Err(err) => {
-            if !existed_before
-                && let Ok(saved_path) =
-                    resolve_project_asset_path(&canonical_dir, &transcript_asset.asset_path)
-            {
-                let _ = fs::remove_file(saved_path);
-            }
-            return Err(err.into());
-        }
-    };
-    session.refresh_hashes()?;
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-
-    Ok(Json(TranscribeMediaResponse {
-        project_dir: project_dir_str,
-        transcript: transcript_asset,
-        track_id,
-        clip_count,
-        base_revision,
-        revision,
-        diff,
-    }))
+    Ok(Json(response))
 }
 
 pub(crate) fn generate_default_transcript_id(language: &str) -> String {

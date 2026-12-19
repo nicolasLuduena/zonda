@@ -6,23 +6,14 @@ use serde_json::Value;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::validate_label;
 use zonda_engine::EngineError;
-use zonda_proto::DocumentDiff;
 
 use crate::error::DaemonError;
-use crate::protocol::{SnapshotCreateResponse, SnapshotListResponse, TxResponse};
+use crate::protocol::{SnapshotCreateResponse, SnapshotListResponse};
 use crate::server::AppState;
 use crate::time::now_rfc3339;
-use crate::tx_commit::{capture_pre_turn_snapshot, record_turn_mutation_and_broadcast};
-
-fn tx_response_value(canonical_dir: &Path, diff: DocumentDiff) -> Result<Value, DaemonError> {
-    let response = TxResponse {
-        project_dir: canonical_dir.to_string_lossy().into_owned(),
-        base_revision: diff.base_revision,
-        revision: diff.revision,
-        diff,
-    };
-    serde_json::to_value(response).map_err(|source| DaemonError::MalformedJson { source })
-}
+use crate::tx_commit::{
+    capture_pre_turn_snapshot, record_turn_mutation_and_broadcast, tx_response_value,
+};
 
 fn resolve_snapshot_label(label: Option<&str>, revision: u64) -> Result<String, DaemonError> {
     match label {

@@ -777,6 +777,10 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
                     "filter": {
                         "type": "string",
                         "description": "Optional command name or category filter (for example `audio`, `layer`, `timeline`, or `update_clip`)."

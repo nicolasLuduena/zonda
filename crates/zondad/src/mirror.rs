@@ -888,8 +888,14 @@ fn apply_single_op(
                     timeline.height = *height;
                     Ok(())
                 }
-                (CompositionKind::Static { .. }, CompositionDimensions::Timed { .. })
-                | (CompositionKind::Timed { .. }, CompositionDimensions::Static { .. }) => {
+                (
+                    CompositionKind::Static { pages: _ },
+                    CompositionDimensions::Timed { width: _, height: _ },
+                )
+                | (
+                    CompositionKind::Timed { timeline: _ },
+                    CompositionDimensions::Static { pages: _ },
+                ) => {
                     Err(DaemonError::MirrorApply {
                         reason: format!(
                             "composition `{composition_id}` kind mismatch during resize"
