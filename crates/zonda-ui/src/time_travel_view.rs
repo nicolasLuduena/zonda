@@ -57,8 +57,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState, overlays: &mut Vec<El>) ->
         .px(16.0)
         .pt(8.0)
         .pb(12.0)
-        .gap(4.0)
-        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
+        .gap(4.0);
 
     if let Some(err_msg) = s.time_travel.error() {
         list_col = list_col.child(zonda_callout_banner(
@@ -145,6 +144,7 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState, overlays: &mut Vec<El>) ->
             list_col = list_col.child(show_more_btn);
         }
     }
+    let list_col = list_col.scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
 
     let locale = s.catalog.resolved_locale();
     let header_el = rune::memo("time-travel-header", locale, || {

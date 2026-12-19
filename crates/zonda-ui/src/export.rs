@@ -759,8 +759,7 @@ pub(crate) fn view_export_drawer_with_overlays<S: 'static>(
         .scroll(ScrollSpec::default())
         .px(16.0)
         .py(14.0)
-        .gap(14.0)
-        .scroll_bar_styled(zonda_scroll_bar_style(kit, &t));
+        .gap(14.0);
 
     if let Some(err) = vm.error_message {
         scroll_body = scroll_body.child(zonda_callout_banner(
@@ -791,6 +790,7 @@ pub(crate) fn view_export_drawer_with_overlays<S: 'static>(
     }
 
     scroll_body = scroll_body.child(view_jobs_section(vm, &cb, kit));
+    let scroll_body = scroll_body.scroll_bar_styled(zonda_scroll_bar_style(kit, &t));
 
     let panel = col()
         .key("export-drawer-panel")

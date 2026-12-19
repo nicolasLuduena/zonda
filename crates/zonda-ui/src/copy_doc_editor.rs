@@ -1462,7 +1462,6 @@ pub(crate) fn view_copy_doc_editor_pane(
             .py(8.0)
             .fill(t.bg_surface)
             .scroll(ScrollSpec::default())
-            .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t))
             .child(
                 Markdown::new(preview_text)
                     .key("copy-doc-markdown-preview")
@@ -1472,6 +1471,7 @@ pub(crate) fn view_copy_doc_editor_pane(
                     .w_full()
                     .min_w(0.0),
             )
+            .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t))
     } else {
         let editor_placeholder = catalog.lookup("copy-doc-editor-placeholder");
         let editor_aria = catalog.lookup("copy-doc-editor-aria-label");

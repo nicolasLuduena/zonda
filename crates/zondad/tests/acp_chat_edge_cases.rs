@@ -1132,3 +1132,154 @@ async fn chat_config_and_prompt_routes_reject_traversal_bad_auth_origin_and_host
 
     daemon.shutdown().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn failed_profile_switch_in_set_config_and_send_prompt_tears_down_respawned_session() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Rollback Guard", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("rollback-guard".to_string()),
+            title: None,
+            program: Some(mock_bin_str.clone()),
+            args: Some(vec!["--config-mode".to_string(), "none".to_string()]),
+        })
+        .await
+        .expect("start rollback-guard thread");
+
+    let initial_cfg = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("inspect initial none config");
+    assert!(
+        initial_cfg.session_config.model_option().is_none(),
+        "initial session must expose no model option in --config-mode none"
+    );
+
+    // 1. Profile-switching set_config spawns `--config-mode full`, then fails on invalid model.
+    let err = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: Some("model".to_string()),
+            value: Some("invalid-model".to_string()),
+            fallback_permission_policy: None,
+            profile: Some(AgentProfileKind::Mock),
+            program: Some(mock_bin_str.clone()),
+            args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+        })
+        .await
+        .expect_err("invalid model on switched profile must fail");
+    assert!(
+        matches!(err, DaemonError::HttpStatus { status: 400, .. }),
+        "expected HTTP 400 InvalidConfigOption, got: {err:?}"
+    );
+
+    let after_failed_cfg = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("inspect config after failed set_config rollback");
+    assert!(
+        after_failed_cfg.session_config.model_option().is_none(),
+        "failed set_config must tear down the spawned --config-mode full session instead of leaking it"
+    );
+
+    // 2. Profile-switching send_prompt spawns `--config-mode full` (which advertises image
+    //    capability), then fails with 413 in `build_prompt_blocks` due to aggregate >16 MiB
+    //    attachments.
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch).expect("create scratch");
+    let mut oversized_attachments = Vec::new();
+    for index in 0..12u32 {
+        let path = scratch.join(format!("rollback-sparse-{index}.png"));
+        let file = fs::File::create(&path).expect("create sparse png");
+        file.set_len(4 * 1024 * 1024).expect("set sparse length");
+        oversized_attachments.push(ChatAttachmentInput::LocalFile {
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+
+    let prompt_err = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            prompt: "switch and fail".to_string(),
+            attachments: oversized_attachments,
+            profile: Some(AgentProfileKind::Mock),
+            program: Some(mock_bin_str),
+            args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+        })
+        .await
+        .expect_err("oversized attachments on switched profile must fail with 413");
+    assert!(
+        matches!(prompt_err, DaemonError::HttpStatus { status: 413, .. }),
+        "expected HTTP 413 MessageTooLarge, got: {prompt_err:?}"
+    );
+
+    let rolled_back_thread = client
+        .get_chat_thread(&proj_path, "rollback-guard")
+        .await
+        .expect("reload rollback-guard thread");
+    assert!(
+        rolled_back_thread.thread.turns.is_empty(),
+        "failed send_prompt must roll back the Running turn"
+    );
+
+    let after_failed_prompt = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("inspect config after failed send_prompt rollback");
+    assert!(
+        after_failed_prompt.session_config.model_option().is_none(),
+        "failed send_prompt must tear down the spawned --config-mode full session instead of leaking it"
+    );
+
+    daemon.shutdown().await.expect("shutdown daemon");
+}

@@ -509,43 +509,21 @@ impl ChatManager {
         }
 
         // Replays saved preferences when this call has to spawn (or respawn) the live session.
-        let mut session = ensure_live_session(
-            &runtime,
-            &effective_profile,
-            canonical_project,
-            &req.thread_id,
-            self.mcp_security.as_ref(),
-            None,
-            &thread.preferences,
-            force_respawn,
-        )
-        .await?;
-        // Idle agents may have exited while cached; probe without disturbing an active turn.
-        if !has_active_turn(&runtime).await && session.cancel().await.is_err() {
-            session = ensure_live_session(
-                &runtime,
-                &effective_profile,
-                canonical_project,
-                &req.thread_id,
-                self.mcp_security.as_ref(),
-                None,
-                &thread.preferences,
-                true,
-            )
-            .await?;
-        }
-
-        let mut config_update: Option<(SessionConfigCategory, String)> = None;
-        let session_config = match (req.config_id.as_deref(), req.value.as_deref()) {
-            (Some(config_id), Some(value)) => {
-                let prior_config = session.session_config().await;
-                let category = prior_config
-                    .find_option(config_id)
-                    .map(|option| option.category);
-                let mut result = session.set_config_option(config_id, value).await;
-                if matches!(result, Err(AcpError::SessionClosed))
-                    && !has_active_turn(&runtime).await
-                {
+        let outcome: Result<(Arc<AcpSession>, SessionConfigState, ChatThreadPreferences), DaemonError> =
+            async {
+                let mut session = ensure_live_session(
+                    &runtime,
+                    &effective_profile,
+                    canonical_project,
+                    &req.thread_id,
+                    self.mcp_security.as_ref(),
+                    None,
+                    &thread.preferences,
+                    force_respawn,
+                )
+                .await?;
+                // Idle agents may have exited while cached; probe without disturbing an active turn.
+                if !has_active_turn(&runtime).await && session.cancel().await.is_err() {
                     session = ensure_live_session(
                         &runtime,
                         &effective_profile,
@@ -557,54 +535,97 @@ impl ChatManager {
                         true,
                     )
                     .await?;
-                    result = session.set_config_option(config_id, value).await;
                 }
-                let updated = result?;
-                if let Some(category) = category {
-                    config_update = Some((category, value.to_string()));
-                }
-                updated
-            }
-            _ => session.session_config().await,
-        };
 
-        // Reload the latest thread under the store lock and merge only this call's changed
-        // fields so concurrent turn persistence never loses updates or resurrects old policy.
-        let preferences = {
-            let _store_guard = runtime.store_lock.lock().await;
-            let mut latest = store.load_thread(&req.thread_id)?;
-            let mut preferences = latest.preferences.clone();
-            if let Some((category, value)) = config_update.as_ref() {
-                match category {
-                    SessionConfigCategory::Model => {
-                        preferences.model_id = Some(value.clone());
-                        let effort_still_valid =
-                            preferences.effort_id.as_deref().is_some_and(|effort| {
-                                session_config.effort_option().is_some_and(|option| {
-                                    option.options.iter().any(|choice| choice.value == effort)
-                                })
-                            });
-                        if !effort_still_valid {
-                            preferences.effort_id = None;
+                let mut config_update: Option<(SessionConfigCategory, String)> = None;
+                let session_config = match (req.config_id.as_deref(), req.value.as_deref()) {
+                    (Some(config_id), Some(value)) => {
+                        let prior_config = session.session_config().await;
+                        let category = prior_config
+                            .find_option(config_id)
+                            .map(|option| option.category);
+                        let mut result = session.set_config_option(config_id, value).await;
+                        if matches!(result, Err(AcpError::SessionClosed))
+                            && !has_active_turn(&runtime).await
+                        {
+                            session = ensure_live_session(
+                                &runtime,
+                                &effective_profile,
+                                canonical_project,
+                                &req.thread_id,
+                                self.mcp_security.as_ref(),
+                                None,
+                                &thread.preferences,
+                                true,
+                            )
+                            .await?;
+                            result = session.set_config_option(config_id, value).await;
+                        }
+                        let updated = result?;
+                        if let Some(category) = category {
+                            config_update = Some((category, value.to_string()));
+                        }
+                        updated
+                    }
+                    _ => session.session_config().await,
+                };
+
+                // Reload the latest thread under the store lock and merge only this call's changed
+                // fields so concurrent turn persistence never loses updates or resurrects old policy.
+                let preferences = {
+                    let _store_guard = runtime.store_lock.lock().await;
+                    let mut latest = store.load_thread(&req.thread_id)?;
+                    let mut preferences = latest.preferences.clone();
+                    if let Some((category, value)) = config_update.as_ref() {
+                        match category {
+                            SessionConfigCategory::Model => {
+                                preferences.model_id = Some(value.clone());
+                                let effort_still_valid =
+                                    preferences.effort_id.as_deref().is_some_and(|effort| {
+                                        session_config.effort_option().is_some_and(|option| {
+                                            option.options.iter().any(|choice| choice.value == effort)
+                                        })
+                                    });
+                                if !effort_still_valid {
+                                    preferences.effort_id = None;
+                                }
+                            }
+                            SessionConfigCategory::ThoughtLevel => {
+                                preferences.effort_id = Some(value.clone());
+                            }
+                            SessionConfigCategory::Mode => {
+                                preferences.mode_id = Some(value.clone());
+                            }
+                            SessionConfigCategory::Other => {}
                         }
                     }
-                    SessionConfigCategory::ThoughtLevel => {
-                        preferences.effort_id = Some(value.clone());
+                    if let Some(policy) = req.fallback_permission_policy {
+                        preferences.fallback_permission_policy = policy;
                     }
-                    SessionConfigCategory::Mode => {
-                        preferences.mode_id = Some(value.clone());
-                    }
-                    SessionConfigCategory::Other => {}
-                }
+                    latest.profile = effective_profile.kind;
+                    latest.preferences = preferences.clone();
+                    latest.updated_at = now_rfc3339();
+                    store.save_thread(&latest)?;
+                    preferences
+                };
+
+                Ok((session, session_config, preferences))
             }
-            if let Some(policy) = req.fallback_permission_policy {
-                preferences.fallback_permission_policy = policy;
+            .await;
+
+        let (session, session_config, preferences) = match outcome {
+            Ok(triple) => triple,
+            Err(err) => {
+                rollback_respawned_session(
+                    &runtime,
+                    self.mcp_security.as_ref(),
+                    canonical_project,
+                    &req.thread_id,
+                    force_respawn,
+                )
+                .await;
+                return Err(err);
             }
-            latest.profile = effective_profile.kind;
-            latest.preferences = preferences.clone();
-            latest.updated_at = now_rfc3339();
-            store.save_thread(&latest)?;
-            preferences
         };
 
         // Commit the candidate profile only after active-turn and persistence checks succeeded.
@@ -868,6 +889,14 @@ impl ChatManager {
                         *mut_guard = None;
                     }
                 }
+                rollback_respawned_session(
+                    &runtime,
+                    self.mcp_security.as_ref(),
+                    canonical_project,
+                    &req.thread_id,
+                    force_respawn,
+                )
+                .await;
                 let _store_guard = runtime.store_lock.lock().await;
                 let _ = store.save_thread(&previous_thread);
                 let mut profile_guard = runtime.profile.lock().await;
@@ -1093,6 +1122,23 @@ fn resolve_profile(
     };
     profile.validate()?;
     Ok(profile)
+}
+
+async fn rollback_respawned_session(
+    runtime: &ActiveThreadRuntime,
+    mcp_security: Option<&SecurityState>,
+    canonical_project: &Path,
+    thread_id: &str,
+    force_respawn: bool,
+) {
+    if force_respawn {
+        if let Some(stale) = runtime.acp.lock().await.take() {
+            let _ = stale.shutdown().await;
+        }
+        if let Some(sec) = mcp_security {
+            sec.revoke_mcp_session_tokens(canonical_project, thread_id);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -5585,10 +5585,20 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
     }
 
     if show_acp_chat {
-        // Kept unmemoized so overlays pushed by `view_acp_chat_body` are rebuilt every view.
-        // Keep the chat revision accessors referenced for future memoized chat panes.
-        let _ = (s.chat.revision(), s.chat_preview_cache.revision());
-        content = content.child(view_acp_chat_body(s, overlays));
+        let widths = s.layout.resolved_widths();
+        let chat_memo_key = (
+            s.chat.revision(),
+            s.chat_preview_cache.revision(),
+            s.catalog.active_locale(),
+            s.active_mirror.as_ref().map(|m| m.project_dir()),
+            s.layout.mode(),
+            s.layout.viewport_width().to_bits(),
+            widths.left.to_bits(),
+            widths.right.to_bits(),
+        );
+        content = content.child(rune::memo("slot-chat-acp-body", chat_memo_key, || {
+            view_acp_chat_body(s)
+        }));
     } else if show_transcript {
         content = content.child(view_transcript_panel(s, None, overlays));
     } else if let Some(mirror) = &s.active_mirror {

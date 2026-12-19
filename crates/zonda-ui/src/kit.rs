@@ -68,8 +68,8 @@ pub fn zonda_kit(theme: &DirectionCTheme) -> Kit {
         depth_bottom: theme.text_primary,
         white: Color::WHITE,
         black: Color::BLACK,
-        knob: theme.bg_surface_raised,
-        knob_on: theme.accent_amber,
+        knob: theme.text_secondary,
+        knob_on: theme.accent_amber_ink,
         success: StateColors {
             bg: theme.status_ok_soft,
             fg: theme.status_ok,

@@ -706,9 +706,7 @@ fn view_word_list<S: TranscriptHost>(
                 s.transcript_click_word(idx, seek_tick);
             })
             .build(kit)
-            .fill(if is_active_match {
-                t.accent_amber_soft
-            } else if is_selected {
+            .fill(if is_active_match || is_selected {
                 t.bg_surface_raised
             } else {
                 t.bg_canvas

@@ -133,7 +133,7 @@ pub(crate) trait ChatHost: 'static {
 /// Renders the full ACP Chat Pane body (active agent & Skill badges, persisted `.zonda/chats/`
 /// thread switcher, streaming conversation turns, collapsible tool-call step cards, and inline
 /// `render_frame` visual QA thumbnails).
-pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S, _overlays: &mut Vec<El>) -> El {
+pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
     let t = s.chat_theme();
     let kit = s.chat_kit();
     let catalog = s.chat_catalog();
@@ -231,10 +231,18 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S, overlays: &mut Vec<El>)
     };
 
     let attach_label = catalog.lookup("chat-attach-button");
+    let attach_label_for_btn = attach_label.clone();
     let attach_tooltip = catalog.lookup("chat-attach-tooltip");
     let attach_btn = zonda_button_quiet(attach_label, &kit)
         .help(attach_tooltip)
         .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| {
+            text(attach_label_for_btn)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(ink)
+        })
         .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
             if let Some(ui) = s.chat_composer_ui_mut() {
@@ -249,31 +257,41 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S, overlays: &mut Vec<El>)
             }
         })
         .build(&kit)
-        .key("chat-attach-btn");
+        .key("chat-attach-btn")
+        .shrink()
+        .min_w(0.0);
 
-    let mut controls = row()
-        .key("chat-composer-controls")
-        .w_full()
+    let mut left_controls = row()
+        .grow(1.0)
+        .shrink()
         .min_w(0.0)
+        .flex_wrap()
         .items_center()
         .gap(4.0)
         .child(attach_btn);
 
     if let Some(option) = model_option {
-        controls = controls.child(view_model_picker::<S>(&kit, catalog, option));
+        left_controls = left_controls.child(view_model_picker::<S>(&kit, catalog, option));
     }
     if let Some(option) = effort_option {
-        controls = controls.child(view_effort_picker::<S>(&kit, catalog, option));
+        left_controls = left_controls.child(view_effort_picker::<S>(&kit, catalog, option));
     }
-    controls = controls.child(view_mode_picker::<S>(
+    left_controls = left_controls.child(view_mode_picker::<S>(
         &kit,
         &t,
         catalog,
         mode_option,
         fallback_policy,
     ));
-    controls = controls.child(el().grow(1.0).min_w(4.0));
-    controls = controls.child(action_btn);
+
+    let controls = row()
+        .key("chat-composer-controls")
+        .w_full()
+        .min_w(0.0)
+        .items_end()
+        .gap(6.0)
+        .child(left_controls)
+        .child(action_btn.shrink_by(0.0));
 
     let text_area = TextArea::new(s.chat_input())
         .plain()
@@ -415,11 +433,20 @@ fn view_model_picker<S: ChatHost>(
         .map(|choice| choice.name.clone())
         .unwrap_or_else(|| option.current_value.clone());
     let display = format!("{label_key}: {current_name}");
+    let display_for_label = display.clone();
     zonda_button_quiet(display, kit)
         .help(tooltip)
         .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| {
+            text(display_for_label)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(ink)
+        })
         .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
+            close_attach_popover(s);
             if let Some(ui) = s.chat_composer_ui_mut() {
                 let _ = ui.model_picker.step(ComboboxEvent::Toggle { current: None });
                 ui.effort_picker.close();
@@ -428,6 +455,8 @@ fn view_model_picker<S: ChatHost>(
         })
         .build(kit)
         .key("chat-model-picker-btn")
+        .shrink()
+        .min_w(0.0)
 }
 
 fn push_model_picker_overlay<S: ChatHost>(
@@ -485,11 +514,20 @@ fn view_effort_picker<S: ChatHost>(
         .map(|choice| choice.name.clone())
         .unwrap_or_else(|| option.current_value.clone());
     let display = format!("{label_key}: {current_name}");
+    let display_for_label = display.clone();
     zonda_button_quiet(display, kit)
         .help(tooltip)
         .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| {
+            text(display_for_label)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(ink)
+        })
         .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
+            close_attach_popover(s);
             if let Some(ui) = s.chat_composer_ui_mut() {
                 ui.effort_picker.toggle();
                 ui.model_picker.close();
@@ -498,6 +536,8 @@ fn view_effort_picker<S: ChatHost>(
         })
         .build(kit)
         .key("chat-effort-picker-btn")
+        .shrink()
+        .min_w(0.0)
 }
 
 fn push_effort_picker_overlay<S: ChatHost>(
@@ -588,6 +628,8 @@ fn view_mode_picker<S: ChatHost>(
         .control_size(ControlSize::Regular)
         .label_with(move |font, _ink| {
             text(display_for_label.clone())
+                .min_w(0.0)
+                .truncate()
                 .font(font)
                 .color(if elevated {
                     accent_amber
@@ -597,6 +639,7 @@ fn view_mode_picker<S: ChatHost>(
         })
         .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
+            close_attach_popover(s);
             if let Some(ui) = s.chat_composer_ui_mut() {
                 ui.mode_picker.toggle();
                 ui.model_picker.close();
@@ -605,6 +648,8 @@ fn view_mode_picker<S: ChatHost>(
         })
         .build(kit)
         .key("chat-mode-picker-btn")
+        .shrink()
+        .min_w(0.0)
 }
 
 fn push_mode_picker_overlay<S: ChatHost>(

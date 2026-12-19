@@ -1600,12 +1600,13 @@ impl ChatPaneState {
 
     /// Optimistically applies a picked configuration choice by option id and value.
     pub fn apply_config_choice(&mut self, option_id: &str, value: &str) -> bool {
-        let mut config = match self.thread_session_config.take() {
-            Some(config) => config,
-            None => match self.session_config.get(&self.selected_profile) {
-                Some(config) => config.clone(),
-                None => return false,
-            },
+        let mut config = match self
+            .thread_session_config
+            .as_ref()
+            .or_else(|| self.session_config.get(&self.selected_profile))
+        {
+            Some(config) => config.clone(),
+            None => return false,
         };
         let category = {
             let Some(option) = config.options.iter_mut().find(|opt| opt.id == option_id) else {
@@ -3701,6 +3702,53 @@ mod tests {
         assert_eq!(
             state.agent_status(ChatAgentProfile::OpenCode),
             Some(&ChatAgentStatus::Checking)
+        );
+    }
+
+    #[test]
+    fn failed_apply_config_choice_preserves_thread_session_config() {
+        let initial_config: ChatSessionConfigState = serde_json::from_value(json!({
+            "options": [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "mechanism": "config_option",
+                "current_value": "sonnet-4",
+                "options": [
+                    { "value": "sonnet-4", "name": "Sonnet 4" },
+                    { "value": "opus-4", "name": "Opus 4" }
+                ]
+            }]
+        }))
+        .expect("decode initial config");
+
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        state.apply_session_config_update(initial_config);
+        assert!(state.apply_config_choice("model", "opus-4"));
+        assert_eq!(
+            state
+                .active_session_config()
+                .and_then(|cfg| cfg.model_option())
+                .map(|opt| opt.current_value.as_str()),
+            Some("opus-4")
+        );
+
+        assert!(!state.apply_config_choice("unknown-option", "x"));
+        assert_eq!(
+            state
+                .active_session_config()
+                .and_then(|cfg| cfg.model_option())
+                .map(|opt| opt.current_value.as_str()),
+            Some("opus-4")
+        );
+
+        assert!(!state.apply_config_choice("model", "invalid-value"));
+        assert_eq!(
+            state
+                .active_session_config()
+                .and_then(|cfg| cfg.model_option())
+                .map(|opt| opt.current_value.as_str()),
+            Some("opus-4")
         );
     }
 }
