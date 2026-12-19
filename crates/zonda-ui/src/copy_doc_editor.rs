@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use rune::tok::motion;
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, row, text};
+use rune_kit_core::{
+    CalloutVariant, ControlSize, Kit, ListRow, Markdown, Progress, ScrollBar, TextArea,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -14,6 +16,10 @@ use zonda_proto::{Command, Transaction};
 use crate::brand_presets::{PluginPackSource, sanitize_key_segment, validate_pack_id};
 use crate::daemon::ReadOnlyMirror;
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::kit::{
+    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
+    zonda_markdown_style, zonda_scroll_bar_style,
+};
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
 
@@ -281,6 +287,7 @@ pub struct CopyDocEditorState {
     selected_platform_id: String,
     status_notice: Option<String>,
     error_message: Option<String>,
+    preview_open: bool,
 }
 
 impl Default for CopyDocEditorState {
@@ -303,6 +310,7 @@ impl CopyDocEditorState {
             selected_platform_id: DEFAULT_SELECTED_PLATFORM_ID.to_string(),
             status_notice: None,
             error_message: None,
+            preview_open: false,
         }
     }
 
@@ -346,6 +354,21 @@ impl CopyDocEditorState {
         self.error_message.as_deref()
     }
 
+    /// Returns whether the Copy Doc surface is showing rendered Markdown preview mode.
+    pub fn is_preview_open(&self) -> bool {
+        self.preview_open
+    }
+
+    /// Sets whether the Copy Doc surface shows rendered Markdown preview mode.
+    pub fn set_preview_open(&mut self, open: bool) {
+        self.preview_open = open;
+    }
+
+    /// Toggles between editing the Markdown source and previewing its rendered Markdown.
+    pub fn toggle_preview(&mut self) {
+        self.preview_open = !self.preview_open;
+    }
+
     pub fn set_status_notice(&mut self, notice: Option<String>) {
         self.status_notice = notice;
     }
@@ -368,6 +391,7 @@ impl CopyDocEditorState {
         self.external_update = false;
         self.status_notice = None;
         self.error_message = None;
+        self.preview_open = false;
     }
 
     /// Selects the active Social Copy Helper platform guide ID.
@@ -1098,37 +1122,29 @@ pub(crate) fn view_copy_doc_editor_pane(
     }
 
     let can_create_doc = active_deliverable.is_some();
+    let new_visible = new_btn_label.clone();
+    let mut new_btn = zonda_button_quiet(new_btn_label, &s.kit)
+        .help(new_btn_tooltip)
+        .disabled(!can_create_doc)
+        .label_with(move |font, ink| {
+            text(new_visible)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(if can_create_doc { ink } else { t.text_muted })
+        });
+    if can_create_doc {
+        new_btn = new_btn.on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.trigger_create_copy_doc();
+        });
+    }
     header_actions = header_actions.child(
-        el().key(COPY_DOC_NEW_BTN_KEY)
-            .role("button")
-            .label(new_btn_label.clone())
-            .help(new_btn_tooltip)
-            .focusable(can_create_doc)
-            .h(24.0)
-            .px(8.0)
-            .fill(t.bg_canvas)
-            .hover_fill(if can_create_doc {
-                t.bg_surface_hover
-            } else {
-                t.bg_canvas
-            })
-            .center()
-            .motion(motion::SNAPPY)
-            .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                if can_create_doc {
-                    tx.instant();
-                    s.trigger_create_copy_doc();
-                }
-            })
-            .child(
-                text(new_btn_label)
-                    .font(DirectionCTheme::sans(11.5, 500.0))
-                    .color(if can_create_doc {
-                        t.text_secondary
-                    } else {
-                        t.text_muted
-                    }),
-            ),
+        new_btn
+            .build(&s.kit)
+            .key(COPY_DOC_NEW_BTN_KEY)
+            .shrink()
+            .min_w(0.0),
     );
 
     header_row = header_row.child(header_actions);
@@ -1154,7 +1170,9 @@ pub(crate) fn view_copy_doc_editor_pane(
     let mut tabs_strip = col()
         .key("copy-doc-preview-list")
         .w_full()
-        .min_w(0.0);
+        .min_w(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
 
     if deliverable.copy_docs.is_empty() {
         let empty_hint = catalog.lookup("copy-doc-empty-hint");
@@ -1177,28 +1195,12 @@ pub(crate) fn view_copy_doc_editor_pane(
                 .map_or("", String::as_str);
             let preview_body = copy_doc_preview_snippet(raw_body, MAX_COPY_DOC_PREVIEW_CHARS);
 
-            let card = col()
-                .key(format!("copy-doc-card-{idx}"))
-                .role("button")
-                .label(doc.title.clone())
-                .focusable(true)
-                .focus_selected(is_selected)
+            let title_text = doc.title.clone();
+            let path_text = doc.path.clone();
+            let title_block = col()
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(5.0)
-                .fill(if is_selected {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_canvas
-                })
-                .hover_fill(t.bg_surface_hover)
                 .gap(1.0)
-                .motion(motion::SNAPPY)
-                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    tx.instant();
-                    s.select_copy_doc_tab(doc_id_owned.clone());
-                })
                 .child(
                     row()
                         .key(format!("copy-doc-card-head-{idx}"))
@@ -1207,7 +1209,7 @@ pub(crate) fn view_copy_doc_editor_pane(
                         .items_center()
                         .gap(8.0)
                         .child(
-                            text(doc.title.clone())
+                            text(title_text.clone())
                                 .key(format!("copy-doc-title-{idx}"))
                                 .grow(1.0)
                                 .min_w(0.0)
@@ -1223,7 +1225,7 @@ pub(crate) fn view_copy_doc_editor_pane(
                                 }),
                         )
                         .child(
-                            text(doc.path.clone())
+                            text(path_text)
                                 .key(format!("copy-doc-path-{idx}"))
                                 .shrink()
                                 .min_w(0.0)
@@ -1241,93 +1243,72 @@ pub(crate) fn view_copy_doc_editor_pane(
                         .font(DirectionCTheme::sans(11.0, 400.0))
                         .color(t.text_muted),
                 );
+
+            let card = ListRow::new(title_text)
+                .key(format!("copy-doc-card-{idx}"))
+                .control_size(ControlSize::Small)
+                .selected(is_selected)
+                .title_with(move |_font, _ink| title_block)
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.select_copy_doc_tab(doc_id_owned.clone());
+                })
+                .build(&s.kit)
+                .fill(if is_selected {
+                    t.bg_surface_raised
+                } else {
+                    t.bg_canvas
+                });
             tabs_strip = tabs_strip.child(card);
         }
     }
     panel = panel.child(tabs_strip);
 
-    // External update banner (shown when ACP agent or external edit updates the active doc while dirty)
+    // External update banner (shown when an agent or external edit updates the active doc while dirty)
     if editor.has_external_update() {
         let notice_text = catalog.lookup("copy-doc-external-update-notice");
         let reload_label = catalog.lookup("copy-doc-reload-external-btn");
+        let reload_btn = zonda_button_secondary(reload_label, &s.kit)
+            .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.accept_external_copy_doc_update();
+            })
+            .build(&s.kit)
+            .key(COPY_DOC_RELOAD_EXTERNAL_BTN_KEY)
+            .shrink()
+            .min_w(0.0);
         panel = panel.child(
-            row()
-                .key(COPY_DOC_SYNC_NOTICE_KEY)
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .fill(t.accent_amber_soft)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(notice_text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0))
-                        .color(t.text_primary),
-                )
-                .child(
-                    el().key(COPY_DOC_RELOAD_EXTERNAL_BTN_KEY)
-                        .role("button")
-                        .label(reload_label.clone())
-                        .focusable(true)
-                        .h(24.0)
-                        .px(8.0)
-                        .fill(t.bg_surface_raised)
-                        .hover_fill(t.bg_surface_hover)
-                        .center()
-                        .motion(motion::SNAPPY)
-                        .on_press(|s: &mut ShellState, tx: &mut Tx| {
-                            tx.instant();
-                            s.accept_external_copy_doc_update();
-                        })
-                        .child(
-                            text(reload_label)
-                                .font(DirectionCTheme::sans(11.5, 500.0))
-                                .color(t.text_primary),
-                        ),
-                ),
+            zonda_callout_banner(
+                COPY_DOC_SYNC_NOTICE_KEY,
+                CalloutVariant::Warning,
+                notice_text,
+                &s.kit,
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .justify_end()
+                    .child(reload_btn),
+            ),
         );
     }
 
     // Inline error or confirmed status notice feedback
     if let Some(err) = editor.error_message() {
-        panel = panel.child(
-            el().key("copy-doc-error-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .fill(t.status_error_soft)
-                .child(
-                    text(err.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "copy-doc-error-banner",
+            CalloutVariant::Danger,
+            err.to_string(),
+            &s.kit,
+        ));
     } else if let Some(notice) = editor.status_notice() {
-        panel = panel.child(
-            el().key("copy-doc-status-notice")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .fill(t.status_ok_soft)
-                .child(
-                    text(notice.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.5, 400.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "copy-doc-status-notice",
+            CalloutVariant::Success,
+            notice.to_string(),
+            &s.kit,
+        ));
     }
 
     // 3. Editor Toolbar + Multi-line Markdown Text Input (when an attached Copy Doc is active)
@@ -1344,6 +1325,91 @@ pub(crate) fn view_copy_doc_editor_pane(
     let undo_label = catalog.lookup("copy-doc-undo-btn");
     let redo_label = catalog.lookup("copy-doc-redo-btn");
 
+    let preview_open = editor.is_preview_open();
+    let preview_label = catalog.lookup(if preview_open {
+        "copy-doc-edit-btn"
+    } else {
+        "copy-doc-preview-btn"
+    });
+    let preview_tooltip = catalog.lookup(if preview_open {
+        "copy-doc-edit-tooltip"
+    } else {
+        "copy-doc-preview-tooltip"
+    });
+    let preview_visible = preview_label.clone();
+    let preview_base = if preview_open {
+        zonda_button_secondary(preview_label, &s.kit)
+    } else {
+        zonda_button_quiet(preview_label, &s.kit)
+    };
+    let preview_toggle = preview_base
+        .help(preview_tooltip)
+        .pressed(preview_open)
+        .label_with(move |font, ink| {
+            text(preview_visible)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(if preview_open { t.accent_amber } else { ink })
+        })
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.copy_doc_editor.toggle_preview();
+        })
+        .build(&s.kit)
+        .key("copy-doc-preview-toggle")
+        .shrink()
+        .min_w(0.0);
+
+    let save_visible = save_label.clone();
+    let mut save_btn = if can_save {
+        zonda_button_primary(save_label, &s.kit)
+    } else {
+        zonda_button_quiet(save_label, &s.kit).disabled(true)
+    };
+    if can_save {
+        save_btn = save_btn.on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.trigger_save_copy_doc();
+        });
+    }
+    let save_btn = save_btn
+        .help(save_tooltip)
+        .label_with(move |font, ink| {
+            text(save_visible)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(if can_save { ink } else { t.text_muted })
+        })
+        .build(&s.kit)
+        .key(COPY_DOC_SAVE_BTN_KEY)
+        .shrink()
+        .min_w(0.0);
+
+    let revert_visible = revert_label.clone();
+    let mut revert_btn = zonda_button_quiet(revert_label, &s.kit)
+        .disabled(!can_revert)
+        .label_with(move |font, ink| {
+            text(revert_visible)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(if can_revert { ink } else { t.text_muted })
+        });
+    if can_revert {
+        revert_btn = revert_btn.on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.revert_copy_doc_draft();
+        });
+    }
+    let revert_btn = revert_btn
+        .help(revert_tooltip)
+        .build(&s.kit)
+        .key(COPY_DOC_REVERT_BTN_KEY)
+        .shrink()
+        .min_w(0.0);
+
     let toolbar = row()
         .key("copy-doc-toolbar")
         .w_full()
@@ -1356,81 +1422,17 @@ pub(crate) fn view_copy_doc_editor_pane(
                 .key("copy-doc-toolbar-primary")
                 .items_center()
                 .gap(4.0)
-                .child(
-                    el().key(COPY_DOC_SAVE_BTN_KEY)
-                        .role("button")
-                        .label(save_label.clone())
-                        .help(save_tooltip)
-                        .focusable(can_save)
-                        .h(26.0)
-                        .px(10.0)
-                        .fill(if can_save {
-                            t.accent_amber
-                        } else {
-                            t.bg_canvas
-                        })
-                        .hover_fill(if can_save {
-                            t.accent_amber_hover
-                        } else {
-                            t.bg_canvas
-                        })
-                        .center()
-                        .motion(motion::SNAPPY)
-                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                            if can_save {
-                                tx.instant();
-                                s.trigger_save_copy_doc();
-                            }
-                        })
-                        .child(
-                            text(save_label)
-                                .font(DirectionCTheme::sans(11.5, 600.0))
-                                .color(if can_save {
-                                    t.accent_amber_ink
-                                } else {
-                                    t.text_muted
-                                }),
-                        ),
-                )
-                .child(
-                    el().key(COPY_DOC_REVERT_BTN_KEY)
-                        .role("button")
-                        .label(revert_label.clone())
-                        .help(revert_tooltip)
-                        .focusable(can_revert)
-                        .h(26.0)
-                        .px(8.0)
-                        .fill(t.bg_canvas)
-                        .hover_fill(if can_revert {
-                            t.bg_surface_hover
-                        } else {
-                            t.bg_canvas
-                        })
-                        .center()
-                        .motion(motion::SNAPPY)
-                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                            if can_revert {
-                                tx.instant();
-                                s.revert_copy_doc_draft();
-                            }
-                        })
-                        .child(
-                            text(revert_label)
-                                .font(DirectionCTheme::sans(11.5, 500.0))
-                                .color(if can_revert {
-                                    t.text_secondary
-                                } else {
-                                    t.text_muted
-                                }),
-                        ),
-                ),
+                .child(save_btn)
+                .child(revert_btn),
         )
         .child(
             row()
                 .key("copy-doc-toolbar-history")
                 .items_center()
                 .gap(4.0)
+                .child(preview_toggle)
                 .child(view_small_action_btn(
+                    &s.kit,
                     t,
                     COPY_DOC_UNDO_BTN_KEY,
                     undo_label,
@@ -1438,6 +1440,7 @@ pub(crate) fn view_copy_doc_editor_pane(
                     |s| s.trigger_copy_doc_undo(),
                 ))
                 .child(view_small_action_btn(
+                    &s.kit,
                     t,
                     COPY_DOC_REDO_BTN_KEY,
                     redo_label,
@@ -1446,43 +1449,65 @@ pub(crate) fn view_copy_doc_editor_pane(
                 )),
         );
 
-    // Multi-line Markdown editor box
-    let editor_placeholder = catalog.lookup("copy-doc-editor-placeholder");
-    let editor_aria = catalog.lookup("copy-doc-editor-aria-label");
-    let editor_field = text_input(
-        &s.copy_doc_edit,
-        DirectionCTheme::sans(12.0, 400.0).lh(17.0),
-    )
-    .key(COPY_DOC_EDITOR_INPUT_KEY)
-    .label(editor_aria)
-    .w_full()
-    .min_w(0.0)
-    .min_h(74.0)
-    .wrap_anywhere()
-    .color(t.text_primary)
-    .placeholder(editor_placeholder, t.text_muted)
-    .caret(t.accent_amber, t.accent_amber)
-    .return_inserts_newline(true)
-    .on_edit(|s: &mut ShellState| {
-        s.copy_doc_edit_pending_sync = true;
-        &mut s.copy_doc_edit
-    })
-    .on_submit(|s: &mut ShellState, tx: &mut Tx| {
-        tx.instant();
-        s.trigger_save_copy_doc();
-    })
-    .on_key(|s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx| s.handle_copy_doc_editor_key(ev, tx));
-
-    let editor_shell = col()
-        .key("copy-doc-editor-box")
-        .w_full()
-        .min_w(0.0)
-        .h(92.0)
-        .px(10.0)
-        .py(7.0)
-        .fill(t.bg_surface)
-        .scroll(ScrollSpec::default())
-        .child(editor_field);
+    // Multi-line Markdown editor well, or the rendered Markdown preview.
+    let editor_surface = if preview_open {
+        let preview_aria = catalog.lookup("copy-doc-preview-aria-label");
+        let preview_text = s.copy_doc_edit.text.clone();
+        col()
+            .key("copy-doc-preview-pane")
+            .label(preview_aria)
+            .w_full()
+            .min_w(0.0)
+            .min_h(74.0)
+            .max_h(240.0)
+            .px(10.0)
+            .py(8.0)
+            .fill(t.bg_surface)
+            .scroll(ScrollSpec::default())
+            .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t))
+            .child(
+                Markdown::new(preview_text)
+                    .key("copy-doc-markdown-preview")
+                    .style(zonda_markdown_style(&s.kit, &t))
+                    .wrap_anywhere(true)
+                    .build(&s.kit)
+                    .w_full()
+                    .min_w(0.0),
+            )
+    } else {
+        let editor_placeholder = catalog.lookup("copy-doc-editor-placeholder");
+        let editor_aria = catalog.lookup("copy-doc-editor-aria-label");
+        let editor_field = TextArea::new(&s.copy_doc_edit)
+            .plain()
+            .width(None)
+            .rows(3)
+            .max_height(92.0)
+            .return_inserts_newline(true)
+            .label(editor_aria)
+            .placeholder(editor_placeholder)
+            .caret_color(t.accent_amber)
+            .on_edit(|s: &mut ShellState| {
+                s.copy_doc_edit_pending_sync = true;
+                &mut s.copy_doc_edit
+            })
+            .on_submit(|s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_save_copy_doc();
+            })
+            .on_key(|s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx| {
+                s.handle_copy_doc_editor_key(ev, tx)
+            })
+            .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t))
+            .build(&s.kit)
+            .key(COPY_DOC_EDITOR_INPUT_KEY);
+        col()
+            .key("copy-doc-editor-box")
+            .w_full()
+            .min_w(0.0)
+            .min_h(92.0)
+            .fill(t.bg_surface)
+            .child(editor_field)
+    };
 
     panel = panel.child(
         col()
@@ -1491,7 +1516,7 @@ pub(crate) fn view_copy_doc_editor_pane(
             .min_w(0.0)
             .gap(4.0)
             .child(toolbar)
-            .child(editor_shell),
+            .child(editor_surface),
     );
 
     // 4. Live Social Copy Helper Platform Character-Limit Guides
@@ -1510,41 +1535,30 @@ pub(crate) fn view_copy_doc_editor_pane(
 
 /// A quiet toolbar button on the editor's `bg_canvas` background.
 fn view_small_action_btn(
+    kit: &Kit,
     t: DirectionCTheme,
     key: &'static str,
     label: String,
     enabled: bool,
     on_trigger: fn(&mut ShellState),
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(enabled)
-        .h(26.0)
-        .px(8.0)
-        .fill(t.bg_canvas)
-        .hover_fill(if enabled {
-            t.bg_surface_hover
-        } else {
-            t.bg_canvas
-        })
-        .center()
-        .motion(motion::SNAPPY)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            if enabled {
-                tx.instant();
-                on_trigger(s);
-            }
-        })
-        .child(
-            text(label)
-                .font(DirectionCTheme::sans(11.5, 500.0))
-                .color(if enabled {
-                    t.text_secondary
-                } else {
-                    t.text_muted
-                }),
-        )
+    let visible = label.clone();
+    let mut btn = zonda_button_quiet(label, kit)
+        .disabled(!enabled)
+        .label_with(move |font, ink| {
+            text(visible)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(if enabled { ink } else { t.text_muted })
+        });
+    if enabled {
+        btn = btn.on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            on_trigger(s);
+        });
+    }
+    btn.build(kit).key(key).shrink().min_w(0.0)
 }
 
 fn view_social_copy_guides_section(
@@ -1586,52 +1600,39 @@ fn view_social_copy_guides_section(
     let mut seen_guide_keys = HashSet::new();
 
     for chunk in guides.chunks(3) {
-        let mut chip_row = row().w_full().min_w(0.0);
+        let mut chip_row = row().w_full().min_w(0.0).gap(4.0);
         for guide in chunk {
             let is_selected =
                 selected_guide.is_some_and(|active| active.platform_id == guide.platform_id);
             let chip_label = localized_guide_name(catalog, guide);
+            let chip_visible = chip_label.clone();
             let platform_id_owned = guide.platform_id.clone();
             let chip_key_seg = allocate_unique_key_segment(&mut seen_guide_keys, &guide.platform_id);
 
-            chip_row = chip_row.child(
-                row()
-                    .key(format!("copy-doc-guide-chip-{chip_key_seg}"))
-                    .role("button")
-                    .label(chip_label.clone())
-                    .focusable(true)
-                    .focus_selected(is_selected)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(24.0)
-                    .px(8.0)
-                    .fill(if is_selected {
-                        t.bg_surface_raised
-                    } else {
-                        t.bg_canvas
-                    })
-                    .hover_fill(t.bg_surface_hover)
-                    .items_center()
-                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                        tx.instant();
-                        s.copy_doc_editor.select_platform(platform_id_owned.clone());
-                    })
-                    .child(
-                        text(chip_label)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(
-                                11.5,
-                                if is_selected { 600.0 } else { 500.0 },
-                            ))
-                            .color(if is_selected {
-                                t.accent_amber
-                            } else {
-                                t.text_secondary
-                            }),
-                    ),
-            );
+            let chip_base = if is_selected {
+                zonda_button_secondary(chip_label, &s.kit)
+            } else {
+                zonda_button_quiet(chip_label, &s.kit)
+            };
+            let chip = chip_base
+                .pressed(is_selected)
+                .label_with(move |font, ink| {
+                    text(chip_visible)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(font)
+                        .color(if is_selected { t.accent_amber } else { ink })
+                })
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.copy_doc_editor.select_platform(platform_id_owned.clone());
+                })
+                .build(&s.kit)
+                .key(format!("copy-doc-guide-chip-{chip_key_seg}"))
+                .grow(1.0)
+                .min_w(0.0);
+
+            chip_row = chip_row.child(chip);
         }
         chip_grid = chip_grid.child(chip_row);
     }
@@ -1691,35 +1692,19 @@ fn view_social_copy_guides_section(
                     .color(status_color),
             );
 
-        // Progress bar track + fill (proportional width using flex grow weights so it adapts cleanly to any pane width)
-        let fill_weight = metrics.fill_ratio.clamp(0.0, 1.0);
-        let empty_weight = (1.0 - fill_weight).max(0.0);
-        let mut bar_track = row()
+        // Square progress meter with the neutral track and status-coloured fill.
+        let fill_ratio = metrics.fill_ratio.clamp(0.0, 1.0);
+        let progress = Progress::new(Some(fill_ratio))
+            .height(5.0)
+            .color(status_color)
+            .track_color(t.bg_surface_raised)
+            .build(&s.kit)
+            .key(COPY_DOC_LIMIT_BAR_FILL_KEY);
+        let bar_track = row()
             .key("copy-doc-limit-bar-track")
             .w_full()
             .min_w(0.0)
-            .h(5.0)
-            .fill(t.bg_surface_raised);
-        if fill_weight > 0.0 {
-            bar_track = bar_track.child(
-                el().key(COPY_DOC_LIMIT_BAR_FILL_KEY)
-                    .grow(fill_weight)
-                    .h_full()
-                    .fill(status_color)
-                    .a11y_hidden(),
-            );
-        } else {
-            bar_track = bar_track.child(
-                el().key(COPY_DOC_LIMIT_BAR_FILL_KEY)
-                    .w(0.0)
-                    .h_full()
-                    .fill(status_color)
-                    .a11y_hidden(),
-            );
-        }
-        if empty_weight > 0.0 {
-            bar_track = bar_track.child(el().grow(empty_weight).h_full().a11y_hidden());
-        }
+            .child(progress);
 
         // Hook / Hashtag / CTA live lint readouts
         let hook_text = match metrics.hook_limit {
@@ -1883,39 +1868,33 @@ fn view_social_copy_templates_section(
             let tpl_id_owned = tpl.id.clone();
             let platform_owned = tpl.platform_id.clone();
             let tpl_name_owned = label.clone();
+            let tpl_visible = label.clone();
             let tpl_key_seg = allocate_unique_key_segment(&mut seen_template_keys, &tpl.id);
 
-            tpl_row = tpl_row.child(
-                el().key(format!("copy-doc-template-btn-{tpl_key_seg}"))
-                    .role("button")
-                    .label(label.clone())
-                    .help(tooltip)
-                    .focusable(true)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(26.0)
-                    .px(8.0)
-                    .fill(t.bg_surface_raised)
-                    .hover_fill(t.bg_surface_hover)
-                    .center()
-                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                        tx.instant();
-                        s.trigger_insert_copy_template(
-                            deliv_owned.clone(),
-                            tpl_id_owned.clone(),
-                            platform_owned.clone(),
-                            tpl_name_owned.clone(),
-                        );
-                    })
-                    .child(
-                        text(label)
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(11.5, 500.0))
-                            .color(t.text_primary),
-                    ),
-            );
+            let tpl_btn = zonda_button_secondary(label, &s.kit)
+                .help(tooltip)
+                .label_with(move |font, ink| {
+                    text(tpl_visible)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(font)
+                        .color(ink)
+                })
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_insert_copy_template(
+                        deliv_owned.clone(),
+                        tpl_id_owned.clone(),
+                        platform_owned.clone(),
+                        tpl_name_owned.clone(),
+                    );
+                })
+                .build(&s.kit)
+                .key(format!("copy-doc-template-btn-{tpl_key_seg}"))
+                .grow(1.0)
+                .min_w(0.0);
+
+            tpl_row = tpl_row.child(tpl_btn);
         }
         grid = grid.child(tpl_row);
     }
