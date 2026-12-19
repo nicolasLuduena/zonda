@@ -5,7 +5,7 @@ use crate::daemon::{ReadOnlyMirror, TimeTravelSnapshot, TimeTravelSnapshotKind};
 use crate::i18n::FluentArgs;
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
-    zonda_scroll_bar_style,
+    zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::palette::format_shortcut_display;
 use crate::shell::ShellState;
@@ -524,7 +524,7 @@ fn view_snapshot_card(
         .items_center()
         .justify_between()
         .gap(8.0)
-        .child(
+        .child(zonda_selectable(
             text(row_view.label)
                 .key(format!("time-travel-label-{idx}"))
                 .grow(1.0)
@@ -535,7 +535,8 @@ fn view_snapshot_card(
                     if is_selected { 600.0 } else { 500.0 },
                 ))
                 .color(t.text_primary),
-        );
+            &s.kit,
+        ));
 
     let meta_line = row()
         .key(format!("time-travel-meta-{idx}"))
@@ -552,21 +553,23 @@ fn view_snapshot_card(
                 .child(
                     el().key(format!("time-travel-kind-{idx}"))
                         .label(row_view.kind_badge.clone())
-                        .child(
+                        .child(zonda_selectable(
                             text(row_view.kind_badge)
                                 .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(kind_fg),
-                        ),
+                            &s.kit,
+                        )),
                 )
                 .child(
-                    el().key(format!("time-travel-rev-{idx}")).child(
+                    el().key(format!("time-travel-rev-{idx}")).child(zonda_selectable(
                         text(row_view.revision_badge)
                             .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                             .color(t.text_muted),
-                    ),
+                        &s.kit,
+                    )),
                 ),
         )
-        .child(
+        .child(zonda_selectable(
             text(row_view.timestamp_display)
                 .key(format!("time-travel-time-{idx}"))
                 .description(row_view.timestamp_exact.clone())
@@ -576,17 +579,20 @@ fn view_snapshot_card(
                 .truncate()
                 .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                 .color(t.text_muted),
-        )
-        .child(
+            &s.kit,
+        ))
+        .child(zonda_selectable(
             text(row_view.size_summary)
                 .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                 .color(t.text_muted),
-        );
+            &s.kit,
+        ));
 
     let content = col()
         .w_full()
         .min_w(0.0)
         .gap(2.0)
+        .selection_group(true)
         .child(top_line)
         .child(meta_line);
 

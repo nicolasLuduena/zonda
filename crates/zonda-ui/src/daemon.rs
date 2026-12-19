@@ -7317,6 +7317,14 @@ fn spawn_detached_zondad(paths: &DaemonPaths) -> Result<(), DaemonError> {
         cmd.process_group(0);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
     let _child = cmd
         .spawn()
         .map_err(|source| DaemonError::Io { path: bin, source })?;

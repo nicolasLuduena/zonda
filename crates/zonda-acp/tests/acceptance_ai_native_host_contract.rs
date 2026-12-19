@@ -6,7 +6,7 @@
 //!   hostile-input neutralization.
 //! - Crate firewall: no `zonda-engine`, `zonda-render`, or `rune` imports in `zonda-acp`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,13 +18,14 @@ use zonda_acp::context::ActiveWorkspaceContext;
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateProjectHostRequest, CreateSnapshotHostRequest,
-    DeleteProjectHostRequest, DescribeCommandsRequest, EvaluateCopyGuideHostRequest,
-    ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
+    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
+    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
     InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
     MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_PROJECT,
-    MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS,
+    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
+    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
+    MCP_TOOL_DESCRIBE_COMMANDS,
     MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
     MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
@@ -474,6 +475,21 @@ impl AgentHost for FullStubHost {
         })
     }
 
+    fn create_brand_kit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: CreateBrandKitHostRequest,
+    ) -> HostFuture<'a, Value> {
+        let dir = project_dir.to_string_lossy().into_owned();
+        Box::pin(async move {
+            Ok(json!({
+                "method": "create_brand_kit",
+                "project_dir": dir,
+                "request": serde_json::to_value(&request).unwrap_or(Value::Null),
+            }))
+        })
+    }
+
     fn list_projects<'a>(&'a self) -> HostFuture<'a, Value> {
         Box::pin(async move { Ok(json!({ "method": "list_projects", "projects": [] })) })
     }
@@ -636,6 +652,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_LIST_SNAPSHOTS,
             MCP_TOOL_CREATE_SNAPSHOT,
             MCP_TOOL_RESTORE_SNAPSHOT,
+            MCP_TOOL_CREATE_BRAND_KIT,
             MCP_TOOL_LIST_PROJECTS,
             MCP_TOOL_CREATE_PROJECT,
             MCP_TOOL_OPEN_PROJECT,
@@ -667,19 +684,20 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "list_snapshots",
         "create_snapshot",
         "restore_snapshot",
+        "create_brand_kit",
         "list_projects",
         "create_project",
         "open_project",
         "switch_project",
         "delete_project",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 35);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 36);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 35);
+    assert_eq!(descriptors.len(), 36);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -728,6 +746,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("list_snapshots", &[]),
         ("create_snapshot", &[]),
         ("restore_snapshot", &["snapshot_id"]),
+        ("create_brand_kit", &["id", "name", "version", "palette"]),
         ("list_projects", &[]),
         ("create_project", &["name"]),
         ("open_project", &["project_dir"]),
@@ -838,6 +857,25 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "describe_commands descriptor must document schema discovery"
     );
 
+    let create_brand_kit_desc = &by_name("create_brand_kit").description;
+    assert!(
+        create_brand_kit_desc.contains("apply_brand_kit"),
+        "create_brand_kit description must mention `apply_brand_kit`: {create_brand_kit_desc}"
+    );
+    assert!(
+        create_brand_kit_desc.contains("list_plugins"),
+        "create_brand_kit description must mention `list_plugins`: {create_brand_kit_desc}"
+    );
+    let create_brand_kit_desc_lower = create_brand_kit_desc.to_ascii_lowercase();
+    assert!(
+        create_brand_kit_desc_lower.contains("not automatically")
+            || create_brand_kit_desc_lower.contains("does not apply")
+            || create_brand_kit_desc_lower.contains("doesn't apply")
+            || create_brand_kit_desc_lower.contains("not apply")
+            || create_brand_kit_desc_lower.contains("not auto-apply"),
+        "create_brand_kit description must explain that it does not automatically apply the kit: {create_brand_kit_desc}"
+    );
+
     let create_proj_desc = &by_name("create_project").description;
     assert!(
         create_proj_desc.contains("switch_project"),
@@ -922,6 +960,21 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("export_cancel", &["job_id"]),
         ("create_snapshot", &["label"]),
         ("restore_snapshot", &["snapshot_id"]),
+        (
+            "create_brand_kit",
+            &[
+                "id",
+                "name",
+                "version",
+                "description",
+                "palette",
+                "typography",
+                "font_sizes",
+                "logo_path",
+                "voice_notes",
+                "overwrite",
+            ],
+        ),
         ("list_projects", &["project_dir"]),
         ("create_project", &["name"]),
         ("open_project", &["project_dir"]),
@@ -1167,6 +1220,48 @@ fn host_request_structs_are_strict_typed_and_default_optional_fields() {
         snapshot_id: "snap-000001".to_string(),
     });
     assert!(serde_json::from_value::<RestoreSnapshotHostRequest>(json!({})).is_err());
+
+    let mut typography = BTreeMap::new();
+    typography.insert("heading".to_string(), "Space Grotesk".to_string());
+    let mut font_sizes = BTreeMap::new();
+    font_sizes.insert("h1".to_string(), 64.0);
+    assert_serde_strict(CreateBrandKitHostRequest {
+        id: "acme.brand.studio".to_string(),
+        name: "Acme Studio".to_string(),
+        version: "1.0.0".to_string(),
+        description: Some("Project-local editorial brand kit".to_string()),
+        palette: json!({
+            "primary": "#E64A19",
+            "accent": { "r": 0.1, "g": 0.75, "b": 0.6, "a": 1.0 }
+        }),
+        typography,
+        font_sizes,
+        logo_path: Some("assets/logo.png".to_string()),
+        voice_notes: Some("Crisp and concise.".to_string()),
+        overwrite: true,
+    });
+    let create_brand_minimal: CreateBrandKitHostRequest = serde_json::from_value(json!({
+        "id": "acme.brand.minimal",
+        "name": "Acme Minimal",
+        "version": "1.0.0",
+        "palette": { "primary": "#112233" }
+    }))
+    .expect("optional create_brand_kit fields default");
+    assert_eq!(create_brand_minimal.description, None);
+    assert!(create_brand_minimal.typography.is_empty());
+    assert!(create_brand_minimal.font_sizes.is_empty());
+    assert_eq!(create_brand_minimal.logo_path, None);
+    assert_eq!(create_brand_minimal.voice_notes, None);
+    assert!(!create_brand_minimal.overwrite);
+    assert!(
+        serde_json::from_value::<CreateBrandKitHostRequest>(json!({
+            "id": "acme.brand.missing-palette",
+            "name": "Missing Palette",
+            "version": "1.0.0"
+        }))
+        .is_err(),
+        "palette is required"
+    );
 
     assert_serde_strict(CreateProjectHostRequest {
         name: "Launch Spot".to_string(),
@@ -1486,6 +1581,28 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert_eq!(value["method"], "restore_snapshot");
     assert_eq!(value["request"]["snapshot_id"], "snap-000001");
 
+    let value = host
+        .create_brand_kit(
+            dir,
+            CreateBrandKitHostRequest {
+                id: "acme.brand.stub".to_string(),
+                name: "Acme Stub".to_string(),
+                version: "1.0.0".to_string(),
+                description: None,
+                palette: json!({ "primary": "#FF5500" }),
+                typography: BTreeMap::new(),
+                font_sizes: BTreeMap::new(),
+                logo_path: None,
+                voice_notes: None,
+                overwrite: false,
+            },
+        )
+        .await
+        .expect("create_brand_kit");
+    assert_eq!(value["method"], "create_brand_kit");
+    assert_eq!(value["project_dir"], dir_str);
+    assert_eq!(value["request"]["id"], "acme.brand.stub");
+
     let value = host.list_projects().await.expect("list_projects");
     assert_eq!(value["method"], "list_projects");
 
@@ -1541,6 +1658,28 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
         .await
         .expect_err("default undo must fail closed");
     assert!(matches!(err, AcpError::HostRejected { .. }));
+    let err = minimal
+        .create_brand_kit(
+            dir,
+            CreateBrandKitHostRequest {
+                id: "acme.brand.stub".to_string(),
+                name: "Acme Stub".to_string(),
+                version: "1.0.0".to_string(),
+                description: None,
+                palette: json!({ "primary": "#FF5500" }),
+                typography: BTreeMap::new(),
+                font_sizes: BTreeMap::new(),
+                logo_path: None,
+                voice_notes: None,
+                overwrite: false,
+            },
+        )
+        .await
+        .expect_err("default create_brand_kit must fail closed");
+    assert!(
+        matches!(err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
+        "unexpected default create_brand_kit error: {err:?}"
+    );
 
     for err in [
         minimal

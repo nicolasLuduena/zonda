@@ -25,8 +25,9 @@ pub use brand_kit::{
     BRAND_KIT_MANIFEST_FILE_NAME, BRAND_KIT_VOICE_NOTES_VARIABLE_ID, BrandKitManifest,
     MAX_BRAND_KIT_COLORS, MAX_BRAND_KIT_FONT_SIZES, MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES,
     MAX_BRAND_TOKEN_KEY_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, brand_kit_color_variable_id,
-    brand_kit_font_size_variable_id, brand_kit_font_variable_id, parse_hex_color,
-    read_applied_brand_kit, resolve_brand_kit_logo_path, validate_brand_logo_path,
+    brand_kit_font_size_variable_id, brand_kit_font_variable_id, brand_kit_pack_dir_name,
+    parse_hex_color, read_applied_brand_kit, resolve_brand_kit_logo_path, validate_brand_logo_path,
+    validate_optional_brand_logo_within_root,
 };
 pub use builtin::{
     BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID, BUILTIN_BRAND_KITS_PLUGIN_ID,

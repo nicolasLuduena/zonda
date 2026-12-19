@@ -4,7 +4,7 @@ use rune_kit_core::{Button, CalloutVariant, ControlSize, ListRow, ScrollBar, Tex
 use crate::i18n::FluentArgs;
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
-    zonda_scroll_bar_style,
+    zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::media::{
     allocate_media_row_keys, count_linked_media, display_media_path, format_media_size,
@@ -345,14 +345,15 @@ pub(crate) fn view_smart_media_sidebar_panel(
                 .items_center()
                 .justify_between()
                 .gap(6.0)
-                .child(
+                .child(zonda_selectable(
                     text(meta_line)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()
                         .font(DirectionCTheme::sans(11.0, 400.0))
                         .color(t.text_muted),
-                );
+                    &s.kit,
+                ));
 
             if let Some(reason) = item.missing_reason {
                 let reason_tip = s.catalog.lookup(missing_media_reason_key(reason));
@@ -360,11 +361,12 @@ pub(crate) fn view_smart_media_sidebar_panel(
                     el().key(missing_badge_key)
                         .help(reason_tip)
                         .shrink()
-                        .child(
+                        .child(zonda_selectable(
                             text(missing_item_badge.clone())
                                 .font(DirectionCTheme::sans(11.0, 600.0))
                                 .color(t.status_error),
-                        ),
+                            &s.kit,
+                        )),
                 );
             }
 
@@ -372,6 +374,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
                 .w_full()
                 .min_w(0.0)
                 .gap(2.0)
+                .selection_group(true)
                 .child(
                     row()
                         .key(row_top_key)
@@ -380,7 +383,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
                         .items_center()
                         .justify_between()
                         .gap(6.0)
-                        .child(
+                        .child(zonda_selectable(
                             text(display_name.clone())
                                 .key(name_key)
                                 .grow(1.0)
@@ -388,17 +391,19 @@ pub(crate) fn view_smart_media_sidebar_panel(
                                 .truncate()
                                 .font(DirectionCTheme::sans(12.0, 500.0))
                                 .color(t.text_primary),
-                        )
+                            &s.kit,
+                        ))
                         .child(
-                            el().key(storage_badge_key).shrink().child(
+                            el().key(storage_badge_key).shrink().child(zonda_selectable(
                                 text(storage_label)
                                     .font(DirectionCTheme::sans(11.0, 500.0))
                                     .color(t.text_muted),
-                            ),
+                                &s.kit,
+                            )),
                         ),
                 )
                 .child(meta_row)
-                .child(
+                .child(zonda_selectable(
                     text(path_display)
                         .key(path_key)
                         .w_full()
@@ -406,7 +411,8 @@ pub(crate) fn view_smart_media_sidebar_panel(
                         .truncate()
                         .font(DirectionCTheme::mono_tabular(10.5, 400.0))
                         .color(t.text_muted),
-                );
+                    &s.kit,
+                ));
 
             let entry = ListRow::new(display_name)
                 .key(item_key)

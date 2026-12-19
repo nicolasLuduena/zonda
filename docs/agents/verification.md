@@ -104,6 +104,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_workspace_context_injection.rs`
 - `crates/zonda-ui/tests/acceptance_chat_workspace_context.rs`
 - `crates/zondad/tests/acceptance_ai_native_mcp_e2e.rs`
+- `crates/zondad/tests/acceptance_mcp_create_brand_kit.rs`
 - `crates/zondad/tests/acceptance_mcp_project_lifecycle.rs`
 - `crates/zonda-ui/tests/acceptance_mcp_switch_project_ui.rs`
 

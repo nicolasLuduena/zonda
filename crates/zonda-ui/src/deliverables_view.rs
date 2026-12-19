@@ -159,6 +159,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
             let name_key = format!("deliverable-name-{deliv_id}");
             let badge_key = format!("deliverable-kind-badge-{deliv_id}");
             let kind_color = if is_timed { t.accent_rose } else { t.status_ok };
+            let selection_color = s.kit.selection();
             let select_row = ListRow::new(item.name.clone())
                 .key(format!("deliverable-item-{deliv_id}"))
                 .control_size(ControlSize::Small)
@@ -184,7 +185,9 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
                                     t.text_primary
                                 } else {
                                     t.text_secondary
-                                }),
+                                })
+                                .selectable(true)
+                                .selection_color(selection_color),
                         )
                         .child(
                             el().key(badge_key).shrink().min_w(0.0).child(

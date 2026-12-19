@@ -1,0 +1,95 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional explicit SemVer override (e.g. 0.2.0; defaults to highest changeset bump)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Consume changesets and open Release PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Prepare version bump and CHANGELOG.md from .changesets/
+        id: prepare
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ARGS=(prepare)
+          if [ -n "${INPUT_VERSION}" ]; then
+            ARGS+=(--version "${INPUT_VERSION}")
+          fi
+          python3 scripts/release-changeset.py "${ARGS[@]}"
+
+          VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("Cargo.toml").read_text(); print(re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", t).group(1))')"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain to refresh Cargo.lock
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Refresh Cargo.lock for bumped workspace version
+        run: cargo metadata --format-version 1 > /dev/null
+
+      - name: Create or update Release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/release-v${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "${BRANCH}"
+          git add Cargo.toml Cargo.lock CHANGELOG.md .changesets/
+          git commit -m "chore(release): prepare v${VERSION}"
+          git push --force-with-lease origin "${BRANCH}"
+
+          NOTES_FILE="$(mktemp)"
+          python3 scripts/release-changeset.py notes "${VERSION}" > "${NOTES_FILE}"
+
+          BODY_FILE="$(mktemp)"
+          {
+            echo "## Release v${VERSION}"
+            echo ""
+            cat "${NOTES_FILE}"
+            echo ""
+            echo "---"
+            echo "After merging this PR to \`main\`, push tag \`v${VERSION}\` to build and publish the signed Windows release:"
+            echo ""
+            echo "\`\`\`bash"
+            echo "git checkout main && git pull"
+            echo "git tag v${VERSION} && git push origin v${VERSION}"
+            echo "\`\`\`"
+          } > "${BODY_FILE}"
+
+          EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --title "chore(release): v${VERSION}" --body-file "${BODY_FILE}"
+          else
+            gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(release): v${VERSION}" \
+              --body-file "${BODY_FILE}"
+          fi

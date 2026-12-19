@@ -1,0 +1,453 @@
+name: Windows Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional version label for artifact filenames (defaults to tag or Cargo.toml version)
+        required: false
+        type: string
+      channel:
+        description: Release update channel (stable, beta, or dev)
+        required: false
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+          - dev
+      publish_release:
+        description: Publish artifacts and signed latest.json to a GitHub Release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-bundle:
+    name: Build Windows Installer, Auto-Update Bundle, and Portable ZIP (x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      bundle_version: ${{ steps.resolve-meta.outputs.bundle_version }}
+      bundle_channel: ${{ steps.resolve-meta.outputs.bundle_channel }}
+      manifest_signed: ${{ steps.manifest.outputs.signed }}
+    env:
+      RUST_VERSION: "1.99.1"
+      FFMPEG_RELEASE_TAG: "autobuild-2026-11-30-12-45"
+      FFMPEG_ARCHIVE: "ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip"
+      FFMPEG_SHA256: "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4"
+      FFMPEG_SDK_DIR: "C:\\zonda-ci\\ffmpeg-9.1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify rust-toolchain.toml and resolve bundle metadata
+        id: resolve-meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if (-not (Test-Path 'rust-toolchain.toml')) {
+            throw 'rust-toolchain.toml not found at repository root'
+          }
+          $toolchain = Get-Content -Raw 'rust-toolchain.toml'
+          if ($toolchain -notmatch [regex]::Escape("channel = `"$($env:RUST_VERSION)`"")) {
+            throw "rust-toolchain.toml does not pin channel = `"$($env:RUST_VERSION)`""
+          }
+
+          $version = $env:INPUT_VERSION.Trim()
+          if ([string]::IsNullOrEmpty($version) -and $env:REF_TYPE -eq 'tag' -and $env:REF_NAME.StartsWith('v')) {
+            $version = $env:REF_NAME.Substring(1)
+          }
+          if ([string]::IsNullOrEmpty($version)) {
+            $cargoToml = Get-Content -Raw 'Cargo.toml'
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw 'Could not parse workspace version from Cargo.toml'
+            }
+          }
+          if ($version -notmatch '^[0-9A-Za-z._-]+$') {
+            throw "Invalid version label: $version"
+          }
+
+          $channel = $env:INPUT_CHANNEL.Trim()
+          if ([string]::IsNullOrEmpty($channel)) {
+            if ($version -match '-beta') {
+              $channel = 'beta'
+            } elseif ($version -match '-(dev|nightly|alpha)') {
+              $channel = 'dev'
+            } else {
+              $channel = 'stable'
+            }
+          }
+
+          Write-Host "Bundle version: $version (channel: $channel)"
+          "BUNDLE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BUNDLE_CHANNEL=$channel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "bundle_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "bundle_channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-bundle
+
+      - name: Locate libclang for bindgen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $candidates = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\ProgramData\chocolatey\lib\llvm\tools\llvm\bin'
+          )
+          $libclangDir = $candidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+
+          if (-not $libclangDir) {
+            Write-Host 'libclang.dll not pre-installed; installing LLVM via Chocolatey...'
+            choco install llvm --no-progress -y
+            $libclangDir = $candidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          }
+          if (-not $libclangDir) {
+            throw 'libclang.dll not found after checking LLVM installation paths'
+          }
+
+          Write-Host "LIBCLANG_PATH=$libclangDir"
+          "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache pinned FFmpeg 9.1 Windows SDK
+        id: cache-ffmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\zonda-ci\ffmpeg-9.1
+          key: ffmpeg-sdk-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_SHA256 }}
+
+      - name: Provision pinned FFmpeg 9.1 Windows SDK
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.cache-ffmpeg.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegDir = $env:FFMPEG_SDK_DIR
+
+          if ($env:CACHE_HIT -ne 'true' -or -not (Test-Path (Join-Path $ffmpegDir 'lib\avcodec.lib'))) {
+            $archivePath = Join-Path $env:RUNNER_TEMP $env:FFMPEG_ARCHIVE
+            $extractDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+            $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$($env:FFMPEG_RELEASE_TAG)/$($env:FFMPEG_ARCHIVE)"
+
+            Write-Host "Downloading $url"
+            curl.exe --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 $url -o $archivePath
+            if ($LASTEXITCODE -ne 0) {
+              throw "curl.exe failed with exit code $LASTEXITCODE"
+            }
+
+            $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $env:FFMPEG_SHA256.ToLowerInvariant()) {
+              throw "FFmpeg SHA-256 mismatch: expected $($env:FFMPEG_SHA256), got $actualHash"
+            }
+
+            if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+            if (Test-Path $ffmpegDir) { Remove-Item -Recurse -Force $ffmpegDir }
+
+            Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+            $innerDir = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+            if (-not $innerDir) {
+              throw "Expected extracted root directory inside $archivePath"
+            }
+
+            New-Item -ItemType Directory -Path (Split-Path $ffmpegDir -Parent) -Force | Out-Null
+            Move-Item -Path $innerDir.FullName -Destination $ffmpegDir
+            Remove-Item -Force $archivePath
+            Remove-Item -Recurse -Force $extractDir
+          }
+
+          foreach ($required in @(
+            'include\libavcodec\avcodec.h',
+            'lib\avcodec.lib',
+            'lib\avformat.lib',
+            'lib\avutil.lib',
+            'lib\swscale.lib',
+            'lib\swresample.lib'
+          )) {
+            $full = Join-Path $ffmpegDir $required
+            if (-not (Test-Path $full)) {
+              throw "Missing required FFmpeg SDK file: $full"
+            }
+          }
+
+          $dlls = Get-ChildItem -Path (Join-Path $ffmpegDir 'bin') -Filter '*.dll'
+          if ($dlls.Count -eq 0) {
+            throw "No runtime DLLs found in $ffmpegDir\bin"
+          }
+
+          Write-Host "FFMPEG_DIR=$ffmpegDir ($($dlls.Count) DLLs)"
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Windows release binaries (zonda-ui, zondad, zonda, zonda-pack)
+        shell: pwsh
+        env:
+          ZONDA_UPDATE_VERSION: ${{ env.BUNDLE_VERSION }}
+          ZONDA_UPDATE_CHANNEL: ${{ env.BUNDLE_CHANNEL }}
+          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
+          ZONDA_UPDATE_GITHUB_OWNER: ${{ github.repository_owner }}
+          ZONDA_UPDATE_GITHUB_REPO: ${{ github.event.repository.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          cargo build --release `
+            -p zonda-ui --features packaging --bin zonda-ui --bin zonda-pack `
+            -p zondad --bin zondad `
+            -p zonda --bin zonda
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Stage bundle and smoke-check self-contained DLL loading and version banner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $PWD 'dist\Zonda'
+          $outDir = Join-Path $PWD 'out'
+
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          Copy-Item 'target\release\zonda-ui.exe' (Join-Path $stageDir 'Zonda.exe')
+          Copy-Item 'target\release\zondad.exe' (Join-Path $stageDir 'zondad.exe')
+          Copy-Item 'target\release\zonda.exe' (Join-Path $stageDir 'zonda.exe')
+          Copy-Item (Join-Path $env:FFMPEG_DIR 'bin\*.dll') $stageDir
+
+          $ffmpegLicense = Join-Path $env:FFMPEG_DIR 'LICENSE.txt'
+          if (Test-Path $ffmpegLicense) {
+            Copy-Item $ffmpegLicense (Join-Path $stageDir 'LICENSE-FFMPEG.txt')
+          }
+
+          Write-Host 'Staged bundle contents:'
+          Get-ChildItem -Path $stageDir | Format-Table Name, Length -AutoSize
+
+          # Smoke-check UI, CLI, and daemon directly from the staged folder (without FFmpeg on PATH)
+          # to verify all required FFmpeg DLLs resolve from the sibling directory and Zonda.exe emits
+          # the exact rune-update version banner.
+          $expectedBanner = "zonda $($env:BUNDLE_VERSION) ($($env:BUNDLE_CHANNEL))"
+          $actualBanner = (& (Join-Path $stageDir 'Zonda.exe') --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Staged Zonda.exe --version failed' }
+          if ($actualBanner -ne $expectedBanner) {
+            throw "Zonda.exe --version banner mismatch: expected '$expectedBanner', got '$actualBanner'"
+          }
+          Write-Host "Verified Zonda.exe banner: $actualBanner"
+
+          & (Join-Path $stageDir 'zonda.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Staged zonda.exe --version failed' }
+          & (Join-Path $stageDir 'zondad.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Staged zondad.exe --version failed' }
+
+      - name: Pack deterministic rune-update .tar.zst bundle and portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $PWD 'dist\Zonda'
+          $zstPath = Join-Path $PWD "out\zonda-$($env:BUNDLE_VERSION)-windows-x64.tar.zst"
+          $zipPath = Join-Path $PWD "out\zonda-$($env:BUNDLE_VERSION)-windows-x64-portable.zip"
+
+          & 'target\release\zonda-pack.exe' pack-dir $stageDir $zstPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "zonda-pack pack-dir failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Created $zstPath"
+
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Created $zipPath"
+
+      - name: Build self-contained rune-update Windows installer (zonda-setup)
+        shell: pwsh
+        env:
+          ZONDA_UPDATE_VERSION: ${{ env.BUNDLE_VERSION }}
+          ZONDA_UPDATE_CHANNEL: ${{ env.BUNDLE_CHANNEL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zstPath = (Resolve-Path "out\zonda-$($env:BUNDLE_VERSION)-windows-x64.tar.zst").Path
+          $env:ZONDA_SETUP_PAYLOAD = $zstPath
+
+          cargo build --release -p zonda-ui --bin zonda-setup
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build zonda-setup failed with exit code $LASTEXITCODE"
+          }
+
+          $setupOut = Join-Path $PWD "out\Zonda-Setup-$($env:BUNDLE_VERSION)-x64.exe"
+          Copy-Item 'target\release\zonda-setup.exe' $setupOut
+          Write-Host "Created $setupOut ($((Get-Item $setupOut).Length) bytes)"
+
+          & $setupOut --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Built installer --version smoke check failed"
+          }
+
+      - name: Build rune-update latest.json manifest
+        id: manifest
+        shell: pwsh
+        env:
+          ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}
+          RUN_SEQUENCE: ${{ github.run_number }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zstName = "zonda-$($env:BUNDLE_VERSION)-windows-x64.tar.zst"
+          $setupName = "Zonda-Setup-$($env:BUNDLE_VERSION)-x64.exe"
+          $zstPath = Join-Path $PWD "out\$zstName"
+          $setupPath = Join-Path $PWD "out\$setupName"
+          $manifestPath = Join-Path $PWD 'out\latest.json'
+          $notesPath = Join-Path $PWD 'out\RELEASE_NOTES.md'
+
+          $argsList = @(
+            'manifest',
+            '--version', $env:BUNDLE_VERSION,
+            '--channel', $env:BUNDLE_CHANNEL,
+            '--sequence', $env:RUN_SEQUENCE,
+            '--target', "windows-x64-zst=$zstPath@$zstName",
+            '--target', "windows-x64-setup=$setupPath@$setupName",
+            '-o', $manifestPath
+          )
+
+          $notesText = (& python scripts/release-changeset.py notes $env:BUNDLE_VERSION 2>$null) -join "`n"
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($notesText)) {
+            $notesText | Out-File -FilePath $notesPath -Encoding utf8
+            $argsList += @('--notes', $notesText)
+            Write-Host "Loaded CHANGELOG.md release notes for $($env:BUNDLE_VERSION)"
+          } else {
+            New-Item -ItemType File -Path $notesPath -Force | Out-Null
+            Write-Host "No CHANGELOG.md section found for $($env:BUNDLE_VERSION); using GitHub auto-generated release notes."
+          }
+
+          $signed = 'false'
+          if (-not [string]::IsNullOrWhiteSpace($env:ZONDA_UPDATE_SIGNING_KEY)) {
+            $argsList += @('--key-env', 'ZONDA_UPDATE_SIGNING_KEY')
+            $signed = 'true'
+          } else {
+            Write-Warning 'ZONDA_UPDATE_SIGNING_KEY secret is not configured; generating unsigned latest.json draft.'
+          }
+
+          & 'target\release\zonda-pack.exe' @argsList
+          if ($LASTEXITCODE -ne 0) {
+            throw "zonda-pack manifest failed with exit code $LASTEXITCODE"
+          }
+          "signed=$signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Get-Content $manifestPath
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'out'
+          $lines = Get-ChildItem -Path $outDir -File | Where-Object { $_.Name -ne 'RELEASE_NOTES.md' } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          $lines | Out-File -FilePath $sumsPath -Encoding ascii
+          Get-Content $sumsPath
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-${{ env.BUNDLE_VERSION }}-windows-x64-installer
+          path: |
+            out/Zonda-Setup-*-x64.exe
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload rune-update auto-update bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-${{ env.BUNDLE_VERSION }}-windows-x64-bundle
+          path: |
+            out/zonda-*-windows-x64.tar.zst
+            out/latest.json
+            out/RELEASE_NOTES.md
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload portable ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-${{ env.BUNDLE_VERSION }}-windows-x64-portable
+          path: |
+            out/zonda-*-windows-x64-portable.zip
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: build-windows-bundle
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release manifest is Ed25519-signed
+        env:
+          MANIFEST_SIGNED: ${{ needs.build-windows-bundle.outputs.manifest_signed }}
+        run: |
+          if [ "${MANIFEST_SIGNED}" != "true" ]; then
+            echo "Refusing to publish unsigned release: configure ZONDA_UPDATE_SIGNING_KEY secret and ZONDA_UPDATE_PUBLIC_KEYS repo variable." >&2
+            exit 1
+          fi
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release assets to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-windows-bundle.outputs.bundle_version }}
+          CHANNEL: ${{ needs.build-windows-bundle.outputs.bundle_channel }}
+        run: |
+          TAG="v${VERSION}"
+          PRERELEASE_FLAG=""
+          if [ "${CHANNEL}" != "stable" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          NOTES_ARGS=(--generate-notes)
+          if [ -s release-assets/RELEASE_NOTES.md ]; then
+            NOTES_ARGS=(--notes-file release-assets/RELEASE_NOTES.md)
+          fi
+          UPLOAD_FILES=()
+          for f in release-assets/*; do
+            [ "$(basename "$f")" = "RELEASE_NOTES.md" ] && continue
+            UPLOAD_FILES+=("$f")
+          done
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${UPLOAD_FILES[@]}" --clobber
+            if [ -s release-assets/RELEASE_NOTES.md ]; then
+              gh release edit "${TAG}" --notes-file release-assets/RELEASE_NOTES.md
+            fi
+          else
+            gh release create "${TAG}" "${UPLOAD_FILES[@]}" \
+              --title "Zonda ${TAG}" \
+              "${NOTES_ARGS[@]}" \
+              ${PRERELEASE_FLAG}
+          fi

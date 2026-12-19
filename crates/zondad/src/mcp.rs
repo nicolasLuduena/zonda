@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,19 +13,19 @@ use serde_json::{Value, json};
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateProjectHostRequest, CreateSnapshotHostRequest,
-    DeleteProjectHostRequest, DescribeCommandsRequest, EvaluateCopyGuideHostRequest,
-    ExportStartHostRequest, HostFuture, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest,
-    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
-    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER,
-    MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT,
-    MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION,
-    MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START,
-    MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA, MCP_TOOL_INSPECT_COPY_DOCS,
-    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
-    MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS,
-    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
-    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
+    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
+    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
+    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
+    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
+    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
+    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
+    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
+    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
     RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
@@ -41,7 +40,11 @@ use zonda_doc::{
     validate_identifier, validate_no_traversal, verify_existing_child_within_root, write_atomic,
 };
 use zonda_media::{ColorRange, ColorSpace, decode_frame_at};
-use zonda_plugin::{SafeZoneGuides, ShaderFilterTarget, read_applied_platform_preset};
+use zonda_plugin::{
+    DEFAULT_MAX_PLUGIN_MANIFEST_BYTES, MAX_BRAND_KIT_COLORS, MAX_BRAND_KIT_FONT_SIZES,
+    MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, SafeZoneGuides,
+    ShaderFilterTarget, read_applied_platform_preset,
+};
 use zonda_proto::{DocumentDiff, Transaction};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
@@ -513,6 +516,18 @@ impl AgentHost for DaemonAgentHost {
             )
             .await
             .map_err(map_daemon_error)
+        })
+    }
+
+    fn create_brand_kit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: CreateBrandKitHostRequest,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::create_brand_kit_tool(&self.state, project_dir, request)
+                .await
+                .map_err(map_daemon_error)
         })
     }
 
@@ -1531,6 +1546,109 @@ fn parse_transcribe_args(
     })
 }
 
+fn parse_create_brand_kit_args(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<CreateBrandKitHostRequest, McpCallFailure> {
+    let id = required_str_arg(args_obj, "id")?;
+    let name = required_str_arg(args_obj, "name")?;
+    let version = required_str_arg(args_obj, "version")?;
+    let palette_map = match args_obj.get("palette") {
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(McpCallFailure::ToolError(
+                "argument `palette` must be a JSON object".to_string(),
+            ));
+        }
+        None => {
+            return Err(McpCallFailure::ToolError(
+                "missing required object argument `palette`".to_string(),
+            ));
+        }
+    };
+    if palette_map.is_empty() || palette_map.len() > MAX_BRAND_KIT_COLORS {
+        return Err(McpCallFailure::ToolError(
+            "argument `palette` must define between 1 and 64 color tokens".to_string(),
+        ));
+    }
+    if let Some(val) = args_obj.get("typography").filter(|v| !v.is_null()) {
+        let Some(map) = val.as_object() else {
+            return Err(McpCallFailure::ToolError(
+                "argument `typography` must be a JSON object".to_string(),
+            ));
+        };
+        if map.len() > MAX_BRAND_KIT_FONTS {
+            return Err(McpCallFailure::ToolError(
+                "argument `typography` exceeds maximum allowed font tokens (32)".to_string(),
+            ));
+        }
+    }
+    if let Some(val) = args_obj.get("font_sizes").filter(|v| !v.is_null()) {
+        let Some(map) = val.as_object() else {
+            return Err(McpCallFailure::ToolError(
+                "argument `font_sizes` must be a JSON object".to_string(),
+            ));
+        };
+        if map.len() > MAX_BRAND_KIT_FONT_SIZES {
+            return Err(McpCallFailure::ToolError(
+                "argument `font_sizes` exceeds maximum allowed entries (32)".to_string(),
+            ));
+        }
+    }
+    let description = optional_str_arg(args_obj, "description")?;
+    let logo_path = optional_str_arg(args_obj, "logo_path")?;
+    let voice_notes = optional_str_arg(args_obj, "voice_notes")?;
+    if let Some(logo) = logo_path
+        && logo.len() > MAX_BRAND_LOGO_PATH_BYTES
+    {
+        return Err(McpCallFailure::ToolError(
+            "argument `logo_path` exceeds maximum byte length".to_string(),
+        ));
+    }
+    if let Some(notes) = voice_notes
+        && notes.len() > MAX_BRAND_VOICE_NOTES_BYTES
+    {
+        return Err(McpCallFailure::ToolError(
+            "argument `voice_notes` exceeds maximum allowed length (16 KiB)".to_string(),
+        ));
+    }
+    let approx_text_bytes = id
+        .len()
+        .saturating_add(name.len())
+        .saturating_add(version.len())
+        .saturating_add(description.map_or(0, str::len))
+        .saturating_add(logo_path.map_or(0, str::len))
+        .saturating_add(voice_notes.map_or(0, str::len));
+    if approx_text_bytes > DEFAULT_MAX_PLUGIN_MANIFEST_BYTES {
+        return Err(McpCallFailure::ToolError(format!(
+            "brand kit manifest exceeds maximum allowed size ({approx_text_bytes} bytes > {DEFAULT_MAX_PLUGIN_MANIFEST_BYTES} bytes)"
+        )));
+    }
+
+    let mut payload = serde_json::Map::with_capacity(args_obj.len());
+    for (k, v) in args_obj {
+        if k == "project_dir" {
+            continue;
+        }
+        if v.is_null()
+            && matches!(
+                k.as_str(),
+                "description"
+                    | "typography"
+                    | "font_sizes"
+                    | "logo_path"
+                    | "voice_notes"
+                    | "overwrite"
+            )
+        {
+            continue;
+        }
+        payload.insert(k.clone(), v.clone());
+    }
+
+    serde_json::from_value(Value::Object(payload))
+        .map_err(|err| McpCallFailure::ToolError(format!("invalid create_brand_kit args: {err}")))
+}
+
 async fn active_turn_context_for(
     state: &AppState,
     auth: &RequestAuth,
@@ -2156,6 +2274,34 @@ async fn dispatch_mcp_tool_call(
             .map(McpToolPayload::Structured)
             .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
+        MCP_TOOL_CREATE_BRAND_KIT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "id",
+                    "name",
+                    "version",
+                    "description",
+                    "palette",
+                    "typography",
+                    "font_sizes",
+                    "logo_path",
+                    "voice_notes",
+                    "overwrite",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            if let Some(raw) = raw_project_dir {
+                let _ = crate::mcp_plugins::ensure_non_symlink_directory(Path::new(raw))
+                    .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            }
+            let request = parse_create_brand_kit_args(&args_obj)?;
+            host.create_brand_kit(&project_dir, request)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
         MCP_TOOL_LIST_PROJECTS => {
             reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
             let _ = resolve_optional_authorized_project_dir(auth, raw_project_dir)?;
@@ -2567,70 +2713,15 @@ fn validate_render_deliverable_id(deliverable_id: &str) -> Result<(), AcpError> 
 }
 
 fn ensure_checked_qa_cache_dir(canonical_project_dir: &Path) -> Result<PathBuf, AcpError> {
-    let internals = ensure_checked_non_symlink_subdir(canonical_project_dir, INTERNALS_DIR_NAME)?;
-    let cache = ensure_checked_non_symlink_subdir(&internals, CACHE_DIR_NAME)?;
-    ensure_checked_non_symlink_subdir(&cache, QA_CACHE_DIR_NAME)
-}
-
-fn ensure_checked_non_symlink_subdir(
-    canonical_parent: &Path,
-    child_name: &str,
-) -> Result<PathBuf, AcpError> {
-    let candidate = canonical_parent.join(child_name);
-    let exists = match fs::symlink_metadata(&candidate) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(AcpError::PathTraversal { path: candidate });
-            }
-            if !meta.is_dir() {
-                return Err(AcpError::HostRejected {
-                    reason: format!("expected directory at {}", candidate.display()),
-                });
-            }
-            true
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => false,
-        Err(source) => {
-            return Err(AcpError::Io {
-                path: candidate,
-                source,
-            });
-        }
-    };
-
-    if !exists {
-        match fs::create_dir(&candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(source) => {
-                return Err(AcpError::Io {
-                    path: candidate,
-                    source,
-                });
-            }
-        }
-        let meta = fs::symlink_metadata(&candidate).map_err(|source| AcpError::Io {
-            path: candidate.clone(),
-            source,
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(AcpError::PathTraversal { path: candidate });
-        }
-        if !meta.is_dir() {
-            return Err(AcpError::HostRejected {
-                reason: format!("expected directory at {}", candidate.display()),
-            });
-        }
-    }
-
-    let canonical = fs::canonicalize(&candidate).map_err(|source| AcpError::Io {
-        path: candidate.clone(),
-        source,
-    })?;
-    if !canonical.starts_with(canonical_parent) {
-        return Err(AcpError::PathTraversal { path: canonical });
-    }
-    Ok(canonical)
+    let (internals, _) =
+        crate::mcp_plugins::ensure_checked_non_symlink_subdir(canonical_project_dir, INTERNALS_DIR_NAME)
+            .map_err(map_daemon_error)?;
+    let (cache, _) =
+        crate::mcp_plugins::ensure_checked_non_symlink_subdir(&internals, CACHE_DIR_NAME)
+            .map_err(map_daemon_error)?;
+    crate::mcp_plugins::ensure_checked_non_symlink_subdir(&cache, QA_CACHE_DIR_NAME)
+        .map(|(dir, _)| dir)
+        .map_err(map_daemon_error)
 }
 
 fn sanitize_qa_slug(raw: &str) -> String {

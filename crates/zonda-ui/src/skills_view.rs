@@ -6,6 +6,7 @@ use rune_kit_core::{
 use crate::i18n::FluentArgs;
 use crate::kit::{
     zonda_button_quiet, zonda_button_secondary, zonda_callout_banner, zonda_scroll_bar_style,
+    zonda_selectable,
 };
 use crate::shell::ShellState;
 use crate::skills::{SkillToggleScope, allocate_unique_skill_key_segments};
@@ -264,7 +265,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             .items_center()
             .justify_between()
             .gap(6.0)
-            .child(
+            .child(zonda_selectable(
                 text(display_name.clone())
                     .key(format!("skill-name-{seg}"))
                     .grow(1.0)
@@ -276,19 +277,21 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
                     } else {
                         t.text_muted
                     }),
-            );
+                &s.kit,
+            ));
 
         let provenance_label = s.catalog.lookup(skill.source.badge_key());
         let provenance_badge = el()
             .key(format!("skill-source-{seg}"))
             .shrink()
-            .child(
+            .child(zonda_selectable(
                 text(provenance_label)
                     .min_w(0.0)
                     .truncate()
                     .font(DirectionCTheme::sans(11.0, 400.0))
                     .color(t.text_muted),
-            );
+                &s.kit,
+            ));
 
         let meta_row = row()
             .key(format!("skill-meta-row-{seg}"))
@@ -307,6 +310,7 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             .w_full()
             .min_w(0.0)
             .gap(2.0)
+            .selection_group(true)
             .child(title_row)
             .child(meta_row);
 
