@@ -342,10 +342,16 @@ fn headless_command_palette_open_filter_undo_locale_escape_and_goldens() {
     }
 
     let en_img = image::open(&en_snap).expect("open palette en snap");
+    let update_goldens = std::env::var("ZONDA_UPDATE_GOLDENS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let en_golden_path = root
         .join("tests")
         .join("snapshots")
         .join("u2b_palette_open_en_golden.png");
+    if update_goldens {
+        fs::copy(&en_snap, &en_golden_path).expect("write palette en golden");
+    }
     assert!(
         en_golden_path.is_file(),
         "missing Command Palette en snapshot golden at {}",
@@ -443,6 +449,9 @@ fn headless_command_palette_open_filter_undo_locale_escape_and_goldens() {
         .join("tests")
         .join("snapshots")
         .join("u2b_palette_open_es_golden.png");
+    if update_goldens {
+        fs::copy(&es_snap, &es_golden_path).expect("write palette es golden");
+    }
     assert!(
         es_golden_path.is_file(),
         "missing Command Palette es snapshot golden at {}",

@@ -1,18 +1,26 @@
 name: Setup Zonda CI Environment
 description: >-
-  Provisions Rust 1.99.1 (matching rust-toolchain.toml), Cargo caching,
-  pinned and cached FFmpeg 9.1 SDK, libclang, pkg-config, and Mesa lavapipe
-  software Vulkan ICD.
+  Provisions Rust 1.99.1 (matching rust-toolchain.toml), mold fast linker,
+  lean Cargo CI build flags, Cargo caching, pinned and cached FFmpeg 9.1 SDK,
+  libclang, pkg-config, and Mesa lavapipe software Vulkan ICD.
 
 inputs:
   rust-version:
     description: Expected Rust toolchain channel matching rust-toolchain.toml
     required: false
     default: "1.99.1"
+  rust-components:
+    description: Comma-separated rustup components to install alongside the Rust toolchain
+    required: false
+    default: "clippy"
   cache-key:
     description: Shared key suffix for Swatinem/rust-cache isolation across jobs
     required: false
-    default: "check-and-test"
+    default: "check-and-test-v2"
+  dev-debuginfo:
+    description: CARGO_PROFILE_DEV_DEBUG setting for dev/test profiles (0 cuts DWARF link and cache overhead)
+    required: false
+    default: "0"
   ffmpeg-release-tag:
     description: Pinned FFmpeg-Builds release tag (end-of-month immutable build)
     required: false
@@ -26,7 +34,7 @@ inputs:
     required: false
     default: "85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5"
   run-smoke-checks:
-    description: Run toolchain, FFmpeg 9.x, libclang, and lavapipe smoke checks
+    description: Run toolchain, FFmpeg 9.x, libclang, mold, and lavapipe smoke checks
     required: false
     default: "true"
 
@@ -53,15 +61,12 @@ runs:
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       with:
         toolchain: ${{ inputs.rust-version }}
-        components: clippy, rustfmt
+        components: ${{ inputs.rust-components }}
 
-    - name: Cache Cargo dependencies and build artifacts
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      with:
-        shared-key: ${{ inputs.cache-key }}
-
-    - name: Install libclang, pkg-config, and Mesa lavapipe Vulkan ICD
+    - name: Install libclang, pkg-config, mold, and Mesa lavapipe Vulkan ICD
       shell: bash
+      env:
+        DEV_DEBUGINFO: ${{ inputs.dev-debuginfo }}
       run: |
         set -euo pipefail
         sudo apt-get update -o Acquire::Retries=3
@@ -70,7 +75,8 @@ runs:
           libclang-dev \
           libvulkan1 \
           mesa-vulkan-drivers \
-          vulkan-tools
+          vulkan-tools \
+          mold
 
         LIBCLANG_FILE="$(find /usr/lib/llvm-* /usr/lib/x86_64-linux-gnu -maxdepth 3 \( -name 'libclang.so' -o -name 'libclang-*.so' \) 2>/dev/null | head -n 1 || true)"
         if [ -z "$LIBCLANG_FILE" ] || [ ! -e "$LIBCLANG_FILE" ]; then
@@ -87,6 +93,21 @@ runs:
         fi
         echo "VK_ICD_FILENAMES=${LVP_ICD}" >> "$GITHUB_ENV"
         echo "VK_DRIVER_FILES=${LVP_ICD}" >> "$GITHUB_ENV"
+
+        # Configure lean CI Cargo build flags before rust-cache so the cache key
+        # reflects the exact linker and debuginfo settings.
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        if [ -n "$DEV_DEBUGINFO" ]; then
+          echo "CARGO_PROFILE_DEV_DEBUG=${DEV_DEBUGINFO}" >> "$GITHUB_ENV"
+        fi
+        if command -v mold >/dev/null 2>&1; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+        fi
+
+    - name: Cache Cargo dependencies and build artifacts
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-key }}
 
     - name: Cache pinned FFmpeg 9.x SDK
       id: cache-ffmpeg
@@ -130,7 +151,7 @@ runs:
         fi
         echo "${FFMPEG_DIR}/bin" >> "$GITHUB_PATH"
 
-    - name: Smoke-check Rust 1.99.1, FFmpeg 9.x, libclang, and lavapipe Vulkan
+    - name: Smoke-check Rust 1.99.1, mold, FFmpeg 9.x, libclang, and lavapipe Vulkan
       if: inputs.run-smoke-checks == 'true'
       shell: bash
       env:
@@ -143,6 +164,7 @@ runs:
         echo "$RUSTC_VER"
         echo "$RUSTC_VER" | grep -Fq "rustc ${EXPECTED_RUST_VERSION} "
         cargo clippy --version
+        mold --version
 
         echo "=== FFmpeg 9.x SDK (pkg-config) ==="
         AVCODEC_VER="$(pkg-config --modversion libavcodec)"

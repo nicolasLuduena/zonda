@@ -1243,13 +1243,19 @@ fn headless_rune_static_viewport_render_parity_slide_strip_en_es_and_goldens_e2e
     let es_img = image::open(&es_snap).expect("open es snap");
 
     // Verify all three snapshot goldens
+    let update_goldens = std::env::var("ZONDA_UPDATE_GOLDENS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let golden_checks = [
-        ("u4a_static_viewport_en_golden.png", &p1_img),
-        ("u4a_slide_switch_page2_en_golden.png", &p2_img),
-        ("u4a_static_viewport_es_golden.png", &es_img),
+        ("u4a_static_viewport_en_golden.png", &p1_en_snap, &p1_img),
+        ("u4a_slide_switch_page2_en_golden.png", &p2_en_snap, &p2_img),
+        ("u4a_static_viewport_es_golden.png", &es_snap, &es_img),
     ];
-    for (golden_name, actual_img) in golden_checks {
+    for (golden_name, actual_path, actual_img) in golden_checks {
         let golden_path = root.join("tests").join("snapshots").join(golden_name);
+        if update_goldens {
+            fs::copy(actual_path, &golden_path).expect("write U4a snapshot golden");
+        }
         assert!(
             golden_path.is_file(),
             "missing snapshot golden at {}",
