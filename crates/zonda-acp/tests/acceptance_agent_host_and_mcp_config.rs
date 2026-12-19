@@ -203,7 +203,7 @@ async fn agent_host_trait_is_object_safe_and_exposes_all_seven_capabilities() {
 
 #[test]
 fn zonda_mcp_tool_descriptors_and_loopback_config_enforce_security_contracts() {
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 30);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 31);
     assert_eq!(
         &ZONDA_MCP_TOOL_NAMES[..8],
         &[
