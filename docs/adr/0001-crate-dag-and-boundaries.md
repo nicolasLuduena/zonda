@@ -20,13 +20,13 @@ Additionally, earlier notes inconsistently listed ACP both as a plugin and as a 
 
 ### 1. Fixed Downward Crate DAG (L0–L6)
 
-Zonda enforces a strict acyclic downward dependency graph via Cargo workspace dependencies and `.ael/` (`ael check`; `ael lock` stays off until v0.1 interfaces stabilize):
+Zonda enforces a strict acyclic downward dependency graph via Cargo workspace dependencies and `crates/zonda/tests/acceptance_workspace_architecture.rs` (Cargo metadata dependency-graph checks plus source scans):
 
 | Layer | Crate | Allowed Internal Dependencies | Hard Prohibitions |
 | --- | --- | --- | --- |
 | **L0** | `zonda-time` | *(none)* | Nothing above L0 |
 | **L1** | `zonda-doc` | `zonda-time` | No UI, Engine/SQLite, Render, Media, ACP, or marketing/Brand Kit concepts |
-| **L2** | `zonda-engine` | `zonda-doc`, `zonda-time` | No UI, Render, Media, Network, or ACP |
+| **L2** | `zonda-engine` | `zonda-doc`, `zonda-time`, `zonda-proto` | No UI, Render, Media, Network, or ACP |
 | **L3** | `zonda-render` | `zonda-doc`, `zonda-time` | No `rune`, `zonda-engine`/SQLite, `zondad`, or ACP |
 | **L3** | `zonda-media` | `zonda-doc`, `zonda-time` | No `rune`, `zonda-engine`, or ACP |
 | **L4** | `zonda-proto` | `zonda-doc`, `zonda-time` | No `zonda-engine` internals, no `rune` |
@@ -34,6 +34,8 @@ Zonda enforces a strict acyclic downward dependency graph via Cargo workspace de
 | **L5** | `zonda-acp` | `zonda-proto`, `zonda-plugin` | No `zondad`, no `zonda-engine`, no `rune`, no renderer internals |
 | **L5** | `zondad` | `zonda-engine`, `zonda-render`, `zonda-media`, `zonda-proto`, `zonda-plugin`, `zonda-acp`, `zonda-doc`, `zonda-time` | No `rune` |
 | **L6** | `zonda-ui` | `rune`, `zonda-proto`, `zonda-render`, `zonda-media`, `zonda-doc` *(read-only mirror)*, `zonda-time` | Never `zonda-engine` (all mutations flow through `zondad` Commands) |
+
+*(Note: `zonda-proto` is a pure command/diff schema crate depending only on `zonda-doc` and `zonda-time`, so `zonda-engine -> zonda-proto` remains strictly acyclic beneath L2–L6.)*
 
 ### 2. Pure `eval(doc, t)` in `zonda-doc`
 
@@ -67,6 +69,6 @@ Crates themselves are introduced when first used rather than scaffolded up front
 
 ## Consequences
 
-- **Positive:** Compile-time and `ael check` guarantees prevent Rune leakage, engine leakage into UI/plugins, and circular dependencies. Static-image slices compile and run without Rune or FFmpeg.
+- **Positive:** Compile-time and Cargo metadata boundary-test guarantees prevent Rune leakage, engine leakage into UI/plugins, and circular dependencies. Static-image slices compile and run without Rune or FFmpeg.
 - **Trade-off:** `zonda-ui` maintains a read-only `zonda-doc` mirror synchronized from `zondad` WebSocket diffs (addressed with monotonic revisions and resync in ADR-0002).
-- **Verification invariants (`docs/agents/verification.md`):** Strict layer firewall enforced by Cargo + `ael check`; zero `rune` imports outside `zonda-ui`; zero unused `[patch.crates-io]` warnings.
+- **Verification invariants (`docs/agents/verification.md`):** Strict layer firewall enforced by Cargo + `acceptance_workspace_architecture`; zero `rune` imports outside `zonda-ui`; zero unused `[patch.crates-io]` warnings; PDD Kit / Verus formal proofs gated via `node .github/pdd-kit/trust-gate.mjs verus`.

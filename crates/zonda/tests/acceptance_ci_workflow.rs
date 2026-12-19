@@ -42,7 +42,8 @@ fn read_workflow_and_local_actions() -> (String, String) {
         if let Some(rel) = target.strip_prefix("./") {
             let action_file = root.join(rel).join("action.yml");
             if action_file.is_file() && visited.insert(action_file.clone()) {
-                let content = fs::read_to_string(&action_file).expect("read local composite action");
+                let content =
+                    fs::read_to_string(&action_file).expect("read local composite action");
                 combined.push('\n');
                 combined.push_str(&content);
             }
@@ -101,7 +102,8 @@ fn ci_workflow_triggers_on_pr_and_main_and_runs_core_verification_suites() {
     for required_cmd in [
         "cargo test --workspace",
         "cargo clippy --workspace --all-targets -- -D warnings",
-        "ael check",
+        "cargo test -p zonda --test acceptance_workspace_architecture",
+        "node .github/pdd-kit/trust-gate.mjs verus",
     ] {
         assert!(
             combined.contains(required_cmd),
@@ -111,7 +113,7 @@ fn ci_workflow_triggers_on_pr_and_main_and_runs_core_verification_suites() {
 }
 
 #[test]
-fn ci_workflow_provisions_and_caches_pinned_ffmpeg_9_libclang_lavapipe_and_ael() {
+fn ci_workflow_provisions_and_caches_pinned_ffmpeg_9_libclang_and_lavapipe() {
     let (_ci_yaml, combined) = read_workflow_and_local_actions();
     let lines = non_comment_lines(&combined);
 
@@ -162,21 +164,15 @@ fn ci_workflow_provisions_and_caches_pinned_ffmpeg_9_libclang_lavapipe_and_ael()
         combined.contains("VK_ICD_FILENAMES") && combined.contains("lvp_icd"),
         "CI workflow must configure VK_ICD_FILENAMES for Mesa lavapipe ICD"
     );
-
-    // Pinned ael provisioning + caching.
-    assert!(
-        combined.contains("0xff-ai/ael"),
-        "CI workflow must provision pinned ael release"
-    );
 }
 
 #[test]
-fn ci_workflow_includes_ael_and_lavapipe_smoke_checks() {
+fn ci_workflow_includes_verus_and_lavapipe_smoke_checks() {
     let (_ci_yaml, combined) = read_workflow_and_local_actions();
 
     assert!(
-        combined.contains("ael --version"),
-        "CI workflow must include an `ael --version` smoke check"
+        combined.contains("verus --version"),
+        "CI workflow must include a `verus --version` smoke check"
     );
     assert!(
         combined.contains("vulkaninfo"),
@@ -189,6 +185,100 @@ fn ci_workflow_includes_ael_and_lavapipe_smoke_checks() {
     assert!(
         combined.contains("PHYSICAL_DEVICE_TYPE_CPU"),
         "CI Vulkan smoke check must assert a CPU software Vulkan device"
+    );
+}
+
+#[test]
+fn ci_workflow_runs_pinned_verus_trust_gate_and_removes_ael() {
+    let root = repo_root();
+    let ci_yaml = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
+        .expect("read .github/workflows/ci.yml");
+    let action_yaml = fs::read_to_string(
+        root.join(".github")
+            .join("actions")
+            .join("setup-zonda-ci")
+            .join("action.yml"),
+    )
+    .expect("read .github/actions/setup-zonda-ci/action.yml");
+
+    for (name, content) in [
+        ("ci.yml", &ci_yaml),
+        ("setup-zonda-ci/action.yml", &action_yaml),
+    ] {
+        assert!(
+            !content.to_lowercase().contains("ael"),
+            "{name} must not contain any `ael` references"
+        );
+    }
+
+    assert!(
+        ci_yaml.contains("architecture-check"),
+        "ci.yml must keep the architecture-check suite"
+    );
+    assert!(
+        ci_yaml.contains("cargo test -p zonda --test acceptance_workspace_architecture"),
+        "architecture-check must run `cargo test -p zonda --test acceptance_workspace_architecture`"
+    );
+
+    assert!(
+        ci_yaml.contains("verus-trust-gate"),
+        "ci.yml must include a dedicated `verus-trust-gate` job"
+    );
+    assert!(
+        ci_yaml.contains("ubuntu-24.04"),
+        "verus-trust-gate must run on ubuntu-24.04"
+    );
+    assert!(
+        ci_yaml.contains("0.2026.11.29.f823b28"),
+        "verus-trust-gate must pin Verus 0.2026.11.29.f823b28"
+    );
+    assert!(
+        ci_yaml.contains("verus-0.2026.11.29.f823b28-x86-linux.zip"),
+        "verus-trust-gate must download the pinned Verus x86-linux release archive"
+    );
+    assert!(
+        ci_yaml.contains("1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16"),
+        "verus-trust-gate must pin the Verus archive SHA-256"
+    );
+    assert!(
+        ci_yaml.contains("sha256sum -c -"),
+        "verus-trust-gate must verify the Verus archive with sha256sum before unzipping"
+    );
+    assert!(
+        ci_yaml.contains("actions/cache"),
+        "verus-trust-gate must cache the extracted Verus release with actions/cache"
+    );
+    assert!(
+        ci_yaml.contains("VERUS_Z3_PATH"),
+        "verus-trust-gate must expose the bundled z3 via VERUS_Z3_PATH"
+    );
+    assert!(
+        ci_yaml.contains("1.100.0"),
+        "verus-trust-gate must install Rust 1.100.0 for Verus"
+    );
+    assert!(
+        ci_yaml.contains("rust-src"),
+        "verus-trust-gate must install rust-src for Verus's toolchain"
+    );
+    assert!(
+        ci_yaml.contains("verus --version"),
+        "verus-trust-gate must smoke-check `verus --version`"
+    );
+    assert!(
+        ci_yaml.contains("node .github/pdd-kit/trust-gate.mjs verus"),
+        "verus-trust-gate must run the committed trust gate for every verified crate"
+    );
+    assert!(
+        ci_yaml.contains("[package.metadata.verus]"),
+        "verus-trust-gate must discover crates declaring [package.metadata.verus]"
+    );
+    assert!(
+        ci_yaml.contains(concat!("verus", "!|", "vstd", "::")),
+        "verus-trust-gate must reject Verus code outside a [package.metadata.verus] crate"
+    );
+    assert!(
+        ci_yaml.contains("[ -n \"$crates\" ]"),
+        "verus-trust-gate must fail if no [package.metadata.verus] crates are discovered"
     );
 }
 
@@ -279,7 +369,7 @@ fn ci_workflow_enforces_supply_chain_and_security_hygiene() {
     // Downloaded artifacts must be checksum-verified before use.
     assert!(
         combined.contains("sha256sum"),
-        "CI workflow must verify downloaded FFmpeg SDK and ael binaries with sha256sum"
+        "CI workflow must verify downloaded FFmpeg SDK and Verus archives with sha256sum"
     );
 
     // No untrusted PR metadata shell interpolation.
