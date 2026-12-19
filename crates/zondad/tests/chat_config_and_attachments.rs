@@ -718,7 +718,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
     fs::write(&local_txt, &local_txt_bytes).expect("write notes.txt");
 
     {
-        let mut proj = load_project_dir(&canonical_project).expect("load project");
+        let (_, mut proj) = load_project_dir(&canonical_project).expect("load project");
         let media = import_image_copy(&canonical_project, &smart_src, "media-hero", None)
             .expect("import smart media");
         proj.media.insert(media.id.clone(), media);
@@ -1006,7 +1006,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             .expect("create escaping symlink in docs/");
 
         // Register the escaping CopyDoc in zonda.json on disk.
-        let mut proj = load_project_dir(&canonical_project).expect("reload project");
+        let (_, mut proj) = load_project_dir(&canonical_project).expect("reload project");
         proj.deliverables
             .get_mut("deliv-1")
             .expect("deliv-1")

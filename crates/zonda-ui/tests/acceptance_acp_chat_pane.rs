@@ -225,6 +225,7 @@ fn persist_prior_chat_thread(project_dir: &Path) {
         project_dir: project_dir.to_string_lossy().into_owned(),
         profile: ChatAgentProfile::Mock,
         title: Some("Prior QA Thread".to_string()),
+        preferences: Default::default(),
         created_at: "2026-12-16T00:00:00Z".to_string(),
         updated_at: "2026-12-16T00:01:00Z".to_string(),
         turns: vec![ChatTurn {
@@ -241,6 +242,7 @@ fn persist_prior_chat_thread(project_dir: &Path) {
                 raw_input: Some(json!({ "turn": 1 })),
                 raw_output: Some(json!({ "ok": true })),
             }],
+            attachments: Vec::new(),
             status: ChatTurnStatus::Completed,
             stop_reason: Some(ChatStopReason::EndTurn),
             error: None,
@@ -646,6 +648,7 @@ fn chat_pane_state_streaming_reducer_dedup_step_toggles_and_payload_formatting()
         project_dir: project_dir.to_string_lossy().into_owned(),
         profile: ChatAgentProfile::Mock,
         title: Some("QA Thread".to_string()),
+        preferences: Default::default(),
         created_at: "2026-12-16T00:00:00Z".to_string(),
         updated_at: "2026-12-16T00:00:00Z".to_string(),
         turns: Vec::new(),
