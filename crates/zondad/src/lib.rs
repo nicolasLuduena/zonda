@@ -26,6 +26,7 @@ pub mod registry;
 pub mod security;
 pub mod server;
 mod time;
+pub(crate) mod tx_commit;
 
 pub use chat::ChatManager;
 pub use client::{DaemonClient, WsEventStream, find_zondad_binary};
