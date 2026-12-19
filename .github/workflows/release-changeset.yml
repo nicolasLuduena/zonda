@@ -21,9 +21,13 @@ concurrency:
 
 jobs:
   prepare-release:
-    name: Consume changesets and open/update Release PR
+    name: Prepare Release PR or Tag Merged Release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      should_publish: ${{ steps.tag.outputs.should_publish || 'false' }}
+      tag_version: ${{ steps.tag.outputs.tag_version || '' }}
+      tag_ref: ${{ steps.tag.outputs.tag_ref || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,12 +131,7 @@ jobs:
             echo "---"
             echo "This PR is automatically updated as changesets merge into \`main\`."
             echo ""
-            echo "After merging this PR to \`main\`, push tag \`v${VERSION}\` to build and publish the signed Windows release:"
-            echo ""
-            echo "\`\`\`bash"
-            echo "git checkout main && git pull"
-            echo "git tag v${VERSION} && git push origin v${VERSION}"
-            echo "\`\`\`"
+            echo "Merging this PR into \`main\` automatically creates tag \`v${VERSION}\` and builds & publishes the signed Windows release."
           } > "${BODY_FILE}"
 
           EXISTING_PR="$(gh pr list --head "${BRANCH}" --base main --state open --json number --jq '.[0].number // empty')"
@@ -151,3 +150,57 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Tag merged release on main when untagged
+        id: tag
+        if: steps.detect.outputs.has_changesets == 'false' && github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("Cargo.toml").read_text(); print(re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", t).group(1))')"
+          TAG="v${VERSION}"
+
+          if ! python3 scripts/release-changeset.py notes "${VERSION}" >/dev/null 2>&1; then
+            echo "No CHANGELOG.md section for ${VERSION}; skipping automatic tag."
+            echo "should_publish=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "Tag ${TAG} already exists on origin; skipping automatic tag."
+            echo "should_publish=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          SHA="$(git rev-parse HEAD)"
+          TAG_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Creating annotated tag ${TAG} at ${SHA}"
+          TAG_OBJ_SHA="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/tags" \
+            -f tag="${TAG}" \
+            -f message="Release ${TAG}" \
+            -f object="${SHA}" \
+            -f type="commit" \
+            -f "tagger[name]=github-actions[bot]" \
+            -f "tagger[email]=41898282+github-actions[bot]@users.noreply.github.com" \
+            -f "tagger[date]=${TAG_DATE}" \
+            --jq '.sha')"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" \
+            -f sha="${TAG_OBJ_SHA}" >/dev/null
+
+          echo "should_publish=true" >> "${GITHUB_OUTPUT}"
+          echo "tag_version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag_ref=refs/tags/${TAG}" >> "${GITHUB_OUTPUT}"
+
+  publish-release:
+    name: Build and Publish Signed Windows Release
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_publish == 'true'
+    uses: ./.github/workflows/windows-bundle.yml
+    with:
+      version: ${{ needs.prepare-release.outputs.tag_version }}
+      ref: ${{ needs.prepare-release.outputs.tag_ref }}
+      publish_release: true
+    secrets: inherit
