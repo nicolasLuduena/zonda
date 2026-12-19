@@ -652,3 +652,34 @@ transcript-err-stale-project = El proyecto activo cambió antes de poder enviar 
 # Top bar history entry and dismissible error banner
 history-open-button = Historial
 error-banner-dismiss = Descartar
+
+# Issue #111 controles del compositor de chat, adjuntos, medios/copia de documentos y búsqueda en transcripción
+chat-attach-button = + Adjuntar
+chat-attach-tooltip = Adjuntar archivos o medios del proyecto
+chat-attach-browse = Examinar archivos…
+chat-attach-project-media = Medios inteligentes del proyecto
+chat-attach-project-docs = Documentos de texto del proyecto
+chat-attach-empty-project = Este proyecto aún no tiene medios inteligentes ni documentos de texto.
+chat-attach-search-placeholder = Buscar medios inteligentes y documentos de texto…
+chat-attach-chip-copy-doc = Documento de texto
+chat-attach-remove-tooltip = Quitar adjunto
+chat-attach-drop-hint = Suelta archivos aquí para adjuntar
+chat-model-label = Modelo
+chat-model-tooltip = Elige el modelo para este hilo
+chat-effort-label = Esfuerzo
+chat-effort-tooltip = Elige cuánto razonamiento dedica el modelo
+chat-mode-label = Modo
+chat-mode-tooltip = Elige cómo pide permiso el agente antes de actuar
+chat-mode-fallback-ask = Preguntar primero
+chat-mode-fallback-auto-approve = Aprobar automáticamente
+media-browse-button = Examinar…
+copy-doc-preview-btn = Vista previa
+copy-doc-edit-btn = Editar
+copy-doc-preview-tooltip = Mostrar el Markdown renderizado
+copy-doc-edit-tooltip = Editar el código Markdown
+copy-doc-preview-aria-label = Vista previa de Markdown
+transcript-find-label = Buscar en la transcripción
+transcript-find-placeholder = Buscar palabras…
+transcript-find-previous = Coincidencia anterior
+transcript-find-next = Coincidencia siguiente
+transcript-find-close = Cerrar búsqueda

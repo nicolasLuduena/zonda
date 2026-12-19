@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use rune::{El, ScrollSpec, Spring, Tx, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Spring, Tx, col, el, row, text};
+use rune_kit_core::{
+    Button, CalloutVariant, Checkbox, ControlSize, Kit, ListRow, Progress, ScrollBar,
+};
 use zonda_doc::{
     CompositionKind, EXPORTS_DIR_NAME, ExportFormat, Project, validate_no_traversal,
     verify_existing_child_within_root,
@@ -13,6 +16,10 @@ use zonda_media::{ExportJobProgress, ExportJobState};
 use crate::brand_presets::sanitize_key_segment;
 use crate::daemon::ExportJobRecord;
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::kit::{
+    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
+    zonda_kit, zonda_scroll_bar_style,
+};
 use crate::theme::DirectionCTheme;
 
 /// Maximum tracked Export Jobs retained in the UI drawer state per open project.
@@ -20,6 +27,19 @@ pub const MAX_TRACKED_EXPORT_JOBS: usize = 64;
 
 const DRAWER_WIDTH: f32 = 440.0;
 const PROGRESS_TRACK_W: f32 = 360.0;
+
+fn ellipsize_button(button: Button, label: String, color: Option<Color>) -> Button {
+    button.label_with(move |font, ink| {
+        text(label)
+            .min_w(0.0)
+            .truncate()
+            .font(font)
+            .color(match color {
+                Some(color) => color,
+                None => ink,
+            })
+    })
+}
 
 /// Coarse export compatibility kind derived from a Composition's body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -646,43 +666,30 @@ pub fn view_export_trigger_button<S: 'static>(
     has_deliverables: bool,
     on_press: fn(&mut S, &mut Tx),
 ) -> El {
+    let kit = zonda_kit(&theme);
     let label = catalog.lookup("export-open-button");
     let tooltip = catalog.lookup("export-open-tooltip");
     // Amber marks the next thing worth doing; with nothing to export yet, that is not Export.
-    let (fill, hover, ink) = if has_deliverables {
-        (
-            theme.accent_amber,
-            theme.accent_amber_hover,
-            theme.accent_amber_ink,
-        )
+    let base = if has_deliverables {
+        zonda_button_primary(label.clone(), &kit)
     } else {
-        (
-            theme.bg_surface_raised,
-            theme.bg_surface_hover,
-            theme.text_secondary,
-        )
+        zonda_button_secondary(label.clone(), &kit)
+    };
+    let ink = if has_deliverables {
+        theme.accent_amber_ink
+    } else {
+        theme.text_secondary
     };
 
-    el().key("btn-open-export-drawer")
-        .role("button")
-        .label(label.clone())
+    ellipsize_button(base, label, Some(ink))
+        .control_size(ControlSize::Regular)
         .help(tooltip)
-        .focusable(true)
-        .focus_selected(drawer_open)
-        .h(26.0)
-        .px(12.0)
-        .fill(fill)
-        .hover_fill(hover)
-        .center()
-        .motion(Spring::NONE)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_press(s, tx);
         })
-        .child(
-            text(label)
-                .font(DirectionCTheme::sans(12.0, 600.0))
-                .color(ink),
-        )
+        .build(&kit)
+        .key("btn-open-export-drawer")
+        .focus_selected(drawer_open)
 }
 
 /// Renders the right-anchored modal Studio Export drawer overlay (`export-drawer-backdrop` /
@@ -691,11 +698,40 @@ pub fn view_export_drawer<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: ExportDrawerCallbacks<S>,
 ) -> El {
+    let kit = zonda_kit(&vm.theme);
+    let mut overlays = Vec::new();
+    let _ = view_export_drawer_with_overlays(vm, cb, &kit, &mut overlays);
+    match overlays.into_iter().next() {
+        Some(overlay) => overlay,
+        None => el().size(0.0, 0.0).a11y_hidden(),
+    }
+}
+
+/// Renders the Studio Export drawer against an existing `Kit` (and collects any overlay elements
+/// for `shell.rs` to mount at the root).
+pub(crate) fn view_export_drawer_with_overlays<S: 'static>(
+    vm: &ExportDrawerViewModel<'_>,
+    cb: ExportDrawerCallbacks<S>,
+    kit: &Kit,
+    overlays: &mut Vec<El>,
+) -> El {
     let t = vm.theme;
     let title = vm.catalog.lookup("export-drawer-title");
     let close_label = vm.catalog.lookup("export-drawer-close");
 
     let on_close_btn = cb.on_close;
+    let close_btn = ellipsize_button(
+        zonda_button_quiet(close_label.clone(), kit),
+        close_label,
+        Some(t.text_secondary),
+    )
+    .control_size(ControlSize::Regular)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        on_close_btn(s, tx);
+    })
+    .build(kit)
+    .key("btn-close-export-drawer");
+
     let header = row()
         .key("export-drawer-header")
         .w_full()
@@ -713,26 +749,7 @@ pub fn view_export_drawer<S: 'static>(
                 .font(DirectionCTheme::sans(12.5, 600.0))
                 .color(t.text_primary),
         )
-        .child(
-            el().key("btn-close-export-drawer")
-                .role("button")
-                .label(close_label.clone())
-                .focusable(true)
-                .h(26.0)
-                .px(8.0)
-                .fill(t.bg_surface)
-                .hover_fill(t.bg_surface_hover)
-                .center()
-                .motion(Spring::NONE)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    on_close_btn(s, tx);
-                })
-                .child(
-                    text(close_label)
-                        .font(DirectionCTheme::sans(11.5, 500.0))
-                        .color(t.text_secondary),
-                ),
-        );
+        .child(close_btn);
 
     let mut scroll_body = col()
         .key("export-drawer-scroll")
@@ -745,56 +762,35 @@ pub fn view_export_drawer<S: 'static>(
         .gap(14.0);
 
     if let Some(err) = vm.error_message {
-        scroll_body = scroll_body.child(
-            el().key("export-drawer-error-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .fill(t.status_error_soft)
-                .child(
-                    text(err.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(12.0, 400.0))
-                        .color(t.text_primary),
-                ),
-        );
+        scroll_body = scroll_body.child(zonda_callout_banner(
+            "export-drawer-error-banner",
+            CalloutVariant::Danger,
+            err.to_string(),
+            kit,
+        ));
     }
 
     scroll_body = scroll_body
-        .child(view_deliverables_section(vm, &cb))
-        .child(view_profile_section(vm, &cb))
-        .child(view_start_export_bar(vm, &cb));
+        .child(view_deliverables_section(vm, &cb, kit))
+        .child(view_profile_section(vm, &cb, kit))
+        .child(view_start_export_bar(vm, &cb, kit));
 
     if let Some(outcome) = vm.state.reveal_outcome() {
-        let (fill, is_failed) = match outcome {
-            RevealStatus::Ready(_) => (t.status_ok_soft, false),
-            RevealStatus::Failed(_) => (t.status_error_soft, true),
-        };
-        let mut status_text = text(outcome.message().to_string())
-            .w_full()
-            .min_w(0.0)
-            .font(DirectionCTheme::sans(11.5, 400.0))
-            .color(t.text_primary);
-        status_text = if is_failed {
-            status_text.wrap()
+        let variant = if outcome.is_failed() {
+            CalloutVariant::Danger
         } else {
-            status_text.truncate()
+            CalloutVariant::Success
         };
-        scroll_body = scroll_body.child(
-            el().key("export-reveal-status")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .fill(fill)
-                .child(status_text),
-        );
+        scroll_body = scroll_body.child(zonda_callout_banner(
+            "export-reveal-status",
+            variant,
+            outcome.message().to_string(),
+            kit,
+        ));
     }
 
-    scroll_body = scroll_body.child(view_jobs_section(vm, &cb));
+    scroll_body = scroll_body.child(view_jobs_section(vm, &cb, kit));
+    let scroll_body = scroll_body.scroll_bar_styled(zonda_scroll_bar_style(kit, &t));
 
     let panel = col()
         .key("export-drawer-panel")
@@ -812,7 +808,7 @@ pub fn view_export_drawer<S: 'static>(
         .child(scroll_body);
 
     let on_close_backdrop = cb.on_close;
-    row()
+    let overlay = row()
         .key("export-drawer-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
@@ -827,12 +823,15 @@ pub fn view_export_drawer<S: 'static>(
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_close_backdrop(s, tx);
         })
-        .child(panel)
+        .child(panel);
+    overlays.push(overlay);
+    el().size(0.0, 0.0).a11y_hidden()
 }
 
 fn view_deliverables_section<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: &ExportDrawerCallbacks<S>,
+    kit: &Kit,
 ) -> El {
     let t = vm.theme;
     let heading = vm.catalog.lookup("export-deliverables-heading");
@@ -858,26 +857,19 @@ fn view_deliverables_section<S: 'static>(
         && !project.deliverables.is_empty()
     {
         let on_select_all = cb.on_select_all;
-        header_row = header_row.child(
-            el().key("btn-export-select-all")
-                .role("button")
-                .label(select_all_label.clone())
-                .focusable(true)
-                .h(24.0)
-                .px(8.0)
-                .fill(t.bg_surface)
-                .hover_fill(t.bg_surface_hover)
-                .center()
-                .motion(Spring::NONE)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    on_select_all(s, tx);
-                })
-                .child(
-                    text(select_all_label)
-                        .font(DirectionCTheme::sans(11.5, 500.0))
-                        .color(t.text_secondary),
-                ),
-        );
+        let select_all_btn = ellipsize_button(
+            zonda_button_quiet(select_all_label.clone(), kit),
+            select_all_label,
+            Some(t.text_secondary),
+        )
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            on_select_all(s, tx);
+        })
+        .build(kit)
+        .key("btn-export-select-all")
+        .shrink();
+        header_row = header_row.child(select_all_btn);
     }
 
     let section = col()
@@ -937,90 +929,75 @@ fn view_deliverables_section<S: 'static>(
 
         let toggle_id = deliv_id.clone();
         let on_toggle = cb.on_toggle_deliverable;
-        let check_btn = el()
-            .key(deliverable_check_key(deliv_id))
-            .role("checkbox")
+        let check_btn = Checkbox::new(is_selected)
             .label(deliv.name.clone())
-            .focusable(true)
-            .focus_selected(is_selected)
-            .size(24.0, 24.0)
-            .fill(if is_selected {
-                t.bg_surface_raised
-            } else {
-                t.bg_input
-            })
-            .hover_fill(t.bg_surface_hover)
-            .center()
-            .motion(Spring::NONE)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
+            .hide_label()
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                 on_toggle(s, toggle_id.clone(), tx);
             })
-            .child(
-                text(if is_selected { "x" } else { "" })
-                    .font(DirectionCTheme::mono_tabular(11.0, 700.0))
-                    .color(t.accent_amber),
-            );
+            .build(kit)
+            .key(deliverable_check_key(deliv_id));
 
         let focus_id = deliv_id.clone();
         let on_focus = cb.on_focus_deliverable;
-        let item_btn = row()
+        let deliv_name = deliv.name.clone();
+        let badges_key = format!("export-deliv-badges-{}", sanitize_key_segment(deliv_id));
+        let item_row = ListRow::new(deliv.name.clone())
             .key(deliverable_item_key(deliv_id))
-            .role("button")
-            .label(deliv.name.clone())
-            .focusable(true)
-            .focus_selected(is_focused)
-            .grow(1.0)
-            .min_w(0.0)
-            .h(28.0)
-            .px(8.0)
+            .control_size(ControlSize::Small)
+            .selected(is_focused)
+            .title_with(move |_font, _ink| {
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(deliv_name)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(
+                                12.0,
+                                if is_focused { 600.0 } else { 500.0 },
+                            ))
+                            .color(if is_focused {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            }),
+                    )
+                    .child(
+                        row()
+                            .key(badges_key)
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                text(kind_label)
+                                    .font(DirectionCTheme::sans(11.0, 500.0))
+                                    .color(if is_timed {
+                                        t.accent_rose
+                                    } else {
+                                        t.status_ok
+                                    }),
+                            )
+                            .child(
+                                text(profile_badge)
+                                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                                    .color(t.text_muted),
+                            ),
+                    )
+            })
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                on_focus(s, focus_id.clone(), tx);
+            })
+            .build(kit)
             .fill(if is_focused {
                 t.bg_surface_raised
             } else {
                 t.bg_surface
-            })
-            .hover_fill(t.bg_surface_hover)
-            .items_center()
-            .justify_between()
-            .gap(8.0)
-            .motion(Spring::NONE)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                on_focus(s, focus_id.clone(), tx);
-            })
-            .child(
-                text(deliv.name.clone())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate()
-                    .font(DirectionCTheme::sans(
-                        12.0,
-                        if is_focused { 600.0 } else { 500.0 },
-                    ))
-                    .color(if is_focused {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-            )
-            .child(
-                row()
-                    .key(format!("export-deliv-badges-{}", sanitize_key_segment(deliv_id)))
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        text(kind_label)
-                            .font(DirectionCTheme::sans(11.0, 500.0))
-                            .color(if is_timed {
-                                t.accent_rose
-                            } else {
-                                t.status_ok
-                            }),
-                    )
-                    .child(
-                        text(profile_badge)
-                            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                            .color(t.text_muted),
-                    ),
-            );
+            });
 
         list = list.child(
             row()
@@ -1030,7 +1007,7 @@ fn view_deliverables_section<S: 'static>(
                 .items_center()
                 .gap(4.0)
                 .child(check_btn)
-                .child(item_btn),
+                .child(col().grow(1.0).shrink().min_w(0.0).child(item_row)),
         );
     }
 
@@ -1042,6 +1019,7 @@ fn view_deliverables_section<S: 'static>(
 fn view_profile_section<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: &ExportDrawerCallbacks<S>,
+    kit: &Kit,
 ) -> El {
     let t = vm.theme;
     let heading = vm.catalog.lookup("export-profile-heading");
@@ -1093,41 +1071,27 @@ fn view_profile_section<S: 'static>(
         }
         let deliv_id_owned = focused_id.to_string();
         let on_select = cb.on_select_profile;
+        let base = if is_selected {
+            zonda_button_secondary(label.clone(), kit)
+        } else {
+            zonda_button_quiet(label.clone(), kit)
+        };
+        let ink = if is_selected {
+            t.accent_amber
+        } else {
+            t.text_secondary
+        };
 
         segments = segments.child(
-            el().key(profile.element_key())
-                .role("button")
-                .label(label.clone())
-                .focusable(true)
-                .focus_selected(is_selected)
-                .min_w(0.0)
-                .h(26.0)
-                .px(10.0)
-                .fill(if is_selected {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_surface
-                })
-                .hover_fill(t.bg_surface_hover)
-                .center()
-                .motion(Spring::NONE)
+            ellipsize_button(base, label, Some(ink))
+                .control_size(ControlSize::Regular)
+                .pressed(is_selected)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     on_select(s, deliv_id_owned.clone(), profile, tx);
                 })
-                .child(
-                    text(label)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(
-                            11.5,
-                            if is_selected { 600.0 } else { 500.0 },
-                        ))
-                        .color(if is_selected {
-                            t.accent_amber
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
+                .build(kit)
+                .key(profile.element_key())
+                .min_w(0.0),
         );
     }
 
@@ -1150,6 +1114,7 @@ fn view_profile_section<S: 'static>(
 fn view_start_export_bar<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: &ExportDrawerCallbacks<S>,
+    kit: &Kit,
 ) -> El {
     let t = vm.theme;
     let selected_count = vm
@@ -1166,40 +1131,28 @@ fn view_start_export_bar<S: 'static>(
     };
 
     let on_start = cb.on_start_export;
-    el().key("btn-start-export")
-        .role("button")
-        .label(label.clone())
-        .focusable(can_start)
-        .w_full()
-        .h(28.0)
-        .px(12.0)
-        .fill(if can_start {
-            t.accent_amber
-        } else {
-            t.bg_surface
-        })
-        .hover_fill(if can_start {
-            t.accent_amber_hover
-        } else {
-            t.bg_surface
-        })
-        .center()
-        .motion(Spring::NONE)
+    let base = if can_start {
+        zonda_button_primary(label.clone(), kit)
+    } else {
+        zonda_button_quiet(label.clone(), kit).disabled(true)
+    };
+    let ink = if can_start {
+        t.accent_amber_ink
+    } else {
+        t.text_muted
+    };
+
+    ellipsize_button(base, label, Some(ink))
+        .control_size(ControlSize::Large)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             if can_start {
                 on_start(s, tx);
             }
         })
-        .child(
-            text(label)
-                .truncate()
-                .font(DirectionCTheme::sans(12.0, 600.0))
-                .color(if can_start {
-                    t.accent_amber_ink
-                } else {
-                    t.text_muted
-                }),
-        )
+        .build(kit)
+        .key("btn-start-export")
+        .w_full()
+        .min_w(0.0)
 }
 
 /// Export jobs as plain rows: name, format and state word, then progress with its bar, then the
@@ -1207,6 +1160,7 @@ fn view_start_export_bar<S: 'static>(
 fn view_jobs_section<S: 'static>(
     vm: &ExportDrawerViewModel<'_>,
     cb: &ExportDrawerCallbacks<S>,
+    kit: &Kit,
 ) -> El {
     let t = vm.theme;
     let heading = vm.catalog.lookup("export-jobs-heading");
@@ -1264,7 +1218,6 @@ fn view_jobs_section<S: 'static>(
             ExportJobState::Queued | ExportJobState::Running => t.accent_amber,
         };
 
-        let bar_fill_w = (PROGRESS_TRACK_W * (f32::from(pct) / 100.0)).clamp(0.0, PROGRESS_TRACK_W);
         let format_tag = job.format.extension().to_uppercase();
 
         let top_row = row()
@@ -1314,39 +1267,27 @@ fn view_jobs_section<S: 'static>(
         if !job.progress.is_terminal() {
             let job_id_cancel = job.job_id.clone();
             let on_cancel = cb.on_cancel_job;
-            progress_row = progress_row.child(
-                el().key(format!("btn-cancel-export-job-{idx}"))
-                    .role("button")
-                    .label(cancel_label.clone())
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .fill(t.bg_surface)
-                    .hover_fill(t.bg_surface_hover)
-                    .center()
-                    .motion(Spring::NONE)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        on_cancel(s, job_id_cancel.clone(), tx);
-                    })
-                    .child(
-                        text(cancel_label.clone())
-                            .font(DirectionCTheme::sans(11.5, 500.0))
-                            .color(t.text_secondary),
-                    ),
-            );
+            let cancel_btn = ellipsize_button(
+                zonda_button_quiet(cancel_label.clone(), kit),
+                cancel_label.clone(),
+                Some(t.text_secondary),
+            )
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                on_cancel(s, job_id_cancel.clone(), tx);
+            })
+            .build(kit)
+            .key(format!("btn-cancel-export-job-{idx}"));
+            progress_row = progress_row.child(cancel_btn);
         }
 
-        let progress_bar = el()
+        let progress_bar = Progress::new(Some(f32::from(pct) / 100.0))
+            .height(5.0)
+            .color(state_color)
+            .track_color(t.bg_input)
+            .build(kit)
             .key(format!("export-job-bar-{idx}"))
-            .w(PROGRESS_TRACK_W)
-            .h(5.0)
-            .fill(t.bg_input)
-            .clip_rounded(0.0)
-            .child(
-                el().w(bar_fill_w)
-                    .h(5.0)
-                    .fill(state_color),
-            );
+            .w(PROGRESS_TRACK_W);
 
         let mut card = col()
             .key(format!("export-job-card-{idx}"))
@@ -1378,65 +1319,45 @@ fn view_jobs_section<S: 'static>(
                     format!("btn-reveal-export-output-{idx}-{path_idx}")
                 };
 
-                card = card.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            text(display_path)
-                                .key(path_key)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                                .color(t.text_secondary),
-                        )
-                        .child(
-                            el().key(btn_key)
-                                .role("button")
-                                .label(reveal_label.clone())
-                                .focusable(true)
-                                .h(24.0)
-                                .px(8.0)
-                                .fill(t.bg_surface)
-                                .hover_fill(t.bg_surface_hover)
-                                .center()
-                                .motion(Spring::NONE)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    on_reveal(s, raw_target.clone(), tx);
-                                })
-                                .child(
-                                    text(reveal_label.clone())
-                                        .font(DirectionCTheme::sans(11.5, 500.0))
-                                        .color(t.text_secondary),
-                                ),
-                        ),
-                );
+                let row_title = display_path.clone();
+                let reveal_btn = ellipsize_button(
+                    zonda_button_quiet(reveal_label.clone(), kit),
+                    reveal_label.clone(),
+                    Some(t.text_secondary),
+                )
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    on_reveal(s, raw_target.clone(), tx);
+                })
+                .build(kit)
+                .key(btn_key);
+
+                let output_row = ListRow::new(display_path)
+                    .control_size(ControlSize::Small)
+                    .title_with(move |_font, _ink| {
+                        text(row_title)
+                            .key(path_key)
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                            .color(t.text_secondary)
+                    })
+                    .trailing(reveal_btn)
+                    .build(kit);
+                card = card.child(output_row);
             }
         }
 
         if job.progress.state == ExportJobState::Failed
             && let Some(err_msg) = job.progress.error.as_deref()
         {
-            card = card.child(
-                el().key(format!("export-job-error-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .px(10.0)
-                    .py(8.0)
-                    .fill(t.status_error_soft)
-                    .child(
-                        text(err_msg.to_string())
-                            .w_full()
-                            .min_w(0.0)
-                            .wrap()
-                            .font(DirectionCTheme::sans(11.5, 400.0))
-                            .color(t.text_primary),
-                    ),
-            );
+            card = card.child(zonda_callout_banner(
+                format!("export-job-error-{idx}"),
+                CalloutVariant::Danger,
+                err_msg.to_string(),
+                kit,
+            ));
         }
 
         list = list.child(card);

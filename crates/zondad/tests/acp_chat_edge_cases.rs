@@ -1,17 +1,41 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use serde_json::json;
 use tempfile::TempDir;
 use zonda_acp::{
     AgentEvent, AgentProfileKind, ChatStore, ChatTurn, DEFAULT_MAX_TURNS_PER_THREAD, StopReason,
     TurnStatus, find_mock_acp_binary,
 };
 use zondad::{
-    ChatPromptRequest, ChatStartRequest, DaemonClient, DaemonConfig, DaemonError, DocumentMirror,
-    WsServerMessage, start_daemon,
+    ChatAttachmentInput, ChatPromptRequest, ChatSetConfigRequest, ChatStartRequest, DaemonClient,
+    DaemonConfig, DaemonError, DocumentMirror, WsServerMessage, start_daemon,
 };
+
+fn send_raw_http(port: u16, raw_request: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    stream
+        .write_all(raw_request.as_bytes())
+        .expect("write raw request");
+    stream.flush().expect("flush");
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let status_line = response.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("expected HTTP status line, got raw response:\n{response}"));
+    (status_code, response)
+}
 
 fn ensure_mock_acp_binary() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -88,6 +112,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             project_dir: proj_a.project_dir.clone(),
             thread_id: "dup-thread".to_string(),
             prompt: "   \n\t ".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -134,6 +159,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             project_dir: proj_b.project_dir.clone(),
             thread_id: "thread-b".to_string(),
             prompt: "Work on project B".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -173,6 +199,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             project_dir: proj_a.project_dir.clone(),
             thread_id: "dup-thread".to_string(),
             prompt: "[malformed]".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -211,6 +238,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             project_dir: proj_a.project_dir.clone(),
             thread_id: "dup-thread".to_string(),
             prompt: "Recovered turn".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -254,6 +282,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             project_dir: proj_a.project_dir.clone(),
             thread_id: "dup-thread".to_string(),
             prompt: "[slow] Active turn".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -270,6 +299,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             project_dir: proj_a.project_dir.clone(),
             thread_id: "dup-thread".to_string(),
             prompt: "Overlapping prompt".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -356,6 +386,7 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
             assistant_text: "a".to_string(),
             thought_text: None,
             steps: Vec::new(),
+            attachments: Vec::new(),
             status: TurnStatus::Completed,
             stop_reason: Some(StopReason::EndTurn),
             error: None,
@@ -372,6 +403,7 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
             project_dir: proj.project_dir.clone(),
             thread_id: "full-thread".to_string(),
             prompt: "one turn too many".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -402,6 +434,7 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
             project_dir: proj.project_dir.clone(),
             thread_id: "rollback-thread".to_string(),
             prompt: "should roll back".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -469,6 +502,7 @@ async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_
             project_dir: proj.project_dir.clone(),
             thread_id: "respawn-thread".to_string(),
             prompt: "[exit-after-turn] Turn 1".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -504,6 +538,7 @@ async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_
             project_dir: proj.project_dir.clone(),
             thread_id: "respawn-thread".to_string(),
             prompt: "Turn 2 after idle crash".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -537,6 +572,7 @@ async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_
             project_dir: proj.project_dir.clone(),
             thread_id: "respawn-thread".to_string(),
             prompt: "[hang-ignore-cancel]".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -634,6 +670,7 @@ async fn remaining_file_budget_counts_step_payloads_and_persists_truncated_faile
             assistant_text: filler.clone(),
             thought_text: None,
             steps: Vec::new(),
+            attachments: Vec::new(),
             status: TurnStatus::Completed,
             stop_reason: Some(StopReason::EndTurn),
             error: None,
@@ -648,6 +685,7 @@ async fn remaining_file_budget_counts_step_payloads_and_persists_truncated_faile
             project_dir: proj.project_dir.clone(),
             thread_id: "budget-thread".to_string(),
             prompt: "[huge-step]".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,
@@ -689,5 +727,559 @@ async fn remaining_file_budget_counts_step_payloads_and_persists_truncated_faile
     assert!(last.error.is_some());
 
     ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn failed_set_config_during_active_turn_preserves_runtime_and_persisted_profile() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Profile Guard", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+    let mut ws = client
+        .connect_ws(Some(&proj_path))
+        .await
+        .expect("connect WS");
+    let _ = ws.next_message().await;
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("profile-guard".to_string()),
+            title: None,
+            program: Some(mock_bin_str.clone()),
+            args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+        })
+        .await
+        .expect("start profile-guard thread");
+
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "profile-guard".to_string(),
+            prompt: "[slow] active turn".to_string(),
+            attachments: Vec::new(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("start slow turn");
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws.next_message())
+        .await
+        .expect("slow turn event timeout")
+        .expect("ws open")
+        .expect("ws decode");
+
+    // A profile-changing set_config that would respawn the session must return 409 while the
+    // active turn runs, without mutating runtime.profile (poisoned program would break respawn).
+    let conflict = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "profile-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: Some(AgentProfileKind::Mock),
+            program: Some("/nonexistent/poisoned-profile-acp".to_string()),
+            args: None,
+        })
+        .await
+        .expect_err("active turn must reject profile respawn with 409");
+    assert!(
+        matches!(conflict, DaemonError::HttpStatus { status: 409, .. }),
+        "expected 409 TurnInProgress, got: {conflict:?}"
+    );
+
+    let persisted = client
+        .get_chat_thread(&proj_path, "profile-guard")
+        .await
+        .expect("reload thread");
+    assert_eq!(persisted.thread.profile, AgentProfileKind::Mock);
+
+    let cancel = client
+        .cancel_chat_turn(&proj_path, "profile-guard")
+        .await
+        .expect("cancel slow turn");
+    assert!(cancel.cancelled);
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("cancel ws timeout")
+            .expect("ws open")
+            .expect("ws decode");
+        if matches!(
+            msg,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted {
+                    stop_reason: StopReason::Cancelled
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    // Force the cached ACP child to exit while idle, then verify the next prompt respawns with
+    // the original unpoisoned runtime profile and succeeds.
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "profile-guard".to_string(),
+            prompt: "[exit-after-turn]".to_string(),
+            attachments: Vec::new(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("send exit-after-turn");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("exit-after-turn ws timeout")
+            .expect("ws open")
+            .expect("ws decode");
+        if matches!(
+            msg,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted {
+                    stop_reason: StopReason::EndTurn
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "profile-guard".to_string(),
+            prompt: "respawn after profile guard".to_string(),
+            attachments: Vec::new(),
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("respawn must use original unpoisoned runtime profile");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("respawn ws timeout")
+            .expect("ws open")
+            .expect("ws decode");
+        match msg {
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnCompleted {
+                    stop_reason: StopReason::EndTurn,
+                },
+                ..
+            } => break,
+            WsServerMessage::AgentEvent {
+                event: AgentEvent::TurnFailed { error },
+                ..
+            } => panic!("respawn used poisoned runtime profile: {error}"),
+            _ => {}
+        }
+    }
+
+    ws.close().await.expect("close ws");
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn attachment_preflight_rejects_aggregate_over_16mib_with_413_and_leaf_symlink_with_400() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Preflight Guard", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("preflight-thread".to_string()),
+            title: None,
+            program: Some(mock_bin_str),
+            args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+        })
+        .await
+        .expect("start preflight thread");
+
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch).expect("create scratch");
+    // Sparse 4 MiB PNGs: metadata size triggers base64 expansion preflight without allocating
+    // 12 × 4 MiB of file contents or ~64 MiB of transient base64 strings.
+    let mut oversized_attachments = Vec::new();
+    for index in 0..12u32 {
+        let path = scratch.join(format!("sparse-{index}.png"));
+        let file = fs::File::create(&path).expect("create sparse png");
+        file.set_len(4 * 1024 * 1024).expect("set sparse length");
+        oversized_attachments.push(ChatAttachmentInput::LocalFile {
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+
+    let oversized_err = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "preflight-thread".to_string(),
+            prompt: "aggregate preflight".to_string(),
+            attachments: oversized_attachments,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect_err("aggregate >16 MiB attachment payload must be rejected");
+    assert!(
+        matches!(
+            oversized_err,
+            DaemonError::HttpStatus { status: 413, .. }
+        ),
+        "expected HTTP 413 MessageTooLarge, got: {oversized_err:?}"
+    );
+
+    let rolled_back = client
+        .get_chat_thread(&proj_path, "preflight-thread")
+        .await
+        .expect("reload preflight thread");
+    assert!(
+        rolled_back.thread.turns.is_empty(),
+        "preflight rejection must roll back the saved Running turn"
+    );
+
+    #[cfg(unix)]
+    {
+        let real = scratch.join("real-notes.txt");
+        fs::write(&real, "must not be reachable via leaf symlink").expect("write real file");
+        let leaf_link = scratch.join("leaf-link.txt");
+        std::os::unix::fs::symlink(&real, &leaf_link).expect("create leaf symlink");
+        let symlink_err = client
+            .send_chat_prompt(&ChatPromptRequest {
+                project_dir: proj.project_dir.clone(),
+                thread_id: "preflight-thread".to_string(),
+                prompt: "symlink leaf".to_string(),
+                attachments: vec![ChatAttachmentInput::LocalFile {
+                    path: leaf_link.to_string_lossy().into_owned(),
+                }],
+                profile: None,
+                program: None,
+                args: None,
+            })
+            .await
+            .expect_err("leaf symlink LocalFile must be rejected");
+        assert!(
+            matches!(symlink_err, DaemonError::HttpStatus { status: 400, .. }),
+            "expected HTTP 400 for leaf symlink, got: {symlink_err:?}"
+        );
+    }
+
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn chat_config_and_prompt_routes_reject_traversal_bad_auth_origin_and_host() {
+    let tmp = TempDir::new().expect("tempdir");
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Route Security", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let port = daemon.discovery().port;
+    let token = daemon.discovery().token.clone();
+    let traversal_dir = format!("{}/sub/../escape", tmp.path().display());
+
+    let cases = [
+        (
+            "/v1/chats/prompt",
+            json!({
+                "project_dir": proj.project_dir.clone(),
+                "thread_id": "security-thread",
+                "prompt": "hello"
+            })
+            .to_string(),
+            json!({
+                "project_dir": traversal_dir.clone(),
+                "thread_id": "security-thread",
+                "prompt": "hello"
+            })
+            .to_string(),
+        ),
+        (
+            "/v1/chats/config",
+            json!({
+                "project_dir": proj.project_dir.clone(),
+                "thread_id": "security-thread"
+            })
+            .to_string(),
+            json!({
+                "project_dir": traversal_dir.clone(),
+                "thread_id": "security-thread"
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (endpoint, valid_body, traversal_body) in &cases {
+        // Traversal project_dir -> 400 with valid auth and host.
+        let (traversal_status, traversal_resp) = send_raw_http(
+            port,
+            &format!(
+                "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{traversal_body}",
+                traversal_body.len()
+            ),
+        );
+        assert_eq!(
+            traversal_status, 400,
+            "{endpoint} traversal project_dir must return 400, got: {traversal_status}\n{traversal_resp}"
+        );
+
+        let post = |headers: &str| {
+            format!(
+                "POST {endpoint} HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
+                valid_body.len()
+            )
+        };
+
+        let (missing_auth, _) = send_raw_http(
+            port,
+            &post(&format!("Host: 127.0.0.1:{port}\r\n")),
+        );
+        assert_eq!(
+            missing_auth, 401,
+            "{endpoint} without bearer token must return 401"
+        );
+
+        let (bad_auth, _) = send_raw_http(
+            port,
+            &post(&format!(
+                "Host: 127.0.0.1:{port}\r\nAuthorization: Bearer deadbeef\r\n"
+            )),
+        );
+        assert_eq!(
+            bad_auth, 401,
+            "{endpoint} with bad bearer token must return 401"
+        );
+
+        let (foreign_origin, _) = send_raw_http(
+            port,
+            &post(&format!(
+                "Host: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\n"
+            )),
+        );
+        assert_eq!(
+            foreign_origin, 403,
+            "{endpoint} with foreign Origin must return 403"
+        );
+
+        let (bad_host, _) = send_raw_http(
+            port,
+            &post(&format!(
+                "Host: evil.example:{port}\r\nAuthorization: Bearer {token}\r\n"
+            )),
+        );
+        assert!(
+            matches!(bad_host, 400 | 403),
+            "{endpoint} with bad Host must return 400/403, got: {bad_host}"
+        );
+    }
+
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn failed_profile_switch_in_set_config_and_send_prompt_tears_down_respawned_session() {
+    let mock_bin = ensure_mock_acp_binary();
+    let mock_bin_str = mock_bin.to_string_lossy().into_owned();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        runtime_dir: tmp.path().join("rt"),
+        config_dir: Some(tmp.path().join("cfg")),
+        projects_dir: Some(tmp.path().join("projects")),
+    })
+    .await
+    .expect("start daemon");
+
+    let client = DaemonClient::from_discovery(daemon.discovery().clone());
+    let proj = client
+        .new_project("Rollback Guard", Some(&tmp.path().join("proj")), None, None)
+        .await
+        .expect("create project");
+    let proj_path = PathBuf::from(&proj.project_dir);
+
+    client
+        .start_chat_thread(&ChatStartRequest {
+            project_dir: proj.project_dir.clone(),
+            profile: AgentProfileKind::Mock,
+            thread_id: Some("rollback-guard".to_string()),
+            title: None,
+            program: Some(mock_bin_str.clone()),
+            args: Some(vec!["--config-mode".to_string(), "none".to_string()]),
+        })
+        .await
+        .expect("start rollback-guard thread");
+
+    let initial_cfg = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("inspect initial none config");
+    assert!(
+        initial_cfg.session_config.model_option().is_none(),
+        "initial session must expose no model option in --config-mode none"
+    );
+
+    // 1. Profile-switching set_config spawns `--config-mode full`, then fails on invalid model.
+    let err = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: Some("model".to_string()),
+            value: Some("invalid-model".to_string()),
+            fallback_permission_policy: None,
+            profile: Some(AgentProfileKind::Mock),
+            program: Some(mock_bin_str.clone()),
+            args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+        })
+        .await
+        .expect_err("invalid model on switched profile must fail");
+    assert!(
+        matches!(err, DaemonError::HttpStatus { status: 400, .. }),
+        "expected HTTP 400 InvalidConfigOption, got: {err:?}"
+    );
+
+    let after_failed_cfg = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("inspect config after failed set_config rollback");
+    assert!(
+        after_failed_cfg.session_config.model_option().is_none(),
+        "failed set_config must tear down the spawned --config-mode full session instead of leaking it"
+    );
+
+    // 2. Profile-switching send_prompt spawns `--config-mode full` (which advertises image
+    //    capability), then fails with 413 in `build_prompt_blocks` due to aggregate >16 MiB
+    //    attachments.
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch).expect("create scratch");
+    let mut oversized_attachments = Vec::new();
+    for index in 0..12u32 {
+        let path = scratch.join(format!("rollback-sparse-{index}.png"));
+        let file = fs::File::create(&path).expect("create sparse png");
+        file.set_len(4 * 1024 * 1024).expect("set sparse length");
+        oversized_attachments.push(ChatAttachmentInput::LocalFile {
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+
+    let prompt_err = client
+        .send_chat_prompt(&ChatPromptRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            prompt: "switch and fail".to_string(),
+            attachments: oversized_attachments,
+            profile: Some(AgentProfileKind::Mock),
+            program: Some(mock_bin_str),
+            args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+        })
+        .await
+        .expect_err("oversized attachments on switched profile must fail with 413");
+    assert!(
+        matches!(prompt_err, DaemonError::HttpStatus { status: 413, .. }),
+        "expected HTTP 413 MessageTooLarge, got: {prompt_err:?}"
+    );
+
+    let rolled_back_thread = client
+        .get_chat_thread(&proj_path, "rollback-guard")
+        .await
+        .expect("reload rollback-guard thread");
+    assert!(
+        rolled_back_thread.thread.turns.is_empty(),
+        "failed send_prompt must roll back the Running turn"
+    );
+
+    let after_failed_prompt = client
+        .set_chat_config(&ChatSetConfigRequest {
+            project_dir: proj.project_dir.clone(),
+            thread_id: "rollback-guard".to_string(),
+            config_id: None,
+            value: None,
+            fallback_permission_policy: None,
+            profile: None,
+            program: None,
+            args: None,
+        })
+        .await
+        .expect("inspect config after failed send_prompt rollback");
+    assert!(
+        after_failed_prompt.session_config.model_option().is_none(),
+        "failed send_prompt must tear down the spawned --config-mode full session instead of leaking it"
+    );
+
     daemon.shutdown().await.expect("shutdown daemon");
 }

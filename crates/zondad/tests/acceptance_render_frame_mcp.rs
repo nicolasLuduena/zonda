@@ -809,6 +809,7 @@ async fn e2e_mock_acp_agent_calls_render_frame_for_static_page_and_timed_video_t
             project_dir: project_str.clone(),
             thread_id: "ai3-qa-thread".to_string(),
             prompt: "[mcp-render-frame] Render static page 1 and timed tick 352800000".to_string(),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,

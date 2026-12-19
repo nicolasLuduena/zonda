@@ -93,6 +93,9 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_transcript_viewer.rs`
 - `crates/zondad/tests/acceptance_campaign_pack_e2e.rs`
 - `crates/zonda-ui/tests/acceptance_campaign_pack_ui_e2e.rs`
+- `crates/zonda-acp/tests/session_config_and_attachments.rs`
+- `crates/zondad/tests/chat_config_and_attachments.rs`
+- `crates/zonda-ui/tests/chat_composer_controls.rs`
 
 ## Threat model and adversarial checks
 

@@ -1094,6 +1094,7 @@ async fn run_campaign_pack_for_locale(
             project_dir: project_str.clone(),
             thread_id: thread_id.clone(),
             prompt: format!("[mcp-script] Build complete {locale} Campaign Pack and self-check"),
+            attachments: Vec::new(),
             profile: None,
             program: None,
             args: None,

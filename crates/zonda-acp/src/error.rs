@@ -81,6 +81,12 @@ pub enum AcpError {
     #[error("permission option `{option_id}` was not offered by the agent")]
     PermissionOptionNotOffered { option_id: String },
 
+    #[error("invalid ACP session config option: {reason}")]
+    InvalidConfigOption { reason: String },
+
+    #[error("attachment rejected: {reason}")]
+    AttachmentRejected { reason: String },
+
     #[error("`{}` exited before it was ready: {detail}", program.display())]
     AgentExited { program: PathBuf, detail: String },
 

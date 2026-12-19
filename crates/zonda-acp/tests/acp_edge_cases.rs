@@ -3,10 +3,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde_json::json;
 use tempfile::TempDir;
 use zonda_acp::{
-    AcpError, AcpLimits, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, ChatParseLimits,
-    ChatStore, ChatThread, ChatTurn, McpServerConfig, McpTransport, StopReason, TurnStatus,
+    AcpError, AcpLimits, AcpSession, AgentEvent, AgentProfile, AgentProfileKind,
+    AttachmentSourceKind, ChatAttachmentRecord, ChatParseLimits, ChatStore, ChatThread, ChatTurn,
+    McpServerConfig, McpTransport, PromptCapabilities, SessionConfigMechanism, SessionConfigState,
+    StopReason, TurnStatus, encode_attachment_from_path, path_to_file_uri,
 };
 
 fn mock_acp_bin() -> PathBuf {
@@ -234,6 +237,7 @@ fn chat_store_enforces_schema_version_id_match_turn_cap_delete_and_dir_symlinks(
             assistant_text: "ok".to_string(),
             thought_text: None,
             steps: Vec::new(),
+            attachments: Vec::new(),
             status: TurnStatus::Completed,
             stop_reason: Some(StopReason::EndTurn),
             error: None,
@@ -375,4 +379,173 @@ async fn mcp_http_headers_use_acp_array_schema_and_respect_agent_http_capability
     );
 
     session.close().await.expect("close session");
+}
+
+#[cfg(unix)]
+#[test]
+fn encode_attachment_rejects_leaf_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let real = tmp.path().join("real-secret.txt");
+    fs::write(&real, "outside target content").expect("write real file");
+    let link = tmp.path().join("leaf-link.txt");
+    std::os::unix::fs::symlink(&real, &link).expect("create leaf symlink");
+
+    let caps = PromptCapabilities {
+        embedded_context: true,
+        ..PromptCapabilities::default()
+    };
+    let err = encode_attachment_from_path(
+        &link,
+        AttachmentSourceKind::LocalFile,
+        &caps,
+        None,
+        None,
+    )
+    .expect_err("leaf symlink attachment must be rejected");
+    assert!(
+        matches!(err, AcpError::AttachmentRejected { .. }),
+        "expected AttachmentRejected, got: {err:?}"
+    );
+}
+
+#[test]
+fn chat_attachment_record_rejects_unknown_and_data_base64_fields() {
+    let valid = json!({
+        "name": "hero.png",
+        "mime_type": "image/png",
+        "size_bytes": 16,
+        "source_kind": "local_file",
+        "block_kind": "image"
+    });
+    let parsed: ChatAttachmentRecord =
+        serde_json::from_value(valid.clone()).expect("valid record must decode");
+    assert_eq!(parsed.name, "hero.png");
+
+    let mut with_base64 = valid
+        .as_object()
+        .cloned()
+        .expect("record JSON object");
+    with_base64.insert("data_base64".to_string(), json!("iVBORw0KGgo="));
+    assert!(
+        serde_json::from_value::<ChatAttachmentRecord>(serde_json::Value::Object(with_base64))
+            .is_err(),
+        "stray data_base64 field must be rejected"
+    );
+
+    let mut with_unknown = valid.as_object().cloned().expect("record JSON object");
+    with_unknown.insert("unexpected".to_string(), json!(true));
+    assert!(
+        serde_json::from_value::<ChatAttachmentRecord>(serde_json::Value::Object(with_unknown))
+            .is_err(),
+        "unknown field must be rejected"
+    );
+}
+
+#[test]
+fn windows_drive_paths_and_overlong_paths_are_bounded() {
+    assert_eq!(
+        path_to_file_uri(std::path::Path::new("C:\\foo\\bar.md")).expect("windows backslash uri"),
+        "file:///C:/foo/bar.md"
+    );
+    assert_eq!(
+        path_to_file_uri(std::path::Path::new("C:/foo/bar.md")).expect("windows slash uri"),
+        "file:///C:/foo/bar.md"
+    );
+    let long = format!("/tmp/{}", "a".repeat(5000));
+    assert!(matches!(
+        path_to_file_uri(std::path::Path::new(&long)),
+        Err(AcpError::AttachmentRejected { .. })
+    ));
+}
+
+#[test]
+fn non_array_config_options_is_rejected_even_with_legacy_maps() {
+    let state = SessionConfigState::parse_from_session_new(&json!({
+        "configOptions": { "not": "an array" },
+        "models": {
+            "currentModelId": "opus-4",
+            "availableModels": [{ "modelId": "opus-4", "name": "Opus 4" }]
+        },
+        "modes": {
+            "currentModeId": "plan",
+            "availableModes": [{ "id": "plan", "name": "Plan" }]
+        }
+    }));
+    assert!(
+        state.options.is_empty(),
+        "malformed non-array configOptions must be rejected, got: {:?}",
+        state.options
+    );
+}
+
+#[tokio::test]
+async fn partial_legacy_config_update_preserves_sibling_mode_and_malformed_update_is_ignored() {
+    let tmp = TempDir::new().expect("tempdir");
+    let profile = AgentProfile::custom(
+        AgentProfileKind::Mock,
+        mock_acp_bin(),
+        vec!["--config-mode".to_string(), "legacy".to_string()],
+    );
+    let session = AcpSession::spawn(&profile, tmp.path(), Vec::new())
+        .await
+        .expect("spawn legacy session");
+
+    let initial = session.session_config().await;
+    assert_eq!(
+        initial.model_option().map(|option| option.current_value.as_str()),
+        Some("sonnet-4")
+    );
+    assert_eq!(
+        initial.mode_option().map(|option| option.current_value.as_str()),
+        Some("code")
+    );
+
+    // Models-only legacy config_option_update must merge the model without wiping sibling mode.
+    let turn = session
+        .start_prompt("[config-partial-legacy-models]")
+        .await
+        .expect("start partial legacy update turn");
+    let (_, stop) = turn.collect_events().await.expect("collect partial update turn");
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let after_partial = session.session_config().await;
+    assert_eq!(
+        after_partial
+            .model_option()
+            .map(|option| option.current_value.as_str()),
+        Some("opus-4"),
+        "partial legacy update must update the model option"
+    );
+    let mode = after_partial
+        .mode_option()
+        .expect("partial legacy update must preserve sibling mode option");
+    assert_eq!(mode.current_value, "code");
+    assert_eq!(mode.mechanism, SessionConfigMechanism::LegacyMode);
+
+    // A malformed non-array configOptions payload (even with a legacy map) must be rejected
+    // without wiping cached model or mode state.
+    let turn = session
+        .start_prompt("[config-malformed-update]")
+        .await
+        .expect("start malformed update turn");
+    let (_, stop) = turn.collect_events().await.expect("collect malformed update turn");
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let after_malformed = session.session_config().await;
+    assert_eq!(
+        after_malformed
+            .model_option()
+            .map(|option| option.current_value.as_str()),
+        Some("opus-4"),
+        "malformed update must not replace the model option"
+    );
+    assert_eq!(
+        after_malformed
+            .mode_option()
+            .map(|option| option.current_value.as_str()),
+        Some("code"),
+        "malformed update must not wipe the mode option"
+    );
+
+    session.close().await.expect("close legacy session");
 }

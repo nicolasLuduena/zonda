@@ -1,18 +1,29 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rune::tok::motion;
 use rune::{
-    Color, El, Pixels, ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, col, el, row, text, text_input,
+    Color, El, FileDialogOptions, Pixels, ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, col, el,
+    row, text,
+};
+use rune_kit_core::{
+    CalloutVariant, Collapsible, ComboboxEvent, ComboboxState, ControlSize, Kit, ListRow,
+    Markdown, Placement, Popover, PopupItem, PopupList, ScrollBar, SelectState, TextArea,
+    TextInput,
 };
 
 use crate::chat::{
-    ChatAgentProfile, ChatAgentStatus, ChatPaneState, ChatPermissionPrompt, ChatPreviewKey,
-    ChatThreadSummary, ChatToolCallRecord,
-    ChatToolCallStatus, ChatTurn, ChatTurnStatus, RenderFramePreviewRef, StepRenderKeys,
-    compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
+    ChatAgentProfile, ChatAgentStatus, ChatFallbackPermissionPolicy, ChatPaneState,
+    ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatThreadSummary,
+    ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnStatus, ProjectAttachableAsset,
+    RenderFramePreviewRef, StagedChatAttachment, StepRenderKeys, compute_unique_step_keys,
+    disambiguate_element_key, extract_render_frame_previews,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::kit::{
+    zonda_button_danger, zonda_button_primary, zonda_button_quiet, zonda_button_secondary,
+    zonda_callout_banner, zonda_markdown_style, zonda_scroll_bar_style,
+};
 use crate::theme::DirectionCTheme;
 
 const PREVIEW_THUMB_W: f32 = 160.0;
@@ -20,8 +31,21 @@ const PREVIEW_THUMB_H: f32 = 120.0;
 const MAX_INLINE_THREAD_CHIPS: usize = 6;
 const MAX_THREADS_PER_OVERFLOW_ROW: usize = 3;
 
+/// Transient open/search state for the chat composer's overlays (popovers, pickers, search).
+#[derive(Default)]
+pub(crate) struct ChatComposerUiState {
+    pub model_picker: ComboboxState,
+    pub effort_picker: SelectState,
+    pub mode_picker: SelectState,
+    pub attach_popover_open: bool,
+    pub attach_asset_picker: ComboboxState,
+}
+
 /// Minimal host trait implemented by `ShellState` so the ACP Chat Pane view builders remain
 /// cleanly modularized outside `shell.rs`.
+///
+/// Every method added for the composer controls has a safe default so the host can be wired in a
+/// later step without breaking compilation.
 pub(crate) trait ChatHost: 'static {
     fn chat_state(&self) -> &ChatPaneState;
     fn chat_input(&self) -> &TextEdit;
@@ -44,6 +68,66 @@ pub(crate) trait ChatHost: 'static {
     fn chat_cancel_turn(&mut self);
     /// Answers the permission question on screen with its option at `option_index`.
     fn chat_answer_permission(&mut self, option_index: usize);
+
+    /// Direction C [`Kit`] for `rune-kit-core` components in the chat pane.
+    fn chat_kit(&self) -> Kit {
+        crate::kit::zonda_kit(&self.chat_theme())
+    }
+
+    /// Transient composer overlay state, when the host keeps it.
+    fn chat_composer_ui(&self) -> Option<&ChatComposerUiState> {
+        None
+    }
+
+    /// Mutable transient composer overlay state, when the host keeps it.
+    fn chat_composer_ui_mut(&mut self) -> Option<&mut ChatComposerUiState> {
+        None
+    }
+
+    /// Project-owned Smart Media and Copy Doc assets attachable from the composer.
+    fn chat_project_attachable_assets(&self) -> Vec<ProjectAttachableAsset> {
+        Vec::new()
+    }
+
+    /// Stages local files chosen from the file dialog or dropped on the composer.
+    fn chat_stage_local_files(&mut self, paths: &[PathBuf]) {
+        let _ = paths;
+    }
+
+    /// Stages a project Smart Media or Copy Doc asset chosen from the attach popover.
+    fn chat_stage_project_asset(&mut self, asset: ProjectAttachableAsset) {
+        let _ = asset;
+    }
+
+    /// Removes the staged composer attachment at `index`.
+    fn chat_remove_staged_attachment(&mut self, index: usize) {
+        let _ = index;
+    }
+
+    /// Updates the drag-and-drop hover highlight on the composer.
+    fn chat_set_drop_hovered(&mut self, hovered: bool) {
+        let _ = hovered;
+    }
+
+    /// Picks a model value from the active session configuration.
+    fn chat_choose_model(&mut self, value: String) {
+        let _ = value;
+    }
+
+    /// Picks an effort/thought-level value from the active session configuration.
+    fn chat_choose_effort(&mut self, value: String) {
+        let _ = value;
+    }
+
+    /// Picks an ACP mode value from the active session configuration.
+    fn chat_choose_mode(&mut self, value: String) {
+        let _ = value;
+    }
+
+    /// Picks the fallback permission policy used when the agent advertises no modes.
+    fn chat_choose_fallback_policy(&mut self, policy: ChatFallbackPermissionPolicy) {
+        let _ = policy;
+    }
 }
 
 /// Renders the full ACP Chat Pane body (active agent & Skill badges, persisted `.zonda/chats/`
@@ -51,6 +135,7 @@ pub(crate) trait ChatHost: 'static {
 /// `render_frame` visual QA thumbnails).
 pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
     let t = s.chat_theme();
+    let kit = s.chat_kit();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
 
@@ -66,151 +151,859 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
     }
 
     if let Some(err) = chat.chat_error() {
-        body = body.child(
-            el().key("chat-error-banner")
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(8.0)
-                .fill(t.status_error_soft)
-                .child(
-                    text(err.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(12.0, 500.0))
-                        .color(t.text_primary),
-                ),
-        );
+        body = body.child(zonda_callout_banner(
+            "chat-error-banner",
+            CalloutVariant::Danger,
+            err,
+            &kit,
+        ));
     }
 
-    body = body.child(view_messages(s, catalog, t));
+    body = body.child(view_messages(s, catalog, t, &kit));
     body
 }
 
-/// Renders the interactive ACP Chat composer dock with `text_input` and Send / Cancel button.
-pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
+/// Renders the interactive ACP Chat composer dock: drop target, staged attachment strip,
+/// auto-growing text area, utility controls (attach, model, effort, mode) and Send / Cancel.
+pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S, overlays: &mut Vec<El>) -> El {
     let t = s.chat_theme();
+    let kit = s.chat_kit();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
+    let fallback_ui = ChatComposerUiState::default();
+    let ui = s.chat_composer_ui().unwrap_or(&fallback_ui);
     let has_project = s.chat_active_project_dir().is_some();
     let is_running = chat.is_turn_running();
     let placeholder = catalog.lookup("chat-composer-placeholder");
+    let config = chat.active_session_config();
+    let model_option = config.and_then(|cfg| cfg.model_option());
+    let effort_option = config.and_then(|cfg| cfg.effort_option());
+    let mode_option = config.and_then(|cfg| cfg.mode_option());
+    let fallback_policy = chat.active_fallback_policy();
 
     let action_btn = if is_running {
         let cancel_label = catalog.lookup("chat-cancel");
         let cancel_tooltip = catalog.lookup("chat-cancel-tooltip");
-        el().key("chat-cancel-btn")
-            .role("button")
-            .label(cancel_label.clone())
+        zonda_button_danger(cancel_label, &kit)
             .help(cancel_tooltip)
-            .focusable(true)
-            .h(28.0)
-            .px(12.0)
-            .fill(t.bg_surface_raised)
-            .hover_fill(t.bg_surface_hover)
-            .center()
-            .motion(Spring::NONE)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 s.chat_cancel_turn();
             })
-            .child(
-                text(cancel_label)
-                    .font(DirectionCTheme::sans(11.0, 600.0))
-                    .color(t.status_error),
-            )
+            .build(&kit)
+            .key("chat-cancel-btn")
     } else {
         let send_label = catalog.lookup("chat-send");
         let send_tooltip = catalog.lookup("chat-send-tooltip");
-        let can_send =
-            has_project && !s.chat_is_submit_pending() && !s.chat_input().text.trim().is_empty();
-        el().key("chat-send-btn")
-            .role("button")
-            .label(send_label.clone())
-            .help(send_tooltip)
-            .focusable(can_send)
-            .h(28.0)
-            .px(12.0)
-            .fill(if can_send {
-                t.accent_amber
-            } else {
-                t.bg_surface
-            })
-            .hover_fill(if can_send {
-                t.accent_amber_hover
-            } else {
-                t.bg_surface
-            })
-            .center()
-            .motion(Spring::NONE)
-            .on_press(|s: &mut S, tx: &mut Tx| {
-                tx.instant();
-                s.chat_submit_prompt();
-            })
-            .child(
-                text(send_label)
-                    .font(DirectionCTheme::sans(11.0, 600.0))
-                    .color(if can_send {
-                        t.accent_amber_ink
-                    } else {
-                        t.text_muted
-                    }),
-            )
+        let can_send = has_project
+            && !s.chat_is_submit_pending()
+            && chat.can_submit_prompt(&s.chat_input().text);
+        if can_send {
+            zonda_button_primary(send_label, &kit)
+                .help(send_tooltip)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut S, tx: &mut Tx| {
+                    tx.instant();
+                    let can = s.chat_state().can_submit_prompt(&s.chat_input().text);
+                    if can {
+                        s.chat_submit_prompt();
+                    }
+                })
+                .build(&kit)
+                .key("chat-send-btn")
+        } else {
+            let send_visible = send_label.clone();
+            zonda_button_quiet(send_label, &kit)
+                .help(send_tooltip)
+                .control_size(ControlSize::Regular)
+                .disabled(true)
+                .label_with(move |font, _ink| {
+                    text(send_visible)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(font)
+                        .color(t.text_muted)
+                })
+                .build(&kit)
+                .key("chat-send-btn")
+        }
     };
 
-    let input = text_input(s.chat_input(), DirectionCTheme::sans(12.0, 400.0))
-        .key("chat-composer-input")
-        .label(placeholder.clone())
-        .single_line()
+    let attach_label = catalog.lookup("chat-attach-button");
+    let attach_label_for_btn = attach_label.clone();
+    let attach_tooltip = catalog.lookup("chat-attach-tooltip");
+    let attach_btn = zonda_button_quiet(attach_label, &kit)
+        .help(attach_tooltip)
+        .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| {
+            text(attach_label_for_btn)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(ink)
+        })
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.attach_popover_open = !ui.attach_popover_open;
+                if ui.attach_popover_open {
+                    ui.model_picker.close();
+                    ui.effort_picker.close();
+                    ui.mode_picker.close();
+                } else {
+                    ui.attach_asset_picker.close();
+                }
+            }
+        })
+        .build(&kit)
+        .key("chat-attach-btn")
+        .shrink()
+        .min_w(0.0);
+
+    let mut left_controls = row()
         .grow(1.0)
+        .shrink()
         .min_w(0.0)
-        .color(t.text_primary)
-        .placeholder(placeholder, t.text_muted)
+        .flex_wrap()
+        .items_center()
+        .gap(4.0)
+        .child(attach_btn);
+
+    if let Some(option) = model_option {
+        left_controls = left_controls.child(view_model_picker::<S>(&kit, catalog, option));
+    }
+    if let Some(option) = effort_option {
+        left_controls = left_controls.child(view_effort_picker::<S>(&kit, catalog, option));
+    }
+    left_controls = left_controls.child(view_mode_picker::<S>(
+        &kit,
+        &t,
+        catalog,
+        mode_option,
+        fallback_policy,
+    ));
+
+    let controls = row()
+        .key("chat-composer-controls")
+        .w_full()
+        .min_w(0.0)
+        .items_end()
+        .gap(6.0)
+        .child(left_controls)
+        .child(action_btn.shrink_by(0.0));
+
+    let text_area = TextArea::new(s.chat_input())
+        .plain()
+        .width(None)
+        .auto_grow(1, 6)
+        .return_inserts_newline(false)
+        .label(placeholder.clone())
+        .placeholder(placeholder)
         .on_edit(|s: &mut S| s.chat_input_mut())
         .on_submit(|s: &mut S, tx: &mut Tx| {
             tx.instant();
-            s.chat_submit_prompt();
-        });
+            let can = s.chat_state().can_submit_prompt(&s.chat_input().text);
+            if can {
+                s.chat_submit_prompt();
+            }
+        })
+        .build(&kit)
+        .key("chat-composer-input");
 
-    let bar = row()
+    let input_well = col()
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(4.0)
+        .fill(t.bg_input)
+        .child(text_area);
+
+    let mut composer = col()
         .key("chat-composer-bar")
         .w_full()
         .min_w(0.0)
-        .h(40.0)
-        .pl(12.0)
-        .pr(6.0)
+        .gap(6.0)
         .fill(t.bg_surface)
-        .items_center()
-        .justify_between()
+        .px(8.0)
+        .py(8.0);
+    if let Some(strip) = view_attachment_strip::<S>(s, t, catalog) {
+        composer = composer.child(strip);
+    }
+    composer = composer.child(input_well).child(controls);
+
+    let mut slot = col()
+        .key("slot-chat-composer")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .pb(14.0)
         .gap(8.0)
-        .child(input)
-        .child(action_btn);
+        .accepts_drag(|_: &S, paths: &[PathBuf]| !paths.is_empty())
+        .on_drop_files(|s: &mut S, files, tx: &mut Tx| {
+            tx.instant();
+            s.chat_set_drop_hovered(false);
+            s.chat_stage_local_files(files);
+        })
+        .on_drop_hover_within(|s: &mut S, over, tx: &mut Tx| {
+            tx.instant();
+            s.chat_set_drop_hovered(over);
+        });
+
+    if chat.drop_hovered() {
+        let drop_hint = catalog.lookup("chat-attach-drop-hint");
+        slot = slot.child(zonda_callout_banner(
+            "chat-attach-drop-hint",
+            CalloutVariant::Warning,
+            drop_hint,
+            &kit,
+        ));
+    }
 
     // A question from the agent sits on the composer, where it cannot scroll out of view.
-    match chat.current_permission() {
-        Some(prompt) => col()
-            .key("slot-chat-composer")
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .pb(14.0)
-            .gap(8.0)
-            .child(view_permission_prompt(s, prompt))
-            .child(bar),
-        None => el()
-            .key("slot-chat-composer")
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .pb(14.0)
-            .child(bar),
+    if let Some(prompt) = chat.current_permission() {
+        slot = slot.child(view_permission_prompt::<S>(s, prompt, &kit));
     }
+    slot = slot.child(composer);
+
+    // Floating pickers and popovers mount at the window root through `overlays`.
+    if let Some(option) = model_option
+        && ui.model_picker.is_open()
+    {
+        push_model_picker_overlay::<S>(&kit, catalog, option, overlays);
+    }
+    if let Some(option) = effort_option
+        && ui.effort_picker.is_open()
+    {
+        push_effort_picker_overlay::<S>(&kit, catalog, option, overlays);
+    }
+    if ui.mode_picker.is_open() {
+        push_mode_picker_overlay::<S>(
+            &kit,
+            &t,
+            catalog,
+            mode_option,
+            fallback_policy,
+            overlays,
+        );
+    }
+    if ui.attach_popover_open {
+        let assets = s.chat_project_attachable_assets();
+        let body = view_attach_popover_body::<S>(&kit, &t, catalog, ui, &assets);
+        Popover::new("chat-attach")
+            .anchor_key("chat-attach-btn")
+            .label(catalog.lookup("chat-attach-button"))
+            .placement(Placement::TopStart)
+            .width(320.0)
+            .padding(8.0)
+            .open(true)
+            .on_close(|s: &mut S| close_attach_popover(s))
+            .child(body)
+            .build_overlay(&kit, overlays);
+    }
+
+    slot
+}
+
+fn close_attach_popover<S: ChatHost>(s: &mut S) {
+    if let Some(ui) = s.chat_composer_ui_mut() {
+        ui.attach_popover_open = false;
+        ui.attach_asset_picker.close();
+        let search = ui.attach_asset_picker.search_mut();
+        search.text.clear();
+        search.anchor = 0;
+        search.focus = 0;
+        search.focused = false;
+        search.cancel_composition();
+        search.break_history_group();
+    }
+}
+
+fn view_model_picker<S: ChatHost>(
+    kit: &Kit,
+    catalog: &I18nCatalog,
+    option: &ChatSessionConfigOption,
+) -> El {
+    let label_key = catalog.lookup("chat-model-label");
+    let tooltip = catalog.lookup("chat-model-tooltip");
+    let current_name = option
+        .options
+        .iter()
+        .find(|choice| choice.value == option.current_value)
+        .map(|choice| choice.name.clone())
+        .unwrap_or_else(|| option.current_value.clone());
+    let display = format!("{label_key}: {current_name}");
+    let display_for_label = display.clone();
+    zonda_button_quiet(display, kit)
+        .help(tooltip)
+        .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| {
+            text(display_for_label)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(ink)
+        })
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            close_attach_popover(s);
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                let _ = ui.model_picker.step(ComboboxEvent::Toggle { current: None });
+                ui.effort_picker.close();
+                ui.mode_picker.close();
+            }
+        })
+        .build(kit)
+        .key("chat-model-picker-btn")
+        .shrink()
+        .min_w(0.0)
+}
+
+fn push_model_picker_overlay<S: ChatHost>(
+    kit: &Kit,
+    catalog: &I18nCatalog,
+    option: &ChatSessionConfigOption,
+    overlays: &mut Vec<El>,
+) {
+    let label = catalog.lookup("chat-model-label");
+    let items: Vec<PopupItem> = option
+        .options
+        .iter()
+        .map(|choice| {
+            let mut item = PopupItem::new(choice.value.clone(), choice.name.clone())
+                .selected(choice.value == option.current_value);
+            if let Some(description) = choice.description.as_deref() {
+                item = item.description(description);
+            }
+            item
+        })
+        .collect();
+    PopupList::<S>::new("chat-model", "chat-model-picker-btn")
+        .placement(Placement::TopStart)
+        .label(label)
+        .width(260.0)
+        .max_height(260.0)
+        .items(items)
+        .on_choose(|s: &mut S, value: &str, tx: &mut Tx| {
+            tx.instant();
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.model_picker.close();
+                ui.effort_picker.close();
+            }
+            s.chat_choose_model(value.to_string());
+        })
+        .on_close(|s: &mut S| {
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.model_picker.close();
+            }
+        })
+        .build(kit, overlays);
+}
+
+fn view_effort_picker<S: ChatHost>(
+    kit: &Kit,
+    catalog: &I18nCatalog,
+    option: &ChatSessionConfigOption,
+) -> El {
+    let label_key = catalog.lookup("chat-effort-label");
+    let tooltip = catalog.lookup("chat-effort-tooltip");
+    let current_name = option
+        .options
+        .iter()
+        .find(|choice| choice.value == option.current_value)
+        .map(|choice| choice.name.clone())
+        .unwrap_or_else(|| option.current_value.clone());
+    let display = format!("{label_key}: {current_name}");
+    let display_for_label = display.clone();
+    zonda_button_quiet(display, kit)
+        .help(tooltip)
+        .control_size(ControlSize::Regular)
+        .label_with(move |font, ink| {
+            text(display_for_label)
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(ink)
+        })
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            close_attach_popover(s);
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.effort_picker.toggle();
+                ui.model_picker.close();
+                ui.mode_picker.close();
+            }
+        })
+        .build(kit)
+        .key("chat-effort-picker-btn")
+        .shrink()
+        .min_w(0.0)
+}
+
+fn push_effort_picker_overlay<S: ChatHost>(
+    kit: &Kit,
+    catalog: &I18nCatalog,
+    option: &ChatSessionConfigOption,
+    overlays: &mut Vec<El>,
+) {
+    let label = catalog.lookup("chat-effort-label");
+    let items: Vec<PopupItem> = option
+        .options
+        .iter()
+        .map(|choice| {
+            let mut item = PopupItem::new(choice.value.clone(), choice.name.clone())
+                .selected(choice.value == option.current_value);
+            if let Some(description) = choice.description.as_deref() {
+                item = item.description(description);
+            }
+            item
+        })
+        .collect();
+    PopupList::<S>::new("chat-effort", "chat-effort-picker-btn")
+        .placement(Placement::TopStart)
+        .label(label)
+        .width(240.0)
+        .max_height(260.0)
+        .items(items)
+        .on_choose(|s: &mut S, value: &str, tx: &mut Tx| {
+            tx.instant();
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.effort_picker.close();
+            }
+            s.chat_choose_effort(value.to_string());
+        })
+        .on_close(|s: &mut S| {
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.effort_picker.close();
+            }
+        })
+        .build(kit, overlays);
+}
+
+fn is_elevated_autonomy_mode(value: &str, name: &str) -> bool {
+    let value = value.to_lowercase();
+    let name = name.to_lowercase();
+    ["auto", "bypass", "yolo", "full", "trust"]
+        .iter()
+        .any(|needle| value.contains(needle) || name.contains(needle))
+}
+
+fn view_mode_picker<S: ChatHost>(
+    kit: &Kit,
+    t: &DirectionCTheme,
+    catalog: &I18nCatalog,
+    mode_option: Option<&ChatSessionConfigOption>,
+    fallback_policy: ChatFallbackPermissionPolicy,
+) -> El {
+    let label_key = catalog.lookup("chat-mode-label");
+    let tooltip = catalog.lookup("chat-mode-tooltip");
+    let (current_name, elevated) = match mode_option {
+        Some(option) => {
+            let current_choice = option
+                .options
+                .iter()
+                .find(|choice| choice.value == option.current_value);
+            let name = current_choice
+                .map(|choice| choice.name.clone())
+                .unwrap_or_else(|| option.current_value.clone());
+            let elevated = current_choice.is_some_and(|choice| {
+                is_elevated_autonomy_mode(&choice.value, &choice.name)
+            }) || is_elevated_autonomy_mode(&option.current_value, &name);
+            (name, elevated)
+        }
+        None => (
+            catalog.lookup(match fallback_policy {
+                ChatFallbackPermissionPolicy::Ask => "chat-mode-fallback-ask",
+                ChatFallbackPermissionPolicy::AutoApprove => "chat-mode-fallback-auto-approve",
+            }),
+            fallback_policy == ChatFallbackPermissionPolicy::AutoApprove,
+        ),
+    };
+    let display = format!("{label_key}: {current_name}");
+    let display_for_label = display.clone();
+    let accent_amber = t.accent_amber;
+    let text_secondary = t.text_secondary;
+    zonda_button_quiet(display, kit)
+        .help(tooltip)
+        .control_size(ControlSize::Regular)
+        .label_with(move |font, _ink| {
+            text(display_for_label.clone())
+                .min_w(0.0)
+                .truncate()
+                .font(font)
+                .color(if elevated {
+                    accent_amber
+                } else {
+                    text_secondary
+                })
+        })
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            close_attach_popover(s);
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.mode_picker.toggle();
+                ui.model_picker.close();
+                ui.effort_picker.close();
+            }
+        })
+        .build(kit)
+        .key("chat-mode-picker-btn")
+        .shrink()
+        .min_w(0.0)
+}
+
+fn push_mode_picker_overlay<S: ChatHost>(
+    kit: &Kit,
+    t: &DirectionCTheme,
+    catalog: &I18nCatalog,
+    mode_option: Option<&ChatSessionConfigOption>,
+    fallback_policy: ChatFallbackPermissionPolicy,
+    overlays: &mut Vec<El>,
+) {
+    let label = catalog.lookup("chat-mode-label");
+    let has_acp_mode = mode_option.is_some();
+    let items: Vec<PopupItem> = match mode_option {
+        Some(option) => option
+            .options
+            .iter()
+            .map(|choice| {
+                let mut item = PopupItem::new(choice.value.clone(), choice.name.clone())
+                    .selected(choice.value == option.current_value);
+                if let Some(description) = choice.description.as_deref() {
+                    item = item.description(description);
+                }
+                if is_elevated_autonomy_mode(&choice.value, &choice.name) {
+                    let accent_amber = t.accent_amber;
+                    let choice_label = choice.name.clone();
+                    item = item.label_with(
+                        text(choice_label)
+                            .font(kit.ty.ui_compact)
+                            .color(accent_amber)
+                            .truncate(),
+                    );
+                }
+                item
+            })
+            .collect(),
+        None => {
+            let ask_label = catalog.lookup("chat-mode-fallback-ask");
+            let auto_label = catalog.lookup("chat-mode-fallback-auto-approve");
+            let accent_amber = t.accent_amber;
+            let auto_label_el = auto_label.clone();
+            vec![
+                PopupItem::new("ask", ask_label)
+                    .selected(fallback_policy == ChatFallbackPermissionPolicy::Ask),
+                PopupItem::new("auto_approve", auto_label.clone())
+                    .selected(fallback_policy == ChatFallbackPermissionPolicy::AutoApprove)
+                    .label_with(
+                        text(auto_label_el)
+                            .font(kit.ty.ui_compact)
+                            .color(accent_amber)
+                            .truncate(),
+                    ),
+            ]
+        }
+    };
+    PopupList::<S>::new("chat-mode", "chat-mode-picker-btn")
+        .placement(Placement::TopStart)
+        .label(label)
+        .width(240.0)
+        .max_height(260.0)
+        .items(items)
+        .on_choose(move |s: &mut S, value: &str, tx: &mut Tx| {
+            tx.instant();
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.mode_picker.close();
+            }
+            if has_acp_mode {
+                s.chat_choose_mode(value.to_string());
+            } else {
+                let policy = if value == "auto_approve" {
+                    ChatFallbackPermissionPolicy::AutoApprove
+                } else {
+                    ChatFallbackPermissionPolicy::Ask
+                };
+                s.chat_choose_fallback_policy(policy);
+            }
+        })
+        .on_close(|s: &mut S| {
+            if let Some(ui) = s.chat_composer_ui_mut() {
+                ui.mode_picker.close();
+            }
+        })
+        .build(kit, overlays);
+}
+
+fn view_attach_popover_body<S: ChatHost>(
+    kit: &Kit,
+    t: &DirectionCTheme,
+    catalog: &I18nCatalog,
+    ui: &ChatComposerUiState,
+    assets: &[ProjectAttachableAsset],
+) -> El {
+    let browse_label = catalog.lookup("chat-attach-browse");
+    let browse_click_title = browse_label.clone();
+    let browse_btn = zonda_button_secondary(browse_label, kit)
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            close_attach_popover(s);
+            let options = FileDialogOptions {
+                title: browse_click_title.clone(),
+                ..Default::default()
+            };
+            tx.open_files(options, |s: &mut S, result, _| {
+                if let Ok(Some(paths)) = result {
+                    s.chat_stage_local_files(&paths);
+                }
+            });
+        })
+        .build(kit)
+        .key("chat-attach-browse-btn");
+
+    let search_placeholder = catalog.lookup("chat-attach-search-placeholder");
+    let search = TextInput::new(ui.attach_asset_picker.search())
+        .plain()
+        .width(None)
+        .placeholder(search_placeholder.clone())
+        .label(search_placeholder)
+        .on_edit_opt(|s: &mut S| {
+            s.chat_composer_ui_mut()
+                .map(|ui| ui.attach_asset_picker.search_mut())
+        })
+        .build(kit)
+        .key("chat-attach-asset-picker");
+    let search_well = col()
+        .w_full()
+        .min_w(0.0)
+        .fill(t.bg_input)
+        .px(4.0)
+        .py(2.0)
+        .child(search);
+
+    let query = ui.attach_asset_picker.search().text.trim().to_lowercase();
+    let matches_query = |haystacks: &[&str]| {
+        query.is_empty()
+            || haystacks
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query))
+    };
+
+    let mut media_rows: Vec<El> = Vec::new();
+    let mut doc_rows: Vec<El> = Vec::new();
+    let mut seen_media: HashSet<String> = HashSet::new();
+    let mut seen_docs: HashSet<String> = HashSet::new();
+    for asset in assets {
+        match asset {
+            ProjectAttachableAsset::SmartMedia {
+                asset_id,
+                name,
+                kind_label,
+            } => {
+                if !matches_query(&[asset_id.as_str(), name.as_str(), kind_label.as_str()])
+                    || !seen_media.insert(asset_id.clone())
+                {
+                    continue;
+                }
+                let asset_for_click = asset.clone();
+                let row = ListRow::new(name.clone())
+                    .key(format!("chat-attach-smart-media-{asset_id}"))
+                    .description(kind_label.clone())
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        tx.instant();
+                        close_attach_popover(s);
+                        s.chat_stage_project_asset(asset_for_click.clone());
+                    })
+                    .build(kit);
+                media_rows.push(row);
+            }
+            ProjectAttachableAsset::CopyDoc {
+                doc_id,
+                title,
+                path,
+            } => {
+                if !matches_query(&[doc_id.as_str(), title.as_str(), path.as_str()])
+                    || !seen_docs.insert(doc_id.clone())
+                {
+                    continue;
+                }
+                let asset_for_click = asset.clone();
+                let display_name = if title.trim().is_empty() {
+                    path.clone()
+                } else {
+                    title.clone()
+                };
+                let row = ListRow::new(display_name)
+                    .key(format!("chat-attach-copy-doc-{doc_id}"))
+                    .description(path.clone())
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        tx.instant();
+                        close_attach_popover(s);
+                        s.chat_stage_project_asset(asset_for_click.clone());
+                    })
+                    .build(kit);
+                doc_rows.push(row);
+            }
+        }
+    }
+
+    let mut rows = col().w_full().min_w(0.0).gap(4.0);
+    if media_rows.is_empty() && doc_rows.is_empty() {
+        rows = rows.child(
+            text(catalog.lookup("chat-attach-empty-project"))
+                .key("chat-attach-empty-project")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_muted),
+        );
+    } else {
+        if !media_rows.is_empty() {
+            rows = rows
+                .child(
+                    text(catalog.lookup("chat-attach-project-media"))
+                        .key("chat-attach-media-heading")
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .color(t.text_muted),
+                )
+                .children(media_rows);
+        }
+        if !doc_rows.is_empty() {
+            rows = rows
+                .child(
+                    text(catalog.lookup("chat-attach-project-docs"))
+                        .key("chat-attach-docs-heading")
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .color(t.text_muted),
+                )
+                .children(doc_rows);
+        }
+    }
+    let rows = rows
+        .key("chat-attach-asset-list")
+        .max_h(220.0)
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(kit, t));
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(browse_btn)
+        .child(search_well)
+        .child(rows)
+}
+
+fn staged_attachment_kind_label(
+    catalog: &I18nCatalog,
+    attachment: &StagedChatAttachment,
+) -> String {
+    match attachment {
+        StagedChatAttachment::LocalFile { path, .. } => path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_uppercase())
+            .unwrap_or_default(),
+        StagedChatAttachment::ProjectSmartMedia { kind_label, .. } => kind_label.clone(),
+        StagedChatAttachment::ProjectCopyDoc { .. } => {
+            catalog.lookup("chat-attach-chip-copy-doc")
+        }
+    }
+}
+
+fn view_attachment_strip<S: ChatHost>(
+    s: &S,
+    t: DirectionCTheme,
+    catalog: &I18nCatalog,
+) -> Option<El> {
+    let attachments = s.chat_state().staged_attachments();
+    if attachments.is_empty() {
+        return None;
+    }
+    let remove_label = catalog.lookup("chat-attach-remove-tooltip");
+    let mut strip = col()
+        .key("chat-attachment-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    for (row_idx, chunk) in attachments.chunks(2).enumerate() {
+        let mut chip_row = row()
+            .key(format!("chat-attachment-row-{row_idx}"))
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .gap(6.0);
+        for (offset, attachment) in chunk.iter().enumerate() {
+            let idx = row_idx.saturating_mul(2).saturating_add(offset);
+            let name = attachment.display_name().to_string();
+            let kind = staged_attachment_kind_label(catalog, attachment);
+            let remove_btn = el()
+                .key(format!("chat-attachment-remove-{idx}"))
+                .role("button")
+                .label(remove_label.clone())
+                .help(remove_label.clone())
+                .focusable(true)
+                .size(24.0, 24.0)
+                .hover_fill(t.bg_surface_hover)
+                .center()
+                .motion(Spring::NONE)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    tx.instant();
+                    s.chat_remove_staged_attachment(idx);
+                })
+                .child(
+                    text("×")
+                        .font(DirectionCTheme::sans(12.0, 600.0))
+                        .color(t.text_secondary),
+                );
+            let mut chip = row()
+                .key(format!("chat-attachment-chip-{idx}"))
+                .min_h(24.0)
+                .px(6.0)
+                .gap(4.0)
+                .min_w(0.0)
+                .max_w(190.0)
+                .items_center()
+                .child(
+                    text(name)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 500.0))
+                        .color(t.text_secondary),
+                );
+            if !kind.is_empty() {
+                chip = chip.child(
+                    text(kind)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 400.0))
+                        .color(t.text_muted),
+                );
+            }
+            chip = chip.child(remove_btn);
+            chip_row = chip_row.child(chip);
+        }
+        strip = strip.child(chip_row);
+    }
+    Some(strip)
 }
 
 /// The agent's question: what it wants to do, and one button per answer it offered, in the
 /// agent's order. Nothing happens until one is pressed.
-fn view_permission_prompt<S: ChatHost>(s: &S, prompt: &ChatPermissionPrompt) -> El {
+fn view_permission_prompt<S: ChatHost>(
+    s: &S,
+    prompt: &ChatPermissionPrompt,
+    kit: &Kit,
+) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let request = &prompt.request;
@@ -221,6 +1014,7 @@ fn view_permission_prompt<S: ChatHost>(s: &S, prompt: &ChatPermissionPrompt) -> 
         catalog.lookup(s.chat_state().active_profile().label_key()),
     );
     let question = catalog.lookup_args("chat-permission-question", &args);
+    let prompt_label = question.clone();
     let action = request
         .title
         .clone()
@@ -247,79 +1041,47 @@ fn view_permission_prompt<S: ChatHost>(s: &S, prompt: &ChatPermissionPrompt) -> 
             catalog.lookup(option.kind.tooltip_key())
         };
         let is_primary = primary_index == Some(index);
-        options = options.child(
-            el().key(format!("chat-permission-option-{index}"))
-                .role("button")
-                .label(label.clone())
-                .help(tooltip)
-                .focusable(true)
-                .h(26.0)
-                .px(10.0)
-                .fill(if is_primary {
-                    t.accent_amber
-                } else {
-                    t.bg_surface_raised
-                })
-                .hover_fill(if is_primary {
-                    t.accent_amber_hover
-                } else {
-                    t.bg_surface_hover
-                })
-                .center()
-                .motion(Spring::NONE)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    tx.instant();
-                    s.chat_answer_permission(index);
-                })
-                .child(
-                    text(label)
-                        .font(DirectionCTheme::sans(
-                            11.5,
-                            if is_primary { 600.0 } else { 500.0 },
-                        ))
-                        .color(if is_primary {
-                            t.accent_amber_ink
-                        } else {
-                            t.text_primary
-                        }),
-                ),
-        );
+        let button = if is_primary {
+            zonda_button_primary(label, kit)
+        } else {
+            zonda_button_secondary(label, kit)
+        };
+        let button = button
+            .help(tooltip)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                s.chat_answer_permission(index);
+            })
+            .build(kit)
+            .key(format!("chat-permission-option-{index}"));
+        options = options.child(button);
     }
 
     col()
         .key("chat-permission-prompt")
-        .label(question.clone())
+        .label(prompt_label)
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(10.0)
         .gap(8.0)
-        .fill(t.accent_amber_soft)
         .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(question)
-                        .key("chat-permission-question")
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 600.0).lh(16.0))
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(action)
-                        .key("chat-permission-action")
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(12.0, 400.0).lh(17.0))
-                        .color(t.text_primary),
-                ),
+            zonda_callout_banner(
+                "chat-permission-question",
+                CalloutVariant::Warning,
+                question,
+                kit,
+            )
+            .child(
+                text(action)
+                    .key("chat-permission-action")
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .font(DirectionCTheme::sans(12.0, 400.0).lh(17.0))
+                    .color(t.text_primary),
+            )
+            .child(options),
         )
-        .child(options)
 }
 
 /// Two quiet lines above the conversation: which agent answers (the one real choice here), and
@@ -643,6 +1405,7 @@ fn agent_status_color(status: &ChatAgentStatus, t: DirectionCTheme) -> Color {
 /// thread exists, since sending the first prompt creates it.
 fn view_thread_bar<S: ChatHost>(s: &S) -> Option<El> {
     let t = s.chat_theme();
+    let kit = s.chat_kit();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
     let active_id = chat.active_thread().map(|th| th.id.as_str());
@@ -714,7 +1477,7 @@ fn view_thread_bar<S: ChatHost>(s: &S) -> Option<El> {
             }
             chips_scroll = chips_scroll.child(chip_row);
         }
-        chips_scroll
+        chips_scroll.scroll_bar_styled(zonda_scroll_bar_style(&kit, &t))
     };
 
     Some(
@@ -799,7 +1562,12 @@ fn view_thread_chip<S: ChatHost>(
         )
 }
 
-fn view_messages<S: ChatHost>(s: &S, catalog: &I18nCatalog, t: DirectionCTheme) -> El {
+fn view_messages<S: ChatHost>(
+    s: &S,
+    catalog: &I18nCatalog,
+    t: DirectionCTheme,
+    kit: &Kit,
+) -> El {
     let chat = s.chat_state();
     let mut list = col()
         .key("chat-thread-messages")
@@ -821,7 +1589,7 @@ fn view_messages<S: ChatHost>(s: &S, catalog: &I18nCatalog, t: DirectionCTheme) 
             .get(turn_idx)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        list = list.child(view_turn(s, turn_idx, turn, turn_step_keys));
+        list = list.child(view_turn(s, kit, turn_idx, turn, turn_step_keys));
     }
     list
 }
@@ -841,6 +1609,7 @@ fn view_empty_thread_card(catalog: &I18nCatalog, t: DirectionCTheme) -> El {
 /// took (indented, with any `render_frame` previews), then the agent's reply with its status.
 fn view_turn<S: ChatHost>(
     s: &S,
+    kit: &Kit,
     turn_idx: usize,
     turn: &ChatTurn,
     step_keys: &[StepRenderKeys],
@@ -852,30 +1621,46 @@ fn view_turn<S: ChatHost>(
     let status_label = catalog.lookup(turn.status.label_key());
     let status_fg = turn_status_color(turn.status, t);
 
+    let mut prompt_col = col()
+        .key(format!("chat-turn-prompt-{turn_idx}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(you_label)
+                .font(DirectionCTheme::sans(11.0, 600.0))
+                .color(t.accent_blush),
+        )
+        .child(
+            text(turn.prompt.clone())
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
+                .color(t.text_primary),
+        );
+    if !turn.attachments.is_empty() {
+        let attachment_names = turn
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        prompt_col = prompt_col.child(
+            text(attachment_names)
+                .key(format!("chat-turn-attachments-{turn_idx}"))
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        );
+    }
     let prompt_header = row()
         .key(format!("chat-turn-header-{turn_idx}"))
         .w_full()
         .min_w(0.0)
-        .child(
-            col()
-                .key(format!("chat-turn-prompt-{turn_idx}"))
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(you_label)
-                        .font(DirectionCTheme::sans(11.0, 600.0))
-                        .color(t.accent_blush),
-                )
-                .child(
-                    text(turn.prompt.clone())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
-                        .color(t.text_primary),
-                ),
-        );
+        .child(prompt_col);
 
     let mut turn_col = col()
         .key(format!("chat-turn-{turn_idx}"))
@@ -916,7 +1701,7 @@ fn view_turn<S: ChatHost>(
                     &fallback
                 }
             };
-            steps_col = steps_col.child(view_step_card(s, step, keys));
+            steps_col = steps_col.child(view_step_card(s, kit, step, keys));
         }
         turn_col = turn_col.child(steps_col);
     }
@@ -977,23 +1762,38 @@ fn view_turn<S: ChatHost>(
                     ),
                 ),
         );
-    if let Some(body) = reply_body {
+    if !turn.assistant_text.is_empty() {
+        reply = reply.child(
+            Markdown::new(turn.assistant_text.clone())
+                .key(format!("chat-turn-markdown-{turn_idx}"))
+                .style(zonda_markdown_style(kit, &t))
+                .build(kit)
+                .w_full()
+                .min_w(0.0),
+        );
+    } else if let Some(body) = reply_body {
         reply = reply.child(
             text(body)
+                .key(format!("chat-turn-error-{turn_idx}"))
                 .w_full()
                 .min_w(0.0)
                 .wrap()
                 .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
-                .color(t.text_primary),
+                .color(t.status_error),
         );
     }
 
     turn_col.child(reply)
 }
 
-/// One tool-call step as a quiet row: status word, title, expand control. Expanding it shows
-/// the step's input and output in a well, since that is preformatted text.
-fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRenderKeys) -> El {
+/// One tool-call step as a disclosure card: status word, title, expand control. Expanding it
+/// shows the step's input and output in a well, since that is preformatted text.
+fn view_step_card<S: ChatHost>(
+    s: &S,
+    kit: &Kit,
+    step: &ChatToolCallRecord,
+    keys: &StepRenderKeys,
+) -> El {
     let t = s.chat_theme();
     let catalog = s.chat_catalog();
     let chat = s.chat_state();
@@ -1006,28 +1806,16 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
         "chat-step-expand"
     });
     let status_fg = step_status_color(step.status, t);
-    let step_id_for_click = keys.expand_key.clone();
+    let click_key = keys.expand_key.clone();
+    let accessible_title = format!("{} · {}", step.title, toggle_action);
 
-    let header_btn = row()
+    let header_row = row()
         .key(format!("chat-step-toggle-{safe_id}"))
-        .role("button")
-        .label(format!("{} · {}", step.title, toggle_action))
-        .focusable(true)
-        .focus_selected(is_expanded)
         .w_full()
         .min_w(0.0)
-        .h(24.0)
-        .px(8.0)
-        .fill(t.bg_canvas)
-        .hover_fill(t.bg_surface_hover)
         .items_center()
         .justify_between()
         .gap(8.0)
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
-            s.chat_toggle_step(step_id_for_click.clone());
-        })
         .child(
             row()
                 .key(format!("chat-step-title-group-{safe_id}"))
@@ -1057,11 +1845,13 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
                 .color(t.text_secondary),
         );
 
-    let mut card = col()
-        .key(format!("chat-step-card-{safe_id}"))
-        .w_full()
-        .min_w(0.0)
-        .child(header_btn);
+    let mut collapsible = Collapsible::new(accessible_title, is_expanded)
+        .control_size(ControlSize::Regular)
+        .title_with(move |_, _| header_row)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.chat_toggle_step(click_key.clone());
+        });
 
     if is_expanded {
         let project_dir = s.chat_active_project_dir();
@@ -1123,10 +1913,13 @@ fn view_step_card<S: ChatHost>(s: &S, step: &ChatToolCallRecord, keys: &StepRend
                 );
         }
 
-        card = card.child(details);
+        details = details.scroll_bar_styled(zonda_scroll_bar_style(kit, &t));
+        collapsible = collapsible.child(details);
     }
 
-    card
+    collapsible
+        .build(kit)
+        .key(format!("chat-step-card-{safe_id}"))
 }
 
 /// A `render_frame` preview: the thumbnail in a media well, with its caption as plain text

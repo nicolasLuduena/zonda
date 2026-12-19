@@ -9,6 +9,36 @@ use crate::error::AcpError;
 /// Default maximum byte size allowed for a single ACP stdio JSON-RPC message (1 MiB).
 pub const DEFAULT_MAX_ACP_MESSAGE_BYTES: usize = DEFAULT_MAX_PROTO_JSON_BYTES;
 
+/// Default maximum byte size allowed for an outbound ACP `session/prompt` request (16 MiB).
+pub const DEFAULT_MAX_OUTBOUND_PROMPT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of non-text attachment blocks accepted in one outbound prompt.
+pub const MAX_ATTACHMENTS_PER_PROMPT: usize = 12;
+
+/// Maximum inline byte size for an image attachment embedded as base64 (4 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum inline byte size for an audio attachment embedded as base64 (4 MiB).
+pub const MAX_AUDIO_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum inline byte size for a text/resource attachment (128 KiB).
+pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 128 * 1024;
+
+/// Maximum number of session config options retained from an agent response.
+pub const MAX_CONFIG_OPTIONS: usize = 32;
+
+/// Maximum number of choices retained per session config option.
+pub const MAX_CONFIG_CHOICES: usize = 128;
+
+/// Maximum byte length of a session config option ID or choice value.
+pub const MAX_CONFIG_ID_BYTES: usize = 128;
+
+/// Maximum byte length of a session config option/choice label or group name.
+pub const MAX_CONFIG_LABEL_BYTES: usize = 160;
+
+/// Maximum byte length of a session config option/choice description.
+pub const MAX_CONFIG_DESC_BYTES: usize = 320;
+
 /// Default maximum JSON container (`{` / `[`) nesting depth allowed for ACP messages.
 pub const DEFAULT_MAX_ACP_JSON_DEPTH: usize = DEFAULT_MAX_PROTO_JSON_DEPTH;
 
@@ -31,6 +61,7 @@ pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpLimits {
     pub max_message_bytes: usize,
+    pub max_outbound_prompt_bytes: usize,
     pub max_json_depth: usize,
     pub shutdown_grace_ms: u64,
 }
@@ -39,6 +70,7 @@ impl Default for AcpLimits {
     fn default() -> Self {
         Self {
             max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+            max_outbound_prompt_bytes: DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
             max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
             shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
         }

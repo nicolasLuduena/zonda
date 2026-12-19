@@ -652,3 +652,34 @@ transcript-err-stale-project = Active project changed before transcript cut coul
 # Top bar history entry and dismissible error banner
 history-open-button = History
 error-banner-dismiss = Dismiss
+
+# Issue #111 chat composer, attachments, media/copy-doc controls, and transcript find
+chat-attach-button = + Attach
+chat-attach-tooltip = Attach files or project media
+chat-attach-browse = Browse files…
+chat-attach-project-media = Project Smart Media
+chat-attach-project-docs = Project Copy Docs
+chat-attach-empty-project = This project has no Smart Media or Copy Docs yet.
+chat-attach-search-placeholder = Search Smart Media and Copy Docs…
+chat-attach-chip-copy-doc = Copy Doc
+chat-attach-remove-tooltip = Remove attachment
+chat-attach-drop-hint = Drop files here to attach
+chat-model-label = Model
+chat-model-tooltip = Choose the model for this thread
+chat-effort-label = Effort
+chat-effort-tooltip = Choose how much thought the model spends
+chat-mode-label = Mode
+chat-mode-tooltip = Choose how the agent asks before acting
+chat-mode-fallback-ask = Ask first
+chat-mode-fallback-auto-approve = Auto-approve
+media-browse-button = Browse…
+copy-doc-preview-btn = Preview
+copy-doc-edit-btn = Edit
+copy-doc-preview-tooltip = Show the rendered Markdown
+copy-doc-edit-tooltip = Edit the Markdown source
+copy-doc-preview-aria-label = Markdown preview
+transcript-find-label = Find in transcript
+transcript-find-placeholder = Find words…
+transcript-find-previous = Previous match
+transcript-find-next = Next match
+transcript-find-close = Close find

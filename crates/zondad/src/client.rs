@@ -28,7 +28,8 @@ use crate::protocol::{
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
     ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
     ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
-    ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
+    ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
+    ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
@@ -700,6 +701,16 @@ impl DaemonClient {
         req: &ChatPromptRequest,
     ) -> Result<ChatPromptResponse, DaemonError> {
         self.request_json(Method::POST, "/v1/chats/prompt", req)
+            .await
+    }
+
+    /// Updates a chat thread's ACP session config and/or fallback permission policy
+    /// (`POST /v1/chats/config`).
+    pub async fn set_chat_config(
+        &self,
+        req: &ChatSetConfigRequest,
+    ) -> Result<ChatSetConfigResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/chats/config", req)
             .await
     }
 

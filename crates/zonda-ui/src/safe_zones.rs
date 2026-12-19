@@ -1,6 +1,7 @@
 use std::io;
 
 use rune::{Color, El, Spring, Tx, el, row, text};
+use rune_kit_core::{ControlSize, Kit, Tooltip, TooltipAppearance};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     DEFAULT_MAX_JSON_DEPTH, ExportFormat, MAX_CANVAS_DIMENSION, Project, validate_identifier,
@@ -10,6 +11,7 @@ use zonda_render::GuideOverlayConfig;
 use zonda_time::FrameRate;
 
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::kit::{zonda_button_quiet, zonda_kit, zonda_tooltip_style};
 use crate::theme::DirectionCTheme;
 use crate::viewport::fit_canvas_rect_in_slot_with_zoom;
 
@@ -429,11 +431,7 @@ pub fn parse_applied_preset_metadata(
         "applied_preset.aspect_ratio",
         MAX_ASPECT_RATIO_BYTES,
     )?;
-    if width == 0
-        || height == 0
-        || width > MAX_CANVAS_DIMENSION
-        || height > MAX_CANVAS_DIMENSION
-    {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
         return Err(SafeZoneError::InvalidField {
             field: "applied_preset.dimensions",
             reason: "dimensions must be in 1..=MAX_CANVAS_DIMENSION",
@@ -555,7 +553,8 @@ pub fn compute_scaled_safe_zones(
     safe_zones: &SafeZoneRects,
 ) -> Option<ScaledSafeZoneOverlay> {
     safe_zones.validate().ok()?;
-    let canvas_rect = fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, zoom)?;
+    let canvas_rect =
+        fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, zoom)?;
     let action_safe_px = safe_zones.action_safe.to_pixel_rect(canvas_rect)?;
     let title_safe_px = safe_zones.title_safe.to_pixel_rect(canvas_rect)?;
     Some(ScaledSafeZoneOverlay {
@@ -572,30 +571,64 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
     enabled: bool,
     on_toggle: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    let kit = zonda_kit(&theme);
+    let mut overlays = Vec::new();
+    view_safe_zone_toggle_button_with_overlays(
+        theme,
+        catalog,
+        enabled,
+        on_toggle,
+        &kit,
+        &mut overlays,
+        false,
+    )
+}
+
+/// Renders the localized viewport toolbar safe-zone toggle button onto `rune-kit-core`'s
+/// borderless square `Button`, with the shared `Kit` and root overlay layer for Wave 2
+/// `shell.rs` wiring.
+///
+/// Hover tooltips use the kit button's `help` (Rune's `El::help`) for the stateless wrapper; a
+/// stateful host that tracks hover/focus can also pass `tooltip_open` to mount the square
+/// `rune-kit-core::Tooltip` built from `zonda_tooltip_style(&kit, TooltipAppearance::Compact)`
+/// into `overlays`.
+pub(crate) fn view_safe_zone_toggle_button_with_overlays<S: 'static>(
+    theme: DirectionCTheme,
+    catalog: &I18nCatalog,
+    enabled: bool,
+    on_toggle: impl Fn(&mut S, &mut Tx) + 'static,
+    kit: &Kit,
+    overlays: &mut Vec<El>,
+    tooltip_open: bool,
+) -> El {
     let toggle_label = catalog.lookup("viewport-safe-zones-toggle");
     let toggle_tooltip = catalog.lookup("viewport-safe-zones-toggle-tooltip");
     let toggle_aria = catalog.lookup("viewport-safe-zones-toggle-aria");
+    let tooltip_text = toggle_tooltip.clone();
 
-    row()
-        .key(SAFE_ZONE_TOGGLE_BTN_KEY)
-        .role("button")
-        .label(toggle_aria)
+    let visible_label = toggle_label.clone();
+    let button = zonda_button_quiet(toggle_aria, kit)
+        .control_size(ControlSize::Regular)
         .help(toggle_tooltip)
-        .focusable(true)
-        .focus_selected(enabled)
-        .h(24.0)
-        .px(8.0)
-        .fill(if enabled {
-            theme.bg_surface_raised
-        } else {
-            theme.bg_canvas
+        .skin_with(move |mut skin| {
+            skin.fill = if enabled {
+                theme.bg_surface_raised
+            } else {
+                theme.bg_canvas
+            };
+            skin.hover = theme.bg_surface_hover;
+            skin.pressed = theme.bg_surface_hover;
+            let ink = if enabled {
+                theme.accent_amber
+            } else {
+                theme.text_secondary
+            };
+            skin.ink = ink;
+            skin.icon = ink;
+            skin
         })
-        .hover_fill(theme.bg_surface_hover)
-        .items_center()
-        .motion(Spring::NONE)
-        .on_press(on_toggle)
-        .child(
-            text(toggle_label)
+        .label_with(move |_font, _ink| {
+            text(visible_label.clone())
                 .font(DirectionCTheme::sans(
                     11.5,
                     if enabled { 600.0 } else { 500.0 },
@@ -604,8 +637,26 @@ pub fn view_safe_zone_toggle_button<S: 'static>(
                     theme.accent_amber
                 } else {
                     theme.text_secondary
-                }),
-        )
+                })
+        })
+        .on_press(on_toggle)
+        .build(kit)
+        .key(SAFE_ZONE_TOGGLE_BTN_KEY)
+        .px(8.0)
+        .focus_selected(enabled)
+        .motion(Spring::NONE);
+
+    if tooltip_open {
+        let tooltip_style = zonda_tooltip_style(kit, TooltipAppearance::Compact);
+        Tooltip::new("safe-zone-toggle-tooltip")
+            .trigger(button)
+            .text(kit, tooltip_text)
+            .appearance(TooltipAppearance::Compact)
+            .open(true)
+            .render(&tooltip_style, overlays)
+    } else {
+        button
+    }
 }
 
 /// Formats the localized HUD heading for the active safe-zone preset, falling back to the
@@ -670,7 +721,10 @@ pub fn view_safe_zone_indicator(
                         )
                         .child(
                             text(action_label)
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0).lh(SAFE_ZONE_INDICATOR_H))
+                                .font(
+                                    DirectionCTheme::mono_tabular(9.0, 600.0)
+                                        .lh(SAFE_ZONE_INDICATOR_H),
+                                )
                                 .color(action_color),
                         ),
                 )
@@ -687,7 +741,10 @@ pub fn view_safe_zone_indicator(
                         )
                         .child(
                             text(title_label)
-                                .font(DirectionCTheme::mono_tabular(9.0, 600.0).lh(SAFE_ZONE_INDICATOR_H))
+                                .font(
+                                    DirectionCTheme::mono_tabular(9.0, 600.0)
+                                        .lh(SAFE_ZONE_INDICATOR_H),
+                                )
                                 .color(title_color),
                         ),
                 ),

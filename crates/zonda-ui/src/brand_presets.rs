@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 
-use rune::{El, Spring, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit_core::{ControlSize, Kit, ListRow, ScrollBar};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zonda_doc::{ColorRgba, MAX_CANVAS_DIMENSION, Project};
 
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::kit::{zonda_button_quiet, zonda_kit, zonda_scroll_bar_style};
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
 
 /// Namespaced `Project.ext` key storing the active Brand Kit metadata (`zonda-plugin` contract).
@@ -475,6 +477,28 @@ pub fn view_brand_presets_panel<S: 'static>(
     on_apply_platform_preset: impl Fn(&mut S, String, String) + Clone + 'static,
     on_reload_plugins: impl Fn(&mut S) + Clone + 'static,
 ) -> El {
+    let kit = zonda_kit(&vm.theme);
+    let mut overlays = Vec::new();
+    view_brand_presets_panel_with_overlays(
+        vm,
+        &kit,
+        &mut overlays,
+        on_apply_brand_kit,
+        on_apply_platform_preset,
+        on_reload_plugins,
+    )
+}
+
+/// Renders the Brand Kits & Platform Presets panel with a caller-supplied [`Kit`] and overlay
+/// sink, for Shell wiring that pushes kit popovers into the root layer.
+pub(crate) fn view_brand_presets_panel_with_overlays<S: 'static>(
+    vm: &BrandPresetsViewModel<'_>,
+    kit: &Kit,
+    _overlays: &mut Vec<El>,
+    on_apply_brand_kit: impl Fn(&mut S, String) + Clone + 'static,
+    on_apply_platform_preset: impl Fn(&mut S, String, String) + Clone + 'static,
+    on_reload_plugins: impl Fn(&mut S) + Clone + 'static,
+) -> El {
     /// Horizontal inset shared by the rows, headings, hints and the Reload button, so their text
     /// starts and ends in the same columns.
     const ROW_PX: f32 = 8.0;
@@ -493,27 +517,25 @@ pub fn view_brand_presets_panel<S: 'static>(
     let reload_tooltip = vm.catalog.lookup("brand-presets-reload-tooltip");
 
     let reload_cb = on_reload_plugins;
-    let reload_btn = el()
-        .key("btn-reload-plugins")
-        .role("button")
-        .label(reload_label.clone())
+    let reload_visible_label = reload_label.clone();
+    let reload_btn = zonda_button_quiet(reload_label, kit)
+        .control_size(ControlSize::Regular)
         .help(reload_tooltip)
-        .focusable(true)
-        .h(24.0)
-        .px(ROW_PX)
-        .fill(t.bg_surface)
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
+        .label_with(move |_font, ink| {
+            text(reload_visible_label)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(ink)
+        })
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             reload_cb(s);
         })
-        .child(
-            text(reload_label)
-                .font(DirectionCTheme::sans(11.5, 500.0))
-                .color(t.text_secondary),
-        );
+        .build(kit)
+        .key("btn-reload-plugins")
+        .px(ROW_PX)
+        .shrink();
 
     let brand_kits_header = row()
         .key("brand-kits-header")
@@ -577,11 +599,11 @@ pub fn view_brand_presets_panel<S: 'static>(
         );
     } else {
         let mut seen_kit_keys = HashSet::with_capacity(kits.len());
-        for kit in kits {
-            let seg = allocate_unique_key_segment(&mut seen_kit_keys, &kit.id);
-            let is_active = active_kit.as_deref() == Some(kit.id.as_str());
+        for kit_item in kits {
+            let seg = allocate_unique_key_segment(&mut seen_kit_keys, &kit_item.id);
+            let is_active = active_kit.as_deref() == Some(kit_item.id.as_str());
             let mut tip_args = FluentArgs::new();
-            tip_args.set("name", kit.name.clone());
+            tip_args.set("name", kit_item.name.clone());
             let tip = vm.catalog.lookup_args("brand-kit-apply-tooltip", &tip_args);
 
             let mut title_row = row()
@@ -592,7 +614,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .justify_between()
                 .gap(6.0)
                 .child(
-                    text(kit.name.clone())
+                    text(kit_item.name.clone())
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()
@@ -626,7 +648,7 @@ pub fn view_brand_presets_panel<S: 'static>(
                 .items_center()
                 .gap(4.0);
 
-            for (idx, (_token, rgba)) in kit
+            for (idx, (_token, rgba)) in kit_item
                 .ordered_swatches()
                 .into_iter()
                 .take(MAX_VISIBLE_SWATCHES)
@@ -641,41 +663,39 @@ pub fn view_brand_presets_panel<S: 'static>(
                 );
             }
 
-            let kit_id = kit.id.clone();
-            let apply_cb = on_apply_brand_kit.clone();
+            let title_block = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(title_row)
+                .child(swatch_row);
+
             let row_fill = if is_active {
                 t.bg_surface_raised
             } else {
                 t.bg_surface
             };
-            let mut kit_row = col()
+            let mut kit_builder = ListRow::new(kit_item.name.clone())
                 .key(format!("brand-kit-item-{seg}"))
-                .role("button")
-                .label(kit.name.clone())
-                .help(tip)
-                .focusable(has_project)
-                .focus_selected(is_active)
-                .w_full()
-                .min_w(0.0)
-                .px(ROW_PX)
-                .py(6.0)
-                .fill(row_fill)
-                .hover_fill(if has_project {
-                    t.bg_surface_hover
-                } else {
-                    row_fill
-                })
-                .gap(6.0)
-                .motion(Spring::NONE)
-                .child(title_row)
-                .child(swatch_row);
+                .control_size(ControlSize::Small)
+                .selected(is_active)
+                .title_with(move |_font, _ink| title_block);
 
             if has_project {
-                kit_row = kit_row.on_press(move |s: &mut S, tx: &mut Tx| {
+                let kit_id = kit_item.id.clone();
+                let apply_cb = on_apply_brand_kit.clone();
+                kit_builder = kit_builder.on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     apply_cb(s, kit_id.clone());
                 });
             }
+
+            let kit_row = kit_builder
+                .build(kit)
+                .fill(row_fill)
+                .help(tip)
+                .px(ROW_PX)
+                .py(6.0);
 
             brand_kits_section = brand_kits_section.child(kit_row);
         }
@@ -804,51 +824,33 @@ pub fn view_brand_presets_panel<S: 'static>(
                         .color(t.text_muted),
                 );
 
+            let left_row = row()
+                .key(format!("platform-preset-left-{seg}"))
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .child(ratio_label)
+                .child(info_col);
+
             let row_fill = if is_active {
                 t.bg_surface_raised
             } else {
                 t.bg_surface
             };
-            let mut preset_row = row()
+            let mut preset_builder = ListRow::new(preset.name.clone())
                 .key(format!("platform-preset-item-{seg}"))
-                .role("button")
-                .label(preset.name.clone())
-                .help(tip)
-                .focusable(can_apply_preset)
-                .focus_selected(is_active)
-                .w_full()
-                .min_w(0.0)
-                .h(38.0)
-                .px(ROW_PX)
-                .fill(row_fill)
-                .hover_fill(if can_apply_preset {
-                    t.bg_surface_hover
-                } else {
-                    row_fill
-                })
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .motion(Spring::NONE)
-                .child(
-                    row()
-                        .key(format!("platform-preset-left-{seg}"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .gap(8.0)
-                        .child(ratio_label)
-                        .child(info_col),
-                );
+                .control_size(ControlSize::Small)
+                .selected(is_active)
+                .title_with(move |_font, _ink| left_row);
 
             if is_active {
-                preset_row = preset_row.child(
-                    el().key(format!("platform-preset-active-badge-{seg}"))
-                        .child(
-                            text(active_badge_label.clone())
-                                .font(DirectionCTheme::sans(11.0, 500.0))
-                                .color(t.accent_amber),
-                        ),
+                preset_builder = preset_builder.trailing_accessory(
+                    el().key(format!("platform-preset-active-badge-{seg}")).child(
+                        text(active_badge_label.clone())
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(t.accent_amber),
+                    ),
                 );
             }
 
@@ -856,11 +858,18 @@ pub fn view_brand_presets_panel<S: 'static>(
                 let comp_owned = comp_id.to_string();
                 let preset_owned = preset.id.clone();
                 let apply_cb = on_apply_platform_preset.clone();
-                preset_row = preset_row.on_press(move |s: &mut S, tx: &mut Tx| {
+                preset_builder = preset_builder.on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     apply_cb(s, comp_owned.clone(), preset_owned.clone());
                 });
             }
+
+            let preset_row = preset_builder
+                .build(kit)
+                .fill(row_fill)
+                .help(tip)
+                .px(ROW_PX)
+                .h(38.0);
 
             presets_section = presets_section.child(preset_row);
         }
@@ -870,11 +879,13 @@ pub fn view_brand_presets_panel<S: 'static>(
         .key("brand-presets-panel")
         .w_full()
         .min_w(0.0)
+        .max_h(360.0)
         .gap(14.0)
         .child(brand_kits_section)
         .child(presets_section)
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(kit, &t))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

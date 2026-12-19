@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary, PermissionRequest};
+use zonda_acp::{
+    AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences, ChatThreadSummary,
+    FallbackPermissionPolicy, PermissionRequest, PromptCapabilities, SessionConfigState,
+};
 use zonda_doc::{
     ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
     TranscriptDocument,
@@ -417,6 +420,14 @@ pub enum WsServerMessage {
         turn_id: String,
         request: PermissionRequest,
     },
+    /// The agent changed its session configuration options or active mode.
+    ChatSessionConfigUpdated {
+        project_dir: String,
+        thread_id: String,
+        session_config: SessionConfigState,
+        preferences: ChatThreadPreferences,
+        prompt_capabilities: PromptCapabilities,
+    },
     ExportJobEvent {
         project_dir: String,
         sequence: u64,
@@ -511,6 +522,18 @@ pub struct ChatThreadRefRequest {
     pub thread_id: String,
 }
 
+/// Input reference to one attachment sent with `POST /v1/chats/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatAttachmentInput {
+    /// Absolute or relative path to a regular file on this machine.
+    LocalFile { path: String },
+    /// Project-scoped Smart Media asset identifier.
+    ProjectSmartMedia { asset_id: String },
+    /// Project-scoped Markdown Copy Doc identifier.
+    ProjectCopyDoc { doc_id: String },
+}
+
 /// Request payload for `POST /v1/chats/prompt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -518,6 +541,8 @@ pub struct ChatPromptRequest {
     pub project_dir: String,
     pub thread_id: String,
     pub prompt: String,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachmentInput>,
     #[serde(default)]
     pub profile: Option<AgentProfileKind>,
     #[serde(default)]
@@ -584,6 +609,43 @@ pub struct ChatAgentStatusResponse {
     /// Why the agent is not ready, when `state` is `failed` or `install_failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Session configuration options advertised by the agent during `session/new`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_config: Option<SessionConfigState>,
+    /// Prompt content capabilities advertised by the agent during `initialize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_capabilities: Option<PromptCapabilities>,
+}
+
+/// Request payload for `POST /v1/chats/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSetConfigRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub config_id: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub fallback_permission_policy: Option<FallbackPermissionPolicy>,
+    #[serde(default)]
+    pub profile: Option<AgentProfileKind>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+}
+
+/// Response returned by `POST /v1/chats/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSetConfigResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub session_config: SessionConfigState,
+    pub preferences: ChatThreadPreferences,
+    pub prompt_capabilities: PromptCapabilities,
 }
 
 /// Request payload for `POST /v1/chats/permission`: the person's answer to a

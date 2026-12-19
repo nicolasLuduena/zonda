@@ -500,6 +500,7 @@ async fn wire_budget_omits_optional_context_to_preserve_large_prompt_and_retries
         env: std::collections::BTreeMap::new(),
         limits: AcpLimits {
             max_message_bytes: 4096,
+            max_outbound_prompt_bytes: 4096,
             ..AcpLimits::default()
         },
     };
