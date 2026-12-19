@@ -1,12 +1,27 @@
-use rune::{El, Spring, Tx, col, el, row, text, text_input};
+use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune_kit_core::{Button, CalloutVariant, ControlSize, ListRow, ScrollBar, TextInput};
 
 use crate::i18n::FluentArgs;
+use crate::kit::{
+    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
+    zonda_scroll_bar_style,
+};
 use crate::media::{
     allocate_media_row_keys, count_linked_media, display_media_path, format_media_size,
     list_project_smart_media, media_kind_label_key, missing_media_reason_key,
 };
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
+
+fn ellipsize_button(button: Button, label: String) -> Button {
+    button.label_with(move |font, ink| {
+        text(label)
+            .min_w(0.0)
+            .truncate()
+            .font(font)
+            .color(ink)
+    })
+}
 
 /// Renders the interactive Left Sidebar Smart Media panel: the Missing Media banner (with Relink
 /// Missing Media and Consolidate Into Project controls), the Smart Media Import form, a
@@ -46,7 +61,24 @@ pub(crate) fn view_smart_media_sidebar_panel(
         let consolidate_btn_label = s.catalog.lookup("media-consolidate-button");
         let consolidate_btn_tip = s.catalog.lookup("media-consolidate-tooltip");
 
-        let relink_input = row()
+        // The kit field fill is the sidebar surface; the plain field keeps the bg_input well the
+        // style guide asks for while sharing the row's fill.
+        let relink_input = TextInput::new(&s.media_relink_input)
+            .label(relink_placeholder.clone())
+            .placeholder(relink_placeholder)
+            .text_style(DirectionCTheme::mono_tabular(11.0, 400.0))
+            .height(28.0)
+            .width(None)
+            .plain()
+            .on_edit(|s: &mut ShellState| &mut s.media_relink_input)
+            .on_submit(|s: &mut ShellState, tx: &mut Tx| {
+                s.trigger_relink_missing_media();
+                tx.instant();
+            })
+            .build(&s.kit)
+            .key("media-relink-path-input");
+
+        let relink_input_box = row()
             .key("media-relink-input-box")
             .w_full()
             .min_w(0.0)
@@ -54,114 +86,54 @@ pub(crate) fn view_smart_media_sidebar_panel(
             .px(8.0)
             .fill(t.bg_input)
             .items_center()
-            .child(
-                text_input(&s.media_relink_input, DirectionCTheme::mono_tabular(11.0, 400.0))
-                    .key("media-relink-path-input")
-                    .label(relink_placeholder.clone())
-                    .single_line()
-                    .w_full()
-                    .min_w(0.0)
-                    .color(t.text_primary)
-                    .placeholder(relink_placeholder, t.text_muted)
-                    .on_edit(|s: &mut ShellState| &mut s.media_relink_input)
-                    .chain_on_submit(|s: &mut ShellState, tx: &mut Tx| {
-                        s.trigger_relink_missing_media();
-                        tx.instant();
-                    }),
-            );
+            .child(relink_input);
 
-        let btn_relink = el()
-            .key("btn-media-relink")
-            .role("button")
-            .label(relink_btn_label.clone())
-            .help(relink_btn_tip)
-            .focusable(true)
-            .w_full()
-            .min_w(0.0)
-            .h(28.0)
-            .px(8.0)
-            .fill(t.accent_amber)
-            .hover_fill(t.accent_amber_hover)
-            .center()
-            .motion(Spring::NONE)
-            .on_press(|s: &mut ShellState, tx: &mut Tx| {
-                s.trigger_relink_missing_media();
-                tx.instant();
-            })
-            .child(
-                text(relink_btn_label)
-                    .truncate()
-                    .font(DirectionCTheme::sans(11.5, 600.0))
-                    .color(t.accent_amber_ink),
-            );
+        let btn_relink = ellipsize_button(
+            zonda_button_primary(relink_btn_label.clone(), &s.kit)
+                .control_size(ControlSize::Large),
+            relink_btn_label,
+        )
+        .help(relink_btn_tip)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.trigger_relink_missing_media();
+            tx.instant();
+        })
+        .build(&s.kit)
+        .key("btn-media-relink")
+        .w_full()
+        .min_w(0.0);
 
-        let btn_consolidate = el()
-            .key("btn-media-consolidate")
-            .role("button")
-            .label(consolidate_btn_label.clone())
-            .help(consolidate_btn_tip)
-            .focusable(true)
-            .w_full()
-            .min_w(0.0)
-            .h(28.0)
-            .px(8.0)
-            .fill(t.bg_surface_raised)
-            .hover_fill(t.bg_surface_hover)
-            .center()
-            .motion(Spring::NONE)
-            .on_press(|s: &mut ShellState, tx: &mut Tx| {
-                s.trigger_consolidate_media();
-                tx.instant();
-            })
-            .child(
-                text(consolidate_btn_label)
-                    .truncate()
-                    .font(DirectionCTheme::sans(11.5, 500.0))
-                    .color(t.text_primary),
-            );
+        let btn_consolidate = ellipsize_button(
+            zonda_button_secondary(consolidate_btn_label.clone(), &s.kit)
+                .control_size(ControlSize::Large),
+            consolidate_btn_label,
+        )
+        .help(consolidate_btn_tip)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.trigger_consolidate_media();
+            tx.instant();
+        })
+        .build(&s.kit)
+        .key("btn-media-consolidate")
+        .w_full()
+        .min_w(0.0);
 
-        let banner = col()
-            .key("missing-media-banner")
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(8.0)
-            .fill(t.status_error_soft)
-            .gap(8.0)
-            .child(
-                row()
-                    .key("missing-media-banner-header")
-                    .w_full()
-                    .min_w(0.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(
-                        text(banner_title)
-                            .key("missing-media-banner-title")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(12.0, 600.0))
-                            .color(t.text_primary),
-                    )
-                    .child(
-                        text(banner_count)
-                            .key("missing-media-banner-count")
-                            .font(DirectionCTheme::sans(11.0, 600.0))
-                            .color(t.status_error),
-                    ),
-            )
-            .child(
-                col()
-                    .key("missing-media-banner-actions")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(relink_input)
-                    .child(btn_relink)
-                    .child(btn_consolidate),
-            );
+        let banner = zonda_callout_banner(
+            "missing-media-banner",
+            CalloutVariant::Danger,
+            format!("{banner_title} · {banner_count}"),
+            &s.kit,
+        )
+        .child(
+            col()
+                .key("missing-media-banner-actions")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(relink_input_box)
+                .child(btn_relink)
+                .child(btn_consolidate),
+        );
 
         panel = panel.child(banner);
     }
@@ -170,62 +142,87 @@ pub(crate) fn view_smart_media_sidebar_panel(
     let import_placeholder = s.catalog.lookup("media-import-path-placeholder");
     let import_btn_label = s.catalog.lookup("media-import-button");
     let import_btn_tip = s.catalog.lookup("media-import-tooltip");
+    let browse_btn_label = s.catalog.lookup("media-browse-button");
 
-    let import_input = row()
+    let import_input = TextInput::new(&s.media_import_input)
+        .label(import_placeholder.clone())
+        .placeholder(import_placeholder)
+        .text_style(DirectionCTheme::mono_tabular(11.0, 400.0))
+        .height(28.0)
+        .width(None)
+        .plain()
+        .on_edit(|s: &mut ShellState| &mut s.media_import_input)
+        .on_submit(|s: &mut ShellState, tx: &mut Tx| {
+            s.trigger_import_media();
+            tx.instant();
+        })
+        .build(&s.kit)
+        .key("media-import-path-input");
+
+    let import_input_box = row()
         .key("media-import-input-box")
-        .w_full()
+        .grow(1.0)
         .min_w(0.0)
         .h(28.0)
         .px(8.0)
         .fill(t.bg_input)
         .items_center()
-        .child(
-            text_input(&s.media_import_input, DirectionCTheme::mono_tabular(11.0, 400.0))
-                .key("media-import-path-input")
-                .label(import_placeholder.clone())
-                .single_line()
-                .w_full()
-                .min_w(0.0)
-                .color(t.text_primary)
-                .placeholder(import_placeholder, t.text_muted)
-                .on_edit(|s: &mut ShellState| &mut s.media_import_input)
-                .chain_on_submit(|s: &mut ShellState, tx: &mut Tx| {
-                    s.trigger_import_media();
-                    tx.instant();
-                }),
-        );
+        .child(import_input);
 
-    let btn_import = el()
-        .key("btn-media-import")
-        .role("button")
-        .label(import_btn_label.clone())
-        .help(import_btn_tip)
-        .focusable(true)
+    let btn_browse = ellipsize_button(
+        zonda_button_secondary(browse_btn_label.clone(), &s.kit)
+            .control_size(ControlSize::Large),
+        browse_btn_label,
+    )
+    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+        let options = FileDialogOptions {
+            title: s.catalog.lookup("media-import-button"),
+            ..FileDialogOptions::new()
+        };
+        tx.open_files(options, |s: &mut ShellState, result, _tx| {
+            if let Ok(Some(paths)) = result
+                && let Some(path) = paths.first()
+            {
+                s.smart_media_panel.set_error(None);
+                s.smart_media_panel.set_notice(None);
+                s.media_import_input = TextEdit::default();
+                s.media_import_input.text = path.to_string_lossy().into_owned();
+            }
+        });
+    })
+    .build(&s.kit)
+    .key("btn-media-browse")
+    .shrink();
+
+    let import_row = row()
         .w_full()
         .min_w(0.0)
-        .h(28.0)
-        .px(8.0)
-        .fill(t.bg_surface_raised)
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
-        .on_press(|s: &mut ShellState, tx: &mut Tx| {
-            s.trigger_import_media();
-            tx.instant();
-        })
-        .child(
-            text(import_btn_label)
-                .truncate()
-                .font(DirectionCTheme::sans(11.5, 500.0))
-                .color(t.text_primary),
-        );
+        .items_center()
+        .gap(4.0)
+        .child(import_input_box)
+        .child(btn_browse);
+
+    let btn_import = ellipsize_button(
+        zonda_button_secondary(import_btn_label.clone(), &s.kit)
+            .control_size(ControlSize::Large),
+        import_btn_label,
+    )
+    .help(import_btn_tip)
+    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+        s.trigger_import_media();
+        tx.instant();
+    })
+    .build(&s.kit)
+    .key("btn-media-import")
+    .w_full()
+    .min_w(0.0);
 
     let mut import_form = col()
         .key("smart-media-import-form")
         .w_full()
         .min_w(0.0)
         .gap(4.0)
-        .child(import_input)
+        .child(import_row)
         .child(btn_import);
 
     // When all missing media is resolved but external PathReference assets remain, offer
@@ -233,70 +230,40 @@ pub(crate) fn view_smart_media_sidebar_panel(
     if missing_media.is_empty() && linked_count > 0 {
         let consolidate_label = s.catalog.lookup("media-consolidate-button");
         let consolidate_tip = s.catalog.lookup("media-consolidate-tooltip");
-        import_form = import_form.child(
-            el().key("btn-media-consolidate-project")
-                .role("button")
-                .label(consolidate_label.clone())
-                .help(consolidate_tip)
-                .focusable(true)
-                .w_full()
-                .min_w(0.0)
-                .h(28.0)
-                .px(8.0)
-                .fill(t.bg_surface)
-                .hover_fill(t.bg_surface_hover)
-                .center()
-                .motion(Spring::NONE)
-                .on_press(|s: &mut ShellState, tx: &mut Tx| {
-                    s.trigger_consolidate_media();
-                    tx.instant();
-                })
-                .child(
-                    text(consolidate_label)
-                        .truncate()
-                        .font(DirectionCTheme::sans(11.5, 500.0))
-                        .color(t.text_secondary),
-                ),
-        );
+        let btn_consolidate_project = ellipsize_button(
+            zonda_button_quiet(consolidate_label.clone(), &s.kit)
+                .control_size(ControlSize::Large),
+            consolidate_label,
+        )
+        .help(consolidate_tip)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            s.trigger_consolidate_media();
+            tx.instant();
+        })
+        .build(&s.kit)
+        .key("btn-media-consolidate-project")
+        .w_full()
+        .min_w(0.0);
+        import_form = import_form.child(btn_consolidate_project);
     }
 
     panel = panel.child(import_form);
 
     // 3. Inline localized feedback: an error banner, or else a notice banner.
     if let Some(err_msg) = s.smart_media_panel.error() {
-        panel = panel.child(
-            el().key("media-panel-error")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(t.status_error_soft)
-                .child(
-                    text(err_msg.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "media-panel-error",
+            CalloutVariant::Danger,
+            err_msg.to_string(),
+            &s.kit,
+        ));
     } else if let Some(notice_msg) = s.smart_media_panel.notice() {
-        panel = panel.child(
-            el().key("media-panel-notice")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .fill(t.status_ok_soft)
-                .child(
-                    text(notice_msg.to_string())
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
-                        .color(t.text_primary),
-                ),
-        );
+        panel = panel.child(zonda_callout_banner(
+            "media-panel-notice",
+            CalloutVariant::Success,
+            notice_msg.to_string(),
+            &s.kit,
+        ));
     }
 
     // 4. Smart Media assets: name and storage mode, then kind and size (and "Missing" when the
@@ -305,6 +272,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
         .key("smart-media-list")
         .w_full()
         .min_w(0.0)
+        .max_h(360.0)
         .gap(8.0);
 
     if items.is_empty() {
@@ -335,9 +303,17 @@ pub(crate) fn view_smart_media_sidebar_panel(
                 format!("{kind_label} · {size_label}")
             };
             let path_display = display_media_path(&item.asset_path, item.storage, s.headless);
+            let display_name = item.display_name.clone();
+            let item_key = keys.item;
+            let row_top_key = keys.row_top;
+            let row_meta_key = keys.row_meta;
+            let name_key = keys.name;
+            let storage_badge_key = keys.storage_badge;
+            let missing_badge_key = keys.missing_badge;
+            let path_key = keys.path;
 
             let mut meta_row = row()
-                .key(keys.row_meta)
+                .key(row_meta_key)
                 .w_full()
                 .min_w(0.0)
                 .items_center()
@@ -355,30 +331,32 @@ pub(crate) fn view_smart_media_sidebar_panel(
             if let Some(reason) = item.missing_reason {
                 let reason_tip = s.catalog.lookup(missing_media_reason_key(reason));
                 meta_row = meta_row.child(
-                    el().key(keys.missing_badge).help(reason_tip).child(
-                        text(missing_item_badge.clone())
-                            .font(DirectionCTheme::sans(11.0, 600.0))
-                            .color(t.status_error),
-                    ),
+                    el().key(missing_badge_key)
+                        .help(reason_tip)
+                        .shrink()
+                        .child(
+                            text(missing_item_badge.clone())
+                                .font(DirectionCTheme::sans(11.0, 600.0))
+                                .color(t.status_error),
+                        ),
                 );
             }
 
-            let entry = col()
-                .key(keys.item)
+            let title_block = col()
                 .w_full()
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
                     row()
-                        .key(keys.row_top)
+                        .key(row_top_key)
                         .w_full()
                         .min_w(0.0)
                         .items_center()
                         .justify_between()
                         .gap(6.0)
                         .child(
-                            text(item.display_name)
-                                .key(keys.name)
+                            text(display_name.clone())
+                                .key(name_key)
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .truncate()
@@ -386,7 +364,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
                                 .color(t.text_primary),
                         )
                         .child(
-                            el().key(keys.storage_badge).child(
+                            el().key(storage_badge_key).shrink().child(
                                 text(storage_label)
                                     .font(DirectionCTheme::sans(11.0, 500.0))
                                     .color(t.text_muted),
@@ -396,7 +374,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
                 .child(meta_row)
                 .child(
                     text(path_display)
-                        .key(keys.path)
+                        .key(path_key)
                         .w_full()
                         .min_w(0.0)
                         .truncate()
@@ -404,9 +382,19 @@ pub(crate) fn view_smart_media_sidebar_panel(
                         .color(t.text_muted),
                 );
 
+            let entry = ListRow::new(display_name)
+                .key(item_key)
+                .control_size(ControlSize::Small)
+                .title_with(move |_font, _ink| title_block)
+                .build(&s.kit);
+
             list_col = list_col.child(entry);
         }
     }
+
+    let list_col = list_col
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
 
     panel.child(list_col)
 }
