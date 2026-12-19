@@ -110,24 +110,24 @@ impl AgentHost for FullStubHost {
         _project_dir: &'a Path,
         transaction: Transaction,
         _turn_context: Option<TurnSnapshotContext>,
-    ) -> HostFuture<'a, Value> {
-        let label = transaction.label;
+    ) -> HostFuture<'a, DocumentDiff> {
+        let label = if transaction.label.is_empty() {
+            "stub".to_string()
+        } else {
+            transaction.label
+        };
         Box::pin(async move {
-            Ok(json!({
-                "method": "dispatch_transaction",
-                "label": label,
-                "diff": DocumentDiff {
-                    base_revision: 0,
-                    revision: 1,
-                    kind: DiffKind::Commit,
-                    label: "stub".to_string(),
-                    ops: vec![DiffOp::CopyDocUpdated {
-                        path: "docs/caption.md".to_string(),
-                        old_content: None,
-                        new_content: Some("stub".to_string()),
-                    }],
-                },
-            }))
+            Ok(DocumentDiff {
+                base_revision: 0,
+                revision: 1,
+                kind: DiffKind::Commit,
+                label,
+                ops: vec![DiffOp::CopyDocUpdated {
+                    path: "docs/caption.md".to_string(),
+                    old_content: None,
+                    new_content: Some("stub".to_string()),
+                }],
+            })
         })
     }
 
