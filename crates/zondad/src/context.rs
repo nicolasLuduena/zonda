@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use zonda_acp::{
-    BrandTokenEntry, ContextSkillSource, InjectedBrandKitInput, InjectedSkillInput,
-    RenderedSessionContext, SessionContextInput, SessionContextLimits,
+    ActiveWorkspaceContext, BrandTokenEntry, ContextSkillSource, InjectedBrandKitInput,
+    InjectedSkillInput, RenderedSessionContext, SessionContextInput, SessionContextLimits,
 };
 use zonda_doc::{
     ColorRgba, CompositionKind, LayerKind, Project, VariableValue, validate_bcp47_language_tag,
@@ -77,6 +77,19 @@ pub fn assemble_project_session_context(
     registry: &PluginRegistry,
     limits: SessionContextLimits,
 ) -> Result<RenderedSessionContext, DaemonError> {
+    assemble_project_session_context_with_workspace(project, registry, limits, None)
+}
+
+/// Assembles a bounded, deterministic ACP [`RenderedSessionContext`] for `project`, including
+/// optional live `workspace_context` selection/playhead metadata. Invalid workspace context
+/// (negative ticks, partial or inverted ranges) surfaces [`zonda_acp::AcpError::InvalidContext`]
+/// through [`DaemonError::Acp`].
+pub fn assemble_project_session_context_with_workspace(
+    project: &Project,
+    registry: &PluginRegistry,
+    limits: SessionContextLimits,
+    workspace_context: Option<&ActiveWorkspaceContext>,
+) -> Result<RenderedSessionContext, DaemonError> {
     let locale = resolve_project_locale(project);
     let brand_kit = resolve_active_brand_kit_input(project, registry);
 
@@ -110,10 +123,16 @@ pub fn assemble_project_session_context(
         locale,
         brand_kit,
         skills,
-        workspace_context: None,
+        workspace_context: workspace_context.cloned(),
     };
     let rendered = RenderedSessionContext::assemble(input, limits)?;
     Ok(rendered)
+}
+
+/// Host helper returning the deterministic `zonda_proto::Command` JSON Schema payload exposed by
+/// the MCP `describe_commands` tool.
+pub fn describe_commands_payload(filter: Option<&str>) -> Value {
+    zonda_proto::command_json_schema(filter)
 }
 
 fn extract_valid_locale_from_ext(value: &Value) -> Option<String> {
@@ -404,6 +423,7 @@ fn format_scalar(val: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zonda_acp::AcpError;
     use zonda_doc::{
         CopyDoc, Deliverable, ExportFormat, Layer, Page, TextAlignment, TextStyle, Transform2D,
     };
@@ -492,5 +512,112 @@ mod tests {
             serde_json::json!("invalid/../tag"),
         );
         assert_eq!(resolve_project_locale(&proj), "fr-CA");
+    }
+
+    #[test]
+    fn workspace_context_renders_changes_fingerprint_and_rejects_invalid_ranges() {
+        let project = Project::new("Workspace Context", "2026-12-15T00:00:00Z").expect("project");
+        let registry = PluginRegistry::discover(None, None).expect("built-in registry");
+        let limits = SessionContextLimits::default();
+
+        let without_workspace =
+            assemble_project_session_context(&project, &registry, limits).expect("assemble none");
+        assert!(!without_workspace
+            .rendered_markdown
+            .contains("<zonda-workspace-selection>"));
+
+        let workspace = ActiveWorkspaceContext {
+            active_deliverable_id: Some("deliv-main".to_string()),
+            active_composition_id: Some("comp-main".to_string()),
+            active_page_id: Some("page-1".to_string()),
+            active_page_index: Some(0),
+            selected_layer_id: Some("layer-title".to_string()),
+            selected_track_id: Some("track-1".to_string()),
+            selected_clip_id: Some("clip-1".to_string()),
+            playhead_ticks: Some(352_800_000),
+            selected_range_start_ticks: Some(100_000),
+            selected_range_end_ticks: Some(900_000),
+        };
+        let with_workspace = assemble_project_session_context_with_workspace(
+            &project,
+            &registry,
+            limits,
+            Some(&workspace),
+        )
+        .expect("assemble workspace");
+        assert!(with_workspace
+            .rendered_markdown
+            .contains("<zonda-workspace-selection>"));
+        for expected in [
+            "deliv-main",
+            "comp-main",
+            "page-1",
+            "layer-title",
+            "track-1",
+            "clip-1",
+            "352800000",
+        ] {
+            assert!(
+                with_workspace.rendered_markdown.contains(expected),
+                "workspace context missing `{expected}`"
+            );
+        }
+        assert_ne!(without_workspace.fingerprint, with_workspace.fingerprint);
+        assert_eq!(with_workspace.workspace_context, Some(workspace.clone()));
+
+        let invalid_cases = [
+            ActiveWorkspaceContext {
+                playhead_ticks: Some(-1),
+                ..ActiveWorkspaceContext::default()
+            },
+            ActiveWorkspaceContext {
+                selected_range_start_ticks: Some(10),
+                ..ActiveWorkspaceContext::default()
+            },
+            ActiveWorkspaceContext {
+                selected_range_end_ticks: Some(20),
+                ..ActiveWorkspaceContext::default()
+            },
+            ActiveWorkspaceContext {
+                selected_range_start_ticks: Some(500),
+                selected_range_end_ticks: Some(100),
+                ..ActiveWorkspaceContext::default()
+            },
+            ActiveWorkspaceContext {
+                selected_range_start_ticks: Some(-5),
+                selected_range_end_ticks: Some(100),
+                ..ActiveWorkspaceContext::default()
+            },
+        ];
+        for invalid in invalid_cases {
+            let err = assemble_project_session_context_with_workspace(
+                &project,
+                &registry,
+                limits,
+                Some(&invalid),
+            )
+            .expect_err("invalid workspace context must be rejected");
+            assert!(
+                matches!(err, DaemonError::Acp(AcpError::InvalidContext { .. })),
+                "expected InvalidContext, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn describe_commands_payload_backs_filtered_schema() {
+        let all = describe_commands_payload(None);
+        assert!(all["oneOf"]
+            .as_array()
+            .is_some_and(|variants| !variants.is_empty()));
+        assert_eq!(all["x-zonda-meta"]["ticks_per_second"], 705_600_000i64);
+        assert!(all["x-zonda-meta"]["filter"].is_null());
+
+        let filtered = describe_commands_payload(Some("layer"));
+        assert_ne!(all, filtered);
+        assert_eq!(filtered["x-zonda-meta"]["filter"], "layer");
+        assert!(filtered["oneOf"]
+            .as_array()
+            .is_some_and(|variants| !variants.is_empty()));
     }
 }
