@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit_core::{Collapsible, ControlSize, IconButton, IconButtonVariant, ListRow, ScrollBar};
+use rune::{El, Tx, col, el, row, text};
+use rune_kit_core::{ControlSize, IconButton, IconButtonVariant, ListRow};
 use zonda_doc::TrackKind;
 
 use crate::i18n::FluentArgs;
-use crate::kit::{zonda_button_quiet, zonda_scroll_bar_style};
+use crate::kit::zonda_button_quiet;
 use crate::layers::{
     CompositionLayerHierarchy, LayerPageGroup, LayerReorderDirection, LayerTreeEntry,
     TimedTrackGroup, build_active_composition_layer_tree, layer_clip_item_key, layer_item_key,
@@ -232,12 +232,6 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
         }
     }
 
-    // Keep the list a real kit scroll viewport so its scroll bar styling matches the kit
-    // whenever the Resources pane constrains its height.
-    let list_col = list_col
-        .scroll(ScrollSpec::default())
-        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
-
     col()
         .key("layers-sidebar-panel")
         .w_full()
@@ -300,18 +294,29 @@ fn view_static_page_group(
 
     let page_is_active = page.is_active_page;
     let page_name = page.name.clone();
-    let count_label = count_text;
+    let select_page_id = page_id.clone();
+    let toggle_page_id = page_id;
     let header_select_el = row()
         .key(header_select)
-        .w_full()
+        .role("button")
+        .label(page.name.clone())
+        .focusable(true)
+        .focus_selected(page_is_active)
+        .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(24.0)
+        .h(26.0)
+        .pl(NAME_GAP)
         .pr(8.0)
         .fill(row_fill)
+        .hover_fill(t.bg_surface_hover)
         .items_center()
         .justify_between()
         .gap(6.0)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            s.select_layer_page_from_tree(select_page_id.clone());
+            tx.instant();
+        })
         .child(
             text(page_name)
                 .grow(1.0)
@@ -328,25 +333,13 @@ fn view_static_page_group(
                 }),
         )
         .child(
-            text(count_label)
+            text(count_text)
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(t.text_muted),
         );
 
-    let header_el = row()
-        .key(header)
-        .w_full()
-        .shrink()
-        .min_w(0.0)
-        .h(24.0)
-        .fill(row_fill)
-        .items_center()
-        .child(header_select_el);
-
-    let select_page_id = page_id.clone();
-    let toggle_page_id = page_id.clone();
     let toggle_glyph = if page.is_collapsed { ">" } else { "v" };
     let toggle_button = IconButton::from_el(
         text(toggle_glyph)
@@ -355,7 +348,7 @@ fn view_static_page_group(
     )
     .variant(IconButtonVariant::GhostMuted)
     .control_size(ControlSize::Regular)
-    .size_px(TOGGLE_W, 24.0)
+    .size_px(TOGGLE_W, 26.0)
     .label(toggle_tip.clone())
     .help(toggle_tip)
     .skin_with(move |mut skin| {
@@ -371,20 +364,24 @@ fn view_static_page_group(
     .build(&s.kit)
     .key(toggle);
 
-    let page_a11y = page.name.clone();
-    let mut collapsible = Collapsible::new(page.name.clone(), !page.is_collapsed)
-        .ghost()
-        .control_size(ControlSize::Regular)
-        .arrow_always()
-        .arrow_end()
-        .arrow_size(0.0)
-        .a11y_label(page_a11y)
-        .title_with(move |_font, _ink| header_el)
-        .trailing(toggle_button)
-        .on_toggle_tx(move |s: &mut ShellState, tx: &mut Tx| {
-            s.select_layer_page_from_tree(select_page_id.clone());
-            tx.instant();
-        });
+    let header_el = row()
+        .key(header)
+        .w_full()
+        .shrink()
+        .min_w(0.0)
+        .h(26.0)
+        .pl(ROW_INSET)
+        .fill(row_fill)
+        .items_center()
+        .child(toggle_button)
+        .child(header_select_el);
+
+    let mut group_col = col()
+        .key(group)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header_el);
 
     if !page.is_collapsed {
         let mut children_col = col().key(children).w_full().min_w(0.0).gap(4.0).pt(4.0);
@@ -393,17 +390,17 @@ fn view_static_page_group(
         if visible_entries.is_empty() {
             let empty_page = s.catalog.lookup("layers-empty-page");
             children_col =
-                children_col.child(view_empty_line(s, &empty, empty_page, NAME_X - ROW_INSET));
+                children_col.child(view_empty_line(s, &empty, empty_page, NAME_X));
         } else {
             for entry in visible_entries {
                 children_col = children_col.child(view_layer_entry_card(s, entry, keys));
             }
         }
 
-        collapsible = collapsible.child(children_col);
+        group_col = group_col.child(children_col);
     }
 
-    collapsible.build(&s.kit).key(group).pl(ROW_INSET)
+    group_col
 }
 
 fn view_layer_entry_card(
@@ -720,6 +717,7 @@ fn view_layer_entry_card(
         .key(card)
         .w_full()
         .min_w(0.0)
+        .pl(ROW_INSET)
         .fill(row_fill)
         .child(top_row)
         .child(controls_row)
@@ -759,16 +757,36 @@ fn view_timed_track_group(
     let track_is_visible = track.visible;
     let track_name = track.name.clone();
     let track_kind = kind_label.clone();
+    let toggle_glyph = if track.is_collapsed { ">" } else { "v" };
+    let toggle_button = IconButton::from_el(
+        text(toggle_glyph)
+            .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+            .color(t.text_secondary),
+    )
+    .variant(IconButtonVariant::GhostMuted)
+    .control_size(ControlSize::Regular)
+    .size_px(TOGGLE_W, 26.0)
+    .label(toggle_tip.clone())
+    .help(toggle_tip)
+    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+        s.toggle_layer_container_collapsed(track_id.clone());
+        tx.instant();
+    })
+    .build(&s.kit)
+    .key(toggle);
+
     let header_el = row()
         .key(header)
         .w_full()
         .shrink()
         .min_w(0.0)
-        .h(24.0)
+        .h(26.0)
+        .pl(ROW_INSET)
         .pr(8.0)
         .items_center()
         .justify_between()
         .gap(NAME_GAP)
+        .child(toggle_button)
         .child(
             text(track_name)
                 .grow(1.0)
@@ -789,46 +807,19 @@ fn view_timed_track_group(
                 .color(t.text_muted),
         );
 
-    let toggle_glyph = if track.is_collapsed { ">" } else { "v" };
-    let toggle_button = IconButton::from_el(
-        text(toggle_glyph)
-            .font(DirectionCTheme::mono_tabular(11.0, 700.0))
-            .color(t.text_secondary),
-    )
-    .variant(IconButtonVariant::GhostMuted)
-    .control_size(ControlSize::Regular)
-    .size_px(TOGGLE_W, 24.0)
-    .label(toggle_tip.clone())
-    .help(toggle_tip)
-    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-        s.toggle_layer_container_collapsed(track_id.clone());
-        tx.instant();
-    })
-    .build(&s.kit)
-    .key(toggle);
-
-    let toggle_track_id = track.track_id.clone();
-    let track_a11y = format!("{} ({kind_label})", track.name);
-    let mut collapsible = Collapsible::new(track.name.clone(), !track.is_collapsed)
-        .ghost()
-        .control_size(ControlSize::Regular)
-        .arrow_always()
-        .arrow_end()
-        .arrow_size(0.0)
-        .a11y_label(track_a11y)
-        .title_with(move |_font, _ink| header_el)
-        .trailing(toggle_button)
-        .on_toggle_tx(move |s: &mut ShellState, tx: &mut Tx| {
-            s.toggle_layer_container_collapsed(toggle_track_id.clone());
-            tx.instant();
-        });
+    let mut group_col = col()
+        .key(group)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header_el);
 
     if !track.is_collapsed {
         let mut clips_col = col().key(clips).w_full().min_w(0.0).pt(4.0);
 
         if track.clips.is_empty() {
             let empty_lane = s.catalog.lookup("timeline-lane-empty");
-            clips_col = clips_col.child(view_empty_line(s, &empty, empty_lane, NAME_X - ROW_INSET));
+            clips_col = clips_col.child(view_empty_line(s, &empty, empty_lane, NAME_X));
         } else {
             for clip in &track.clips {
                 let c_track = clip.track_id.clone();
@@ -844,7 +835,7 @@ fn view_timed_track_group(
                         tx.instant();
                     })
                     .build(&s.kit)
-                    .pl(NAME_X - ROW_INSET)
+                    .pl(NAME_X)
                     .fill(if is_selected {
                         t.bg_surface_raised
                     } else {
@@ -853,10 +844,10 @@ fn view_timed_track_group(
                 clips_col = clips_col.child(clip_row);
             }
         }
-        collapsible = collapsible.child(clips_col);
+        group_col = group_col.child(clips_col);
     }
 
-    collapsible.build(&s.kit).key(group).pl(ROW_INSET)
+    group_col
 }
 
 #[cfg(test)]

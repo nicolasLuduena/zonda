@@ -1170,9 +1170,7 @@ pub(crate) fn view_copy_doc_editor_pane(
     let mut tabs_strip = col()
         .key("copy-doc-preview-list")
         .w_full()
-        .min_w(0.0)
-        .scroll(ScrollSpec::default())
-        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
+        .min_w(0.0);
 
     if deliverable.copy_docs.is_empty() {
         let empty_hint = catalog.lookup("copy-doc-empty-hint");

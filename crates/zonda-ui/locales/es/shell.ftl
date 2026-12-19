@@ -656,10 +656,12 @@ error-banner-dismiss = Descartar
 # Issue #111 controles del compositor de chat, adjuntos, medios/copia de documentos y búsqueda en transcripción
 chat-attach-button = + Adjuntar
 chat-attach-tooltip = Adjuntar archivos o medios del proyecto
-chat-attach-browse = Elegir archivos…
-chat-attach-project-media = Smart Media del proyecto
-chat-attach-project-docs = Copy Docs del proyecto
-chat-attach-empty-project = Este proyecto aún no tiene Smart Media ni Copy Docs.
+chat-attach-browse = Examinar archivos…
+chat-attach-project-media = Medios inteligentes del proyecto
+chat-attach-project-docs = Documentos de texto del proyecto
+chat-attach-empty-project = Este proyecto aún no tiene medios inteligentes ni documentos de texto.
+chat-attach-search-placeholder = Buscar medios inteligentes y documentos de texto…
+chat-attach-chip-copy-doc = Documento de texto
 chat-attach-remove-tooltip = Quitar adjunto
 chat-attach-drop-hint = Suelta archivos aquí para adjuntar
 chat-model-label = Modelo

@@ -873,6 +873,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.chat.reset_for_project();
+                    self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
                         self.chat.set_preferred_thread_id(None);
                     }
@@ -918,6 +919,7 @@ impl ShellState {
                 self.transcript_find_open = false;
                 self.transcript_find_input = TextEdit::default();
                 self.transcript_find_active_match = None;
+                self.chat_composer_ui = ChatComposerUiState::default();
                 self.chat_preview_cache.clear_in_flight();
                 self.chat.mark_disconnected(Some(reason.clone()));
                 self.transcript_panel.reset();
@@ -1015,6 +1017,7 @@ impl ShellState {
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
                     self.chat.reset_for_project();
+                    self.chat_composer_ui = ChatComposerUiState::default();
                     self.chat.set_preferred_thread_id(None);
                     self.transcript_find_open = false;
                     self.transcript_find_input = TextEdit::default();
@@ -1396,8 +1399,10 @@ impl ShellState {
                     Some(active) => active.id == thread_id,
                     None => self.chat.preferred_thread_id() == Some(thread_id.as_str()),
                 };
-                let matches_profile = profile
-                    .is_none_or(|profile| profile == self.chat.selected_profile());
+                let matches_profile = match profile {
+                    Some(profile) => profile == self.chat.selected_profile(),
+                    None => self.chat.accepts_ws_session_config_update(),
+                };
                 if matches_thread
                     && matches_profile
                     && self
@@ -1405,6 +1410,9 @@ impl ShellState {
                         .as_ref()
                         .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
+                    if let Some(profile) = profile {
+                        self.chat.sync_active_thread_profile(profile);
+                    }
                     let selected_profile = self.chat.selected_profile();
                     self.chat.apply_session_config_update(session_config);
                     self.chat
@@ -1446,14 +1454,22 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    let has_ack_turn = thread.turns.iter().any(|turn| turn.turn_id == ack.turn_id);
+                    let persisted_attachments = thread
+                        .turns
+                        .iter()
+                        .find(|turn| turn.turn_id == ack.turn_id)
+                        .map(|turn| turn.attachments.clone())
+                        .unwrap_or_default();
+                    let thread_profile = thread.profile;
                     let needs_select = self
                         .chat
                         .active_thread()
                         .is_none_or(|existing| existing.id != thread.id);
                     self.chat.set_threads(threads);
-                    if needs_select || has_ack_turn {
+                    if needs_select {
                         self.chat.select_loaded_thread(thread);
+                    } else {
+                        self.chat.sync_active_thread_profile(thread_profile);
                     }
                     self.chat.begin_optimistic_turn(
                         &ack.thread_id,
@@ -1462,6 +1478,10 @@ impl ShellState {
                         prompt,
                         String::new(),
                     );
+                    if !needs_select {
+                        self.chat
+                            .merge_turn_attachments(&ack.turn_id, persisted_attachments);
+                    }
                     if !pending_attachments.is_empty() {
                         let records: Vec<ChatAttachmentRecord> = pending_attachments
                             .iter()
@@ -1711,35 +1731,10 @@ impl ShellState {
                         self.chat_input = TextEdit::default();
                         self.chat_input.text = pending;
                     }
-                    if self.chat.staged_attachments().is_empty() {
-                        let pending_attachments =
-                            std::mem::take(&mut self.chat_pending_attachments);
-                        for attachment in pending_attachments {
-                            match attachment {
-                                StagedChatAttachment::LocalFile { path, .. } => {
-                                    self.chat.stage_local_files(std::slice::from_ref(&path));
-                                }
-                                StagedChatAttachment::ProjectSmartMedia {
-                                    asset_id,
-                                    name,
-                                    kind_label,
-                                } => self.chat.stage_project_asset(
-                                    ProjectAttachableAsset::SmartMedia {
-                                        asset_id,
-                                        name,
-                                        kind_label,
-                                    },
-                                ),
-                                StagedChatAttachment::ProjectCopyDoc {
-                                    doc_id,
-                                    title,
-                                    path,
-                                } => self.chat.stage_project_asset(
-                                    ProjectAttachableAsset::CopyDoc { doc_id, title, path },
-                                ),
-                            }
-                        }
-                    }
+                    let pending_attachments =
+                        std::mem::take(&mut self.chat_pending_attachments);
+                    self.chat
+                        .restore_pending_attachments(pending_attachments);
                     self.chat_pending_attachments.clear();
                     self.chat.set_cancel_requested(false);
                     self.chat
@@ -3959,6 +3954,8 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if !s.palette.is_open()
+        && !s.time_travel.is_open()
+        && !s.export_drawer.is_open()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
@@ -4375,13 +4372,12 @@ fn send_chat_config_update(
     if s.active_mirror.is_none() || !matches!(s.status, DaemonStatus::Connected { .. }) {
         return;
     }
-    let thread_id = s
-        .chat
-        .active_thread()
-        .map(|t| t.id.clone())
-        .or_else(|| s.chat.preferred_thread_id().map(ToOwned::to_owned));
-    let Some(thread_id) = thread_id else {
-        return;
+    let thread_id = match s.chat.active_thread().map(|t| t.id.clone()) {
+        Some(thread_id) => thread_id,
+        None => match s.chat.preferred_thread_id().map(ToOwned::to_owned) {
+            Some(thread_id) => thread_id,
+            None => s.chat.ensure_preferred_thread_id(),
+        },
     };
     let profile = s.chat.selected_profile();
     let cmd = BridgeCommand::SetChatConfig {
@@ -4565,6 +4561,7 @@ impl ChatHost for ShellState {
 
     fn chat_select_profile(&mut self, profile: ChatAgentProfile) {
         self.chat.set_selected_profile(profile);
+        self.chat_composer_ui = ChatComposerUiState::default();
         self.request_chat_agent_check(false);
     }
 
@@ -4607,6 +4604,7 @@ impl ChatHost for ShellState {
         let attachments: Vec<ChatAttachmentInput> =
             staged.iter().map(chat_attachment_input).collect();
         self.chat_input = TextEdit::default();
+        self.chat_composer_ui = ChatComposerUiState::default();
         self.chat_submit_pending = true;
         self.chat_pending_prompt = Some(trimmed.clone());
         self.chat_pending_attachments = staged;
@@ -7198,7 +7196,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         .child(body);
 
     if s.time_travel.is_open() {
-        root = root.child(view_time_travel_drawer(s, &mut overlays));
+        let _ = view_time_travel_drawer(s, &mut overlays);
     }
 
     if s.export_drawer.is_open() {
@@ -7259,16 +7257,11 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 s.trigger_reveal_export_output(raw_path);
             },
         };
-        root = root.child(view_export_drawer_with_overlays(
-            &vm,
-            cb,
-            &s.kit,
-            &mut overlays,
-        ));
+        let _ = view_export_drawer_with_overlays(&vm, cb, &s.kit, &mut overlays);
     }
 
     if s.palette.is_open() {
-        root = root.child(view_command_palette_overlay(s, &mut overlays));
+        let _ = view_command_palette_overlay(s, &mut overlays);
     }
 
     rune_kit_core::root(root, overlays)

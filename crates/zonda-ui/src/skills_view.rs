@@ -295,6 +295,12 @@ pub(crate) fn view_skills_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             .w_full()
             .min_w(0.0)
             .items_center()
+            // Keyed placeholder kept in the element tree; it draws nothing.
+            .child(
+                el().key(format!("skill-toggle-dot-{seg}"))
+                    .size(0.0, 0.0)
+                    .a11y_hidden(),
+            )
             .child(provenance_badge);
 
         let title_block = col()

@@ -213,10 +213,18 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S, overlays: &mut Vec<El>)
                 .build(&kit)
                 .key("chat-send-btn")
         } else {
+            let send_visible = send_label.clone();
             zonda_button_quiet(send_label, &kit)
                 .help(send_tooltip)
                 .control_size(ControlSize::Regular)
                 .disabled(true)
+                .label_with(move |font, _ink| {
+                    text(send_visible)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(font)
+                        .color(t.text_muted)
+                })
                 .build(&kit)
                 .key("chat-send-btn")
         }
@@ -532,6 +540,14 @@ fn push_effort_picker_overlay<S: ChatHost>(
         .build(kit, overlays);
 }
 
+fn is_elevated_autonomy_mode(value: &str, name: &str) -> bool {
+    let value = value.to_lowercase();
+    let name = name.to_lowercase();
+    ["auto", "bypass", "yolo", "full", "trust"]
+        .iter()
+        .any(|needle| value.contains(needle) || name.contains(needle))
+}
+
 fn view_mode_picker<S: ChatHost>(
     kit: &Kit,
     t: &DirectionCTheme,
@@ -543,13 +559,17 @@ fn view_mode_picker<S: ChatHost>(
     let tooltip = catalog.lookup("chat-mode-tooltip");
     let (current_name, elevated) = match mode_option {
         Some(option) => {
-            let name = option
+            let current_choice = option
                 .options
                 .iter()
-                .find(|choice| choice.value == option.current_value)
+                .find(|choice| choice.value == option.current_value);
+            let name = current_choice
                 .map(|choice| choice.name.clone())
                 .unwrap_or_else(|| option.current_value.clone());
-            (name, false)
+            let elevated = current_choice.is_some_and(|choice| {
+                is_elevated_autonomy_mode(&choice.value, &choice.name)
+            }) || is_elevated_autonomy_mode(&option.current_value, &name);
+            (name, elevated)
         }
         None => (
             catalog.lookup(match fallback_policy {
@@ -606,6 +626,16 @@ fn push_mode_picker_overlay<S: ChatHost>(
                     .selected(choice.value == option.current_value);
                 if let Some(description) = choice.description.as_deref() {
                     item = item.description(description);
+                }
+                if is_elevated_autonomy_mode(&choice.value, &choice.name) {
+                    let accent_amber = t.accent_amber;
+                    let choice_label = choice.name.clone();
+                    item = item.label_with(
+                        text(choice_label)
+                            .font(kit.ty.ui_compact)
+                            .color(accent_amber)
+                            .truncate(),
+                    );
                 }
                 item
             })
@@ -686,7 +716,7 @@ fn view_attach_popover_body<S: ChatHost>(
         .build(kit)
         .key("chat-attach-browse-btn");
 
-    let search_placeholder = catalog.lookup("chat-attach-project-media");
+    let search_placeholder = catalog.lookup("chat-attach-search-placeholder");
     let search = TextInput::new(ui.attach_asset_picker.search())
         .plain()
         .width(None)
@@ -840,7 +870,7 @@ fn staged_attachment_kind_label(
             .unwrap_or_default(),
         StagedChatAttachment::ProjectSmartMedia { kind_label, .. } => kind_label.clone(),
         StagedChatAttachment::ProjectCopyDoc { .. } => {
-            catalog.lookup("chat-attach-project-docs")
+            catalog.lookup("chat-attach-chip-copy-doc")
         }
     }
 }
