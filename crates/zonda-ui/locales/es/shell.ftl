@@ -683,3 +683,16 @@ transcript-find-placeholder = Buscar palabras…
 transcript-find-previous = Coincidencia anterior
 transcript-find-next = Coincidencia siguiente
 transcript-find-close = Cerrar búsqueda
+
+# Controles de actualización automática (rune-update)
+updater-ready-button = Actualizar a v{ $version }
+updater-ready-tooltip = Reinicia Zonda para instalar la versión { $version }
+updater-downloading-label = Actualizando a v{ $version }…
+updater-downloading-progress = Actualizando a v{ $version } ({ $percent }%)
+updater-installing-label = Reiniciando…
+updater-download-required-button = Descargar v{ $version }
+updater-download-required-tooltip = Abrir la descarga de la versión { $version }
+updater-installed-label = Reiniciar para v{ $version }
+updater-error-button = Error al actualizar
+updater-error-tooltip = { $reason } — Haz clic para reintentar
+updater-export-in-progress = Espera a que terminen las exportaciones activas antes de reiniciar para actualizar.

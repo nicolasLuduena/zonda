@@ -7,9 +7,11 @@ use std::time::Duration;
 use rune::tok::motion;
 use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
-    ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx, Waker, col, effect, el, row, text,
-    text_input,
+    QuitCleanup, QuitReason, QuitResponse, ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx,
+    Waker, col, effect, el, row, text, text_input,
 };
+use rune_update::machine::View as UpdaterView;
+use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
 use zonda_doc::{EvaluatedScene, Page, Transform2D};
 use zonda_proto::TranscriptCutMode;
 use zonda_render::GuideOverlayConfig;
@@ -106,6 +108,7 @@ use crate::transcript::{
     localize_transcript_action_error, resolve_active_transcript_view,
 };
 use crate::transcript_view::{TranscriptHost, view_transcript_panel};
+use crate::updater::start_updater_service;
 use crate::viewport::{
     ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
     build_add_page_transaction, build_reorder_page_transaction, evaluate_active_static_canvas,
@@ -434,6 +437,10 @@ pub(crate) struct ShellState {
     next_transcript_cut_request_id: u64,
     pending_transcript_cut: Option<(u64, PathBuf)>,
     transcript_undo_pending: bool,
+    updater: Option<UpdaterService>,
+    updater_runtime_dir: Option<PathBuf>,
+    updater_config_dir: Option<PathBuf>,
+    updater_quit_requester: Arc<Mutex<Option<QuitRequester>>>,
 }
 
 impl ViewportHost for ShellState {
@@ -503,6 +510,8 @@ impl ShellState {
             Duration::ZERO
         };
 
+        let updater_runtime_dir = config.runtime_dir.clone();
+        let updater_config_dir = config.config_dir.clone();
         let (bridge, projects_dir, initial_event) = match DaemonPaths::resolve(
             config.runtime_dir.clone(),
             config.config_dir.clone(),
@@ -658,6 +667,10 @@ impl ShellState {
             next_transcript_cut_request_id: 1,
             pending_transcript_cut: None,
             transcript_undo_pending: false,
+            updater: None,
+            updater_runtime_dir,
+            updater_config_dir,
+            updater_quit_requester: Arc::new(Mutex::new(None)),
         };
 
         if let Some(ev) = initial_event {
@@ -4717,15 +4730,44 @@ fn setup(s: &mut ShellState, waker: Waker) {
     let bridge_waker = waker.clone();
     let cache_waker = waker.clone();
     let chat_preview_waker = waker.clone();
+    let updater_waker = waker.clone();
     s.bridge.set_waker(Arc::new(move || bridge_waker()));
     s.cache_wakeup.set(Box::new(move || cache_waker()));
     s.chat_preview_wakeup
         .set(Box::new(move || chat_preview_waker()));
     s.video_wakeup.set(Box::new(move || waker()));
+
+    if s.updater.is_none() {
+        let quit_requester = s
+            .updater_quit_requester
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        s.updater = start_updater_service(
+            s.headless,
+            s.updater_runtime_dir.clone(),
+            s.updater_config_dir.clone(),
+            quit_requester,
+            Some(updater_waker),
+        );
+    }
 }
 
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if let Some(updater) = s.updater.as_mut() {
+        if updater.poll() {
+            changed = true;
+        }
+        if let Some(err) = updater.take_apply_error() {
+            s.error_banner = Some(err);
+            changed = true;
+        }
+        if updater.take_handoff_quit() {
+            tx.quit();
+            return true;
+        }
+    }
     if s.pending_canvas_refresh {
         s.pending_canvas_refresh = false;
         s.refresh_active_canvas();
@@ -5026,10 +5068,14 @@ fn view_top_bar(s: &ShellState) -> El {
         },
     );
 
-    let right_group = row()
+    let mut right_group = row()
         .key("top-bar-right")
         .items_center()
-        .gap(12.0)
+        .gap(12.0);
+    if let Some(updater_chip) = view_updater_chip(s) {
+        right_group = right_group.child(updater_chip);
+    }
+    let right_group = right_group
         .child(status_chip)
         .child(view_mode_toggle(s))
         .child(locale_row)
@@ -5046,6 +5092,184 @@ fn view_top_bar(s: &ShellState) -> El {
         .justify_between()
         .child(left_group)
         .child(right_group)
+}
+
+fn view_updater_chip(s: &ShellState) -> Option<El> {
+    let updater = s.updater.as_ref()?;
+    let snap = updater.snapshot();
+    let t = s.theme;
+
+    match &snap.state {
+        UpdaterView::Starting
+        | UpdaterView::Disabled
+        | UpdaterView::Idle
+        | UpdaterView::Checking
+        | UpdaterView::UpToDate => None,
+        UpdaterView::Downloading(version) => {
+            let label = if let Some(frac) = snap.progress.and_then(|p| p.fraction()) {
+                let pct = (frac * 100.0).round() as i64;
+                let mut args = FluentArgs::new();
+                args.set("version", version.clone());
+                args.set("percent", pct);
+                s.catalog.lookup_args("updater-downloading-progress", &args)
+            } else {
+                let mut args = FluentArgs::new();
+                args.set("version", version.clone());
+                s.catalog.lookup_args("updater-downloading-label", &args)
+            };
+            Some(
+                el().key("updater-status-chip")
+                    .label(label.clone())
+                    .h(26.0)
+                    .px(9.0)
+                    .fill(t.bg_surface_raised)
+                    .center()
+                    .child(
+                        text(label)
+                            .font(DirectionCTheme::sans(11.5, 500.0))
+                            .color(t.text_secondary),
+                    ),
+            )
+        }
+        UpdaterView::Ready(version) => {
+            let mut args = FluentArgs::new();
+            args.set("version", version.clone());
+            let label = s.catalog.lookup_args("updater-ready-button", &args);
+            let tooltip = s.catalog.lookup_args("updater-ready-tooltip", &args);
+            Some(
+                el().key("updater-action-button")
+                    .role("button")
+                    .label(label.clone())
+                    .help(tooltip)
+                    .focusable(true)
+                    .h(26.0)
+                    .px(10.0)
+                    .fill(t.bg_surface_raised)
+                    .hover_fill(t.bg_surface_hover)
+                    .border(1.0, t.accent_amber)
+                    .center()
+                    .motion(motion::SNAPPY)
+                    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                        if let Some(updater) = s.updater.as_mut() {
+                            let _ = updater.install();
+                        }
+                        tx.instant();
+                    })
+                    .child(
+                        text(label)
+                            .font(DirectionCTheme::sans(11.5, 600.0))
+                            .color(t.accent_amber),
+                    ),
+            )
+        }
+        UpdaterView::DownloadRequired(version) => {
+            let mut args = FluentArgs::new();
+            args.set("version", version.clone());
+            let label = s
+                .catalog
+                .lookup_args("updater-download-required-button", &args);
+            let tooltip = s
+                .catalog
+                .lookup_args("updater-download-required-tooltip", &args);
+            Some(
+                el().key("updater-action-button")
+                    .role("button")
+                    .label(label.clone())
+                    .help(tooltip)
+                    .focusable(true)
+                    .h(26.0)
+                    .px(10.0)
+                    .fill(t.bg_surface_raised)
+                    .hover_fill(t.bg_surface_hover)
+                    .border(1.0, t.accent_amber)
+                    .center()
+                    .motion(motion::SNAPPY)
+                    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                        if let Some(updater) = s.updater.as_mut() {
+                            let _ = updater.install();
+                        }
+                        tx.instant();
+                    })
+                    .child(
+                        text(label)
+                            .font(DirectionCTheme::sans(11.5, 600.0))
+                            .color(t.accent_amber),
+                    ),
+            )
+        }
+        UpdaterView::Installed(version) => {
+            let mut args = FluentArgs::new();
+            args.set("version", version.clone());
+            let label = s.catalog.lookup_args("updater-installed-label", &args);
+            Some(
+                el().key("updater-action-button")
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .h(26.0)
+                    .px(10.0)
+                    .fill(t.bg_surface_raised)
+                    .hover_fill(t.bg_surface_hover)
+                    .border(1.0, t.accent_amber)
+                    .center()
+                    .motion(motion::SNAPPY)
+                    .on_press(|_s: &mut ShellState, tx: &mut Tx| {
+                        tx.relaunch();
+                    })
+                    .child(
+                        text(label)
+                            .font(DirectionCTheme::sans(11.5, 600.0))
+                            .color(t.accent_amber),
+                    ),
+            )
+        }
+        UpdaterView::Installing(_) => {
+            let label = s.catalog.lookup("updater-installing-label");
+            Some(
+                el().key("updater-status-chip")
+                    .label(label.clone())
+                    .h(26.0)
+                    .px(9.0)
+                    .fill(t.bg_surface_raised)
+                    .center()
+                    .child(
+                        text(label)
+                            .font(DirectionCTheme::sans(11.5, 500.0))
+                            .color(t.text_secondary),
+                    ),
+            )
+        }
+        UpdaterView::Error(reason) => {
+            let label = s.catalog.lookup("updater-error-button");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason.clone());
+            let tooltip = s.catalog.lookup_args("updater-error-tooltip", &args);
+            Some(
+                el().key("updater-error-button")
+                    .role("button")
+                    .label(label.clone())
+                    .help(tooltip)
+                    .focusable(true)
+                    .h(26.0)
+                    .px(9.0)
+                    .fill(t.bg_surface_raised)
+                    .hover_fill(t.bg_surface_hover)
+                    .center()
+                    .motion(motion::SNAPPY)
+                    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                        if let Some(updater) = s.updater.as_mut() {
+                            let _ = updater.check();
+                        }
+                        tx.instant();
+                    })
+                    .child(
+                        text(label)
+                            .font(DirectionCTheme::sans(11.5, 500.0))
+                            .color(t.status_error),
+                    ),
+            )
+        }
+    }
 }
 
 fn view_projects_switcher(s: &ShellState) -> El {
@@ -7328,6 +7552,31 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     rune_kit_core::root(root, overlays)
 }
 
+fn on_quit_request(s: &mut ShellState, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
+    if reason == QuitReason::Update && s.export_drawer.has_active_jobs() {
+        s.error_banner = Some(s.catalog.lookup("updater-export-in-progress"));
+        tx.cancel_quit();
+        return QuitResponse::Defer;
+    }
+    QuitResponse::Allow
+}
+
+fn on_quit_cleanup(s: &mut ShellState, cleanup: QuitCleanup, _tx: &mut Tx) {
+    if let Some(updater) = s.updater.as_mut()
+        && updater.quitting()
+        && let Some(handle) = updater.take_quit_handle()
+    {
+        let _ = std::thread::Builder::new()
+            .name("zonda-updater-quit".to_owned())
+            .spawn(move || {
+                let _ = handle.join();
+                cleanup.finish();
+            });
+        return;
+    }
+    cleanup.finish();
+}
+
 /// Launches the native 120Hz `anomalyco/rune` Zonda desktop shell (or headless tooling run).
 pub fn run_shell() {
     let headless = rune::is_headless();
@@ -7350,9 +7599,37 @@ pub fn run_shell() {
         ..AppSpec::without_init("Zonda", (WINDOW_W, WINDOW_H), view)
     };
 
-    App::new_with(spec, move || ShellState::new(config.clone(), headless))
-        .compositor(ViewportCompositor::new())
-        .run();
+    let quit_requester_slot: Arc<Mutex<Option<QuitRequester>>> = Arc::new(Mutex::new(None));
+    let slot_for_init = Arc::clone(&quit_requester_slot);
+    let app = App::new_with(spec, move || {
+        let mut state = ShellState::new(config.clone(), headless);
+        state.updater_quit_requester = Arc::clone(&slot_for_init);
+        state
+    })
+    .compositor(ViewportCompositor::new())
+    .on_focus(|s, focused, _tx| {
+        if let Some(updater) = s.updater.as_mut() {
+            updater.set_app_focused(focused);
+        }
+    })
+    .on_quit_request_with_reason(on_quit_request)
+    .on_quit_cleanup(Duration::from_secs(10), on_quit_cleanup);
+
+    let handle = app.handle();
+    let requester: QuitRequester = Arc::new(move |_attempt, reply| {
+        handle.request_quit_then(QuitReason::Update, move |approved| {
+            reply(if approved {
+                QuitDecision::Approved
+            } else {
+                QuitDecision::Cancelled
+            });
+        });
+    });
+    if let Ok(mut guard) = quit_requester_slot.lock() {
+        *guard = Some(requester);
+    }
+
+    app.run();
 }
 
 #[cfg(test)]

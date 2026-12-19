@@ -683,3 +683,16 @@ transcript-find-placeholder = Find words…
 transcript-find-previous = Previous match
 transcript-find-next = Next match
 transcript-find-close = Close find
+
+# Auto-updater status controls (rune-update)
+updater-ready-button = Update v{ $version }
+updater-ready-tooltip = Restart Zonda to install version { $version }
+updater-downloading-label = Updating v{ $version }…
+updater-downloading-progress = Updating v{ $version } ({ $percent }%)
+updater-installing-label = Restarting…
+updater-download-required-button = Download v{ $version }
+updater-download-required-tooltip = Open release download for version { $version }
+updater-installed-label = Restart for v{ $version }
+updater-error-button = Update failed
+updater-error-tooltip = { $reason } — Click to retry
+updater-export-in-progress = Wait for active exports to finish before restarting for an update.
