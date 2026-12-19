@@ -102,7 +102,6 @@ fn ci_workflow_triggers_on_pr_and_main_and_runs_core_verification_suites() {
     for required_cmd in [
         "cargo test --workspace",
         "cargo clippy --workspace --all-targets -- -D warnings",
-        "cargo test -p zonda --test acceptance_workspace_architecture",
         "node .github/pdd-kit/trust-gate.mjs verus",
     ] {
         assert!(
@@ -110,6 +109,10 @@ fn ci_workflow_triggers_on_pr_and_main_and_runs_core_verification_suites() {
             "CI workflow must execute required verification command `{required_cmd}`"
         );
     }
+    assert!(
+        ci_yaml.contains("architecture-check"),
+        "CI workflow must keep the architecture-check suite (covered by `cargo test --workspace`)"
+    );
 }
 
 #[test]
@@ -216,8 +219,12 @@ fn ci_workflow_runs_pinned_verus_trust_gate_and_removes_ael() {
         "ci.yml must keep the architecture-check suite"
     );
     assert!(
-        ci_yaml.contains("cargo test -p zonda --test acceptance_workspace_architecture"),
-        "architecture-check must run `cargo test -p zonda --test acceptance_workspace_architecture`"
+        ci_yaml.contains("cargo test --workspace"),
+        "architecture-check must be executed via `cargo test --workspace` without duplicating test runs"
+    );
+    assert!(
+        ci_yaml.contains("~/.pdd-kit/verus/targets"),
+        "verus-trust-gate must cache ~/.pdd-kit/verus/targets so Verus dependencies are reused across runs"
     );
 
     assert!(
@@ -288,11 +295,21 @@ fn ci_workflow_supports_ui_headless_ci_and_release_and_e2e_without_120hz_gate() 
 
     assert!(
         ci_yaml.contains("ui-headless-ci"),
-        "ci.yml must include a `ui-headless-ci` job/suite matching docs/agents/verification.md"
+        "ci.yml must include a `ui-headless-ci` step/suite matching docs/agents/verification.md"
+    );
+    assert!(
+        !non_comment_lines(&ci_yaml)
+            .iter()
+            .any(|l| l.contains("cargo test -p zonda-ui")),
+        "ci.yml must not duplicate `cargo test -p zonda-ui` outside `cargo test --workspace`"
     );
     assert!(
         ci_yaml.contains("release-and-e2e"),
         "ci.yml must include a `release-and-e2e` job/suite matching docs/agents/verification.md"
+    );
+    assert!(
+        ci_yaml.contains("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"),
+        "release-and-e2e must be gated to nightly schedule and manual workflow_dispatch (not per-push main CI)"
     );
     assert!(
         combined.contains("cargo test --workspace --release"),
@@ -384,4 +401,69 @@ fn ci_workflow_enforces_supply_chain_and_security_hygiene() {
             "CI workflow must not interpolate untrusted expression `{dangerous_expr}`"
         );
     }
+}
+
+#[test]
+fn release_changeset_workflow_automates_rolling_release_pr_with_pinned_actions() {
+    let root = repo_root();
+    let rel_path = root
+        .join(".github")
+        .join("workflows")
+        .join("release-changeset.yml");
+    let rel_yaml =
+        fs::read_to_string(&rel_path).expect("read .github/workflows/release-changeset.yml");
+    let rel_lines = non_comment_lines(&rel_yaml);
+
+    assert!(
+        rel_lines.iter().any(|l| l.starts_with("push:")),
+        "release-changeset.yml must trigger automatically on push to main"
+    );
+    assert!(
+        rel_lines.iter().any(|l| l.starts_with("workflow_dispatch:")),
+        "release-changeset.yml must keep workflow_dispatch for manual triggers and version overrides"
+    );
+    assert!(
+        rel_yaml.contains("has_changesets"),
+        "release-changeset.yml must check for pending changesets before installing Rust"
+    );
+    assert!(
+        rel_yaml.contains("BRANCH=\"chore/release\""),
+        "release-changeset.yml must maintain a single rolling chore/release branch"
+    );
+    assert!(
+        rel_yaml.contains("secrets.RELEASE_PR_TOKEN || github.token"),
+        "release-changeset.yml must support optional RELEASE_PR_TOKEN with github.token fallback"
+    );
+
+    let mut external_uses_count = 0usize;
+    for line in &rel_lines {
+        let Some(rest) = line
+            .strip_prefix("uses:")
+            .or_else(|| line.strip_prefix("- uses:"))
+        else {
+            continue;
+        };
+        let target = rest
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        if target.starts_with("./") {
+            continue;
+        }
+        external_uses_count += 1;
+        let Some((_action, git_ref)) = target.split_once('@') else {
+            panic!("external action `{target}` in release-changeset.yml must pin a commit SHA");
+        };
+        assert!(
+            is_40_hex(git_ref),
+            "external action `{target}` in release-changeset.yml must be pinned to a 40-char SHA, got `{git_ref}`"
+        );
+    }
+    assert!(
+        external_uses_count >= 2,
+        "expected at least 2 external pinned actions in release-changeset.yml"
+    );
 }
