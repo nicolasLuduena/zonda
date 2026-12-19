@@ -4672,7 +4672,7 @@ impl ChatHost for ShellState {
             profile,
             prompt: trimmed,
             attachments,
-            workspace_context: Some(workspace_context),
+            workspace_context: Some(Box::new(workspace_context)),
         });
     }
 

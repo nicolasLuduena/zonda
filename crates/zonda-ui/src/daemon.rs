@@ -4409,7 +4409,7 @@ pub enum BridgeCommand {
         profile: ChatAgentProfile,
         prompt: String,
         attachments: Vec<ChatAttachmentInput>,
-        workspace_context: Option<WorkspaceContextPayload>,
+        workspace_context: Option<Box<WorkspaceContextPayload>>,
     },
     /// Updates a chat thread's live session config option and/or fallback permission policy.
     SetChatConfig {
@@ -6304,7 +6304,7 @@ async fn handle_bridge_command(
                     &prompt,
                     Some(profile),
                     attachments,
-                    workspace_context,
+                    workspace_context.map(|context| *context),
                 )
                 .await
             {
