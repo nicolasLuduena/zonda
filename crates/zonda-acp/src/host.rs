@@ -86,9 +86,11 @@ pub const MCP_TOOL_LIST_SNAPSHOTS: &str = "list_snapshots";
 pub const MCP_TOOL_CREATE_SNAPSHOT: &str = "create_snapshot";
 /// Canonical MCP tool name for restoring a Time Travel Snapshot by ID.
 pub const MCP_TOOL_RESTORE_SNAPSHOT: &str = "restore_snapshot";
+/// Canonical MCP tool name for authoring or updating a project-local Brand Kit manifest.
+pub const MCP_TOOL_CREATE_BRAND_KIT: &str = "create_brand_kit";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 30] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 31] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -119,6 +121,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 30] = [
     MCP_TOOL_LIST_SNAPSHOTS,
     MCP_TOOL_CREATE_SNAPSHOT,
     MCP_TOOL_RESTORE_SNAPSHOT,
+    MCP_TOOL_CREATE_BRAND_KIT,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -353,6 +356,28 @@ pub struct CreateSnapshotHostRequest {
 #[serde(deny_unknown_fields)]
 pub struct RestoreSnapshotHostRequest {
     pub snapshot_id: String,
+}
+
+/// Request payload for [`AgentHost::create_brand_kit`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBrandKitHostRequest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub palette: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typography: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub font_sizes: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_notes: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// Host capability boundary defined in L5 `zonda-acp` and implemented by L5 `zondad` (ADR-0001 §3),
@@ -606,9 +631,18 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Authors or updates a project-local declarative Brand Kit manifest and reloads plugins.
+    fn create_brand_kit<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: CreateBrandKitHostRequest,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 30 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 31 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1119,6 +1153,80 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     "snapshot_id": { "type": "string" }
                 },
                 "required": ["snapshot_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_CREATE_BRAND_KIT.to_string(),
+            description: "Author or update a validated project-local declarative Brand Kit manifest (palette, typography, font sizes, optional logo, and voice notes) under `<project>/plugins/` and reload plugin discovery. This tool does not automatically apply the Brand Kit to the Project; call `list_plugins` to verify discovery and `apply_brand_kit` to perform the atomic, undoable, snapshot-covered Project mutation.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Unique Brand Kit plugin identifier (for example `acme.brand.sunset`)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Human-readable Brand Kit display name."
+                    },
+                    "version": {
+                        "type": "string",
+                        "description": "Brand Kit manifest version string (for example `1.0.0`)."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional summary describing the Brand Kit."
+                    },
+                    "palette": {
+                        "type": "object",
+                        "description": "Named palette color tokens mapped to `#RRGGBB` / `#RRGGBBAA` hex strings or `{ r, g, b, a }` RGBA objects (1 to 64 entries).",
+                        "additionalProperties": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "r": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                        "g": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                        "b": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                        "a": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                                    },
+                                    "required": ["r", "g", "b", "a"],
+                                    "additionalProperties": false
+                                }
+                            ]
+                        }
+                    },
+                    "typography": {
+                        "type": "object",
+                        "description": "Optional named typography font-family tokens (for example `{ \"heading\": \"Space Grotesk\", \"body\": \"Inter\" }`).",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "font_sizes": {
+                        "type": "object",
+                        "description": "Optional named font-size scalar tokens in canvas pixels (`[1.0, 1024.0]`).",
+                        "additionalProperties": { "type": "number" }
+                    },
+                    "logo_path": {
+                        "type": "string",
+                        "description": "Optional project-relative logo asset path strictly inside the Project (for example `assets/logo.png`)."
+                    },
+                    "voice_notes": {
+                        "type": "string",
+                        "description": "Optional brand tone and voice notes (bounded UTF-8 text)."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, atomically replaces an existing project-local Brand Kit manifest with the same id; defaults to false."
+                    }
+                },
+                "required": ["id", "name", "version", "palette"],
                 "additionalProperties": false
             }),
         },

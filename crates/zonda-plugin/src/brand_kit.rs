@@ -7,7 +7,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use zonda_doc::{
     ColorRgba, DocError, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE, MAX_VARIABLE_STRING_BYTES,
-    MIN_FONT_SIZE, Project, Variable, VariableId, VariableValue, validate_identifier,
+    MIN_FONT_SIZE, Project, Variable, VariableId, VariableValue, sha256_bytes, validate_identifier,
     validate_json_depth, validate_label, validate_no_traversal,
 };
 use zonda_proto::{Command, Transaction};
@@ -46,6 +46,41 @@ pub const MAX_BRAND_LOGO_PATH_BYTES: usize = 512;
 
 /// Maximum UTF-8 byte length allowed for Brand Kit `voice_notes` (16 KiB).
 pub const MAX_BRAND_VOICE_NOTES_BYTES: usize = 16 * 1024;
+
+const MAX_PACK_DIR_SLUG_BYTES: usize = 48;
+const PACK_DIR_HASH_HEX_LEN: usize = 8;
+
+/// Derives a deterministic, collision-free, filesystem-safe `<pack-dir>` name under
+/// `<project>/plugins/` from a validated Brand Kit identifier (`brand-kit-<slug>-<hash>`).
+pub fn brand_kit_pack_dir_name(id: &str) -> Result<String, PluginError> {
+    validate_plugin_identifier(id, "brand_kit.id")?;
+
+    let mut slug = String::new();
+    let mut last_was_dash = false;
+    for ch in id.chars() {
+        if slug.len() >= MAX_PACK_DIR_SLUG_BYTES {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_was_dash = false;
+        } else if ch == '_' {
+            slug.push('_');
+            last_was_dash = false;
+        } else if !last_was_dash && !slug.is_empty() {
+            slug.push('-');
+            last_was_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let safe_slug = if trimmed.is_empty() { "kit" } else { trimmed };
+
+    let digest = sha256_bytes(id.as_bytes());
+    let short_hash = digest
+        .get(..PACK_DIR_HASH_HEX_LEN)
+        .unwrap_or(digest.as_str());
+    Ok(format!("brand-kit-{safe_slug}-{short_hash}"))
+}
 
 /// Declarative Brand Kit plugin pack manifest (strictly outside `zonda-doc` Core, ADR-0001).
 ///
@@ -588,6 +623,57 @@ pub(crate) fn check_optional_logo_within_root(
     Ok(())
 }
 
+/// Strictly validates an optional project-relative `logo_path` against `root`:
+/// rejects path traversal, absolute paths, any symlink component along the path (escaping,
+/// dangling, or intra-project), and non-regular files when the target already exists.
+pub fn validate_optional_brand_logo_within_root(
+    root: &Path,
+    logo_path: &str,
+) -> Result<(), PluginError> {
+    validate_no_traversal(root).map_err(|_| PluginError::PathTraversal {
+        path: root.to_path_buf(),
+    })?;
+    validate_brand_logo_path(logo_path)?;
+
+    let canonical_root = fs::canonicalize(root).map_err(|source| PluginError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+
+    let mut cursor = canonical_root.clone();
+    for segment in logo_path.split('/') {
+        cursor.push(segment);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PluginError::PathTraversal { path: cursor });
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(PluginError::Io {
+                    path: cursor,
+                    source,
+                });
+            }
+        }
+    }
+
+    let resolved = fs::canonicalize(&cursor).map_err(|_| PluginError::PathTraversal {
+        path: cursor.clone(),
+    })?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err(PluginError::PathTraversal { path: cursor });
+    }
+    if !resolved.is_file() {
+        return Err(PluginError::InvalidField {
+            field: "brand_kit.logo_path",
+            reason: "resolved logo_path must be a regular file",
+        });
+    }
+    Ok(())
+}
+
 /// Resolves an existing Brand Kit logo file strictly inside `root`, rejecting path traversal,
 /// dangling symlinks, symlink escapes, and non-regular files.
 pub fn resolve_brand_kit_logo_path(root: &Path, logo_path: &str) -> Result<PathBuf, PluginError> {
@@ -897,4 +983,66 @@ where
     }
 
     deserializer.deserialize_map(PaletteVisitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_dir_name_is_deterministic_safe_and_collision_free() {
+        let a = brand_kit_pack_dir_name("acme.brand.studio").expect("valid id");
+        let a_again = brand_kit_pack_dir_name("acme.brand.studio").expect("deterministic");
+        assert_eq!(a, a_again);
+        assert!(a.starts_with("brand-kit-acme-brand-studio-"));
+        assert!(!a.contains('/') && !a.contains('\\') && !a.contains(".."));
+
+        let b = brand_kit_pack_dir_name("acme-brand-studio").expect("distinct id");
+        assert_ne!(a, b, "distinct ids with same slug must not collide");
+
+        let upper = brand_kit_pack_dir_name("Acme.Brand.Studio").expect("case distinct");
+        assert_ne!(a, upper, "case-distinct ids must not collide on case-insensitive FS");
+
+        assert!(brand_kit_pack_dir_name("").is_err());
+        assert!(brand_kit_pack_dir_name("  ").is_err());
+        assert!(brand_kit_pack_dir_name("../escape").is_err());
+        assert!(brand_kit_pack_dir_name("a/b").is_err());
+        assert!(brand_kit_pack_dir_name("a b").is_err());
+    }
+
+    #[test]
+    fn validate_optional_brand_logo_rejects_traversal_dir_and_symlinks() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical");
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).expect("mkdir assets");
+        fs::write(assets.join("logo.png"), b"png").expect("write logo");
+
+        assert!(validate_optional_brand_logo_within_root(&root, "assets/logo.png").is_ok());
+        assert!(
+            validate_optional_brand_logo_within_root(&root, "assets/future-logo.png").is_ok(),
+            "missing optional logo path inside root is allowed"
+        );
+        assert!(validate_optional_brand_logo_within_root(&root, "assets").is_err());
+        assert!(validate_optional_brand_logo_within_root(&root, "../escape.png").is_err());
+        assert!(validate_optional_brand_logo_within_root(&root, "/etc/passwd").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::TempDir::new().expect("outside");
+            let secret = outside.path().join("secret.png");
+            fs::write(&secret, b"secret").expect("write secret");
+            symlink(&secret, assets.join("sym-file.png")).expect("symlink file");
+            symlink(outside.path(), assets.join("sym-dir")).expect("symlink dir");
+            symlink(assets.join("logo.png"), assets.join("intra.png")).expect("intra symlink");
+
+            assert!(validate_optional_brand_logo_within_root(&root, "assets/sym-file.png").is_err());
+            assert!(
+                validate_optional_brand_logo_within_root(&root, "assets/sym-dir/secret.png")
+                    .is_err()
+            );
+            assert!(validate_optional_brand_logo_within_root(&root, "assets/intra.png").is_err());
+        }
+    }
 }

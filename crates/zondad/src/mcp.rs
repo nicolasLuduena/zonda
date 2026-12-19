@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateSnapshotHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_SNAPSHOT,
-    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateSnapshotHostRequest,
+    DescribeCommandsRequest, EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture,
+    ImportMediaHostRequest, InstantiateCopyTemplateHostRequest, ListPluginsRequest,
+    MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION,
+    MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA,
+    MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DESCRIBE_COMMANDS,
+    MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
+    MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA,
@@ -509,6 +510,18 @@ impl AgentHost for DaemonAgentHost {
             )
             .await
             .map_err(map_daemon_error)
+        })
+    }
+
+    fn create_brand_kit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: CreateBrandKitHostRequest,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::create_brand_kit_tool(&self.state, project_dir, request)
+                .await
+                .map_err(map_daemon_error)
         })
     }
 
@@ -1483,6 +1496,51 @@ fn parse_transcribe_args(
     })
 }
 
+fn parse_create_brand_kit_args(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<CreateBrandKitHostRequest, McpCallFailure> {
+    let _ = required_str_arg(args_obj, "id")?;
+    let _ = required_str_arg(args_obj, "name")?;
+    let _ = required_str_arg(args_obj, "version")?;
+    match args_obj.get("palette") {
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            return Err(McpCallFailure::ToolError(
+                "argument `palette` must be a JSON object".to_string(),
+            ));
+        }
+        None => {
+            return Err(McpCallFailure::ToolError(
+                "missing required object argument `palette`".to_string(),
+            ));
+        }
+    }
+
+    let mut payload = serde_json::Map::with_capacity(args_obj.len());
+    for (k, v) in args_obj {
+        if k == "project_dir" {
+            continue;
+        }
+        if v.is_null()
+            && matches!(
+                k.as_str(),
+                "description"
+                    | "typography"
+                    | "font_sizes"
+                    | "logo_path"
+                    | "voice_notes"
+                    | "overwrite"
+            )
+        {
+            continue;
+        }
+        payload.insert(k.clone(), v.clone());
+    }
+
+    serde_json::from_value(Value::Object(payload))
+        .map_err(|err| McpCallFailure::ToolError(format!("invalid create_brand_kit args: {err}")))
+}
+
 async fn active_turn_context_for(
     state: &AppState,
     auth: &RequestAuth,
@@ -2107,6 +2165,53 @@ async fn dispatch_mcp_tool_call(
             .await
             .map(McpToolPayload::Structured)
             .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_CREATE_BRAND_KIT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "id",
+                    "name",
+                    "version",
+                    "description",
+                    "palette",
+                    "typography",
+                    "font_sizes",
+                    "logo_path",
+                    "voice_notes",
+                    "overwrite",
+                ],
+            )?;
+            if let Some(raw) = raw_project_dir {
+                let candidate = Path::new(raw);
+                validate_no_traversal(candidate)
+                    .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+                let lstat = fs::symlink_metadata(candidate).map_err(|err| {
+                    McpCallFailure::ToolError(format!(
+                        "invalid project_dir `{}`: {err}",
+                        candidate.display()
+                    ))
+                })?;
+                if lstat.file_type().is_symlink() {
+                    return Err(McpCallFailure::ToolError(format!(
+                        "symlinked project_dir `{}` is rejected",
+                        candidate.display()
+                    )));
+                }
+                if !lstat.is_dir() {
+                    return Err(McpCallFailure::ToolError(format!(
+                        "project_dir `{}` is not a directory",
+                        candidate.display()
+                    )));
+                }
+            }
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let request = parse_create_brand_kit_args(&args_obj)?;
+            host.create_brand_kit(&project_dir, request)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         other => Err(McpCallFailure::UnknownTool(other.to_string())),
     }
