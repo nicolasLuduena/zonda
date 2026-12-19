@@ -1,0 +1,270 @@
+name: Windows Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional version label for artifact filenames (defaults to Cargo.toml workspace version)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-bundle:
+    name: Build Windows Portable ZIP and Installer (x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUST_VERSION: "1.99.1"
+      FFMPEG_RELEASE_TAG: "autobuild-2026-11-30-12-45"
+      FFMPEG_ARCHIVE: "ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip"
+      FFMPEG_SHA256: "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4"
+      FFMPEG_SDK_DIR: "C:\\zonda-ci\\ffmpeg-9.1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify rust-toolchain.toml and resolve bundle version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if (-not (Test-Path 'rust-toolchain.toml')) {
+            throw 'rust-toolchain.toml not found at repository root'
+          }
+          $toolchain = Get-Content -Raw 'rust-toolchain.toml'
+          if ($toolchain -notmatch [regex]::Escape("channel = `"$($env:RUST_VERSION)`"")) {
+            throw "rust-toolchain.toml does not pin channel = `"$($env:RUST_VERSION)`""
+          }
+
+          $version = $env:INPUT_VERSION.Trim()
+          if ([string]::IsNullOrEmpty($version)) {
+            $cargoToml = Get-Content -Raw 'Cargo.toml'
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw 'Could not parse workspace version from Cargo.toml'
+            }
+          }
+          if ($version -notmatch '^[0-9A-Za-z._-]+$') {
+            throw "Invalid version label: $version"
+          }
+
+          Write-Host "Bundle version: $version"
+          "BUNDLE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-bundle
+
+      - name: Locate libclang for bindgen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $candidates = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\ProgramData\chocolatey\lib\llvm\tools\llvm\bin'
+          )
+          $libclangDir = $candidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+
+          if (-not $libclangDir) {
+            Write-Host 'libclang.dll not pre-installed; installing LLVM via Chocolatey...'
+            choco install llvm --no-progress -y
+            $libclangDir = $candidates | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          }
+          if (-not $libclangDir) {
+            throw 'libclang.dll not found after checking LLVM installation paths'
+          }
+
+          Write-Host "LIBCLANG_PATH=$libclangDir"
+          "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache pinned FFmpeg 9.1 Windows SDK
+        id: cache-ffmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\zonda-ci\ffmpeg-9.1
+          key: ffmpeg-sdk-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_RELEASE_TAG }}-${{ env.FFMPEG_SHA256 }}
+
+      - name: Provision pinned FFmpeg 9.1 Windows SDK
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.cache-ffmpeg.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegDir = $env:FFMPEG_SDK_DIR
+
+          if ($env:CACHE_HIT -ne 'true' -or -not (Test-Path (Join-Path $ffmpegDir 'lib\avcodec.lib'))) {
+            $archivePath = Join-Path $env:RUNNER_TEMP $env:FFMPEG_ARCHIVE
+            $extractDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+            $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$($env:FFMPEG_RELEASE_TAG)/$($env:FFMPEG_ARCHIVE)"
+
+            Write-Host "Downloading $url"
+            curl.exe --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 $url -o $archivePath
+            if ($LASTEXITCODE -ne 0) {
+              throw "curl.exe failed with exit code $LASTEXITCODE"
+            }
+
+            $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $env:FFMPEG_SHA256.ToLowerInvariant()) {
+              throw "FFmpeg SHA-256 mismatch: expected $($env:FFMPEG_SHA256), got $actualHash"
+            }
+
+            if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+            if (Test-Path $ffmpegDir) { Remove-Item -Recurse -Force $ffmpegDir }
+
+            Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+            $innerDir = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+            if (-not $innerDir) {
+              throw "Expected extracted root directory inside $archivePath"
+            }
+
+            New-Item -ItemType Directory -Path (Split-Path $ffmpegDir -Parent) -Force | Out-Null
+            Move-Item -Path $innerDir.FullName -Destination $ffmpegDir
+            Remove-Item -Force $archivePath
+            Remove-Item -Recurse -Force $extractDir
+          }
+
+          foreach ($required in @(
+            'include\libavcodec\avcodec.h',
+            'lib\avcodec.lib',
+            'lib\avformat.lib',
+            'lib\avutil.lib',
+            'lib\swscale.lib',
+            'lib\swresample.lib'
+          )) {
+            $full = Join-Path $ffmpegDir $required
+            if (-not (Test-Path $full)) {
+              throw "Missing required FFmpeg SDK file: $full"
+            }
+          }
+
+          $dlls = Get-ChildItem -Path (Join-Path $ffmpegDir 'bin') -Filter '*.dll'
+          if ($dlls.Count -eq 0) {
+            throw "No runtime DLLs found in $ffmpegDir\bin"
+          }
+
+          Write-Host "FFMPEG_DIR=$ffmpegDir ($($dlls.Count) DLLs)"
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Windows release binaries (zonda-ui, zondad, zonda)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          cargo build --release -p zonda-ui --bin zonda-ui -p zondad --bin zondad -p zonda --bin zonda
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Stage portable bundle and smoke-check self-contained DLL loading
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $PWD 'dist\Zonda'
+          $outDir = Join-Path $PWD 'out'
+
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          Copy-Item 'target\release\zonda-ui.exe' (Join-Path $stageDir 'Zonda.exe')
+          Copy-Item 'target\release\zondad.exe' (Join-Path $stageDir 'zondad.exe')
+          Copy-Item 'target\release\zonda.exe' (Join-Path $stageDir 'zonda.exe')
+          Copy-Item (Join-Path $env:FFMPEG_DIR 'bin\*.dll') $stageDir
+
+          $ffmpegLicense = Join-Path $env:FFMPEG_DIR 'LICENSE.txt'
+          if (Test-Path $ffmpegLicense) {
+            Copy-Item $ffmpegLicense (Join-Path $stageDir 'LICENSE-FFMPEG.txt')
+          }
+
+          Write-Host 'Staged bundle contents:'
+          Get-ChildItem -Path $stageDir | Format-Table Name, Length -AutoSize
+
+          # Smoke-check CLI and daemon directly from the staged folder (without FFmpeg on PATH)
+          # to verify all required FFmpeg DLLs resolve strictly from the sibling directory.
+          & (Join-Path $stageDir 'zonda.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Staged zonda.exe --version failed' }
+          & (Join-Path $stageDir 'zondad.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Staged zondad.exe --version failed' }
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $PWD "out\zonda-$($env:BUNDLE_VERSION)-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $PWD 'dist\Zonda') -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Created $zipPath"
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isccCandidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not pre-installed; installing via Chocolatey...'
+            choco install innosetup --no-progress -y
+            $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw 'ISCC.exe not found after checking Inno Setup installation paths'
+          }
+
+          $stageDir = Join-Path $PWD 'dist\Zonda'
+          $outDir = Join-Path $PWD 'out'
+          & $iscc "/DMyAppVersion=$($env:BUNDLE_VERSION)" "/DSourceDir=$stageDir" "/DOutputDir=$outDir" 'packaging\windows\zonda.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'out'
+          $lines = Get-ChildItem -Path $outDir -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          $lines | Out-File -FilePath $sumsPath -Encoding ascii
+          Get-Content $sumsPath
+
+      - name: Upload portable ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-${{ env.BUNDLE_VERSION }}-windows-x64-portable
+          path: |
+            out/zonda-*-windows-x64-portable.zip
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-${{ env.BUNDLE_VERSION }}-windows-x64-installer
+          path: |
+            out/Zonda-Setup-*-x64.exe
+            out/SHA256SUMS.txt
+          if-no-files-found: error
