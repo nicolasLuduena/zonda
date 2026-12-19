@@ -4,7 +4,7 @@
 //!   with default `HostRejected` implementations preserving frozen stub hosts.
 //! - `ActiveWorkspaceContext` serde, sanitization, rendering, fingerprinting, validation, and
 //!   hostile-input neutralization.
-//! - ADR-0001 firewall: no `zonda-engine`, `zonda-render`, or `rune` imports in `zonda-acp`.
+//! - Crate firewall: no `zonda-engine`, `zonda-render`, or `rune` imports in `zonda-acp`.
 
 use std::collections::BTreeSet;
 use std::fs;
