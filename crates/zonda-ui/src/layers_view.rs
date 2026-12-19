@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
-use rune::{El, Spring, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit_core::{Collapsible, ControlSize, IconButton, IconButtonVariant, ListRow, ScrollBar};
 use zonda_doc::TrackKind;
 
 use crate::i18n::FluentArgs;
+use crate::kit::{zonda_button_quiet, zonda_scroll_bar_style};
 use crate::layers::{
     CompositionLayerHierarchy, LayerPageGroup, LayerReorderDirection, LayerTreeEntry,
     TimedTrackGroup, build_active_composition_layer_tree, layer_clip_item_key, layer_item_key,
@@ -78,11 +80,7 @@ struct LayerRenderKeys {
     controls: String,
 }
 
-fn claim_layer_keys(
-    keys: &mut KeyDisambiguator,
-    page_id: &str,
-    layer_id: &str,
-) -> LayerRenderKeys {
+fn claim_layer_keys(keys: &mut KeyDisambiguator, page_id: &str, layer_id: &str) -> LayerRenderKeys {
     let base_item = layer_item_key(page_id, layer_id);
     let base_name = layer_name_key(page_id, layer_id);
     let base_up = layer_move_up_key(page_id, layer_id);
@@ -199,17 +197,14 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
                 .color(t.text_muted),
         );
 
-    let mut list_col = col()
-        .key("layers-tree-list")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0);
+    let mut list_col = col().key("layers-tree-list").w_full().min_w(0.0).gap(8.0);
 
     match tree.hierarchy {
         CompositionLayerHierarchy::Static { pages } => {
             if pages.is_empty() {
                 let empty_hint = s.catalog.lookup("layers-empty-page");
-                list_col = list_col.child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
+                list_col =
+                    list_col.child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
             } else {
                 for page in &pages {
                     list_col = list_col.child(view_static_page_group(s, page, &mut keys));
@@ -227,7 +222,8 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
 
             if tracks.is_empty() {
                 let empty_hint = s.catalog.lookup("layers-empty-timed");
-                list_col = list_col.child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
+                list_col =
+                    list_col.child(view_empty_line(s, "layers-empty-state", empty_hint, 0.0));
             } else {
                 for track in &tracks {
                     list_col = list_col.child(view_timed_track_group(s, track, &mut keys));
@@ -235,6 +231,12 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
             }
         }
     }
+
+    // Keep the list a real kit scroll viewport so its scroll bar styling matches the kit
+    // whenever the Resources pane constrains its height.
+    let list_col = list_col
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
 
     col()
         .key("layers-sidebar-panel")
@@ -249,18 +251,14 @@ pub(crate) fn view_layers_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>)
 /// the column of the names it sits under.
 fn view_empty_line(s: &ShellState, key: &str, message: String, indent: f32) -> El {
     let t = s.theme;
-    el().key(key)
-        .w_full()
-        .min_w(0.0)
-        .pl(indent)
-        .child(
-            text(message)
-                .w_full()
-                .min_w(0.0)
-                .wrap()
-                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
-                .color(t.text_muted),
-        )
+    el().key(key).w_full().min_w(0.0).pl(indent).child(
+        text(message)
+            .w_full()
+            .min_w(0.0)
+            .wrap()
+            .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+            .color(t.text_muted),
+    )
 }
 
 fn view_static_page_group(
@@ -270,7 +268,18 @@ fn view_static_page_group(
 ) -> El {
     let t = s.theme;
     let page_id = page.page_id.clone();
-    let page_keys = claim_page_keys(keys, &page_id);
+    let PageRenderKeys {
+        group,
+        header,
+        header_select,
+        toggle,
+        children,
+        empty,
+    } = claim_page_keys(keys, &page_id);
+
+    let mut count_args = FluentArgs::new();
+    count_args.set("count", page.total_layer_count as i64);
+    let count_text = s.catalog.lookup_args("layers-page-count", &count_args);
 
     let mut toggle_args = FluentArgs::new();
     toggle_args.set("name", page.name.clone());
@@ -282,124 +291,119 @@ fn view_static_page_group(
             .lookup_args("layers-page-collapse-tooltip", &toggle_args)
     };
 
-    let mut count_args = FluentArgs::new();
-    count_args.set("count", page.total_layer_count as i64);
-    let count_text = s.catalog.lookup_args("layers-page-count", &count_args);
-
-    // The header is one row: the active page is the selected row, and its two buttons take the
-    // row's fill so only the hovered one stands out.
+    // The active page is the selected row; the row and its controls share that fill.
     let row_fill = if page.is_active_page {
         t.bg_surface_raised
     } else {
         t.bg_surface
     };
 
-    let toggle_page_id = page_id.clone();
-    let toggle_btn = el()
-        .key(page_keys.toggle)
-        .role("button")
-        .label(toggle_tip.clone())
-        .help(toggle_tip)
-        .focusable(true)
-        .size(TOGGLE_W, 26.0)
-        .fill(row_fill)
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            s.toggle_layer_container_collapsed(toggle_page_id.clone());
-            tx.instant();
-        })
-        .child(
-            text(if page.is_collapsed { ">" } else { "v" })
-                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
-                .color(t.text_secondary),
-        );
-
-    let select_page_id = page_id;
-    let header_title_btn = row()
-        .key(page_keys.header_select)
-        .role("button")
-        .label(page.name.clone())
-        .focusable(true)
-        .focus_selected(page.is_active_page)
-        .grow(1.0)
+    let page_is_active = page.is_active_page;
+    let page_name = page.name.clone();
+    let count_label = count_text;
+    let header_select_el = row()
+        .key(header_select)
+        .w_full()
+        .shrink()
         .min_w(0.0)
-        .h(26.0)
-        .pl(NAME_GAP)
+        .h(24.0)
         .pr(8.0)
         .fill(row_fill)
-        .hover_fill(t.bg_surface_hover)
         .items_center()
         .justify_between()
         .gap(6.0)
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            s.select_layer_page_from_tree(select_page_id.clone());
-            tx.instant();
-        })
         .child(
-            text(page.name.clone())
+            text(page_name)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(
                     12.0,
-                    if page.is_active_page { 600.0 } else { 500.0 },
+                    if page_is_active { 600.0 } else { 500.0 },
                 ))
-                .color(if page.is_active_page {
+                .color(if page_is_active {
                     t.text_primary
                 } else {
                     t.text_secondary
                 }),
         )
         .child(
-            text(count_text)
+            text(count_label)
+                .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(t.text_muted),
         );
 
-    let header_row = row()
-        .key(page_keys.header)
+    let header_el = row()
+        .key(header)
         .w_full()
+        .shrink()
         .min_w(0.0)
-        .h(26.0)
-        .pl(ROW_INSET)
+        .h(24.0)
         .fill(row_fill)
         .items_center()
-        .child(toggle_btn)
-        .child(header_title_btn);
+        .child(header_select_el);
 
-    let mut group_col = col()
-        .key(page_keys.group)
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(header_row);
+    let select_page_id = page_id.clone();
+    let toggle_page_id = page_id.clone();
+    let toggle_glyph = if page.is_collapsed { ">" } else { "v" };
+    let toggle_button = IconButton::from_el(
+        text(toggle_glyph)
+            .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+            .color(t.text_secondary),
+    )
+    .variant(IconButtonVariant::GhostMuted)
+    .control_size(ControlSize::Regular)
+    .size_px(TOGGLE_W, 24.0)
+    .label(toggle_tip.clone())
+    .help(toggle_tip)
+    .skin_with(move |mut skin| {
+        if page_is_active {
+            skin.fill = t.bg_surface_raised;
+        }
+        skin
+    })
+    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+        s.toggle_layer_container_collapsed(toggle_page_id.clone());
+        tx.instant();
+    })
+    .build(&s.kit)
+    .key(toggle);
+
+    let page_a11y = page.name.clone();
+    let mut collapsible = Collapsible::new(page.name.clone(), !page.is_collapsed)
+        .ghost()
+        .control_size(ControlSize::Regular)
+        .arrow_always()
+        .arrow_end()
+        .arrow_size(0.0)
+        .a11y_label(page_a11y)
+        .title_with(move |_font, _ink| header_el)
+        .trailing(toggle_button)
+        .on_toggle_tx(move |s: &mut ShellState, tx: &mut Tx| {
+            s.select_layer_page_from_tree(select_page_id.clone());
+            tx.instant();
+        });
 
     if !page.is_collapsed {
-        let mut children_col = col()
-            .key(page_keys.children)
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0);
+        let mut children_col = col().key(children).w_full().min_w(0.0).gap(4.0).pt(4.0);
 
         let visible_entries = page.visible_layers();
         if visible_entries.is_empty() {
             let empty_page = s.catalog.lookup("layers-empty-page");
             children_col =
-                children_col.child(view_empty_line(s, &page_keys.empty, empty_page, NAME_X));
+                children_col.child(view_empty_line(s, &empty, empty_page, NAME_X - ROW_INSET));
         } else {
             for entry in visible_entries {
                 children_col = children_col.child(view_layer_entry_card(s, entry, keys));
             }
         }
 
-        group_col = group_col.child(children_col);
+        collapsible = collapsible.child(children_col);
     }
 
-    group_col
+    collapsible.build(&s.kit).key(group).pl(ROW_INSET)
 }
 
 fn view_layer_entry_card(
@@ -411,13 +415,22 @@ fn view_layer_entry_card(
     let comp_id = entry.composition_id.clone();
     let page_id = entry.page_id.clone();
     let layer_id = entry.layer_id.clone();
-    let layer_keys = claim_layer_keys(keys, &page_id, &layer_id);
+    let LayerRenderKeys {
+        card,
+        item,
+        name,
+        kind,
+        move_up,
+        move_down,
+        visibility,
+        visibility_dot,
+        lock,
+        controls,
+    } = claim_layer_keys(keys, &page_id, &layer_id);
 
     let kind_badge_text = s.catalog.lookup(entry.kind.badge_key());
     let kind_aria = s.catalog.lookup(entry.kind.label_key());
 
-    // A layer is two lines (its name, then its controls) that select as one row, so every
-    // control inside takes the row's fill.
     let row_fill = if entry.is_selected {
         t.bg_surface_raised
     } else {
@@ -426,52 +439,56 @@ fn view_layer_entry_card(
 
     let select_page = page_id.clone();
     let select_layer = layer_id.clone();
-    let top_row = row()
-        .key(layer_keys.item)
-        .role("button")
-        .label(format!("{} ({kind_aria})", entry.name))
-        .focusable(true)
-        .focus_selected(entry.is_selected)
-        .w_full()
-        .min_w(0.0)
-        .h(26.0)
-        .pl(NAME_X - ROW_INSET)
-        .pr(8.0)
-        .fill(row_fill)
-        .hover_fill(t.bg_surface_hover)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .motion(Spring::NONE)
+    let layer_is_selected = entry.is_selected;
+    let layer_is_visible = entry.visible;
+    let entry_name = entry.name.clone();
+    let kind_badge = kind_badge_text;
+    let top_row = ListRow::new(format!("{} ({kind_aria})", entry.name))
+        .key(item)
+        .control_size(ControlSize::Small)
+        .selected(layer_is_selected)
+        .title_with(move |_font, _ink| {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .justify_between()
+                .gap(6.0)
+                .child(
+                    text(entry_name)
+                        .key(name)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(
+                            12.0,
+                            if layer_is_selected { 600.0 } else { 500.0 },
+                        ))
+                        .color(if !layer_is_visible {
+                            t.text_muted
+                        } else if layer_is_selected {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        }),
+                )
+                .child(
+                    el().key(kind).shrink().min_w(0.0).child(
+                        text(kind_badge)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(t.text_muted),
+                    ),
+                )
+        })
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             s.select_layer_from_tree(select_page.clone(), select_layer.clone());
             tx.instant();
         })
-        .child(
-            text(entry.name.clone())
-                .key(layer_keys.name)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(
-                    12.0,
-                    if entry.is_selected { 600.0 } else { 500.0 },
-                ))
-                .color(if !entry.visible {
-                    t.text_muted
-                } else if entry.is_selected {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                }),
-        )
-        .child(
-            el().key(layer_keys.kind).child(
-                text(kind_badge_text)
-                    .font(DirectionCTheme::sans(11.0, 500.0))
-                    .color(t.text_muted),
-            ),
-        );
+        .build(&s.kit)
+        .pl(NAME_X - ROW_INSET)
+        .fill(row_fill);
 
     // Move Up button (toward front of stacking order)
     let move_up_label = s.catalog.lookup("layers-move-up-label");
@@ -483,41 +500,37 @@ fn view_layer_entry_card(
     let up_page = page_id.clone();
     let up_layer = layer_id.clone();
     let can_up = entry.can_move_up;
-    let btn_move_up = el()
-        .key(layer_keys.move_up)
-        .role("button")
-        .label(move_up_label)
-        .help(move_up_tip)
-        .focusable(can_up)
-        .size(24.0, 24.0)
-        .fill(row_fill)
-        .hover_fill(if can_up {
-            t.bg_surface_hover
-        } else {
-            row_fill
-        })
-        .center()
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            if can_up {
-                s.trigger_reorder_layer(
-                    up_comp.clone(),
-                    up_page.clone(),
-                    up_layer.clone(),
-                    LayerReorderDirection::Up,
-                );
-                tx.instant();
-            }
-        })
-        .child(
-            text("↑")
-                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
-                .color(if can_up {
-                    t.text_secondary
-                } else {
-                    t.text_muted
-                }),
-        );
+    let btn_move_up = IconButton::from_el(
+        text("↑")
+            .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+            .color(if can_up {
+                t.text_secondary
+            } else {
+                t.text_muted
+            }),
+    )
+    .variant(IconButtonVariant::GhostMuted)
+    .control_size(ControlSize::Regular)
+    .label(move_up_label)
+    .help(move_up_tip)
+    .skin_with(|mut skin| {
+        skin.disabled_opacity = 1.0;
+        skin
+    })
+    .disabled(!can_up)
+    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+        if can_up {
+            s.trigger_reorder_layer(
+                up_comp.clone(),
+                up_page.clone(),
+                up_layer.clone(),
+                LayerReorderDirection::Up,
+            );
+            tx.instant();
+        }
+    })
+    .build(&s.kit)
+    .key(move_up);
 
     // Move Down button (toward back of stacking order)
     let move_down_label = s.catalog.lookup("layers-move-down-label");
@@ -531,45 +544,40 @@ fn view_layer_entry_card(
     let down_page = page_id.clone();
     let down_layer = layer_id.clone();
     let can_down = entry.can_move_down;
-    let btn_move_down = el()
-        .key(layer_keys.move_down)
-        .role("button")
-        .label(move_down_label)
-        .help(move_down_tip)
-        .focusable(can_down)
-        .size(24.0, 24.0)
-        .fill(row_fill)
-        .hover_fill(if can_down {
-            t.bg_surface_hover
-        } else {
-            row_fill
-        })
-        .center()
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            if can_down {
-                s.trigger_reorder_layer(
-                    down_comp.clone(),
-                    down_page.clone(),
-                    down_layer.clone(),
-                    LayerReorderDirection::Down,
-                );
-                tx.instant();
-            }
-        })
-        .child(
-            text("↓")
-                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
-                .color(if can_down {
-                    t.text_secondary
-                } else {
-                    t.text_muted
-                }),
-        );
+    let btn_move_down = IconButton::from_el(
+        text("↓")
+            .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+            .color(if can_down {
+                t.text_secondary
+            } else {
+                t.text_muted
+            }),
+    )
+    .variant(IconButtonVariant::GhostMuted)
+    .control_size(ControlSize::Regular)
+    .label(move_down_label)
+    .help(move_down_tip)
+    .skin_with(|mut skin| {
+        skin.disabled_opacity = 1.0;
+        skin
+    })
+    .disabled(!can_down)
+    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+        if can_down {
+            s.trigger_reorder_layer(
+                down_comp.clone(),
+                down_page.clone(),
+                down_layer.clone(),
+                LayerReorderDirection::Down,
+            );
+            tx.instant();
+        }
+    })
+    .build(&s.kit)
+    .key(move_down);
 
-    // Visibility (Eye) toggle button. It reads as switched on while the layer is hidden: that is
-    // the state worth noticing, and the one whose word is a status ("Hidden") instead of an
-    // action ("Hide").
+    // Visibility toggle. It reads as selected while the layer is hidden: that is the state worth
+    // noticing, and the one whose word is a status ("Hidden") instead of an action ("Hide").
     let mut vis_args = FluentArgs::new();
     vis_args.set("name", entry.name.clone());
     let (vis_aria, vis_tip, vis_display) = if entry.visible {
@@ -591,47 +599,53 @@ fn view_layer_entry_card(
     let vis_comp = comp_id.clone();
     let vis_page = page_id.clone();
     let vis_layer = layer_id.clone();
-    let btn_visibility = row()
-        .key(layer_keys.visibility)
-        .role("button")
-        .label(vis_aria)
+    let vis_hidden = !entry.visible;
+    let btn_visibility = zonda_button_quiet(vis_aria, &s.kit)
+        .control_size(ControlSize::Regular)
         .help(vis_tip)
-        .focusable(true)
-        .focus_selected(entry.visible)
-        .shrink()
-        .h(24.0)
-        .px(6.0)
-        .fill(if entry.visible {
-            row_fill
-        } else {
-            t.bg_surface_raised
+        .skin_with(move |mut skin| {
+            if vis_hidden {
+                skin.fill = t.bg_surface_raised;
+                skin.ink = t.accent_amber;
+                skin.icon = t.accent_amber;
+            }
+            skin
         })
-        .hover_fill(t.bg_surface_hover)
-        .items_center()
-        .motion(Spring::NONE)
+        .label_with(move |_font, _ink| {
+            row()
+                .shrink()
+                .min_w(0.0)
+                .items_center()
+                .gap(0.0)
+                // Keyed placeholder kept in the element tree; it draws nothing.
+                .child(el().key(visibility_dot).size(0.0, 0.0).a11y_hidden())
+                .child(
+                    text(vis_display)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.0, 500.0))
+                        .color(if vis_hidden {
+                            t.accent_amber
+                        } else {
+                            t.text_secondary
+                        }),
+                )
+        })
+        .pressed(vis_hidden)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            s.trigger_toggle_layer_visibility(vis_comp.clone(), vis_page.clone(), vis_layer.clone());
+            s.trigger_toggle_layer_visibility(
+                vis_comp.clone(),
+                vis_page.clone(),
+                vis_layer.clone(),
+            );
             tx.instant();
         })
-        // Keyed placeholder kept in the element tree; it draws nothing.
-        .child(
-            el().key(layer_keys.visibility_dot)
-                .size(0.0, 0.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(vis_display)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::sans(11.0, 500.0))
-                .color(if entry.visible {
-                    t.text_secondary
-                } else {
-                    t.accent_amber
-                }),
-        );
+        .build(&s.kit)
+        .key(visibility)
+        .shrink()
+        .min_w(0.0);
 
-    // Lock toggle button: switched on while the layer is locked.
+    // Lock toggle: selected while the layer is locked.
     let mut lock_args = FluentArgs::new();
     lock_args.set("name", entry.name.clone());
     let (lock_aria, lock_tip, lock_display) = if entry.locked {
@@ -644,7 +658,8 @@ fn view_layer_entry_card(
     } else {
         (
             s.catalog.lookup("layers-lock-lock"),
-            s.catalog.lookup_args("layers-lock-lock-tooltip", &lock_args),
+            s.catalog
+                .lookup_args("layers-lock-lock-tooltip", &lock_args),
             s.catalog.lookup("layers-lock-lock"),
         )
     };
@@ -652,44 +667,43 @@ fn view_layer_entry_card(
     let lock_comp = comp_id;
     let lock_page = page_id;
     let lock_layer = layer_id;
-    let btn_lock = row()
-        .key(layer_keys.lock)
-        .role("button")
-        .label(lock_aria)
+    let is_locked = entry.locked;
+    let btn_lock = zonda_button_quiet(lock_aria, &s.kit)
+        .control_size(ControlSize::Regular)
         .help(lock_tip)
-        .focusable(true)
-        .focus_selected(entry.locked)
-        .shrink()
-        .h(24.0)
-        .px(6.0)
-        .fill(if entry.locked {
-            t.bg_surface_raised
-        } else {
-            row_fill
+        .skin_with(move |mut skin| {
+            if is_locked {
+                skin.fill = t.bg_surface_raised;
+                skin.ink = t.accent_amber;
+                skin.icon = t.accent_amber;
+            }
+            skin
         })
-        .hover_fill(t.bg_surface_hover)
-        .items_center()
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            s.trigger_toggle_layer_lock(lock_comp.clone(), lock_page.clone(), lock_layer.clone());
-            tx.instant();
-        })
-        .child(
+        .label_with(move |_font, _ink| {
             text(lock_display)
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 500.0))
-                .color(if entry.locked {
+                .color(if is_locked {
                     t.accent_amber
                 } else {
                     t.text_secondary
-                }),
-        );
+                })
+        })
+        .pressed(is_locked)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            s.trigger_toggle_layer_lock(lock_comp.clone(), lock_page.clone(), lock_layer.clone());
+            tx.instant();
+        })
+        .build(&s.kit)
+        .key(lock)
+        .shrink()
+        .min_w(0.0);
 
     // The 24px arrow buttons center their glyph, so the row starts 8px early to put the first
     // glyph in the name column.
     let controls_row = row()
-        .key(layer_keys.controls)
+        .key(controls)
         .w_full()
         .min_w(0.0)
         .h(24.0)
@@ -703,10 +717,9 @@ fn view_layer_entry_card(
         .child(btn_lock);
 
     col()
-        .key(layer_keys.card)
+        .key(card)
         .w_full()
         .min_w(0.0)
-        .pl(ROW_INSET)
         .fill(row_fill)
         .child(top_row)
         .child(controls_row)
@@ -719,7 +732,13 @@ fn view_timed_track_group(
 ) -> El {
     let t = s.theme;
     let track_id = track.track_id.clone();
-    let track_keys = claim_track_keys(keys, &track_id);
+    let TrackRenderKeys {
+        group,
+        header,
+        toggle,
+        clips,
+        empty,
+    } = claim_track_keys(keys, &track_id);
 
     let kind_label = match track.kind {
         TrackKind::Video => s.catalog.lookup("timeline-track-video"),
@@ -737,124 +756,107 @@ fn view_timed_track_group(
             .lookup_args("layers-page-collapse-tooltip", &toggle_args)
     };
 
-    let toggle_track_id = track_id;
-    let toggle_btn = el()
-        .key(track_keys.toggle)
-        .role("button")
-        .label(toggle_tip.clone())
-        .help(toggle_tip)
-        .focusable(true)
-        .size(TOGGLE_W, 26.0)
-        .fill(t.bg_surface)
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
-        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            s.toggle_layer_container_collapsed(toggle_track_id.clone());
-            tx.instant();
-        })
-        .child(
-            text(if track.is_collapsed { ">" } else { "v" })
-                .font(DirectionCTheme::mono_tabular(11.0, 700.0))
-                .color(t.text_secondary),
-        );
-
-    // A track cannot be selected here, so its header reserves the edge's width without drawing
-    // one, which keeps its name in the same column as a page's.
-    let header = row()
-        .key(track_keys.header)
+    let track_is_visible = track.visible;
+    let track_name = track.name.clone();
+    let track_kind = kind_label.clone();
+    let header_el = row()
+        .key(header)
         .w_full()
+        .shrink()
         .min_w(0.0)
-        .h(26.0)
-        .pl(ROW_INSET)
+        .h(24.0)
         .pr(8.0)
         .items_center()
         .justify_between()
         .gap(NAME_GAP)
-        .child(toggle_btn)
         .child(
-            text(track.name.clone())
+            text(track_name)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(12.0, 600.0))
-                .color(if track.visible {
+                .color(if track_is_visible {
                     t.text_primary
                 } else {
                     t.text_muted
                 }),
         )
         .child(
-            text(kind_label)
+            text(track_kind)
+                .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(t.text_muted),
         );
 
-    let mut group_col = col()
-        .key(track_keys.group)
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(header);
+    let toggle_glyph = if track.is_collapsed { ">" } else { "v" };
+    let toggle_button = IconButton::from_el(
+        text(toggle_glyph)
+            .font(DirectionCTheme::mono_tabular(11.0, 700.0))
+            .color(t.text_secondary),
+    )
+    .variant(IconButtonVariant::GhostMuted)
+    .control_size(ControlSize::Regular)
+    .size_px(TOGGLE_W, 24.0)
+    .label(toggle_tip.clone())
+    .help(toggle_tip)
+    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+        s.toggle_layer_container_collapsed(track_id.clone());
+        tx.instant();
+    })
+    .build(&s.kit)
+    .key(toggle);
+
+    let toggle_track_id = track.track_id.clone();
+    let track_a11y = format!("{} ({kind_label})", track.name);
+    let mut collapsible = Collapsible::new(track.name.clone(), !track.is_collapsed)
+        .ghost()
+        .control_size(ControlSize::Regular)
+        .arrow_always()
+        .arrow_end()
+        .arrow_size(0.0)
+        .a11y_label(track_a11y)
+        .title_with(move |_font, _ink| header_el)
+        .trailing(toggle_button)
+        .on_toggle_tx(move |s: &mut ShellState, tx: &mut Tx| {
+            s.toggle_layer_container_collapsed(toggle_track_id.clone());
+            tx.instant();
+        });
 
     if !track.is_collapsed {
-        let mut clips_col = col().key(track_keys.clips).w_full().min_w(0.0);
+        let mut clips_col = col().key(clips).w_full().min_w(0.0).pt(4.0);
 
         if track.clips.is_empty() {
             let empty_lane = s.catalog.lookup("timeline-lane-empty");
-            clips_col = clips_col.child(view_empty_line(s, &track_keys.empty, empty_lane, NAME_X));
+            clips_col = clips_col.child(view_empty_line(s, &empty, empty_lane, NAME_X - ROW_INSET));
         } else {
             for clip in &track.clips {
                 let c_track = clip.track_id.clone();
                 let c_id = clip.clip_id.clone();
                 let clip_key = keys.claim(layer_clip_item_key(&clip.track_id, &clip.clip_id));
-                clips_col = clips_col.child(
-                    row()
-                        .key(clip_key)
-                        .role("button")
-                        .label(clip.name.clone())
-                        .focusable(true)
-                        .focus_selected(clip.is_selected)
-                        .w_full()
-                        .min_w(0.0)
-                        .h(26.0)
-                        .pl(NAME_X)
-                        .pr(8.0)
-                        .fill(if clip.is_selected {
-                            t.bg_surface_raised
-                        } else {
-                            t.bg_surface
-                        })
-                        .hover_fill(t.bg_surface_hover)
-                        .items_center()
-                        .motion(Spring::NONE)
-                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                            s.select_timeline_clip_from_tree(c_track.clone(), c_id.clone());
-                            tx.instant();
-                        })
-                        .child(
-                            text(clip.name.clone())
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .font(DirectionCTheme::sans(
-                                    12.0,
-                                    if clip.is_selected { 600.0 } else { 500.0 },
-                                ))
-                                .color(if clip.is_selected {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                }),
-                        ),
-                );
+                let is_selected = clip.is_selected;
+                let clip_row = ListRow::new(clip.name.clone())
+                    .key(clip_key)
+                    .control_size(ControlSize::Small)
+                    .selected(is_selected)
+                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                        s.select_timeline_clip_from_tree(c_track.clone(), c_id.clone());
+                        tx.instant();
+                    })
+                    .build(&s.kit)
+                    .pl(NAME_X - ROW_INSET)
+                    .fill(if is_selected {
+                        t.bg_surface_raised
+                    } else {
+                        t.bg_surface
+                    });
+                clips_col = clips_col.child(clip_row);
             }
         }
-        group_col = group_col.child(clips_col);
+        collapsible = collapsible.child(clips_col);
     }
 
-    group_col
+    collapsible.build(&s.kit).key(group).pl(ROW_INSET)
 }
 
 #[cfg(test)]
