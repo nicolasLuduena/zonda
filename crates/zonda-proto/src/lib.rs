@@ -12,6 +12,7 @@ mod bounds;
 mod command;
 mod diff;
 mod error;
+mod schema;
 mod transcript_delta;
 
 pub use bounds::{
@@ -28,8 +29,9 @@ pub use diff::{
     TrackClipsTransition,
 };
 pub use error::ProtoError;
+pub use schema::command_json_schema;
 pub use transcript_delta::{
-    TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta,
-    apply_track_clips_delta, apply_transcript_words_delta, collapse_tick_across_removed_ranges,
+    TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,
+    apply_transcript_words_delta, collapse_tick_across_removed_ranges,
     expand_tick_across_removed_ranges,
 };
