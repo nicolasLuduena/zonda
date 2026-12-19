@@ -465,6 +465,7 @@ async fn chat_config_updates_persists_broadcasts_ws_and_replays_on_session_respa
             profile: Some(AgentProfileKind::Mock),
             program: Some(h.mock_bin_str.clone()),
             args: Some(Harness::mode_args("full")),
+            workspace_context: None,
         })
         .await
         .expect("send respawn echo prompt");
@@ -520,6 +521,7 @@ async fn cautious_fallback_auto_approve_handles_normal_risky_reject_only_and_acp
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send safe permission prompt");
@@ -543,6 +545,7 @@ async fn cautious_fallback_auto_approve_handles_normal_risky_reject_only_and_acp
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send risky prompt");
@@ -578,6 +581,7 @@ async fn cautious_fallback_auto_approve_handles_normal_risky_reject_only_and_acp
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send reject-only prompt");
@@ -625,6 +629,7 @@ async fn cautious_fallback_auto_approve_handles_normal_risky_reject_only_and_acp
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send prompt under Ask");
@@ -673,6 +678,7 @@ async fn cautious_fallback_auto_approve_handles_normal_risky_reject_only_and_acp
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send full-mode permission prompt");
@@ -798,6 +804,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send prompt with 3 attachments");
@@ -859,6 +866,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("attachments-only prompt must succeed");
@@ -877,6 +885,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("empty prompt with no attachments must fail");
@@ -898,6 +907,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("traversal path must be rejected");
@@ -919,6 +929,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("directory attachment must be rejected");
@@ -944,6 +955,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("13 attachments must be rejected");
@@ -965,6 +977,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("missing SmartMedia must return 404");
@@ -988,6 +1001,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("missing CopyDoc must return 404");
@@ -1031,6 +1045,7 @@ async fn prompt_attachments_local_smart_media_copy_doc_empty_prompt_and_adversar
                 profile: None,
                 program: None,
                 args: None,
+                workspace_context: None,
             })
             .await
             .expect_err("symlink escape inside project docs/ must be rejected");

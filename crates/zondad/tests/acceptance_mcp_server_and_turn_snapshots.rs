@@ -547,6 +547,7 @@ async fn e2e_mock_acp_agent_discovers_mcp_edits_comp_and_copy_doc_and_restores_p
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send inspect-only prompt");
@@ -586,6 +587,7 @@ async fn e2e_mock_acp_agent_discovers_mcp_edits_comp_and_copy_doc_and_restores_p
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send mcp-edit prompt");
