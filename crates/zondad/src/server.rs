@@ -419,7 +419,7 @@ impl AppState {
         map.insert(proj.to_path_buf(), cfg_dir.to_path_buf());
     }
 
-    async fn resolve_project_plugin_config_dir(
+    pub(crate) async fn resolve_project_plugin_config_dir(
         &self,
         canonical_dir: &Path,
     ) -> Result<PathBuf, DaemonError> {
@@ -432,7 +432,7 @@ impl AppState {
         self.resolve_effective_config_dir(None)
     }
 
-    async fn get_or_load_plugins(
+    pub(crate) async fn get_or_load_plugins(
         &self,
         cfg_dir: &Path,
         project_dir: Option<&Path>,
@@ -479,7 +479,7 @@ impl AppState {
     /// Recomputes per-project skill overrides from the authoritative open session (or `zonda.json`
     /// on disk) without rescanning `.md` files so undo/redo/snapshot restore/direct `SetProjectExt`
     /// transactions and external `zonda.json` edits never leave cached skill state stale.
-    async fn refresh_project_skill_state(
+    pub(crate) async fn refresh_project_skill_state(
         &self,
         registry: &mut PluginRegistry,
         project_dir: Option<&Path>,
@@ -1340,7 +1340,7 @@ async fn handle_transcript_cut(
     }))
 }
 
-fn derive_media_id(source: &Path, existing: &BTreeMap<String, SmartMedia>) -> String {
+pub(crate) fn derive_media_id(source: &Path, existing: &BTreeMap<String, SmartMedia>) -> String {
     let raw_stem = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1377,7 +1377,7 @@ fn derive_media_id(source: &Path, existing: &BTreeMap<String, SmartMedia>) -> St
     }
 }
 
-fn snapshot_existing_asset_files(canonical_project: &Path) -> std::collections::BTreeSet<PathBuf> {
+pub(crate) fn snapshot_existing_asset_files(canonical_project: &Path) -> std::collections::BTreeSet<PathBuf> {
     let mut existing = std::collections::BTreeSet::new();
     let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
     if let Ok(entries) = fs::read_dir(&assets_dir) {
@@ -1392,7 +1392,7 @@ fn snapshot_existing_asset_files(canonical_project: &Path) -> std::collections::
     existing
 }
 
-fn rollback_imported_asset_file(canonical_project: &Path, created_file: &Path) {
+pub(crate) fn rollback_imported_asset_file(canonical_project: &Path, created_file: &Path) {
     let Ok((canon_proj, persisted)) = load_project_dir(canonical_project) else {
         return;
     };
@@ -1424,7 +1424,7 @@ fn rollback_imported_asset_file(canonical_project: &Path, created_file: &Path) {
     }
 }
 
-fn commit_imported_smart_media(
+pub(crate) fn commit_imported_smart_media(
     canonical_project: &Path,
     engine: &mut ProjectEngine,
     imported: &SmartMedia,
@@ -2816,7 +2816,7 @@ async fn handle_transcribe_media(
     }))
 }
 
-fn generate_default_transcript_id(language: &str) -> String {
+pub(crate) fn generate_default_transcript_id(language: &str) -> String {
     let mut rand_bytes = [0u8; 4];
     let _ = getrandom::fill(&mut rand_bytes);
     let suffix = u32::from_le_bytes(rand_bytes);

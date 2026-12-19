@@ -110,6 +110,7 @@ pub fn assemble_project_session_context(
         locale,
         brand_kit,
         skills,
+        workspace_context: None,
     };
     let rendered = RenderedSessionContext::assemble(input, limits)?;
     Ok(rendered)

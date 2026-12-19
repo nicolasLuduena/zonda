@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zonda_acp::{
-    AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences, ChatThreadSummary,
-    FallbackPermissionPolicy, PermissionRequest, PromptCapabilities, SessionConfigState,
+    ActiveWorkspaceContext, AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences,
+    ChatThreadSummary, FallbackPermissionPolicy, PermissionRequest, PromptCapabilities,
+    SessionConfigState,
 };
 use zonda_doc::{
     ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
@@ -549,6 +550,8 @@ pub struct ChatPromptRequest {
     pub program: Option<String>,
     #[serde(default)]
     pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_context: Option<ActiveWorkspaceContext>,
 }
 
 /// Request payload for `POST /v1/chats/agent-status`.
