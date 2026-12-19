@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,21 +12,32 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zonda_acp::{
-    AcpError, AgentHost, HostFuture, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_INSPECT_COPY_DOCS,
-    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
-    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RUN_MEDIA_TOOL, RenderFrameRequest,
-    RenderFrameResult, RenderFrameTarget, TurnSnapshotContext, zonda_mcp_tool_descriptors,
+    AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
+    ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
+    ConsolidateMediaHostRequest, CreateSnapshotHostRequest, DescribeCommandsRequest,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
+    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
+    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
+    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_SNAPSHOT,
+    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
+    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
+    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA,
+    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT,
+    MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, RelinkMediaHostRequest,
+    RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
+    TranscribeMediaHostRequest, TurnSnapshotContext, zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
-    ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene,
-    INTERNALS_DIR_NAME, MAX_COPY_DOC_BYTES, ParseLimits, eval_deliverable_at,
-    eval_deliverable_pages, read_bounded_file, read_copy_doc, read_copy_docs,
-    resolve_project_asset_path, resolve_smart_media_path, sha256_bytes, sha256_file,
-    validate_copy_doc_path, validate_identifier, validate_no_traversal,
-    verify_existing_child_within_root, write_atomic,
+    ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene, INTERNALS_DIR_NAME,
+    MAX_COPY_DOC_BYTES, ParseLimits, ShaderParamValue, eval_deliverable_at, eval_deliverable_pages,
+    read_bounded_file, read_copy_doc, read_copy_docs, resolve_project_asset_path,
+    resolve_smart_media_path, sha256_bytes, sha256_file, validate_copy_doc_path,
+    validate_identifier, validate_no_traversal, verify_existing_child_within_root, write_atomic,
 };
 use zonda_media::{ColorRange, ColorSpace, decode_frame_at};
-use zonda_plugin::{SafeZoneGuides, read_applied_platform_preset};
+use zonda_plugin::{SafeZoneGuides, ShaderFilterTarget, read_applied_platform_preset};
 use zonda_proto::{DocumentDiff, Transaction};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
@@ -105,10 +117,11 @@ impl AgentHost for DaemonAgentHost {
         deliverable_id: &'a str,
     ) -> HostFuture<'a, Value> {
         Box::pin(async move {
-            validate_identifier(deliverable_id, "deliverable_id")
-                .map_err(|err| AcpError::HostRejected {
+            validate_identifier(deliverable_id, "deliverable_id").map_err(|err| {
+                AcpError::HostRejected {
                     reason: err.to_string(),
-                })?;
+                }
+            })?;
             let raw = project_dir.to_string_lossy();
             let (canonical_dir, session_lock) = self
                 .state
@@ -163,8 +176,8 @@ impl AgentHost for DaemonAgentHost {
                         validate_copy_doc_path(raw_rel).map_err(|err| AcpError::HostRejected {
                             reason: err.to_string(),
                         })?;
-                    let content = read_copy_doc(&canonical_dir, &normalized).map_err(|err| {
-                        match &err {
+                    let content =
+                        read_copy_doc(&canonical_dir, &normalized).map_err(|err| match &err {
                             zonda_doc::DocError::Io { source, .. }
                                 if source.kind() == std::io::ErrorKind::NotFound =>
                             {
@@ -175,8 +188,7 @@ impl AgentHost for DaemonAgentHost {
                             _ => AcpError::HostRejected {
                                 reason: err.to_string(),
                             },
-                        }
-                    })?;
+                        })?;
                     vec![copy_doc_json(&normalized, &content)]
                 }
                 None => {
@@ -417,16 +429,18 @@ impl AgentHost for DaemonAgentHost {
                             reason: format!("Smart Media `{mid}` not found"),
                         });
                     };
-                    let resolved = resolve_smart_media_path(&canonical_dir, media).map_err(|err| {
-                        AcpError::HostRejected {
-                            reason: err.to_string(),
-                        }
-                    })?;
-                    let actual_bytes = fs::metadata(&resolved)
-                        .map(|m| m.len())
-                        .map_err(|source| AcpError::Io {
-                            path: resolved.clone(),
-                            source,
+                    let resolved =
+                        resolve_smart_media_path(&canonical_dir, media).map_err(|err| {
+                            AcpError::HostRejected {
+                                reason: err.to_string(),
+                            }
+                        })?;
+                    let actual_bytes =
+                        fs::metadata(&resolved).map(|m| m.len()).map_err(|source| {
+                            AcpError::Io {
+                                path: resolved.clone(),
+                                source,
+                            }
                         })?;
                     let actual_sha =
                         sha256_file(&resolved).map_err(|err| AcpError::HostRejected {
@@ -456,8 +470,9 @@ impl AgentHost for DaemonAgentHost {
                 .resolve_effective_config_dir(None)
                 .map_err(map_daemon_error)?;
             let raw_project = project_dir.map(|p| p.to_string_lossy().into_owned());
-            let canonical_project = AppState::normalize_optional_project_dir(raw_project.as_deref())
-                .map_err(map_daemon_error)?;
+            let canonical_project =
+                AppState::normalize_optional_project_dir(raw_project.as_deref())
+                    .map_err(map_daemon_error)?;
             let registry = self
                 .state
                 .reload_plugins(&cfg_dir, canonical_project.as_deref())
@@ -465,6 +480,391 @@ impl AgentHost for DaemonAgentHost {
                 .map_err(map_daemon_error)?;
             let response = PluginsResponse::from(&registry);
             serde_json::to_value(response).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn describe_commands<'a>(&'a self, request: DescribeCommandsRequest) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            Ok(crate::context::describe_commands_payload(
+                request.filter.as_deref(),
+            ))
+        })
+    }
+
+    fn list_plugins<'a>(
+        &'a self,
+        project_dir: Option<&'a Path>,
+        request: ListPluginsRequest,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::list_plugins_tool(&self.state, project_dir, request.kind.as_deref())
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn apply_brand_kit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ApplyBrandKitHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::apply_brand_kit_tool(
+                &self.state,
+                project_dir,
+                &request.brand_kit_id,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn apply_platform_preset<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ApplyPlatformPresetHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::apply_platform_preset_tool(
+                &self.state,
+                project_dir,
+                &request.composition_id,
+                &request.preset_id,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn apply_caption_style<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ApplyCaptionStyleHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::apply_caption_style_tool(
+                &self.state,
+                project_dir,
+                &request.composition_id,
+                &request.track_id,
+                &request.preset_id,
+                request.clip_ids.as_deref(),
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn apply_shader_filter<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ApplyShaderFilterHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let target: ShaderFilterTarget =
+                serde_json::from_value(request.target).map_err(|err| AcpError::HostRejected {
+                    reason: format!("invalid shader filter target: {err}"),
+                })?;
+            let params: BTreeMap<String, ShaderParamValue> =
+                serde_json::from_value(if request.params.is_null() {
+                    json!({})
+                } else {
+                    request.params
+                })
+                .map_err(|err| AcpError::HostRejected {
+                    reason: format!("invalid shader filter params: {err}"),
+                })?;
+            crate::mcp_plugins::apply_shader_filter_tool(
+                &self.state,
+                project_dir,
+                &request.shader_id,
+                target,
+                request.binding_id.as_deref(),
+                params,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn apply_clip_transition<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ApplyClipTransitionHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let params: BTreeMap<String, ShaderParamValue> =
+                serde_json::from_value(if request.params.is_null() {
+                    json!({})
+                } else {
+                    request.params
+                })
+                .map_err(|err| AcpError::HostRejected {
+                    reason: format!("invalid clip transition params: {err}"),
+                })?;
+            crate::mcp_plugins::apply_clip_transition_tool(
+                &self.state,
+                project_dir,
+                &request.shader_id,
+                &request.composition_id,
+                &request.from_track_id,
+                &request.from_clip_id,
+                &request.to_track_id,
+                &request.to_clip_id,
+                request.transition_id.as_deref(),
+                params,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn instantiate_copy_template<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InstantiateCopyTemplateHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::instantiate_copy_template_tool(
+                &self.state,
+                project_dir,
+                &request.deliverable_id,
+                &request.template_id,
+                request.copy_doc_id.as_deref(),
+                request.title.as_deref(),
+                request.path.as_deref(),
+                request.language.as_deref(),
+                request.overwrite_existing,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn evaluate_copy_guide<'a>(
+        &'a self,
+        project_dir: Option<&'a Path>,
+        request: EvaluateCopyGuideHostRequest,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_plugins::evaluate_copy_guide_tool(
+                &self.state,
+                project_dir,
+                request.deliverable_id.as_deref(),
+                request.copy_doc_id.as_deref(),
+                request.copy_doc_path.as_deref(),
+                request.content.as_deref(),
+                request.platform_id.as_deref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn transcribe_media<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: TranscribeMediaHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::transcribe_media_tool(
+                &self.state,
+                project_dir,
+                &request.composition_id,
+                request.media_id.as_deref(),
+                request.source_path.as_deref(),
+                &request.language,
+                request.tool_id.as_deref(),
+                request.model_path.as_deref(),
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn import_media<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ImportMediaHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::import_media_tool(
+                &self.state,
+                project_dir,
+                &request.source_path,
+                request.media_id.as_deref(),
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn media_status<'a>(&'a self, project_dir: &'a Path) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::media_status_tool(&self.state, project_dir)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn relink_media<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: RelinkMediaHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::relink_media_tool(
+                &self.state,
+                project_dir,
+                &request.media_id,
+                &request.new_source_path,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn consolidate_media<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ConsolidateMediaHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::consolidate_media_tool(
+                &self.state,
+                project_dir,
+                request.media_id.as_deref(),
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn export_start<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ExportStartHostRequest,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::export_start_tool(
+                &self.state,
+                project_dir,
+                &request.deliverable_id,
+                request.format.as_deref(),
+                request.output_name.as_deref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn export_status<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        job_id: Option<&'a str>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::export_status_tool(&self.state, project_dir, job_id)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn export_cancel<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        job_id: &'a str,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_media_export::export_cancel_tool(&self.state, project_dir, job_id)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn undo<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_history::undo_tool(&self.state, project_dir, turn_context.as_ref())
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn redo<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_history::redo_tool(&self.state, project_dir, turn_context.as_ref())
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn list_snapshots<'a>(&'a self, project_dir: &'a Path) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_history::list_snapshots_tool(&self.state, project_dir)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn create_snapshot<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: CreateSnapshotHostRequest,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_history::create_snapshot_tool(
+                &self.state,
+                project_dir,
+                request.label.as_deref(),
+            )
+            .await
+            .map_err(map_daemon_error)
+        })
+    }
+
+    fn restore_snapshot<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: RestoreSnapshotHostRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            crate::mcp_history::restore_snapshot_tool(
+                &self.state,
+                project_dir,
+                &request.snapshot_id,
+                turn_context.as_ref(),
+            )
+            .await
+            .map_err(map_daemon_error)
         })
     }
 
@@ -544,11 +944,14 @@ impl AgentHost for DaemonAgentHost {
                     let frame =
                         eval_deliverable_at(&project, &request.deliverable_id, Ticks::new(ticks))
                             .map_err(|err| AcpError::HostRejected {
-                                reason: err.to_string(),
-                            })?;
+                            reason: err.to_string(),
+                        })?;
                     EvaluatedRenderTarget::TimedFrame(frame)
                 }
-                (CompositionKind::Timed { timeline: _ }, RenderFrameTarget::Page { page_index: _ }) => {
+                (
+                    CompositionKind::Timed { timeline: _ },
+                    RenderFrameTarget::Page { page_index: _ },
+                ) => {
                     return Err(AcpError::HostRejected {
                         reason: format!(
                             "deliverable `{}` binds timed composition `{composition_id}`; specify exact `zonda-time` `ticks` instead of `page_index`",
@@ -617,11 +1020,9 @@ impl AgentHost for DaemonAgentHost {
                                     reason: format!("Smart Media `{}` not found", vlayer.media_id),
                                 });
                             };
-                            let source_path =
-                                resolve_smart_media_path(&canonical_dir, media).map_err(|err| {
-                                    AcpError::HostRejected {
-                                        reason: err.to_string(),
-                                    }
+                            let source_path = resolve_smart_media_path(&canonical_dir, media)
+                                .map_err(|err| AcpError::HostRejected {
+                                    reason: err.to_string(),
                                 })?;
                             let decoded = decode_frame_at(&source_path, vlayer.source_time)
                                 .map_err(|err| AcpError::HostRejected {
@@ -813,8 +1214,8 @@ pub(crate) async fn handle_mcp(
                 }
             };
             let host = DaemonAgentHost::new(state.clone());
-            let result = dispatch_mcp_tool_call(&state, &host, &auth, &call.name, call.arguments)
-                .await;
+            let result =
+                dispatch_mcp_tool_call(&state, &host, &auth, &call.name, call.arguments).await;
             match result {
                 Ok(McpToolPayload::Structured(tool_payload)) => {
                     Ok(mcp_jsonrpc_ok(id, mcp_tool_ok(tool_payload)))
@@ -1027,6 +1428,99 @@ fn parse_render_frame_target(
     }
 }
 
+fn optional_string_list_arg(
+    args_obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, McpCallFailure> {
+    match args_obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(McpCallFailure::ToolError(format!(
+                        "argument `{key}` must be an array of strings"
+                    )));
+                };
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(McpCallFailure::ToolError(format!(
+            "argument `{key}` must be an array of strings"
+        ))),
+    }
+}
+
+fn parse_shader_target_arg(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<ShaderFilterTarget, McpCallFailure> {
+    let Some(value) = args_obj.get("target").filter(|v| !v.is_null()) else {
+        return Err(McpCallFailure::ToolError(
+            "missing required object argument `target`".to_string(),
+        ));
+    };
+    serde_json::from_value(value.clone())
+        .map_err(|err| McpCallFailure::ToolError(format!("invalid shader filter `target`: {err}")))
+}
+
+fn parse_shader_params_arg(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<BTreeMap<String, ShaderParamValue>, McpCallFailure> {
+    match args_obj.get("params") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => serde_json::from_value(Value::Object(map.clone()))
+            .map_err(|err| McpCallFailure::ToolError(format!("invalid shader `params`: {err}"))),
+        Some(_) => Err(McpCallFailure::ToolError(
+            "argument `params` must be a JSON object".to_string(),
+        )),
+    }
+}
+
+fn parse_transcribe_args(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<TranscribeMediaHostRequest, McpCallFailure> {
+    let composition_id = required_str_arg(args_obj, "composition_id")?.to_string();
+    let language = required_str_arg(args_obj, "language")?.to_string();
+    Ok(TranscribeMediaHostRequest {
+        composition_id,
+        media_id: optional_str_arg(args_obj, "media_id")?.map(ToOwned::to_owned),
+        source_path: optional_str_arg(args_obj, "source_path")?.map(ToOwned::to_owned),
+        language,
+        tool_id: optional_str_arg(args_obj, "tool_id")?.map(ToOwned::to_owned),
+        model_path: optional_str_arg(args_obj, "model_path")?.map(ToOwned::to_owned),
+    })
+}
+
+async fn active_turn_context_for(
+    state: &AppState,
+    auth: &RequestAuth,
+) -> Option<TurnSnapshotContext> {
+    match auth {
+        RequestAuth::McpSession {
+            project_dir: scoped_dir,
+            thread_id,
+        } => state.chats.active_turn_context(scoped_dir, thread_id).await,
+        RequestAuth::Daemon => None,
+    }
+}
+
+fn resolve_optional_authorized_project_dir(
+    auth: &RequestAuth,
+    raw_project_dir: Option<&str>,
+) -> Result<Option<PathBuf>, McpCallFailure> {
+    match raw_project_dir {
+        Some(raw) => resolve_authorized_project_dir(auth, Some(raw)).map(Some),
+        None => match auth {
+            RequestAuth::McpSession {
+                project_dir: scoped_dir,
+                ..
+            } => Ok(Some(scoped_dir.clone())),
+            RequestAuth::Daemon => Ok(None),
+        },
+    }
+}
+
 async fn dispatch_mcp_tool_call(
     state: &AppState,
     host: &dyn AgentHost,
@@ -1093,15 +1587,7 @@ async fn dispatch_mcp_tool_call(
             };
             let tx: Transaction = serde_json::from_value(tx_val)
                 .map_err(|err| McpCallFailure::ToolError(format!("invalid transaction: {err}")))?;
-
-            let turn_ctx = match auth {
-                RequestAuth::McpSession {
-                    project_dir: scoped_dir,
-                    thread_id,
-                } => state.chats.active_turn_context(scoped_dir, thread_id).await,
-                RequestAuth::Daemon => None,
-            };
-
+            let turn_ctx = active_turn_context_for(state, auth).await;
             let diff = host
                 .dispatch_transaction(&project_dir, tx, turn_ctx)
                 .await
@@ -1123,6 +1609,31 @@ async fn dispatch_mcp_tool_call(
                     ));
                 }
             };
+            if media_tool_name == "transcribe_media" {
+                let Value::Object(nested) = &tool_args else {
+                    return Err(McpCallFailure::ToolError(
+                        "transcribe_media args must be a JSON object".to_string(),
+                    ));
+                };
+                reject_unknown_arg_keys(
+                    nested,
+                    &[
+                        "composition_id",
+                        "media_id",
+                        "source_path",
+                        "language",
+                        "tool_id",
+                        "model_path",
+                    ],
+                )?;
+                let request = parse_transcribe_args(nested)?;
+                let turn_ctx = active_turn_context_for(state, auth).await;
+                return host
+                    .transcribe_media(&project_dir, request, turn_ctx)
+                    .await
+                    .map(McpToolPayload::Structured)
+                    .map_err(|e| McpCallFailure::ToolError(e.to_string()));
+            }
             host.run_media_tool(&project_dir, media_tool_name, tool_args)
                 .await
                 .map(McpToolPayload::Structured)
@@ -1169,6 +1680,397 @@ async fn dispatch_mcp_tool_call(
                 .await
                 .map(McpToolPayload::RenderFrame)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_DESCRIBE_COMMANDS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "filter"])?;
+            let _ = resolve_optional_authorized_project_dir(auth, raw_project_dir)?;
+            let filter = optional_str_arg(&args_obj, "filter")?.map(ToOwned::to_owned);
+            host.describe_commands(DescribeCommandsRequest { filter })
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_LIST_PLUGINS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "kind"])?;
+            let project_dir = resolve_optional_authorized_project_dir(auth, raw_project_dir)?;
+            let kind = optional_str_arg(&args_obj, "kind")?.map(ToOwned::to_owned);
+            host.list_plugins(project_dir.as_deref(), ListPluginsRequest { kind })
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_APPLY_BRAND_KIT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "brand_kit_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let brand_kit_id = required_str_arg(&args_obj, "brand_kit_id")?.to_string();
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.apply_brand_kit(
+                &project_dir,
+                ApplyBrandKitHostRequest { brand_kit_id },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_APPLY_PLATFORM_PRESET => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "composition_id", "preset_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let composition_id = required_str_arg(&args_obj, "composition_id")?.to_string();
+            let preset_id = required_str_arg(&args_obj, "preset_id")?.to_string();
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.apply_platform_preset(
+                &project_dir,
+                ApplyPlatformPresetHostRequest {
+                    composition_id,
+                    preset_id,
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_APPLY_CAPTION_STYLE => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "composition_id",
+                    "track_id",
+                    "preset_id",
+                    "clip_ids",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let composition_id = required_str_arg(&args_obj, "composition_id")?.to_string();
+            let track_id = required_str_arg(&args_obj, "track_id")?.to_string();
+            let preset_id = required_str_arg(&args_obj, "preset_id")?.to_string();
+            let clip_ids = optional_string_list_arg(&args_obj, "clip_ids")?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.apply_caption_style(
+                &project_dir,
+                ApplyCaptionStyleHostRequest {
+                    composition_id,
+                    track_id,
+                    preset_id,
+                    clip_ids,
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_APPLY_SHADER_FILTER => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &["project_dir", "shader_id", "target", "binding_id", "params"],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let shader_id = required_str_arg(&args_obj, "shader_id")?.to_string();
+            let target = parse_shader_target_arg(&args_obj)?;
+            let binding_id = optional_str_arg(&args_obj, "binding_id")?.map(ToOwned::to_owned);
+            let params = parse_shader_params_arg(&args_obj)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.apply_shader_filter(
+                &project_dir,
+                ApplyShaderFilterHostRequest {
+                    shader_id,
+                    target: serde_json::to_value(target).unwrap_or_else(|_| json!({})),
+                    binding_id,
+                    params: serde_json::to_value(params).unwrap_or_else(|_| json!({})),
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_APPLY_CLIP_TRANSITION => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "shader_id",
+                    "composition_id",
+                    "from_track_id",
+                    "from_clip_id",
+                    "to_track_id",
+                    "to_clip_id",
+                    "transition_id",
+                    "params",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let shader_id = required_str_arg(&args_obj, "shader_id")?.to_string();
+            let composition_id = required_str_arg(&args_obj, "composition_id")?.to_string();
+            let from_track_id = required_str_arg(&args_obj, "from_track_id")?.to_string();
+            let from_clip_id = required_str_arg(&args_obj, "from_clip_id")?.to_string();
+            let to_track_id = required_str_arg(&args_obj, "to_track_id")?.to_string();
+            let to_clip_id = required_str_arg(&args_obj, "to_clip_id")?.to_string();
+            let transition_id =
+                optional_str_arg(&args_obj, "transition_id")?.map(ToOwned::to_owned);
+            let params = parse_shader_params_arg(&args_obj)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.apply_clip_transition(
+                &project_dir,
+                ApplyClipTransitionHostRequest {
+                    shader_id,
+                    composition_id,
+                    from_track_id,
+                    from_clip_id,
+                    to_track_id,
+                    to_clip_id,
+                    transition_id,
+                    params: serde_json::to_value(params).unwrap_or_else(|_| json!({})),
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_INSTANTIATE_COPY_TEMPLATE => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "deliverable_id",
+                    "template_id",
+                    "copy_doc_id",
+                    "title",
+                    "path",
+                    "language",
+                    "overwrite_existing",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
+            let template_id = required_str_arg(&args_obj, "template_id")?.to_string();
+            let copy_doc_id = optional_str_arg(&args_obj, "copy_doc_id")?.map(ToOwned::to_owned);
+            let title = optional_str_arg(&args_obj, "title")?.map(ToOwned::to_owned);
+            let path = optional_str_arg(&args_obj, "path")?.map(ToOwned::to_owned);
+            let language = optional_str_arg(&args_obj, "language")?.map(ToOwned::to_owned);
+            let overwrite_existing = optional_bool_arg(&args_obj, "overwrite_existing")?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.instantiate_copy_template(
+                &project_dir,
+                InstantiateCopyTemplateHostRequest {
+                    deliverable_id,
+                    template_id,
+                    copy_doc_id,
+                    title,
+                    path,
+                    language,
+                    overwrite_existing,
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_EVALUATE_COPY_GUIDE => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "deliverable_id",
+                    "copy_doc_id",
+                    "copy_doc_path",
+                    "content",
+                    "platform_id",
+                ],
+            )?;
+            let project_dir = resolve_optional_authorized_project_dir(auth, raw_project_dir)?;
+            let deliverable_id =
+                optional_str_arg(&args_obj, "deliverable_id")?.map(ToOwned::to_owned);
+            let copy_doc_id = optional_str_arg(&args_obj, "copy_doc_id")?.map(ToOwned::to_owned);
+            let copy_doc_path =
+                optional_str_arg(&args_obj, "copy_doc_path")?.map(ToOwned::to_owned);
+            let content = optional_str_arg(&args_obj, "content")?.map(ToOwned::to_owned);
+            let platform_id = optional_str_arg(&args_obj, "platform_id")?.map(ToOwned::to_owned);
+            host.evaluate_copy_guide(
+                project_dir.as_deref(),
+                EvaluateCopyGuideHostRequest {
+                    deliverable_id,
+                    copy_doc_id,
+                    copy_doc_path,
+                    content,
+                    platform_id,
+                },
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_TRANSCRIBE_MEDIA => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "composition_id",
+                    "media_id",
+                    "source_path",
+                    "language",
+                    "tool_id",
+                    "model_path",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let request = parse_transcribe_args(&args_obj)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.transcribe_media(&project_dir, request, turn_ctx)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_IMPORT_MEDIA => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "source_path", "media_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let source_path = required_str_arg(&args_obj, "source_path")?.to_string();
+            let media_id = optional_str_arg(&args_obj, "media_id")?.map(ToOwned::to_owned);
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.import_media(
+                &project_dir,
+                ImportMediaHostRequest {
+                    source_path,
+                    media_id,
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_MEDIA_STATUS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            host.media_status(&project_dir)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_RELINK_MEDIA => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "media_id", "new_source_path"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let media_id = required_str_arg(&args_obj, "media_id")?.to_string();
+            let new_source_path = required_str_arg(&args_obj, "new_source_path")?.to_string();
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.relink_media(
+                &project_dir,
+                RelinkMediaHostRequest {
+                    media_id,
+                    new_source_path,
+                },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_CONSOLIDATE_MEDIA => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "media_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let media_id = optional_str_arg(&args_obj, "media_id")?.map(ToOwned::to_owned);
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.consolidate_media(
+                &project_dir,
+                ConsolidateMediaHostRequest { media_id },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_EXPORT_START => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &["project_dir", "deliverable_id", "format", "output_name"],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
+            let format = optional_str_arg(&args_obj, "format")?.map(ToOwned::to_owned);
+            let output_name = optional_str_arg(&args_obj, "output_name")?.map(ToOwned::to_owned);
+            host.export_start(
+                &project_dir,
+                ExportStartHostRequest {
+                    deliverable_id,
+                    format,
+                    output_name,
+                },
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_EXPORT_STATUS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "job_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let job_id = optional_str_arg(&args_obj, "job_id")?;
+            host.export_status(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_EXPORT_CANCEL => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "job_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let job_id = required_str_arg(&args_obj, "job_id")?;
+            host.export_cancel(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_UNDO => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.undo(&project_dir, turn_ctx)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_REDO => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.redo(&project_dir, turn_ctx)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_LIST_SNAPSHOTS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            host.list_snapshots(&project_dir)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_CREATE_SNAPSHOT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "label"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let label = optional_str_arg(&args_obj, "label")?.map(ToOwned::to_owned);
+            host.create_snapshot(&project_dir, CreateSnapshotHostRequest { label })
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_RESTORE_SNAPSHOT => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "snapshot_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let snapshot_id = required_str_arg(&args_obj, "snapshot_id")?.to_string();
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.restore_snapshot(
+                &project_dir,
+                RestoreSnapshotHostRequest { snapshot_id },
+                turn_ctx,
+            )
+            .await
+            .map(McpToolPayload::Structured)
+            .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         other => Err(McpCallFailure::UnknownTool(other.to_string())),
     }
@@ -1236,8 +2138,8 @@ fn load_transcripts(
     };
 
     if let Some(rel_path) = path {
-        let resolved = resolve_project_asset_path(canonical_project, rel_path).map_err(|err| {
-            match &err {
+        let resolved =
+            resolve_project_asset_path(canonical_project, rel_path).map_err(|err| match &err {
                 zonda_doc::DocError::Io { source, .. }
                     if source.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -1248,8 +2150,7 @@ fn load_transcripts(
                 _ => AcpError::HostRejected {
                     reason: err.to_string(),
                 },
-            }
-        })?;
+            })?;
         let sym_meta = fs::symlink_metadata(&resolved).map_err(|source| AcpError::Io {
             path: resolved.clone(),
             source,
@@ -1285,18 +2186,20 @@ fn load_transcripts(
     }
 
     let Some(canonical_transcripts) =
-        verify_existing_child_within_root(&canonical_assets, TRANSCRIPTS_SUBDIR).map_err(|err| {
-            AcpError::HostRejected {
+        verify_existing_child_within_root(&canonical_assets, TRANSCRIPTS_SUBDIR).map_err(
+            |err| AcpError::HostRejected {
                 reason: err.to_string(),
-            }
-        })?
+            },
+        )?
     else {
         return Ok(Vec::new());
     };
-    let transcripts_sym = fs::symlink_metadata(canonical_assets.join(TRANSCRIPTS_SUBDIR))
-        .map_err(|source| AcpError::Io {
-            path: canonical_assets.join(TRANSCRIPTS_SUBDIR),
-            source,
+    let transcripts_sym =
+        fs::symlink_metadata(canonical_assets.join(TRANSCRIPTS_SUBDIR)).map_err(|source| {
+            AcpError::Io {
+                path: canonical_assets.join(TRANSCRIPTS_SUBDIR),
+                source,
+            }
         })?;
     if transcripts_sym.file_type().is_symlink() || !canonical_transcripts.is_dir() {
         return Err(AcpError::PathTraversal {
@@ -1508,8 +2411,10 @@ fn mcp_tool_err(message: String) -> Value {
 }
 
 fn validate_render_deliverable_id(deliverable_id: &str) -> Result<(), AcpError> {
-    validate_identifier(deliverable_id, "deliverable_id").map_err(|err| AcpError::HostRejected {
-        reason: err.to_string(),
+    validate_identifier(deliverable_id, "deliverable_id").map_err(|err| {
+        AcpError::HostRejected {
+            reason: err.to_string(),
+        }
     })?;
     if deliverable_id.contains("..") {
         return Err(AcpError::HostRejected {
@@ -1624,8 +2529,7 @@ fn build_qa_png_filename(
     format!("qa-{slug}-{target_tag}-{guides_tag}-{pid}-{seq}-{suffix:08x}.png")
 }
 
-const BASE64_TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
