@@ -1,17 +1,18 @@
-use rune::{El, Key, KeyEvent, Spring, Tx, col, el, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune_kit_core::{ControlSize, ListRow, ScrollBar, TextInput};
 
 use crate::deliverables::{DeliverableCompositionKind, list_project_deliverables};
 use crate::i18n::FluentArgs;
+use crate::kit::{
+    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_scroll_bar_style,
+};
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
 
 /// Renders the interactive Left Sidebar Deliverables panel (create static/timed form, full
 /// Project Deliverables list with localized static/timed indicators, inline rename, and active
 /// switching).
-pub(crate) fn view_deliverables_sidebar_panel(
-    s: &ShellState,
-    _overlays: &mut Vec<El>,
-) -> El {
+pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Vec<El>) -> El {
     let t = s.theme;
     let create_placeholder = s.catalog.lookup("deliverables-create-name-placeholder");
     let create_static_label = s.catalog.lookup("deliverables-create-static");
@@ -24,77 +25,65 @@ pub(crate) fn view_deliverables_sidebar_panel(
         .w_full()
         .min_w(0.0)
         .h(28.0)
-        .px(8.0)
         .fill(t.bg_input)
         .items_center()
         .child(
-            text_input(
-                &s.deliverables_create_input,
-                DirectionCTheme::sans(11.5, 400.0),
-            )
-            .key("deliverables-create-name-input")
-            .label(create_placeholder.clone())
-            .single_line()
-            .w_full()
-            .min_w(0.0)
-            .color(t.text_primary)
-            .placeholder(create_placeholder, t.text_muted)
-            .on_edit(|s: &mut ShellState| &mut s.deliverables_create_input)
-            .chain_on_submit(|s: &mut ShellState, tx: &mut Tx| {
-                s.trigger_create_deliverable(DeliverableCompositionKind::Static);
-                tx.instant();
-            }),
+            TextInput::new(&s.deliverables_create_input)
+                .label(create_placeholder.clone())
+                .placeholder(create_placeholder)
+                .text_style(DirectionCTheme::sans(11.5, 400.0))
+                .width(None)
+                .plain()
+                .on_edit(|s: &mut ShellState| &mut s.deliverables_create_input)
+                .on_submit(|s: &mut ShellState, tx: &mut Tx| {
+                    s.trigger_create_deliverable(DeliverableCompositionKind::Static);
+                    tx.instant();
+                })
+                .build(&s.kit)
+                .key("deliverables-create-name-input"),
         );
 
-    let btn_create_static = el()
-        .key("btn-deliverable-create-static")
-        .role("button")
-        .label(create_static_label.clone())
+    let static_visible_label = create_static_label.clone();
+    let btn_create_static = zonda_button_secondary(create_static_label, &s.kit)
+        .control_size(ControlSize::Large)
         .help(create_static_tip)
-        .focusable(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(28.0)
-        .px(6.0)
-        .fill(t.bg_surface_raised)
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
+        .label_with(move |_font, _ink| {
+            text(static_visible_label)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 600.0))
+                .color(t.status_ok)
+        })
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             s.trigger_create_deliverable(DeliverableCompositionKind::Static);
             tx.instant();
         })
-        .child(
-            text(create_static_label)
+        .build(&s.kit)
+        .key("btn-deliverable-create-static")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+
+    let timed_visible_label = create_timed_label.clone();
+    let btn_create_timed = zonda_button_secondary(create_timed_label, &s.kit)
+        .control_size(ControlSize::Large)
+        .help(create_timed_tip)
+        .label_with(move |_font, _ink| {
+            text(timed_visible_label)
+                .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.5, 600.0))
-                .color(t.status_ok),
-        );
-
-    let btn_create_timed = el()
-        .key("btn-deliverable-create-timed")
-        .role("button")
-        .label(create_timed_label.clone())
-        .help(create_timed_tip)
-        .focusable(true)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(28.0)
-        .px(6.0)
-        .fill(t.bg_surface_raised)
-        .hover_fill(t.bg_surface_hover)
-        .center()
-        .motion(Spring::NONE)
+                .color(t.accent_rose)
+        })
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             s.trigger_create_deliverable(DeliverableCompositionKind::Timed);
             tx.instant();
         })
-        .child(
-            text(create_timed_label)
-                .truncate()
-                .font(DirectionCTheme::sans(11.5, 600.0))
-                .color(t.accent_rose),
-        );
+        .build(&s.kit)
+        .key("btn-deliverable-create-timed")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
 
     let create_form = col()
         .key("deliverables-create-form")
@@ -113,10 +102,7 @@ pub(crate) fn view_deliverables_sidebar_panel(
                 .child(btn_create_timed),
         );
 
-    let mut list_col = col()
-        .key("deliverables-list")
-        .w_full()
-        .min_w(0.0);
+    let mut list_col = col().key("deliverables-list").w_full().min_w(0.0);
 
     let items = s
         .active_mirror
@@ -171,90 +157,87 @@ pub(crate) fn view_deliverables_sidebar_panel(
                 .lookup_args("deliverables-rename-tooltip", &rename_args);
 
             let click_id = deliv_id.clone();
-            let select_btn = row()
+            let name_for_title = item.name.clone();
+            let name_key = format!("deliverable-name-{deliv_id}");
+            let badge_key = format!("deliverable-kind-badge-{deliv_id}");
+            let kind_color = if is_timed { t.accent_rose } else { t.status_ok };
+            let select_row = ListRow::new(item.name.clone())
                 .key(format!("deliverable-item-{deliv_id}"))
-                .role("button")
-                .label(item.name.clone())
-                .help(switch_tip)
-                .focusable(true)
-                .focus_selected(is_active)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(28.0)
-                .px(8.0)
+                .control_size(ControlSize::Small)
+                .selected(is_active)
+                .title_with(move |_font, _ink| {
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(
+                            text(name_for_title)
+                                .key(name_key)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::sans(
+                                    12.0,
+                                    if is_active { 600.0 } else { 500.0 },
+                                ))
+                                .color(if is_active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                }),
+                        )
+                        .child(
+                            el().key(badge_key).shrink().min_w(0.0).child(
+                                text(badge_text)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .font(DirectionCTheme::sans(11.0, 500.0))
+                                    .color(kind_color),
+                            ),
+                        )
+                })
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    s.select_deliverable(click_id.clone());
+                    tx.instant();
+                })
+                .build(&s.kit)
                 .fill(if is_active {
                     t.bg_surface_raised
                 } else {
                     t.bg_surface
                 })
-                .hover_fill(t.bg_surface_hover)
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .motion(Spring::NONE)
-                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    s.select_deliverable(click_id.clone());
-                    tx.instant();
-                })
-                .child(
-                    text(item.name.clone())
-                        .key(format!("deliverable-name-{deliv_id}"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(
-                            12.0,
-                            if is_active { 600.0 } else { 500.0 },
-                        ))
-                        .color(if is_active {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                )
-                .child(
-                    el().key(format!("deliverable-kind-badge-{deliv_id}"))
-                        .child(
-                            text(badge_text)
-                                .font(DirectionCTheme::sans(11.0, 500.0))
-                                .color(if is_timed {
-                                    t.accent_rose
-                                } else {
-                                    t.status_ok
-                                }),
-                        ),
-                );
+                .help(switch_tip);
 
             let rename_target = deliv_id.clone();
-            let rename_btn = el()
-                .key(format!("btn-deliverable-rename-{deliv_id}"))
-                .role("button")
-                .label(rename_btn_label.clone())
+            let rename_visible_label = rename_btn_label.clone();
+            let rename_btn = zonda_button_quiet(rename_btn_label.clone(), &s.kit)
+                .control_size(ControlSize::Regular)
                 .help(rename_tip)
-                .focusable(true)
-                .h(28.0)
-                .px(6.0)
-                .fill(if is_renaming {
-                    t.bg_surface_raised
-                } else {
-                    t.bg_surface
+                .skin_with(move |mut skin| {
+                    if is_renaming {
+                        skin.fill = t.bg_surface_raised;
+                        skin.ink = t.accent_amber;
+                        skin.icon = t.accent_amber;
+                    }
+                    skin
                 })
-                .hover_fill(t.bg_surface_hover)
-                .center()
-                .motion(Spring::NONE)
+                .label_with(move |font, ink| {
+                    text(rename_visible_label)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(font)
+                        .color(ink)
+                })
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                     s.begin_rename_deliverable(rename_target.clone(), tx);
                     tx.instant();
                 })
-                .child(
-                    text(rename_btn_label.clone())
-                        .font(DirectionCTheme::sans(11.0, 500.0))
-                        .color(if is_renaming {
-                            t.accent_amber
-                        } else {
-                            t.text_muted
-                        }),
-                );
+                .build(&s.kit)
+                .key(format!("btn-deliverable-rename-{deliv_id}"))
+                .shrink()
+                .min_w(0.0);
 
             let mut item_group = col()
                 .key(format!("deliverable-entry-group-{deliv_id}"))
@@ -267,87 +250,81 @@ pub(crate) fn view_deliverables_sidebar_panel(
                         .w_full()
                         .min_w(0.0)
                         .items_center()
-                        .child(select_btn)
+                        .child(col().grow(1.0).shrink().min_w(0.0).child(select_row))
                         .child(rename_btn),
                 );
 
             if is_renaming {
+                let rename_input = TextInput::new(&s.deliverables_rename_input)
+                    .label(rename_placeholder.clone())
+                    .placeholder(rename_placeholder.clone())
+                    .text_style(DirectionCTheme::sans(11.0, 400.0))
+                    .height(26.0)
+                    .width(None)
+                    .plain()
+                    .on_edit(|s: &mut ShellState| &mut s.deliverables_rename_input)
+                    .on_submit(|s: &mut ShellState, tx: &mut Tx| {
+                        s.confirm_rename_deliverable();
+                        tx.instant();
+                    })
+                    .on_key(|s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx| {
+                        if matches!(ev.key, Key::Escape) {
+                            s.cancel_rename_deliverable();
+                            tx.instant();
+                            return true;
+                        }
+                        false
+                    })
+                    .build(&s.kit)
+                    .key(format!("deliverable-rename-input-{deliv_id}"));
+
                 let rename_input_el = row()
                     .key(format!("deliverable-rename-field-wrap-{deliv_id}"))
                     .grow(1.0)
+                    .shrink()
                     .min_w(0.0)
                     .h(26.0)
-                    .px(8.0)
                     .fill(t.bg_input)
                     .items_center()
-                    .child(
-                        text_input(
-                            &s.deliverables_rename_input,
-                            DirectionCTheme::sans(11.0, 400.0),
-                        )
-                        .key(format!("deliverable-rename-input-{deliv_id}"))
-                        .label(rename_placeholder.clone())
-                        .single_line()
-                        .w_full()
-                        .min_w(0.0)
-                        .color(t.text_primary)
-                        .placeholder(rename_placeholder.clone(), t.text_muted)
-                        .on_edit(|s: &mut ShellState| &mut s.deliverables_rename_input)
-                        .chain_on_submit(|s: &mut ShellState, tx: &mut Tx| {
-                            s.confirm_rename_deliverable();
-                            tx.instant();
-                        })
-                        .chain_on_input_key(|s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx| {
-                            if matches!(ev.key, Key::Escape) {
-                                s.cancel_rename_deliverable();
-                                tx.instant();
-                                return true;
-                            }
-                            false
-                        }),
-                    );
+                    .child(rename_input);
 
-                let btn_confirm = el()
-                    .key(format!("btn-deliverable-rename-confirm-{deliv_id}"))
-                    .role("button")
-                    .label(rename_confirm_label.clone())
-                    .focusable(true)
-                    .h(26.0)
-                    .px(8.0)
-                    .fill(t.accent_amber)
-                    .hover_fill(t.accent_amber_hover)
-                    .center()
-                    .motion(Spring::NONE)
+                let confirm_visible_label = rename_confirm_label.clone();
+                let btn_confirm = zonda_button_primary(rename_confirm_label.clone(), &s.kit)
+                    .control_size(ControlSize::Regular)
+                    .label_with(move |font, ink| {
+                        text(confirm_visible_label)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(font)
+                            .color(ink)
+                    })
                     .on_press(|s: &mut ShellState, tx: &mut Tx| {
                         s.confirm_rename_deliverable();
                         tx.instant();
                     })
-                    .child(
-                        text(rename_confirm_label.clone())
-                            .font(DirectionCTheme::sans(10.0, 600.0))
-                            .color(t.accent_amber_ink),
-                    );
+                    .build(&s.kit)
+                    .key(format!("btn-deliverable-rename-confirm-{deliv_id}"))
+                    .shrink()
+                    .min_w(0.0);
 
-                let btn_cancel = el()
-                    .key(format!("btn-deliverable-rename-cancel-{deliv_id}"))
-                    .role("button")
-                    .label(rename_cancel_label.clone())
-                    .focusable(true)
-                    .h(26.0)
-                    .px(8.0)
-                    .fill(t.bg_surface_raised)
-                    .hover_fill(t.bg_surface_hover)
-                    .center()
-                    .motion(Spring::NONE)
+                let cancel_visible_label = rename_cancel_label.clone();
+                let btn_cancel = zonda_button_secondary(rename_cancel_label.clone(), &s.kit)
+                    .control_size(ControlSize::Regular)
+                    .label_with(move |font, ink| {
+                        text(cancel_visible_label)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(font)
+                            .color(ink)
+                    })
                     .on_press(|s: &mut ShellState, tx: &mut Tx| {
                         s.cancel_rename_deliverable();
                         tx.instant();
                     })
-                    .child(
-                        text(rename_cancel_label.clone())
-                            .font(DirectionCTheme::sans(10.0, 500.0))
-                            .color(t.text_secondary),
-                    );
+                    .build(&s.kit)
+                    .key(format!("btn-deliverable-rename-cancel-{deliv_id}"))
+                    .shrink()
+                    .min_w(0.0);
 
                 item_group = item_group.child(
                     row()
@@ -366,6 +343,12 @@ pub(crate) fn view_deliverables_sidebar_panel(
         }
     }
 
+    // Keep the list a real kit scroll viewport so its scroll bar styling matches the kit
+    // whenever the Resources pane constrains its height.
+    let list_col = list_col
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t));
+
     col()
         .key("deliverables-sidebar-panel")
         .w_full()
@@ -378,7 +361,10 @@ pub(crate) fn view_deliverables_sidebar_panel(
 /// Names the active Deliverable in a pane header (`chat-active-deliverable-badge` or
 /// `canvas-active-deliverable-badge`): its name, then its kind in the kind's color. Renders
 /// nothing while no Deliverable is active, because there is nothing to name.
-pub(crate) fn view_active_deliverable_badge(s: &ShellState, element_key: &'static str) -> Option<El> {
+pub(crate) fn view_active_deliverable_badge(
+    s: &ShellState,
+    element_key: &'static str,
+) -> Option<El> {
     let t = s.theme;
     let item = s.active_deliverable_item()?;
     let kind_label = s.catalog.lookup(item.kind.badge_key());
@@ -389,7 +375,9 @@ pub(crate) fn view_active_deliverable_badge(s: &ShellState, element_key: &'stati
     let mut args = FluentArgs::new();
     args.set("name", item.name.clone());
     args.set("kind", kind_label.clone());
-    let a11y_label = s.catalog.lookup_args("deliverables-active-indicator", &args);
+    let a11y_label = s
+        .catalog
+        .lookup_args("deliverables-active-indicator", &args);
 
     Some(
         row()
@@ -410,6 +398,8 @@ pub(crate) fn view_active_deliverable_badge(s: &ShellState, element_key: &'stati
             )
             .child(
                 text(kind_label)
+                    .min_w(0.0)
+                    .truncate()
                     .font(DirectionCTheme::sans(11.0, 500.0))
                     .color(kind_color),
             ),
