@@ -8,7 +8,7 @@ use rune::tok::motion;
 use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
     QuitCleanup, QuitReason, QuitResponse, ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx,
-    Waker, col, effect, el, row, text, text_input,
+    Waker, col, effect, el, icon, row, text, text_input,
 };
 use rune_update::machine::View as UpdaterView;
 use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
@@ -4933,9 +4933,13 @@ fn view_top_bar(s: &ShellState) -> El {
                 .color(t.text_primary),
         )
         .child(
-            text(if s.switcher_expanded { "▴" } else { "▾" })
-                .font(DirectionCTheme::sans(11.0, 500.0))
+            icon(s.kit.glyph.triangle_down, 12.0)
                 .color(t.text_muted)
+                .icon_rotation(if s.switcher_expanded {
+                    std::f32::consts::PI
+                } else {
+                    0.0
+                })
                 .a11y_hidden(),
         );
 
@@ -7582,9 +7586,11 @@ pub fn run_shell() {
     let headless = rune::is_headless();
     let config = LaunchConfig::from_extra_args(rune::extra_args());
 
-    // Use Rune's embedded Inter in headless mode so snapshots are pixel-deterministic across
-    // local RADV and CI lavapipe; use system monospace in live desktop windows.
+    // Use Rune's embedded Inter in headless mode and disable OS system font fallback so
+    // snapshots are pixel-deterministic across local RADV and CI lavapipe regardless of
+    // host-installed fonts; use system monospace in live desktop windows.
     let families = if headless {
+        rune::text::set_system_fonts(false);
         ("Inter", "Inter")
     } else {
         ("Inter", "ui-monospace")
