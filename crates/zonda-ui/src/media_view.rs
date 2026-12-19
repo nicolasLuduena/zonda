@@ -124,7 +124,6 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
             .px(10.0)
             .py(8.0)
             .fill(t.status_error_soft)
-            .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
             .gap(8.0)
             .child(
                 row()
@@ -269,7 +268,6 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
                 .px(10.0)
                 .py(6.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err_msg.to_string())
                         .w_full()
@@ -287,7 +285,6 @@ pub(crate) fn view_smart_media_sidebar_panel(s: &ShellState) -> El {
                 .px(10.0)
                 .py(6.0)
                 .fill(t.status_ok_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice_msg.to_string())
                         .w_full()

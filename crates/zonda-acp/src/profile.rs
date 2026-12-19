@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::bounds::{AcpLimits, validate_no_traversal};
 use crate::error::AcpError;
+use crate::managed::{managed_agent_package, managed_agent_program};
 
 /// Supported external ACP agent harness profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,19 +65,61 @@ pub struct AgentProfile {
 }
 
 impl AgentProfile {
-    /// Returns the default OS argv profile for a supported ACP agent harness.
+    /// Returns the default OS argv profile for a supported ACP agent harness, looking only at
+    /// `PATH`. See [`Self::for_kind_in`].
     pub fn for_kind(kind: AgentProfileKind) -> Result<Self, AcpError> {
+        Self::for_kind_in(kind, None)
+    }
+
+    /// Returns the default OS argv profile for a supported ACP agent harness.
+    ///
+    /// Claude Code and Codex do not speak ACP themselves: each is driven through its adapter
+    /// (`claude-agent-acp`, `codex-acp`). Gemini CLI speaks it natively under `--acp`.
+    ///
+    /// The release Zonda installed under `agents_dir` wins, since it is the one Zonda pins.
+    /// Otherwise the first launch candidate found on `PATH` is used, and when none is installed
+    /// the first candidate is returned so the caller can name what is missing.
+    pub fn for_kind_in(
+        kind: AgentProfileKind,
+        agents_dir: Option<&Path>,
+    ) -> Result<Self, AcpError> {
         let (program, args) = match kind {
-            AgentProfileKind::ClaudeCode => {
-                (PathBuf::from("claude"), vec!["--acp".to_string()])
-            }
-            AgentProfileKind::GeminiCli => {
-                (PathBuf::from("gemini"), vec!["--experimental-acp".to_string()])
-            }
-            AgentProfileKind::Codex => {
-                (PathBuf::from("codex"), vec!["acp".to_string()])
-            }
             AgentProfileKind::Mock => (find_mock_acp_binary()?, Vec::new()),
+            AgentProfileKind::ClaudeCode
+            | AgentProfileKind::GeminiCli
+            | AgentProfileKind::Codex => {
+                let managed = agents_dir.and_then(|dir| {
+                    let program = managed_agent_program(dir, kind)?;
+                    let package = managed_agent_package(kind)?;
+                    Some((program, package.args))
+                });
+                match managed {
+                    Some((program, args)) => {
+                        (program, args.iter().map(|arg| (*arg).to_string()).collect())
+                    }
+                    None => {
+                        let candidates = launch_candidates(kind);
+                        let chosen = candidates
+                            .iter()
+                            .find(|candidate| find_program_on_path(candidate.program).is_some())
+                            .or_else(|| candidates.first());
+                        let Some(candidate) = chosen else {
+                            return Err(AcpError::InvalidProfile {
+                                field: "kind",
+                                reason: "no launch command is known for this agent",
+                            });
+                        };
+                        (
+                            PathBuf::from(candidate.program),
+                            candidate
+                                .args
+                                .iter()
+                                .map(|arg| (*arg).to_string())
+                                .collect(),
+                        )
+                    }
+                }
+            }
         };
 
         Ok(Self {
@@ -86,6 +129,15 @@ impl AgentProfile {
             env: BTreeMap::new(),
             limits: AcpLimits::default(),
         })
+    }
+
+    /// Resolves [`Self::program`] to the executable that would be launched: a path is checked
+    /// as given, a bare name is looked up on `PATH`. `None` means the agent is not installed.
+    pub fn locate_program(&self) -> Option<PathBuf> {
+        if self.program.components().count() > 1 || self.program.is_absolute() {
+            return self.program.is_file().then(|| self.program.clone());
+        }
+        find_program_on_path(self.program.to_str()?)
     }
 
     /// Constructs a custom profile launching `program` with explicit OS `args` (no shell).
@@ -154,6 +206,56 @@ impl AgentProfile {
 
         Ok(())
     }
+}
+
+/// One way to launch an agent: a program name looked up on `PATH`, and its argv.
+struct LaunchCandidate {
+    program: &'static str,
+    args: &'static [&'static str],
+}
+
+/// Launch candidates for a real agent, most current first. `claude-code-acp` is the name the
+/// Claude adapter shipped under before it was renamed `claude-agent-acp`.
+fn launch_candidates(kind: AgentProfileKind) -> &'static [LaunchCandidate] {
+    match kind {
+        AgentProfileKind::ClaudeCode => &[
+            LaunchCandidate {
+                program: "claude-agent-acp",
+                args: &[],
+            },
+            LaunchCandidate {
+                program: "claude-code-acp",
+                args: &[],
+            },
+        ],
+        AgentProfileKind::GeminiCli => &[LaunchCandidate {
+            program: "gemini",
+            args: &["--acp"],
+        }],
+        AgentProfileKind::Codex => &[LaunchCandidate {
+            program: "codex-acp",
+            args: &[],
+        }],
+        AgentProfileKind::Mock => &[],
+    }
+}
+
+/// Looks up a bare program name on `PATH`, the way the OS would when spawning it.
+pub fn find_program_on_path(name: &str) -> Option<PathBuf> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| {
+            extensions
+                .iter()
+                .map(move |ext| dir.join(format!("{name}{ext}")))
+        })
+        .find(|candidate| candidate.is_file())
 }
 
 /// Standard MCP server entry passed inside ACP `session/new` (`mcpServers`), keeping the seam

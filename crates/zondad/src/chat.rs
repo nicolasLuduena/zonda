@@ -8,17 +8,21 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use zonda_acp::{
-    AcpError, AcpSession, AgentEvent, AgentProfile, AgentProfileKind, ChatStore, ChatThread,
-    ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES, RenderedSessionContext,
-    StopReason, ToolCallRecord, ToolCallStatus, TurnSnapshotContext, TurnStatus,
-    build_zonda_mcp_server_config, generate_thread_id, validate_thread_id,
+    AGENT_INSTALL_TIMEOUT, AcpError, AcpSession, AgentEvent, AgentInstallError, AgentProfile,
+    AgentProfileKind, ChatStore, ChatThread, ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES,
+    DEFAULT_MAX_CHAT_FILE_BYTES, PermissionDecision, RenderedSessionContext, StopReason,
+    ToolCallRecord, ToolCallStatus, TurnItem, TurnSnapshotContext, TurnStatus,
+    build_zonda_mcp_server_config,
+    generate_thread_id, install_managed_agent, managed_agent_package, validate_thread_id,
 };
 
 use crate::error::DaemonError;
 use crate::mcp::MCP_ENDPOINT_PATH;
 use crate::protocol::{
-    ChatCancelResponse, ChatCloseResponse, ChatPromptRequest, ChatPromptResponse,
-    ChatStartRequest, ChatThreadListResponse, ChatThreadResponse, WsServerMessage,
+    ChatAgentInstallRequest, ChatAgentState, ChatAgentStatusRequest, ChatAgentStatusResponse,
+    ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
+    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatStartRequest,
+    ChatThreadListResponse, ChatThreadResponse, WsServerMessage,
 };
 use crate::security::SecurityState;
 use crate::time::now_rfc3339;
@@ -73,6 +77,12 @@ impl ActiveThreadRuntime {
 pub struct ChatManager {
     threads: Mutex<BTreeMap<(PathBuf, String), Arc<ActiveThreadRuntime>>>,
     mcp_security: Option<SecurityState>,
+    /// Where Zonda installs agents; `None` means it neither installs nor looks for its own.
+    agents_dir: Option<PathBuf>,
+    /// Overrides the `npm` found on `PATH` when installing an agent.
+    npm_program: Option<PathBuf>,
+    /// One install at a time: two would race for the same folders.
+    install_lock: Mutex<()>,
 }
 
 impl ChatManager {
@@ -82,9 +92,21 @@ impl ChatManager {
 
     pub fn with_mcp_security(security: SecurityState) -> Self {
         Self {
-            threads: Mutex::new(BTreeMap::new()),
             mcp_security: Some(security),
+            ..Self::default()
         }
+    }
+
+    /// Sets the folder Zonda installs agents into and launches its own installs from.
+    pub fn with_agents_dir(mut self, agents_dir: PathBuf) -> Self {
+        self.agents_dir = Some(agents_dir);
+        self
+    }
+
+    /// Installs agents with `npm_program` instead of the `npm` found on `PATH`.
+    pub fn with_npm_program(mut self, npm_program: PathBuf) -> Self {
+        self.npm_program = Some(npm_program);
+        self
     }
 
     /// Returns the active AI turn correlation context for `(canonical_project, thread_id)`, if any.
@@ -170,6 +192,136 @@ impl ChatManager {
         runtime
     }
 
+    /// Reports whether `kind` can be reached from `canonical_project` by launching it and
+    /// completing the `initialize` and `session/new` handshake, then shutting it down again.
+    ///
+    /// This is the same path a prompt takes, minus the Zonda MCP server, so `Ready` means a
+    /// prompt would get as far as the agent. It never fails: every problem is a reported state.
+    pub async fn agent_status(
+        &self,
+        canonical_project: &Path,
+        req: &ChatAgentStatusRequest,
+    ) -> ChatAgentStatusResponse {
+        let kind = req.profile;
+        let project_dir = canonical_project.to_string_lossy().into_owned();
+        let report = |state, program: String, detail: Option<String>| ChatAgentStatusResponse {
+            project_dir: project_dir.clone(),
+            profile: kind,
+            state,
+            program,
+            package: None,
+            agent_name: None,
+            agent_version: None,
+            detail,
+        };
+
+        // Zonda can install the agent only when it is the one choosing the program.
+        let installable = match (&req.program, &self.agents_dir) {
+            (None, Some(_)) => managed_agent_package(kind).map(|package| package.spec()),
+            _ => None,
+        };
+        let missing = |program: String| ChatAgentStatusResponse {
+            package: installable.clone(),
+            ..report(ChatAgentState::NotInstalled, program, None)
+        };
+
+        let profile = match resolve_profile(
+            kind,
+            req.program.as_deref(),
+            req.args.as_ref(),
+            self.agents_dir.as_deref(),
+        ) {
+            Ok(profile) => profile,
+            Err(DaemonError::Acp(AcpError::MockBinaryNotFound)) => {
+                return report(
+                    ChatAgentState::NotInstalled,
+                    "zonda-mock-acp".to_string(),
+                    None,
+                );
+            }
+            Err(err) => {
+                return report(
+                    ChatAgentState::Failed,
+                    kind.to_string(),
+                    Some(err.to_string()),
+                );
+            }
+        };
+        let program = profile.program.to_string_lossy().into_owned();
+        if profile.locate_program().is_none() {
+            return missing(program);
+        }
+
+        match AcpSession::spawn(&profile, canonical_project, Vec::new()).await {
+            Ok(session) => {
+                let init = session.initialize_result().clone();
+                let _ = session.close().await;
+                ChatAgentStatusResponse {
+                    agent_name: init.agent_name,
+                    agent_version: init.agent_version,
+                    ..report(ChatAgentState::Ready, program, None)
+                }
+            }
+            Err(AcpError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                missing(program)
+            }
+            Err(err) => report(ChatAgentState::Failed, program, Some(err.to_string())),
+        }
+    }
+
+    /// Installs the pinned release of `req.profile` into Zonda's own folder, then reports
+    /// whether the agent can be reached, exactly as [`Self::agent_status`] would.
+    ///
+    /// Like `agent_status` it never fails: a missing npm and a failed install are states.
+    pub async fn install_agent(
+        &self,
+        canonical_project: &Path,
+        req: &ChatAgentInstallRequest,
+    ) -> ChatAgentStatusResponse {
+        let kind = req.profile;
+        let package = managed_agent_package(kind);
+        let problem = |state, detail: Option<String>| ChatAgentStatusResponse {
+            project_dir: canonical_project.to_string_lossy().into_owned(),
+            profile: kind,
+            state,
+            program: package.map_or_else(|| kind.to_string(), |p| p.bin.to_string()),
+            package: package.map(|p| p.spec()),
+            agent_name: None,
+            agent_version: None,
+            detail,
+        };
+        let Some(agents_dir) = self.agents_dir.as_deref() else {
+            return problem(
+                ChatAgentState::InstallFailed,
+                Some("this Zonda has no folder to install agents into".to_string()),
+            );
+        };
+
+        let installed = {
+            let _one_at_a_time = self.install_lock.lock().await;
+            install_managed_agent(
+                agents_dir,
+                kind,
+                self.npm_program.as_deref(),
+                AGENT_INSTALL_TIMEOUT,
+            )
+            .await
+        };
+        match installed {
+            Ok(_) => {
+                let status_req = ChatAgentStatusRequest {
+                    project_dir: req.project_dir.clone(),
+                    profile: kind,
+                    program: None,
+                    args: None,
+                };
+                self.agent_status(canonical_project, &status_req).await
+            }
+            Err(AgentInstallError::NpmNotFound) => problem(ChatAgentState::NpmMissing, None),
+            Err(err) => problem(ChatAgentState::InstallFailed, Some(err.to_string())),
+        }
+    }
+
     pub async fn start_thread(
         &self,
         canonical_project: &Path,
@@ -194,6 +346,7 @@ impl ChatManager {
             req.profile,
             req.program.as_deref(),
             req.args.as_ref(),
+            self.agents_dir.as_deref(),
         )?;
 
         let project_str = canonical_project.to_string_lossy().into_owned();
@@ -326,15 +479,20 @@ impl ChatManager {
                 req.profile.is_some() || req.program.is_some() || req.args.is_some();
             if has_explicit_override {
                 let kind = req.profile.unwrap_or(thread.profile);
-                let resolved =
-                    resolve_profile(kind, req.program.as_deref(), req.args.as_ref())?;
+                let resolved = resolve_profile(
+                    kind,
+                    req.program.as_deref(),
+                    req.args.as_ref(),
+                    self.agents_dir.as_deref(),
+                )?;
                 let changed = profile_guard.as_ref() != Some(&resolved);
                 *profile_guard = Some(resolved.clone());
                 (resolved, changed)
             } else if let Some(existing) = profile_guard.clone() {
                 (existing, false)
             } else {
-                let resolved = resolve_profile(thread.profile, None, None)?;
+                let resolved =
+                    resolve_profile(thread.profile, None, None, self.agents_dir.as_deref())?;
                 *profile_guard = Some(resolved.clone());
                 (resolved, false)
             }
@@ -531,6 +689,63 @@ impl ChatManager {
         })
     }
 
+    /// Passes the person's answer to a permission request on to the agent that asked. A
+    /// question that is no longer open (already answered, or its turn has ended) is reported
+    /// as `answered: false` rather than as an error, since two clients may race to answer.
+    pub async fn answer_permission(
+        &self,
+        canonical_project: &Path,
+        req: &ChatPermissionAnswerRequest,
+    ) -> Result<ChatPermissionAnswerResponse, DaemonError> {
+        validate_thread_id(&req.thread_id)?;
+        let key = (canonical_project.to_path_buf(), req.thread_id.clone());
+        let runtime_opt = {
+            let map = self.threads.lock().await;
+            map.get(&key).cloned()
+        };
+        let active_session = match &runtime_opt {
+            Some(runtime) => {
+                let guard = runtime.in_flight.lock().await;
+                guard
+                    .as_ref()
+                    .filter(|t| !t.task.is_finished())
+                    .map(|t| Arc::clone(&t.session))
+            }
+            None => None,
+        };
+
+        let answered = match active_session {
+            Some(session) => {
+                let decision = match &req.option_id {
+                    Some(option_id) => PermissionDecision::Selected {
+                        option_id: option_id.clone(),
+                    },
+                    None => PermissionDecision::Cancelled,
+                };
+                match session.respond_permission(&req.request_id, &decision).await {
+                    Ok(()) => true,
+                    Err(AcpError::UnknownPermissionRequest { .. } | AcpError::SessionClosed) => {
+                        false
+                    }
+                    Err(err) => return Err(DaemonError::Acp(err)),
+                }
+            }
+            None => {
+                // Verify the thread exists on disk so missing threads return 404 consistently.
+                let store = ChatStore::new(canonical_project)?;
+                let _ = store.load_thread(&req.thread_id)?;
+                false
+            }
+        };
+
+        Ok(ChatPermissionAnswerResponse {
+            project_dir: canonical_project.to_string_lossy().into_owned(),
+            thread_id: req.thread_id.clone(),
+            request_id: req.request_id.clone(),
+            answered,
+        })
+    }
+
     pub async fn close_thread(
         &self,
         canonical_project: &Path,
@@ -585,13 +800,14 @@ fn resolve_profile(
     kind: AgentProfileKind,
     program: Option<&str>,
     args: Option<&Vec<String>>,
+    agents_dir: Option<&Path>,
 ) -> Result<AgentProfile, DaemonError> {
     let profile = match program {
         Some(prog) => {
             AgentProfile::custom(kind, PathBuf::from(prog), args.cloned().unwrap_or_default())
         }
         None => {
-            let mut base = AgentProfile::for_kind(kind)?;
+            let mut base = AgentProfile::for_kind_in(kind, agents_dir)?;
             if let Some(custom_args) = args {
                 base.args = custom_args.clone();
             }
@@ -713,7 +929,29 @@ async fn drive_turn_stream(
     let mut terminal_event: Option<AgentEvent> = None;
     let mut drop_session = false;
 
-    while let Some(item) = handle.next_event().await {
+    while let Some(item) = handle.next_item().await {
+        let item = match item {
+            Ok(TurnItem::Permission(mut request)) => {
+                // Agents may leave the title out of the question; the step they announced for
+                // the same tool call carries it.
+                if request.title.is_none() {
+                    request.title = turn
+                        .steps
+                        .iter()
+                        .find(|step| step.tool_call_id == request.tool_call_id)
+                        .map(|step| step.title.clone());
+                }
+                let _ = ws_tx.send(WsServerMessage::PermissionRequest {
+                    project_dir: project_dir.clone(),
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request,
+                });
+                continue;
+            }
+            Ok(TurnItem::Event(event)) => Ok(event),
+            Err(err) => Err(err),
+        };
         match item {
             Ok(event) => match &event {
                 AgentEvent::MessageChunk { text } => {

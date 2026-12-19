@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary};
+use zonda_acp::{AgentEvent, AgentProfileKind, ChatThread, ChatThreadSummary, PermissionRequest};
 use zonda_doc::{
     ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
     TranscriptDocument,
@@ -409,6 +409,14 @@ pub enum WsServerMessage {
         sequence: u64,
         event: AgentEvent,
     },
+    /// The agent of a running turn asks whether it may run a tool and waits for
+    /// `POST /v1/chats/permission`. The question is void once the turn ends.
+    PermissionRequest {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        request: PermissionRequest,
+    },
     ExportJobEvent {
         project_dir: String,
         sequence: u64,
@@ -516,6 +524,91 @@ pub struct ChatPromptRequest {
     pub program: Option<String>,
     #[serde(default)]
     pub args: Option<Vec<String>>,
+}
+
+/// Request payload for `POST /v1/chats/agent-status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAgentStatusRequest {
+    pub project_dir: String,
+    pub profile: AgentProfileKind,
+    /// Launch this program instead of the profile's default, as `chats/start` allows.
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+}
+
+/// Whether an agent can be reached right now, as found by launching it and completing the
+/// same handshake a prompt would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAgentState {
+    /// The agent launched and answered the handshake.
+    Ready,
+    /// The program that launches the agent is neither installed by Zonda nor on `PATH`.
+    NotInstalled,
+    /// The agent is installed but did not complete the handshake; see `detail`.
+    Failed,
+    /// Installing the agent needs npm, which is not on this machine's `PATH`.
+    NpmMissing,
+    /// The install was attempted and did not succeed; see `detail`.
+    InstallFailed,
+}
+
+/// Request payload for `POST /v1/chats/agent-install`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAgentInstallRequest {
+    pub project_dir: String,
+    pub profile: AgentProfileKind,
+}
+
+/// Response returned by `POST /v1/chats/agent-status` and `POST /v1/chats/agent-install`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAgentStatusResponse {
+    pub project_dir: String,
+    pub profile: AgentProfileKind,
+    pub state: ChatAgentState,
+    /// The program Zonda launches for this agent (for example `claude-agent-acp`).
+    pub program: String,
+    /// The npm release (`name@version`) Zonda would install to reach this agent. Present when
+    /// the agent is missing and Zonda knows how to install it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    /// Why the agent is not ready, when `state` is `failed` or `install_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Request payload for `POST /v1/chats/permission`: the person's answer to a
+/// [`WsServerMessage::PermissionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPermissionAnswerRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub request_id: String,
+    /// One of the option ids the request offered. Absent to leave the question unanswered,
+    /// which the agent is told as "cancelled".
+    #[serde(default)]
+    pub option_id: Option<String>,
+}
+
+/// Response returned by `POST /v1/chats/permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPermissionAnswerResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub request_id: String,
+    /// False when the question was no longer open: already answered, or its turn has ended.
+    pub answered: bool,
 }
 
 /// Response returned by `POST /v1/chats/start` and `POST /v1/chats/get`.

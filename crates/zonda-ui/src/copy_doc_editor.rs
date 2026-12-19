@@ -1189,14 +1189,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                     t.bg_canvas
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border_sides(
-                    [0.0, 0.0, 0.0, 2.0],
-                    if is_selected {
-                        t.accent_amber
-                    } else {
-                        t.bg_canvas
-                    },
-                )
                 .gap(1.0)
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -1262,7 +1254,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .px(10.0)
                 .py(8.0)
                 .fill(t.accent_amber_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.accent_amber)
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -1307,7 +1298,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .px(10.0)
                 .py(8.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
@@ -1325,7 +1315,6 @@ pub(crate) fn view_copy_doc_editor_pane(s: &ShellState, mirror: &ReadOnlyMirror)
                 .px(10.0)
                 .py(8.0)
                 .fill(t.status_ok_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()

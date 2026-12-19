@@ -36,8 +36,8 @@ pub use context::{
 };
 pub use discovery::{
     DAEMON_PROTOCOL_VERSION, DISCOVERY_FILE_NAME, DiscoveryInfo, InstanceLock, LOCK_FILE_NAME,
-    ensure_runtime_dir_0700, generate_bearer_token, resolve_config_dir, resolve_projects_dir,
-    resolve_runtime_dir,
+    ensure_runtime_dir_0700, generate_bearer_token, resolve_agents_dir, resolve_config_dir,
+    resolve_projects_dir, resolve_runtime_dir,
 };
 pub use error::DaemonError;
 pub use export::{
@@ -48,7 +48,9 @@ pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest, ChatAgentState,
+    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
+    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,

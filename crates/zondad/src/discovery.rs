@@ -406,6 +406,32 @@ pub fn resolve_config_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, Daem
     Ok(home_dir()?.join(".config").join("zonda"))
 }
 
+/// Resolves the folder Zonda installs agents into. An explicit config directory
+/// (`--config-dir` / `ZONDA_CONFIG_DIR`) keeps everything under it as `<config>/agents`;
+/// otherwise `$XDG_DATA_HOME/zonda/agents` -> `~/.local/share/zonda/agents`, since installed
+/// programs are data, not configuration.
+pub fn resolve_agents_dir(config_override: Option<PathBuf>) -> Result<PathBuf, DaemonError> {
+    let explicit_config = config_override.is_some()
+        || env::var_os("ZONDA_CONFIG_DIR").is_some_and(|value| !value.is_empty());
+    if explicit_config {
+        return Ok(resolve_config_dir(config_override)?.join("agents"));
+    }
+
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        let dir = PathBuf::from(xdg).join("zonda").join("agents");
+        validate_no_traversal(&dir)?;
+        return Ok(dir);
+    }
+
+    Ok(home_dir()?
+        .join(".local")
+        .join("share")
+        .join("zonda")
+        .join("agents"))
+}
+
 /// Resolves the default projects root directory (`--projects-dir` / `ZONDA_PROJECTS_DIR` -> `~/ZondaProjects`).
 pub fn resolve_projects_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, DaemonError> {
     if let Some(dir) = override_dir {

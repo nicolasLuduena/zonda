@@ -8,7 +8,8 @@
 #
 # Editor options: --locale <en|es>, --project <dir>, --layout <chat-first|editor-first>,
 # --deliverable <id>, --composition <id>, --page <n>, --projects-dir <dir>, --runtime-dir <dir>,
-# --config-dir <dir>, --chat-profile <name>, --autoplay, --start-time <seconds>.
+# --config-dir <dir>, --chat-profile <name>, --autoplay, --start-time <seconds>, --check-agents
+# (headless runs only: also check whether the chat agent can be reached, as a window always does).
 #
 # The editor starts zondad itself: it looks next to its own binary, so both are built here.
 set -euo pipefail

@@ -13,6 +13,8 @@ pub mod client;
 pub mod context;
 pub mod error;
 pub mod host;
+pub mod managed;
+pub mod permission;
 pub mod profile;
 pub mod protocol;
 pub mod store;
@@ -41,8 +43,17 @@ pub use host::{
     ZONDA_MCP_SERVER_NAME, ZONDA_MCP_TOOL_NAMES, build_zonda_mcp_server_config,
     validate_mcp_server_config, zonda_mcp_tool_descriptors,
 };
+pub use managed::{
+    AGENT_INSTALL_TIMEOUT, AgentInstallError, ManagedAgentPackage, install_managed_agent,
+    managed_agent_package, managed_agent_program,
+};
+pub use permission::{
+    MAX_PENDING_PERMISSIONS, MAX_PERMISSION_OPTIONS, PermissionDecision, PermissionOption,
+    PermissionOptionKind, PermissionRequest, TurnItem,
+};
 pub use profile::{
     AgentProfile, AgentProfileKind, McpServerConfig, McpTransport, find_mock_acp_binary,
+    find_program_on_path,
 };
 pub use protocol::{
     ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, StopReason, ToolCallStatus, ToolCallStep,

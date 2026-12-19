@@ -665,14 +665,6 @@ pub fn view_brand_presets_panel<S: 'static>(
                 } else {
                     row_fill
                 })
-                .border_sides(
-                    [0.0, 0.0, 0.0, 2.0],
-                    if is_active {
-                        t.accent_amber
-                    } else {
-                        t.bg_surface
-                    },
-                )
                 .gap(6.0)
                 .motion(Spring::NONE)
                 .child(title_row)
@@ -834,14 +826,6 @@ pub fn view_brand_presets_panel<S: 'static>(
                 } else {
                     row_fill
                 })
-                .border_sides(
-                    [0.0, 0.0, 0.0, 2.0],
-                    if is_active {
-                        t.accent_amber
-                    } else {
-                        t.bg_surface
-                    },
-                )
                 .items_center()
                 .justify_between()
                 .gap(8.0)

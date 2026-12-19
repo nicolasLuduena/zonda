@@ -25,7 +25,8 @@ use crate::canvas_transform::{
     compute_selected_layer_overlay, hit_test_scale_handle, layer_natural_size,
 };
 use crate::chat::{
-    BoundedPreviewCache, ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatPreviewWorker,
+    BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatPaneState, ChatPreviewKey,
+    ChatPreviewWorker,
 };
 use crate::chat_view::{ChatHost, view_acp_chat_body, view_acp_chat_composer};
 use crate::copy_doc_editor::{
@@ -120,6 +121,11 @@ const PALETTE_INPUT_KEY: &str = "command-palette-input";
 const PALETTE_DIALOG_W: f32 = 580.0;
 const MAX_VISIBLE_PALETTE_ITEMS: usize = 7;
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a scripted headless run waits for an agent check: the daemon allows the agent ten
+/// seconds for each of the two handshake steps.
+const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long a headless run waits for an agent install; the daemon gives npm ten minutes.
+const AGENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(630);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_TIMELINE_PIXELS: usize = 256;
@@ -145,6 +151,9 @@ pub struct LaunchConfig {
     pub chat_profile: Option<ChatAgentProfile>,
     pub chat_thread: Option<String>,
     pub chat_prompt: Option<String>,
+    /// Check the selected agent in a headless run too. Off by default there, so snapshots do
+    /// not depend on which agents the machine has installed.
+    pub check_agents: bool,
     pub media_import_path: Option<PathBuf>,
     pub media_relink_path: Option<PathBuf>,
 }
@@ -238,6 +247,11 @@ impl LaunchConfig {
                 }
                 "--autoplay" => {
                     cfg.autoplay = true;
+                    i += 1;
+                    continue;
+                }
+                "--check-agents" => {
+                    cfg.check_agents = true;
                     i += 1;
                     continue;
                 }
@@ -398,6 +412,7 @@ pub(crate) struct ShellState {
     chat: ChatPaneState,
     chat_input: TextEdit,
     chat_bootstrapped: bool,
+    chat_agent_checks_enabled: bool,
     chat_submit_pending: bool,
     chat_pending_prompt: Option<String>,
     chat_preview_wakeup: WakeupSlot,
@@ -608,6 +623,7 @@ impl ShellState {
             chat,
             chat_input,
             chat_bootstrapped: false,
+            chat_agent_checks_enabled: !headless || config.check_agents,
             chat_submit_pending: false,
             chat_pending_prompt: None,
             chat_preview_wakeup,
@@ -631,6 +647,62 @@ impl ShellState {
         state.sync_copy_doc_editor(true);
         state.refresh_video_live_hud();
         state
+    }
+
+    /// Asks whether the selected agent can be reached, unless that is already known or being
+    /// found out. `force` re-checks an agent last seen ready (after a failed request, or when
+    /// the person asks). The answer arrives as [`BridgeEvent::ChatAgentStatusChecked`].
+    fn request_chat_agent_check(&mut self, force: bool) {
+        if !self.chat_agent_checks_enabled
+            || self.active_mirror.is_none()
+            || !matches!(self.status, DaemonStatus::Connected { .. })
+        {
+            return;
+        }
+        let profile = self.chat.selected_profile();
+        if !self.chat.begin_agent_check(profile, force) {
+            return;
+        }
+        let cmd = BridgeCommand::CheckChatAgent { profile };
+        if self.headless {
+            match self.bridge.send_blocking(cmd, AGENT_CHECK_TIMEOUT) {
+                Some(ev) => self.apply_bridge_event(ev),
+                None => self.chat.set_agent_status(
+                    profile,
+                    ChatAgentStatus::Failed {
+                        reason: self.catalog.lookup("chat-agent-status-timeout"),
+                    },
+                ),
+            }
+        } else {
+            self.bridge.send_async(cmd);
+        }
+    }
+
+    /// Asks the daemon to install the selected agent into Zonda's own folder, when its status
+    /// offers that. The outcome arrives as [`BridgeEvent::ChatAgentStatusChecked`].
+    fn request_chat_agent_install(&mut self) {
+        if self.active_mirror.is_none() || !matches!(self.status, DaemonStatus::Connected { .. }) {
+            return;
+        }
+        let profile = self.chat.selected_profile();
+        if !self.chat.begin_agent_install(profile) {
+            return;
+        }
+        let cmd = BridgeCommand::InstallChatAgent { profile };
+        if self.headless {
+            match self.bridge.send_blocking(cmd, AGENT_INSTALL_TIMEOUT) {
+                Some(ev) => self.apply_bridge_event(ev),
+                None => self.chat.set_agent_status(
+                    profile,
+                    ChatAgentStatus::InstallFailed {
+                        reason: self.catalog.lookup("chat-agent-install-timeout"),
+                    },
+                ),
+            }
+        } else {
+            self.bridge.send_async(cmd);
+        }
     }
 
     fn bootstrap_chat_state(&mut self) {
@@ -1238,7 +1310,12 @@ impl ShellState {
                         self.chat.select_loaded_thread(thread);
                     }
                     self.sync_chat_previews(false);
+                    self.request_chat_agent_check(false);
                 }
+                return;
+            }
+            BridgeEvent::ChatAgentStatusChecked { profile, status } => {
+                self.chat.set_agent_status(profile, status);
                 return;
             }
             BridgeEvent::ChatThreadSelected {
@@ -1303,6 +1380,27 @@ impl ShellState {
                 {
                     self.chat.set_cancel_requested(false);
                 }
+                return;
+            }
+            BridgeEvent::ChatPermissionRequested {
+                project_dir,
+                thread_id,
+                turn_id,
+                request,
+            } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                {
+                    self.chat
+                        .push_permission_request(&thread_id, &turn_id, request);
+                }
+                return;
+            }
+            BridgeEvent::ChatPermissionAnswered { .. } => {
+                // The question left the pane when the answer was sent. One the daemon no
+                // longer had open was closed by its turn ending, which arrives as an event.
                 return;
             }
             BridgeEvent::ChatAgentEvent {
@@ -1492,6 +1590,8 @@ impl ShellState {
                     return;
                 }
                 if kind == BridgeActionErrorKind::Chat {
+                    // A failed chat request is the moment a stale "ready" would mislead.
+                    self.request_chat_agent_check(true);
                     self.chat_submit_pending = false;
                     if let Some(pending) = self.chat_pending_prompt.take()
                         && self.chat_input.text.is_empty()
@@ -3965,6 +4065,15 @@ impl ChatHost for ShellState {
 
     fn chat_select_profile(&mut self, profile: ChatAgentProfile) {
         self.chat.set_selected_profile(profile);
+        self.request_chat_agent_check(false);
+    }
+
+    fn chat_recheck_agent(&mut self) {
+        self.request_chat_agent_check(true);
+    }
+
+    fn chat_install_agent(&mut self) {
+        self.request_chat_agent_install();
     }
 
     fn chat_select_thread(&mut self, thread_id: String) {
@@ -4021,8 +4130,31 @@ impl ChatHost for ShellState {
             return;
         }
         self.chat.set_cancel_requested(true);
+        self.chat.clear_permissions(&thread_id, None);
         self.bridge
             .send_async(BridgeCommand::CancelChatTurn { thread_id });
+    }
+
+    fn chat_answer_permission(&mut self, option_index: usize) {
+        let Some(prompt) = self.chat.current_permission() else {
+            return;
+        };
+        let Some(option_id) = prompt
+            .request
+            .options
+            .get(option_index)
+            .map(|option| option.option_id.clone())
+        else {
+            return;
+        };
+        let thread_id = prompt.thread_id.clone();
+        let request_id = prompt.request.request_id.clone();
+        self.chat.take_permission(&thread_id, &request_id);
+        self.bridge.send_async(BridgeCommand::AnswerChatPermission {
+            thread_id,
+            request_id,
+            option_id: Some(option_id),
+        });
     }
 }
 
@@ -4544,14 +4676,6 @@ fn view_projects_switcher(s: &ShellState) -> El {
                     t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border_sides(
-                    [0.0, 0.0, 0.0, 2.0],
-                    if is_active {
-                        t.accent_amber
-                    } else {
-                        t.bg_surface
-                    },
-                )
                 .gap(1.0)
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut ShellState| {
@@ -4632,14 +4756,6 @@ fn view_resource_sections(s: &ShellState) -> El {
                 t.bg_surface
             })
             .hover_fill(t.bg_surface_hover)
-            .border_sides(
-                [0.0, 0.0, 0.0, 2.0],
-                if is_selected {
-                    t.accent_amber
-                } else {
-                    t.bg_surface
-                },
-            )
             .items_center()
             .justify_between()
             .gap(6.0)
@@ -4929,7 +5045,6 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>) -> El {
                 .min_w(0.0)
                 .pl(12.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .items_center()
                 .gap(8.0)
                 .child(
@@ -5500,14 +5615,8 @@ fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page])
                 t.bg_surface
             })
             .hover_fill(t.bg_surface_hover)
-            .border_sides(
-                [0.0, 0.0, 0.0, 2.0],
-                if is_selected {
-                    t.accent_amber
-                } else {
-                    t.border_subtle
-                },
-            )
+            // Cards share the strip's fill, so each draws the hairline that parts it from the last.
+            .border_sides([0.0, 0.0, 0.0, 1.0], t.border_subtle)
             .gap(5.0)
             .motion(motion::SNAPPY)
             .on_press(move |s: &mut ShellState, tx: &mut Tx| {
@@ -6531,14 +6640,6 @@ fn view_command_palette_overlay(s: &ShellState) -> El {
                     t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border_sides(
-                    [0.0, 0.0, 0.0, 2.0],
-                    if is_selected {
-                        t.accent_amber
-                    } else {
-                        t.bg_surface
-                    },
-                )
                 .items_center()
                 .justify_between()
                 .gap(8.0)

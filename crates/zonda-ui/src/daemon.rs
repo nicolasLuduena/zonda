@@ -35,7 +35,9 @@ use zonda_proto::{
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
 use crate::chat::{
-    ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatThread, ChatThreadSummary,
+    ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatAgentStatus, ChatPermissionRequest,
+    ChatThread,
+    ChatThreadSummary,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
 use crate::skills::{SkillToggleScope, SkillsCatalog, validate_skill_id};
@@ -481,9 +483,85 @@ struct ChatStartBody {
 }
 
 #[derive(Debug, Serialize)]
+struct ChatAgentStatusBody {
+    project_dir: String,
+    profile: ChatAgentProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChatAgentWireState {
+    Ready,
+    NotInstalled,
+    Failed,
+    NpmMissing,
+    InstallFailed,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatAgentStatusWireResponse {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    profile: ChatAgentProfile,
+    state: ChatAgentWireState,
+    program: String,
+    #[serde(default)]
+    package: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    agent_version: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+impl ChatAgentStatusWireResponse {
+    fn into_status(self) -> ChatAgentStatus {
+        match self.state {
+            ChatAgentWireState::Ready => ChatAgentStatus::Ready,
+            ChatAgentWireState::NotInstalled => ChatAgentStatus::NotInstalled {
+                program: self.program,
+                package: self.package,
+            },
+            ChatAgentWireState::Failed => ChatAgentStatus::Failed {
+                reason: self.detail.unwrap_or(self.program),
+            },
+            ChatAgentWireState::NpmMissing => ChatAgentStatus::NpmMissing,
+            ChatAgentWireState::InstallFailed => ChatAgentStatus::InstallFailed {
+                reason: self.detail.unwrap_or(self.program),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct ChatThreadRefBody {
     project_dir: String,
     thread_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatPermissionAnswerBody {
+    project_dir: String,
+    thread_id: String,
+    request_id: String,
+    option_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatPermissionAnswerWireResponse {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    thread_id: String,
+    #[allow(dead_code)]
+    request_id: String,
+    answered: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -544,6 +622,13 @@ pub enum WsEvent {
         turn_id: String,
         sequence: u64,
         event: serde_json::Value,
+    },
+    /// The agent of a running turn asks whether it may run a tool.
+    PermissionRequest {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        request: serde_json::Value,
     },
     ExportJobEvent {
         project_dir: String,
@@ -1674,6 +1759,44 @@ impl DaemonConnection {
             .await
     }
 
+    /// Asks `zondad` whether `profile` can be reached from `project_dir`
+    /// (`POST /v1/chats/agent-status`). The daemon launches the agent and completes its
+    /// handshake before answering, so this can take several seconds.
+    pub async fn chat_agent_status(
+        &self,
+        project_dir: &Path,
+        profile: ChatAgentProfile,
+    ) -> Result<ChatAgentStatus, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatAgentStatusBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            profile,
+        };
+        let resp: ChatAgentStatusWireResponse = self
+            .request_json(Method::POST, "/v1/chats/agent-status", &body)
+            .await?;
+        Ok(resp.into_status())
+    }
+
+    /// Asks `zondad` to install `profile` into Zonda's own folder and report whether it can
+    /// then be reached (`POST /v1/chats/agent-install`). The daemon answers when the download
+    /// is done, which can take minutes.
+    pub async fn chat_agent_install(
+        &self,
+        project_dir: &Path,
+        profile: ChatAgentProfile,
+    ) -> Result<ChatAgentStatus, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatAgentStatusBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            profile,
+        };
+        let resp: ChatAgentStatusWireResponse = self
+            .request_json(Method::POST, "/v1/chats/agent-install", &body)
+            .await?;
+        Ok(resp.into_status())
+    }
+
     /// Cancels an in-flight ACP turn on `thread_id` (`POST /v1/chats/cancel`).
     pub async fn cancel_chat_turn(
         &self,
@@ -1689,6 +1812,29 @@ impl DaemonConnection {
             .request_json(Method::POST, "/v1/chats/cancel", &body)
             .await?;
         Ok(resp.cancelled)
+    }
+
+    /// Carries the person's answer to an agent's permission question back to it
+    /// (`POST /v1/chats/permission`). `option_id` is one the question offered, or `None` to
+    /// leave it unanswered. Returns false when the question was no longer open.
+    pub async fn answer_chat_permission(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        request_id: &str,
+        option_id: Option<&str>,
+    ) -> Result<bool, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatPermissionAnswerBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+            request_id: request_id.to_string(),
+            option_id: option_id.map(ToOwned::to_owned),
+        };
+        let resp: ChatPermissionAnswerWireResponse = self
+            .request_json(Method::POST, "/v1/chats/permission", &body)
+            .await?;
+        Ok(resp.answered)
     }
 
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
@@ -2024,9 +2170,10 @@ impl ReadOnlyMirror {
         event: &WsEvent,
     ) -> Result<Option<MirrorSyncOutcome>, DaemonError> {
         match event {
-            WsEvent::Hello { .. } | WsEvent::AgentEvent { .. } | WsEvent::ExportJobEvent { .. } => {
-                Ok(None)
-            }
+            WsEvent::Hello { .. }
+            | WsEvent::AgentEvent { .. }
+            | WsEvent::PermissionRequest { .. }
+            | WsEvent::ExportJobEvent { .. } => Ok(None),
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -3370,6 +3517,19 @@ pub enum BridgeCommand {
         prompt: String,
     },
     CancelChatTurn { thread_id: String },
+    /// Answers an agent's permission question with one of the options it offered, or with
+    /// none to leave it unanswered.
+    AnswerChatPermission {
+        thread_id: String,
+        request_id: String,
+        option_id: Option<String>,
+    },
+    /// Checks whether `profile` can be reached. Runs beside the command queue, since the
+    /// daemon launches the agent before answering.
+    CheckChatAgent { profile: ChatAgentProfile },
+    /// Installs `profile` into Zonda's own folder, then reports whether it can be reached.
+    /// Runs beside the command queue like [`Self::CheckChatAgent`]: the download takes minutes.
+    InstallChatAgent { profile: ChatAgentProfile },
     RefreshActiveSkills { locale: String },
     ImportMedia {
         source_path: PathBuf,
@@ -3494,6 +3654,25 @@ pub enum BridgeEvent {
         turn_id: String,
         sequence: u64,
         event: ChatAgentEvent,
+    },
+    /// An agent is waiting for the person to allow or deny a tool call.
+    ChatPermissionRequested {
+        project_dir: PathBuf,
+        thread_id: String,
+        turn_id: String,
+        request: ChatPermissionRequest,
+    },
+    /// The daemon took an answer to a permission question; `answered` is false when the
+    /// question was no longer open.
+    ChatPermissionAnswered {
+        project_dir: PathBuf,
+        thread_id: String,
+        request_id: String,
+        answered: bool,
+    },
+    ChatAgentStatusChecked {
+        profile: ChatAgentProfile,
+        status: ChatAgentStatus,
     },
     ActiveSkillsLoaded {
         active_skills: Vec<ActiveSkillBadge>,
@@ -3783,6 +3962,29 @@ impl DaemonBridge {
                                     );
                                     conn = Some(reconnected);
                                 }
+                                let agent_task = match &req.cmd {
+                                    BridgeCommand::CheckChatAgent { profile } => {
+                                        Some((*profile, ChatAgentTask::Check))
+                                    }
+                                    BridgeCommand::InstallChatAgent { profile } => {
+                                        Some((*profile, ChatAgentTask::Install))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((profile, task)) = agent_task {
+                                    spawn_chat_agent_task(
+                                        conn.clone(),
+                                        active_mirror
+                                            .as_ref()
+                                            .map(|m| m.project_dir().to_path_buf()),
+                                        profile,
+                                        task,
+                                        Arc::clone(&inbox_bg),
+                                        Arc::clone(&waker_bg),
+                                        req.reply,
+                                    );
+                                    continue;
+                                }
                                 let (response_ev, transport_lost) = handle_bridge_command(
                                     &mut conn,
                                     &paths,
@@ -3834,6 +4036,27 @@ impl DaemonBridge {
                                                     turn_id,
                                                     sequence,
                                                     event: typed_event,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Some(Ok(WsEvent::PermissionRequest {
+                                        project_dir,
+                                        thread_id,
+                                        turn_id,
+                                        request,
+                                    })) => {
+                                        if let Ok(request) =
+                                            serde_json::from_value::<ChatPermissionRequest>(request)
+                                        {
+                                            push_event(
+                                                &inbox_bg,
+                                                &waker_bg,
+                                                BridgeEvent::ChatPermissionRequested {
+                                                    project_dir: PathBuf::from(project_dir),
+                                                    thread_id,
+                                                    turn_id,
+                                                    request,
                                                 },
                                             );
                                         }
@@ -4152,6 +4375,7 @@ fn ws_event_touches_media(ev: &WsEvent) -> bool {
         WsEvent::Hello { .. }
         | WsEvent::ResyncRequired { .. }
         | WsEvent::AgentEvent { .. }
+        | WsEvent::PermissionRequest { .. }
         | WsEvent::ExportJobEvent { .. } => false,
     }
 }
@@ -5136,6 +5360,28 @@ async fn handle_bridge_command(
                 }
             }
         }
+        // The bridge loop runs these on their own task (`spawn_chat_agent_task`); answering
+        // them here as well keeps this function total for callers that hand it any command.
+        BridgeCommand::CheckChatAgent { profile } => (
+            run_chat_agent_task(
+                Some(c),
+                active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+                profile,
+                ChatAgentTask::Check,
+            )
+            .await,
+            None,
+        ),
+        BridgeCommand::InstallChatAgent { profile } => (
+            run_chat_agent_task(
+                Some(c),
+                active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+                profile,
+                ChatAgentTask::Install,
+            )
+            .await,
+            None,
+        ),
         BridgeCommand::CancelChatTurn { thread_id } => {
             let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
             else {
@@ -5153,6 +5399,53 @@ async fn handle_bridge_command(
                         project_dir,
                         thread_id,
                         cancelled,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::ActionError {
+                            kind: BridgeActionErrorKind::Chat,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
+            }
+        }
+        BridgeCommand::AnswerChatPermission {
+            thread_id,
+            request_id,
+            option_id,
+        } => {
+            let Some(project_dir) = active_mirror.as_ref().map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Chat,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .answer_chat_permission(&project_dir, &thread_id, &request_id, option_id.as_deref())
+                .await
+            {
+                Ok(answered) => (
+                    BridgeEvent::ChatPermissionAnswered {
+                        project_dir,
+                        thread_id,
+                        request_id,
+                        answered,
                     },
                     None,
                 ),
@@ -5637,6 +5930,69 @@ fn deliver_boot_event(
         }
     }
     push_event(inbox, waker, ev);
+}
+
+/// What the bridge asks the daemon to do about an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatAgentTask {
+    /// Launch it and see whether it answers.
+    Check,
+    /// Install it into Zonda's own folder first.
+    Install,
+}
+
+/// Checks or installs an agent on its own task and reports the result as an event. The daemon
+/// launches the agent and waits for its handshake before answering, and an install downloads
+/// it first, so this must not hold up the command queue or the WebSocket stream.
+fn spawn_chat_agent_task(
+    conn: Option<DaemonConnection>,
+    project_dir: Option<PathBuf>,
+    profile: ChatAgentProfile,
+    task: ChatAgentTask,
+    inbox: Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: SharedWaker,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+) {
+    tokio::spawn(async move {
+        let ev = run_chat_agent_task(conn.as_ref(), project_dir.as_deref(), profile, task).await;
+        match reply {
+            Some(reply_tx) => {
+                if let Err(
+                    mpsc::TrySendError::Full(unsent) | mpsc::TrySendError::Disconnected(unsent),
+                ) = reply_tx.try_send(ev)
+                {
+                    push_event(&inbox, &waker, unsent);
+                }
+            }
+            None => push_event(&inbox, &waker, ev),
+        }
+    });
+}
+
+/// Asks the daemon to check or install `profile`. Every outcome, including a daemon that
+/// cannot be asked, is a status: the chat pane shows it beside the agent choice.
+async fn run_chat_agent_task(
+    conn: Option<&DaemonConnection>,
+    project_dir: Option<&Path>,
+    profile: ChatAgentProfile,
+    task: ChatAgentTask,
+) -> BridgeEvent {
+    let unreachable = |reason: String| match task {
+        ChatAgentTask::Check => ChatAgentStatus::Failed { reason },
+        ChatAgentTask::Install => ChatAgentStatus::InstallFailed { reason },
+    };
+    let status = match (conn, project_dir) {
+        (Some(c), Some(dir)) => {
+            let answer = match task {
+                ChatAgentTask::Check => c.chat_agent_status(dir, profile).await,
+                ChatAgentTask::Install => c.chat_agent_install(dir, profile).await,
+            };
+            answer.unwrap_or_else(|err| unreachable(err.to_string()))
+        }
+        (None, _) => unreachable("zondad is not connected".to_string()),
+        (_, None) => unreachable("no active project".to_string()),
+    };
+    BridgeEvent::ChatAgentStatusChecked { profile, status }
 }
 
 fn push_event(inbox: &Arc<Mutex<Vec<BridgeEvent>>>, waker: &SharedWaker, ev: BridgeEvent) {

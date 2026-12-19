@@ -50,7 +50,6 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
                 .px(12.0)
                 .py(8.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err_msg.to_string())
                         .w_full()
@@ -68,7 +67,6 @@ pub(crate) fn view_time_travel_drawer(s: &ShellState) -> El {
                 .px(12.0)
                 .py(8.0)
                 .fill(t.status_ok_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()
@@ -639,14 +637,6 @@ fn view_snapshot_card(
             t.bg_surface
         })
         .hover_fill(t.bg_surface_raised)
-        .border_sides(
-            [0.0, 0.0, 0.0, 2.0],
-            if is_selected {
-                t.accent_amber
-            } else {
-                t.bg_surface
-            },
-        )
         .gap(2.0)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             tx.instant();

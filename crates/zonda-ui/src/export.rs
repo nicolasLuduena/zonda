@@ -752,7 +752,6 @@ pub fn view_export_drawer<S: 'static>(
                 .px(10.0)
                 .py(8.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
@@ -770,9 +769,9 @@ pub fn view_export_drawer<S: 'static>(
         .child(view_start_export_bar(vm, &cb));
 
     if let Some(outcome) = vm.state.reveal_outcome() {
-        let (fill, edge, is_failed) = match outcome {
-            RevealStatus::Ready(_) => (t.status_ok_soft, t.status_ok, false),
-            RevealStatus::Failed(_) => (t.status_error_soft, t.status_error, true),
+        let (fill, is_failed) = match outcome {
+            RevealStatus::Ready(_) => (t.status_ok_soft, false),
+            RevealStatus::Failed(_) => (t.status_error_soft, true),
         };
         let mut status_text = text(outcome.message().to_string())
             .w_full()
@@ -791,7 +790,6 @@ pub fn view_export_drawer<S: 'static>(
                 .px(10.0)
                 .py(8.0)
                 .fill(fill)
-                .border_sides([0.0, 0.0, 0.0, 2.0], edge)
                 .child(status_text),
         );
     }
@@ -981,14 +979,6 @@ fn view_deliverables_section<S: 'static>(
                 t.bg_surface
             })
             .hover_fill(t.bg_surface_hover)
-            .border_sides(
-                [0.0, 0.0, 0.0, 2.0],
-                if is_focused {
-                    t.accent_amber
-                } else {
-                    t.bg_surface
-                },
-            )
             .items_center()
             .justify_between()
             .gap(8.0)
@@ -1438,7 +1428,6 @@ fn view_jobs_section<S: 'static>(
                     .px(10.0)
                     .py(8.0)
                     .fill(t.status_error_soft)
-                    .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                     .child(
                         text(err_msg.to_string())
                             .w_full()

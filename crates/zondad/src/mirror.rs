@@ -160,6 +160,7 @@ impl DocumentMirror {
         match message {
             WsServerMessage::Hello { .. }
             | WsServerMessage::AgentEvent { .. }
+            | WsServerMessage::PermissionRequest { .. }
             | WsServerMessage::ExportJobEvent { .. } => Ok(None),
             WsServerMessage::Diff {
                 project_dir,

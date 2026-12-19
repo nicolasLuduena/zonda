@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -17,6 +17,9 @@ use crate::bounds::{AcpLimits, validate_json_depth, validate_no_traversal};
 use crate::context::{RenderedSessionContext, SESSION_CONTEXT_PROMPT_ROLE};
 use crate::error::AcpError;
 use crate::host::validate_mcp_server_config;
+use crate::permission::{
+    MAX_PENDING_PERMISSIONS, PermissionDecision, TurnItem, parse_permission_request,
+};
 use crate::profile::{AgentProfile, AgentProfileKind, McpServerConfig, McpTransport};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, StopReason, parse_session_update,
@@ -25,21 +28,40 @@ use crate::protocol::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TURN_EVENT_CHANNEL_CAPACITY: usize = 256;
+/// How much of the agent's stderr is kept to explain a failed startup.
+const STDERR_TAIL_BYTES: usize = 4096;
+/// How long a failed startup waits for the agent's last stderr output to arrive.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(300);
+/// Bounds on the stderr excerpt quoted in [`AcpError::AgentExited`].
+const STARTUP_DETAIL_MAX_LINES: usize = 3;
+const STARTUP_DETAIL_MAX_CHARS: usize = 400;
 
 struct ActiveTurn {
     request_id: u64,
-    tx: mpsc::Sender<Result<AgentEvent, AcpError>>,
+    tx: mpsc::Sender<Result<TurnItem, AcpError>>,
+}
+
+/// A permission request the agent is waiting on: the JSON-RPC id to answer and the option ids
+/// it offered, which are the only ones accepted back.
+struct PendingPermission {
+    rpc_id: Value,
+    option_ids: Vec<String>,
 }
 
 #[derive(Default)]
 struct ReaderState {
     pending_rpc: BTreeMap<u64, oneshot::Sender<Result<Value, AcpError>>>,
     active_turn: Option<ActiveTurn>,
+    pending_permissions: BTreeMap<String, PendingPermission>,
+    next_permission: u64,
 }
 
-/// Handle for consuming ordered [`AgentEvent`]s streamed by an in-flight ACP `session/prompt` turn.
+/// Handle for consuming the ordered [`TurnItem`]s streamed by an in-flight ACP `session/prompt`
+/// turn: what the agent did, and what it asks permission for.
 pub struct PromptTurnHandle {
-    rx: mpsc::Receiver<Result<AgentEvent, AcpError>>,
+    rx: mpsc::Receiver<Result<TurnItem, AcpError>>,
+    reader_state: Arc<Mutex<ReaderState>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
 }
 
 impl std::fmt::Debug for PromptTurnHandle {
@@ -49,10 +71,32 @@ impl std::fmt::Debug for PromptTurnHandle {
 }
 
 impl PromptTurnHandle {
-    /// Returns the next streamed [`AgentEvent`] (or transport/protocol error), or `None` once the
-    /// turn finishes.
-    pub async fn next_event(&mut self) -> Option<Result<AgentEvent, AcpError>> {
+    /// Returns the next streamed [`TurnItem`] (or transport/protocol error), or `None` once the
+    /// turn finishes. A [`TurnItem::Permission`] leaves the agent waiting until
+    /// [`AcpSession::respond_permission`] answers it or the turn is cancelled.
+    pub async fn next_item(&mut self) -> Option<Result<TurnItem, AcpError>> {
         self.rx.recv().await
+    }
+
+    /// Returns the next streamed [`AgentEvent`] (or transport/protocol error), or `None` once the
+    /// turn finishes. A caller that reads only events has nobody to ask, so any permission the
+    /// agent requests meanwhile is declined.
+    pub async fn next_event(&mut self) -> Option<Result<AgentEvent, AcpError>> {
+        loop {
+            match self.rx.recv().await? {
+                Ok(TurnItem::Event(event)) => return Some(Ok(event)),
+                Ok(TurnItem::Permission(request)) => {
+                    let _ = answer_permission(
+                        &self.reader_state,
+                        &self.stdin,
+                        &request.request_id,
+                        &PermissionDecision::Cancelled,
+                    )
+                    .await;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+        }
     }
 
     /// Consumes the full turn stream until [`AgentEvent::TurnCompleted`], returning all ordered
@@ -61,7 +105,7 @@ impl PromptTurnHandle {
         let mut events = Vec::new();
         let mut stop_reason = None;
 
-        while let Some(item) = self.rx.recv().await {
+        while let Some(item) = self.next_event().await {
             let ev = item?;
             if let AgentEvent::TurnCompleted {
                 stop_reason: reason,
@@ -96,6 +140,8 @@ pub struct AcpSession {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     reader_state: Arc<Mutex<ReaderState>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_task: Mutex<Option<JoinHandle<()>>>,
     child: Mutex<Child>,
 }
 
@@ -112,6 +158,11 @@ impl std::fmt::Debug for AcpSession {
 impl Drop for AcpSession {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.reader_task.try_lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+        if let Ok(mut guard) = self.stderr_task.try_lock()
             && let Some(task) = guard.take()
         {
             task.abort();
@@ -160,7 +211,7 @@ impl AcpSession {
             .current_dir(&canonical_cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|source| AcpError::Io {
@@ -182,6 +233,16 @@ impl AcpSession {
                 reason: "failed to capture ACP child stdout pipe".to_string(),
             });
         };
+
+        // stderr is drained for the whole session so a chatty agent never blocks on a full
+        // pipe; only its tail is kept, to explain a startup that fails.
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                run_stderr_drain(stderr, tail).await;
+            })
+        });
 
         let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
         let reader_state = Arc::new(Mutex::new(ReaderState::default()));
@@ -213,6 +274,8 @@ impl AcpSession {
             stdin: stdin_arc,
             reader_state,
             reader_task: Mutex::new(Some(reader_task)),
+            stderr_tail,
+            stderr_task: Mutex::new(stderr_task),
             child: Mutex::new(child),
         };
 
@@ -228,6 +291,7 @@ impl AcpSession {
         let init_result = match session.send_rpc("initialize", init_params).await {
             Ok(val) => val,
             Err(err) => {
+                let err = session.explain_startup_failure(err, &profile.program).await;
                 let _ = session.close().await;
                 return Err(err);
             }
@@ -297,6 +361,7 @@ impl AcpSession {
         let new_result = match session.send_rpc("session/new", new_params).await {
             Ok(val) => val,
             Err(err) => {
+                let err = session.explain_startup_failure(err, &profile.program).await;
                 let _ = session.close().await;
                 return Err(err);
             }
@@ -469,7 +534,31 @@ impl AcpSession {
             *last = Some(fp);
         }
 
-        Ok(PromptTurnHandle { rx })
+        Ok(PromptTurnHandle {
+            rx,
+            reader_state: Arc::clone(&self.reader_state),
+            stdin: Arc::clone(&self.stdin),
+        })
+    }
+
+    /// Answers a [`TurnItem::Permission`] the agent is waiting on. Only an option the request
+    /// itself offered is accepted; a request that was already answered, or whose turn has
+    /// ended, is [`AcpError::UnknownPermissionRequest`].
+    pub async fn respond_permission(
+        &self,
+        request_id: &str,
+        decision: &PermissionDecision,
+    ) -> Result<(), AcpError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AcpError::SessionClosed);
+        }
+        match answer_permission(&self.reader_state, &self.stdin, request_id, decision).await {
+            Err(err) if is_broken_pipe(&err) => {
+                self.closed.store(true, Ordering::Release);
+                Err(AcpError::SessionClosed)
+            }
+            other => other,
+        }
     }
 
     /// Sends an ACP `session/cancel` notification for the active session without blocking on an
@@ -486,7 +575,12 @@ impl AcpSession {
             }
         });
         match write_json_line(&self.stdin, &msg).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // A cancelled turn leaves no question open: the protocol has the client answer
+                // every permission request still waiting as cancelled.
+                decline_pending_permissions(&self.reader_state, &self.stdin).await;
+                Ok(())
+            }
             Err(err) if self.closed.load(Ordering::Acquire) || is_broken_pipe(&err) => {
                 self.closed.store(true, Ordering::Release);
                 Err(AcpError::SessionClosed)
@@ -544,6 +638,14 @@ impl AcpSession {
             task.abort();
             let _ = task.await;
         }
+        let maybe_stderr_task = {
+            let mut guard = self.stderr_task.lock().await;
+            guard.take()
+        };
+        if let Some(task) = maybe_stderr_task {
+            task.abort();
+            let _ = task.await;
+        }
 
         // Fail any active turn or pending RPC that outlived the aborted reader task so
         // `PromptTurnHandle::next_event` always resolves and reaches terminal persistence.
@@ -554,6 +656,39 @@ impl AcpSession {
     /// Consumes the session handle and performs a clean shutdown/reap of the ACP subprocess.
     pub async fn close(self) -> Result<(), AcpError> {
         self.shutdown().await
+    }
+
+    /// Turns "the agent went away during the handshake" into an error that says why, quoting
+    /// the last lines the agent wrote to stderr. Any other error is returned unchanged.
+    async fn explain_startup_failure(&self, err: AcpError, program: &Path) -> AcpError {
+        if !(matches!(err, AcpError::SessionClosed) || is_broken_pipe(&err)) {
+            return err;
+        }
+
+        // The agent has exited, so its stderr reaches EOF almost at once; wait briefly for the
+        // drain task to collect what it wrote last.
+        let maybe_task = {
+            let mut guard = self.stderr_task.lock().await;
+            guard.take()
+        };
+        if let Some(mut task) = maybe_task
+            && tokio::time::timeout(STDERR_DRAIN_GRACE, &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+
+        let tail = self.stderr_tail.lock().await.clone();
+        let mut detail = summarize_stderr_tail(&tail);
+        if detail.is_empty() {
+            detail = "it wrote no error output".to_string();
+        }
+        AcpError::AgentExited {
+            program: program.to_path_buf(),
+            detail,
+        }
     }
 
     async fn send_rpc(&self, method: &str, params: Value) -> Result<Value, AcpError> {
@@ -633,6 +768,66 @@ async fn write_json_line(
     Ok(())
 }
 
+/// Writes `decision` to the agent as the answer to `request_id` and forgets the request.
+async fn answer_permission(
+    state: &Mutex<ReaderState>,
+    stdin: &Mutex<Option<ChildStdin>>,
+    request_id: &str,
+    decision: &PermissionDecision,
+) -> Result<(), AcpError> {
+    let rpc_id = {
+        let mut guard = state.lock().await;
+        let Some(pending) = guard.pending_permissions.get(request_id) else {
+            return Err(AcpError::UnknownPermissionRequest {
+                request_id: request_id.to_string(),
+            });
+        };
+        if let PermissionDecision::Selected { option_id } = decision
+            && !pending.option_ids.iter().any(|offered| offered == option_id)
+        {
+            return Err(AcpError::PermissionOptionNotOffered {
+                option_id: option_id.clone(),
+            });
+        }
+        guard
+            .pending_permissions
+            .remove(request_id)
+            .map(|pending| pending.rpc_id)
+    };
+    let Some(rpc_id) = rpc_id else {
+        return Ok(());
+    };
+    write_permission_result(stdin, &rpc_id, decision).await
+}
+
+async fn write_permission_result(
+    stdin: &Mutex<Option<ChildStdin>>,
+    rpc_id: &Value,
+    decision: &PermissionDecision,
+) -> Result<(), AcpError> {
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": decision.to_rpc_result(),
+    });
+    write_json_line(stdin, &reply).await
+}
+
+/// Answers every permission request still waiting as cancelled.
+async fn decline_pending_permissions(
+    state: &Mutex<ReaderState>,
+    stdin: &Mutex<Option<ChildStdin>>,
+) {
+    let pending = {
+        let mut guard = state.lock().await;
+        std::mem::take(&mut guard.pending_permissions)
+    };
+    for waiting in pending.into_values() {
+        let _ = write_permission_result(stdin, &waiting.rpc_id, &PermissionDecision::Cancelled)
+            .await;
+    }
+}
+
 fn is_broken_pipe(err: &AcpError) -> bool {
     matches!(
         err,
@@ -642,6 +837,70 @@ fn is_broken_pipe(err: &AcpError) -> bool {
                 ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
             )
     )
+}
+
+/// Reads the agent's stderr to EOF, keeping only the last [`STDERR_TAIL_BYTES`].
+async fn run_stderr_drain(mut stderr: ChildStderr, tail: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let Some(bytes) = chunk.get(..read) else {
+            break;
+        };
+        let mut guard = tail.lock().await;
+        guard.extend_from_slice(bytes);
+        let excess = guard.len().saturating_sub(STDERR_TAIL_BYTES);
+        if excess > 0 {
+            guard.drain(..excess);
+        }
+    }
+}
+
+/// Reduces raw stderr bytes to a short single-line excerpt safe to show a person: the last
+/// few non-empty lines, with terminal escape sequences and control characters removed.
+pub(crate) fn summarize_stderr_tail(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(strip_terminal_noise)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let keep_from = lines.len().saturating_sub(STARTUP_DETAIL_MAX_LINES);
+    let mut detail = lines.split_off(keep_from).join(" · ");
+    if detail.chars().count() > STARTUP_DETAIL_MAX_CHARS {
+        detail = detail.chars().take(STARTUP_DETAIL_MAX_CHARS).collect();
+        detail.push('…');
+    }
+    detail
+}
+
+/// Drops ANSI escape sequences and control characters from one line and trims it.
+fn strip_terminal_noise(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // CSI sequence: ESC [ parameters, ended by a byte in '@'..='~'.
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for seq_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&seq_ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
 }
 
 struct ClosedOnDrop(Arc<AtomicBool>);
@@ -765,14 +1024,21 @@ async fn handle_incoming_json(
                     guard.active_turn.as_ref().map(|t| t.tx.clone())
                 };
                 if let Some(tx) = turn_tx {
-                    let _ = tx.send(Ok(event)).await;
+                    let _ = tx.send(Ok(TurnItem::Event(event))).await;
                 }
             }
             return;
         }
 
-        // If the external agent sends a client-bound JSON-RPC request (with an `id`), return
-        // standard JSON-RPC Method Not Found (-32601) so the agent never deadlocks.
+        if method == "session/request_permission"
+            && let Some(req_id) = obj.get("id")
+        {
+            handle_permission_request(req_id, obj.get("params"), state, stdin).await;
+            return;
+        }
+
+        // If the external agent sends any other client-bound JSON-RPC request (with an `id`),
+        // return standard JSON-RPC Method Not Found (-32601) so the agent never deadlocks.
         if let Some(req_id) = obj.get("id") {
             let reply = json!({
                 "jsonrpc": "2.0",
@@ -808,6 +1074,8 @@ async fn handle_incoming_json(
                 .as_ref()
                 .is_some_and(|t| t.request_id == resp_id)
             {
+                // The agent ended the turn, so it is no longer waiting on any question.
+                guard.pending_permissions.clear();
                 guard.active_turn.take()
             } else {
                 None
@@ -827,7 +1095,9 @@ async fn handle_incoming_json(
                     );
                     let _ = turn
                         .tx
-                        .send(Ok(AgentEvent::TurnCompleted { stop_reason }))
+                        .send(Ok(TurnItem::Event(AgentEvent::TurnCompleted {
+                            stop_reason,
+                        })))
                         .await;
                 }
             }
@@ -852,13 +1122,62 @@ async fn handle_incoming_json(
     }
 }
 
+/// Hands a `session/request_permission` request to whoever consumes the active turn, or
+/// declines it at once when nobody can be asked: no turn is running, the request is unusable,
+/// or too many are already waiting.
+async fn handle_permission_request(
+    rpc_id: &Value,
+    params: Option<&Value>,
+    state: &Arc<Mutex<ReaderState>>,
+    stdin: &Arc<Mutex<Option<ChildStdin>>>,
+) {
+    let queued = {
+        let mut guard = state.lock().await;
+        let turn_tx = guard.active_turn.as_ref().map(|turn| turn.tx.clone());
+        let has_room = guard.pending_permissions.len() < MAX_PENDING_PERMISSIONS;
+        let usable_id = rpc_id.is_u64() || rpc_id.is_i64() || rpc_id.is_string();
+        match (turn_tx, params) {
+            (Some(tx), Some(params)) if has_room && usable_id => {
+                guard.next_permission = guard.next_permission.saturating_add(1);
+                let request_id = format!("perm-{}", guard.next_permission);
+                parse_permission_request(params, request_id).map(|request| {
+                    guard.pending_permissions.insert(
+                        request.request_id.clone(),
+                        PendingPermission {
+                            rpc_id: rpc_id.clone(),
+                            option_ids: request
+                                .options
+                                .iter()
+                                .map(|option| option.option_id.clone())
+                                .collect(),
+                        },
+                    );
+                    (tx, request)
+                })
+            }
+            _ => None,
+        }
+    };
+
+    let Some((tx, request)) = queued else {
+        let _ = write_permission_result(stdin, rpc_id, &PermissionDecision::Cancelled).await;
+        return;
+    };
+    let request_id = request.request_id.clone();
+    if tx.send(Ok(TurnItem::Permission(request))).await.is_err() {
+        // The turn's consumer is gone, so nobody will ever answer.
+        let _ = answer_permission(state, stdin, &request_id, &PermissionDecision::Cancelled).await;
+    }
+}
+
 async fn take_all_waiters(
     state: &Arc<Mutex<ReaderState>>,
 ) -> (
-    Option<mpsc::Sender<Result<AgentEvent, AcpError>>>,
+    Option<mpsc::Sender<Result<TurnItem, AcpError>>>,
     Vec<oneshot::Sender<Result<Value, AcpError>>>,
 ) {
     let mut guard = state.lock().await;
+    guard.pending_permissions.clear();
     let turn_tx = guard.active_turn.take().map(|t| t.tx);
     let rpcs: Vec<_> = std::mem::take(&mut guard.pending_rpc)
         .into_values()

@@ -7,7 +7,8 @@ use rune::{
 };
 
 use crate::chat::{
-    ChatAgentProfile, ChatPaneState, ChatPreviewKey, ChatThreadSummary, ChatToolCallRecord,
+    ChatAgentProfile, ChatAgentStatus, ChatPaneState, ChatPermissionPrompt, ChatPreviewKey,
+    ChatThreadSummary, ChatToolCallRecord,
     ChatToolCallStatus, ChatTurn, ChatTurnStatus, RenderFramePreviewRef, StepRenderKeys,
     compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
 };
@@ -34,11 +35,15 @@ pub(crate) trait ChatHost: 'static {
     fn chat_preview_failed(&self, key: &ChatPreviewKey) -> bool;
 
     fn chat_select_profile(&mut self, profile: ChatAgentProfile);
+    fn chat_recheck_agent(&mut self);
+    fn chat_install_agent(&mut self);
     fn chat_select_thread(&mut self, thread_id: String);
     fn chat_start_new_thread(&mut self);
     fn chat_toggle_step(&mut self, step_expand_key: String);
     fn chat_submit_prompt(&mut self);
     fn chat_cancel_turn(&mut self);
+    /// Answers the permission question on screen with its option at `option_index`.
+    fn chat_answer_permission(&mut self, option_index: usize);
 }
 
 /// Renders the full ACP Chat Pane body (active agent & Skill badges, persisted `.zonda/chats/`
@@ -68,7 +73,6 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
                 .px(12.0)
                 .py(8.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
@@ -169,26 +173,153 @@ pub(crate) fn view_acp_chat_composer<S: ChatHost>(s: &S) -> El {
             s.chat_submit_prompt();
         });
 
-    el().key("slot-chat-composer")
+    let bar = row()
+        .key("chat-composer-bar")
         .w_full()
         .min_w(0.0)
-        .px(16.0)
-        .pb(14.0)
+        .h(40.0)
+        .pl(12.0)
+        .pr(6.0)
+        .fill(t.bg_surface)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(input)
+        .child(action_btn);
+
+    // A question from the agent sits on the composer, where it cannot scroll out of view.
+    match chat.current_permission() {
+        Some(prompt) => col()
+            .key("slot-chat-composer")
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .pb(14.0)
+            .gap(8.0)
+            .child(view_permission_prompt(s, prompt))
+            .child(bar),
+        None => el()
+            .key("slot-chat-composer")
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .pb(14.0)
+            .child(bar),
+    }
+}
+
+/// The agent's question: what it wants to do, and one button per answer it offered, in the
+/// agent's order. Nothing happens until one is pressed.
+fn view_permission_prompt<S: ChatHost>(s: &S, prompt: &ChatPermissionPrompt) -> El {
+    let t = s.chat_theme();
+    let catalog = s.chat_catalog();
+    let request = &prompt.request;
+
+    let mut args = FluentArgs::new();
+    args.set(
+        "agent",
+        catalog.lookup(s.chat_state().active_profile().label_key()),
+    );
+    let question = catalog.lookup_args("chat-permission-question", &args);
+    let action = request
+        .title
+        .clone()
+        .unwrap_or_else(|| catalog.lookup("chat-permission-unnamed-action"));
+
+    let primary_index = request.primary_option_index();
+    let mut options = row()
+        .key("chat-permission-options")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(6.0);
+    for (index, option) in request.options.iter().enumerate() {
+        let agent_worded = request.uses_agent_wording(option);
+        let label = if agent_worded {
+            option.name.clone()
+        } else {
+            catalog.lookup(option.kind.label_key())
+        };
+        // Only the agent knows what a standing answer covers, so its words are the tooltip.
+        let tooltip = if option.kind.is_standing() && !agent_worded && !option.name.is_empty() {
+            option.name.clone()
+        } else {
+            catalog.lookup(option.kind.tooltip_key())
+        };
+        let is_primary = primary_index == Some(index);
+        options = options.child(
+            el().key(format!("chat-permission-option-{index}"))
+                .role("button")
+                .label(label.clone())
+                .help(tooltip)
+                .focusable(true)
+                .h(26.0)
+                .px(10.0)
+                .fill(if is_primary {
+                    t.accent_amber
+                } else {
+                    t.bg_surface_raised
+                })
+                .hover_fill(if is_primary {
+                    t.accent_amber_hover
+                } else {
+                    t.bg_surface_hover
+                })
+                .center()
+                .motion(Spring::NONE)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    tx.instant();
+                    s.chat_answer_permission(index);
+                })
+                .child(
+                    text(label)
+                        .font(DirectionCTheme::sans(
+                            11.5,
+                            if is_primary { 600.0 } else { 500.0 },
+                        ))
+                        .color(if is_primary {
+                            t.accent_amber_ink
+                        } else {
+                            t.text_primary
+                        }),
+                ),
+        );
+    }
+
+    col()
+        .key("chat-permission-prompt")
+        .label(question.clone())
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(t.accent_amber_soft)
         .child(
-            row()
-                .key("chat-composer-bar")
+            col()
                 .w_full()
                 .min_w(0.0)
-                .h(40.0)
-                .pl(12.0)
-                .pr(6.0)
-                .fill(t.bg_surface)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(input)
-                .child(action_btn),
+                .gap(2.0)
+                .child(
+                    text(question)
+                        .key("chat-permission-question")
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap()
+                        .font(DirectionCTheme::sans(11.5, 600.0).lh(16.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(action)
+                        .key("chat-permission-action")
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap()
+                        .font(DirectionCTheme::sans(12.0, 400.0).lh(17.0))
+                        .color(t.text_primary),
+                ),
         )
+        .child(options)
 }
 
 /// Two quiet lines above the conversation: which agent answers (the one real choice here), and
@@ -257,7 +388,9 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
         );
     }
 
-    let agent_row = row()
+    let agent_status = chat.agent_status(active_profile);
+
+    let mut agent_row = row()
         .key("chat-agent-row")
         .w_full()
         .min_w(0.0)
@@ -273,6 +406,17 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
                 .color(t.text_muted),
         )
         .child(profile_switcher);
+    // One word beside the choice says whether the chosen agent can be reached.
+    if let Some(status) = agent_status {
+        agent_row = agent_row.child(
+            text(catalog.lookup(status.label_key()))
+                .key(format!("chat-agent-status-{}", status.as_key_str()))
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(agent_status_color(status, t)),
+        );
+    }
 
     // Skills read as a two-column list of names under the same label gutter as the agent row.
     let skills_label = catalog.lookup("chat-skills-label");
@@ -327,10 +471,153 @@ fn view_context_bar<S: ChatHost>(s: &S) -> El {
         .min_w(0.0)
         .gap(6.0)
         .child(agent_row);
+    if let Some(help) = agent_status.and_then(|status| {
+        view_agent_problem::<S>(
+            t,
+            catalog,
+            &catalog.lookup(active_profile.label_key()),
+            status,
+            CONTEXT_LABEL_W,
+        )
+    }) {
+        bar = bar.child(help);
+    }
     if !skills.is_empty() {
         bar = bar.child(skills_col);
     }
     bar
+}
+
+/// What is going on with the chosen agent and what to do about it, under the same label gutter
+/// as the agent row: a sentence, then "install" where Zonda can install the agent and "check
+/// again" unless an install is running. `None` when the agent is ready or being checked.
+fn view_agent_problem<S: ChatHost>(
+    t: DirectionCTheme,
+    catalog: &I18nCatalog,
+    agent_name: &str,
+    status: &ChatAgentStatus,
+    label_gutter: f32,
+) -> Option<El> {
+    let mut args = FluentArgs::new();
+    args.set("agent", agent_name.to_string());
+    let sentence_key = match status {
+        ChatAgentStatus::Checking | ChatAgentStatus::Ready => return None,
+        ChatAgentStatus::NotInstalled { program, package } => {
+            args.set("program", program.clone());
+            match package {
+                Some(package) => {
+                    args.set("package", package.clone());
+                    "chat-agent-status-installable-help"
+                }
+                None => "chat-agent-status-not-installed-help",
+            }
+        }
+        ChatAgentStatus::Failed { reason } => {
+            args.set("reason", reason.clone());
+            "chat-agent-status-failed-help"
+        }
+        ChatAgentStatus::Installing => "chat-agent-status-installing-help",
+        ChatAgentStatus::NpmMissing => "chat-agent-status-npm-missing-help",
+        ChatAgentStatus::InstallFailed { reason } => {
+            args.set("reason", reason.clone());
+            "chat-agent-status-install-failed-help"
+        }
+    };
+
+    let mut actions = row()
+        .key("chat-agent-problem-actions")
+        .items_center()
+        .gap(6.0);
+    if status.offers_install() {
+        actions = actions.child(agent_action_button::<S>(
+            t,
+            "chat-agent-install-btn",
+            catalog.lookup("chat-agent-install"),
+            catalog.lookup("chat-agent-install-tooltip"),
+            S::chat_install_agent,
+        ));
+    }
+    let installing = matches!(status, ChatAgentStatus::Installing);
+    if !installing {
+        actions = actions.child(agent_action_button::<S>(
+            t,
+            "chat-agent-recheck-btn",
+            catalog.lookup("chat-agent-recheck"),
+            catalog.lookup("chat-agent-recheck-tooltip"),
+            S::chat_recheck_agent,
+        ));
+    }
+
+    let mut detail = col()
+        .key("chat-agent-problem-detail")
+        .grow(1.0)
+        .min_w(0.0)
+        .items_start()
+        .gap(6.0)
+        .child(
+            text(catalog.lookup_args(sentence_key, &args))
+                .key("chat-agent-problem-text")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                .color(t.text_secondary),
+        );
+    if !installing {
+        detail = detail.child(actions);
+    }
+
+    Some(
+        row()
+            .key("chat-agent-problem")
+            .w_full()
+            .min_w(0.0)
+            .items_start()
+            .gap(10.0)
+            .child(el().w(label_gutter).a11y_hidden())
+            .child(detail),
+    )
+}
+
+/// A quiet button under the agent's status sentence.
+fn agent_action_button<S: ChatHost>(
+    t: DirectionCTheme,
+    key: &'static str,
+    label: String,
+    tooltip: String,
+    action: fn(&mut S),
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.clone())
+        .help(tooltip)
+        .focusable(true)
+        .h(24.0)
+        .px(8.0)
+        .fill(t.bg_surface_raised)
+        .hover_fill(t.bg_surface_hover)
+        .center()
+        .motion(Spring::NONE)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            action(s);
+        })
+        .child(
+            text(label)
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(t.text_primary),
+        )
+}
+
+fn agent_status_color(status: &ChatAgentStatus, t: DirectionCTheme) -> Color {
+    match status {
+        ChatAgentStatus::Checking | ChatAgentStatus::Installing => t.text_muted,
+        ChatAgentStatus::Ready => t.status_ok,
+        ChatAgentStatus::NotInstalled { .. }
+        | ChatAgentStatus::Failed { .. }
+        | ChatAgentStatus::NpmMissing
+        | ChatAgentStatus::InstallFailed { .. } => t.status_error,
+    }
 }
 
 /// Thread switcher: one flat row of threads with "new thread" at its end. Absent until a first
@@ -859,7 +1146,6 @@ fn view_preview_card<S: ChatHost>(
         el().key(format!("chat-preview-error-{safe_step_id}-{preview_idx}"))
             .size(PREVIEW_THUMB_W, 44.0)
             .fill(t.status_error_soft)
-            .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
             .center()
             .child(
                 text(unavailable)

@@ -26,6 +26,8 @@ const MAX_THUMB_HEIGHT: u32 = 240;
 const MAX_FORMATTED_PAYLOAD_BYTES: usize = 4_096;
 const MAX_STEPS_PER_TURN: usize = 512;
 const MAX_KEY_PART_BYTES: usize = 64;
+/// Most permission questions kept waiting at once, across all threads.
+const MAX_PENDING_PERMISSIONS: usize = 64;
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IHDR_TAG: [u8; 4] = *b"IHDR";
@@ -71,6 +73,168 @@ impl ChatAgentProfile {
             Self::Mock => "chat-agent-mock",
         }
     }
+}
+
+/// Whether an agent can be reached, as last found by launching it and completing the same
+/// handshake a prompt would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatAgentStatus {
+    /// A check is in flight.
+    Checking,
+    /// The agent launched and answered.
+    Ready,
+    /// The program Zonda launches for this agent was not found. `package` is the npm release
+    /// Zonda can install to provide it, when it knows one.
+    NotInstalled {
+        program: String,
+        package: Option<String>,
+    },
+    /// The agent is installed but did not start; `reason` is what it reported.
+    Failed { reason: String },
+    /// Zonda is downloading the agent into its own folder.
+    Installing,
+    /// Installing needs npm, which is not on this machine.
+    NpmMissing,
+    /// The install was attempted and did not succeed; `reason` is why.
+    InstallFailed { reason: String },
+}
+
+impl ChatAgentStatus {
+    /// Fluent key of the one-word status shown beside the agent choice.
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::Checking => "chat-agent-status-checking",
+            Self::Ready => "chat-agent-status-ready",
+            Self::NotInstalled { .. } => "chat-agent-status-not-installed",
+            Self::Failed { .. } => "chat-agent-status-failed",
+            Self::Installing => "chat-agent-status-installing",
+            Self::NpmMissing => "chat-agent-status-npm-missing",
+            Self::InstallFailed { .. } => "chat-agent-status-install-failed",
+        }
+    }
+
+    /// Stable element-key fragment for this state.
+    pub fn as_key_str(&self) -> &'static str {
+        match self {
+            Self::Checking => "checking",
+            Self::Ready => "ready",
+            Self::NotInstalled { .. } => "not-installed",
+            Self::Failed { .. } => "failed",
+            Self::Installing => "installing",
+            Self::NpmMissing => "npm-missing",
+            Self::InstallFailed { .. } => "install-failed",
+        }
+    }
+
+    /// Whether Zonda can offer to install the agent from this state.
+    pub fn offers_install(&self) -> bool {
+        match self {
+            Self::NotInstalled { package, .. } => package.is_some(),
+            Self::NpmMissing | Self::InstallFailed { .. } => true,
+            Self::Checking | Self::Ready | Self::Failed { .. } | Self::Installing => false,
+        }
+    }
+}
+
+/// What choosing a permission option means, as the agent declared it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatPermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+impl ChatPermissionOptionKind {
+    /// Fluent key of the button label for this kind of answer.
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::AllowOnce => "chat-permission-allow-once",
+            Self::AllowAlways => "chat-permission-allow-always",
+            Self::RejectOnce => "chat-permission-reject-once",
+            Self::RejectAlways => "chat-permission-reject-always",
+        }
+    }
+
+    pub fn is_allow(&self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+
+    /// Whether the answer also covers later requests. What exactly it covers is the agent's
+    /// to say, so its own wording is the tooltip of such an option.
+    pub fn is_standing(&self) -> bool {
+        matches!(self, Self::AllowAlways | Self::RejectAlways)
+    }
+
+    /// Fluent key of the sentence saying what this kind of answer does.
+    pub fn tooltip_key(&self) -> &'static str {
+        match self {
+            Self::AllowOnce => "chat-permission-allow-once-tooltip",
+            Self::AllowAlways => "chat-permission-allow-always-tooltip",
+            Self::RejectOnce => "chat-permission-reject-once-tooltip",
+            Self::RejectAlways => "chat-permission-reject-always-tooltip",
+        }
+    }
+}
+
+/// One answer an agent offers to its own permission question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPermissionOption {
+    pub option_id: String,
+    /// The agent's own wording, shown only when two options share a kind.
+    pub name: String,
+    pub kind: ChatPermissionOptionKind,
+}
+
+/// An agent asking whether it may run a tool, as streamed by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPermissionRequest {
+    pub request_id: String,
+    pub tool_call_id: String,
+    /// What the agent wants to do, in its own words, when it said.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub options: Vec<ChatPermissionOption>,
+}
+
+impl ChatPermissionRequest {
+    /// The option to draw as the primary action: the first "allow once", unless the agent
+    /// listed a refusal before any approval. Order is how an agent says which answer it
+    /// would open on, and a request it opens on "no" gets no highlighted "yes".
+    pub fn primary_option_index(&self) -> Option<usize> {
+        let leads_with_allow = self.options.first().is_some_and(|first| first.kind.is_allow());
+        if !leads_with_allow {
+            return None;
+        }
+        self.options
+            .iter()
+            .position(|option| option.kind == ChatPermissionOptionKind::AllowOnce)
+    }
+
+    /// Whether `option` is labelled with the agent's wording instead of Zonda's: only when
+    /// another option of the same kind would otherwise carry the same label.
+    pub fn uses_agent_wording(&self, option: &ChatPermissionOption) -> bool {
+        !option.name.is_empty()
+            && self
+                .options
+                .iter()
+                .filter(|other| other.kind == option.kind)
+                .count()
+                > 1
+    }
+}
+
+/// A permission question waiting for the person, and the turn it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPermissionPrompt {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub request: ChatPermissionRequest,
 }
 
 /// Lifecycle state of an agent tool-call step.
@@ -890,6 +1054,9 @@ pub struct ChatPaneState {
     last_sequences: HashMap<(String, String), u64>,
     cancel_requested: bool,
     chat_error: Option<String>,
+    agent_status: HashMap<ChatAgentProfile, ChatAgentStatus>,
+    /// Questions agents are waiting on, oldest first.
+    pending_permissions: Vec<ChatPermissionPrompt>,
     revision: u64,
 }
 
@@ -905,6 +1072,8 @@ impl ChatPaneState {
             last_sequences: HashMap::new(),
             cancel_requested: false,
             chat_error: None,
+            agent_status: HashMap::new(),
+            pending_permissions: Vec::new(),
             revision: 0,
         }
     }
@@ -931,6 +1100,104 @@ impl ChatPaneState {
             thread.profile = profile;
         }
         self.bump_revision();
+    }
+
+    /// Last known reachability of `profile`; `None` until it has been checked.
+    pub fn agent_status(&self, profile: ChatAgentProfile) -> Option<&ChatAgentStatus> {
+        self.agent_status.get(&profile)
+    }
+
+    pub fn set_agent_status(&mut self, profile: ChatAgentProfile, status: ChatAgentStatus) {
+        self.agent_status.insert(profile, status);
+        self.bump_revision();
+    }
+
+    /// Marks `profile` as being checked and returns true when a check should be sent. A check
+    /// or an install already in flight is never interrupted; a ready agent is re-checked only
+    /// when `force` is set. The mock agent is a test double shipped with Zonda and is never
+    /// checked.
+    pub fn begin_agent_check(&mut self, profile: ChatAgentProfile, force: bool) -> bool {
+        if profile == ChatAgentProfile::Mock {
+            return false;
+        }
+        match self.agent_status.get(&profile) {
+            Some(ChatAgentStatus::Checking | ChatAgentStatus::Installing) => return false,
+            Some(ChatAgentStatus::Ready) if !force => return false,
+            _ => {}
+        }
+        self.set_agent_status(profile, ChatAgentStatus::Checking);
+        true
+    }
+
+    /// Marks `profile` as being installed and returns true when an install should be sent:
+    /// only from a state that offers one (see [`ChatAgentStatus::offers_install`]).
+    pub fn begin_agent_install(&mut self, profile: ChatAgentProfile) -> bool {
+        let offered = self
+            .agent_status
+            .get(&profile)
+            .is_some_and(ChatAgentStatus::offers_install);
+        if !offered {
+            return false;
+        }
+        self.set_agent_status(profile, ChatAgentStatus::Installing);
+        true
+    }
+
+    /// The oldest question the agent of the thread on screen is waiting on.
+    pub fn current_permission(&self) -> Option<&ChatPermissionPrompt> {
+        let thread_id = self.active_thread.as_ref().map(|t| t.id.as_str())?;
+        self.pending_permissions
+            .iter()
+            .find(|prompt| prompt.thread_id == thread_id)
+    }
+
+    /// Queues a question an agent is waiting on. Returns false for one already queued, or
+    /// when too many are waiting.
+    pub fn push_permission_request(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        request: ChatPermissionRequest,
+    ) -> bool {
+        let known = self.pending_permissions.iter().any(|prompt| {
+            prompt.thread_id == thread_id && prompt.request.request_id == request.request_id
+        });
+        if known || self.pending_permissions.len() >= MAX_PENDING_PERMISSIONS {
+            return false;
+        }
+        self.pending_permissions.push(ChatPermissionPrompt {
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            request,
+        });
+        self.bump_revision();
+        true
+    }
+
+    /// Removes a question once it has been answered, returning it.
+    pub fn take_permission(
+        &mut self,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Option<ChatPermissionPrompt> {
+        let index = self.pending_permissions.iter().position(|prompt| {
+            prompt.thread_id == thread_id && prompt.request.request_id == request_id
+        })?;
+        let prompt = self.pending_permissions.remove(index);
+        self.bump_revision();
+        Some(prompt)
+    }
+
+    /// Drops every question of `thread_id`, or only those of `turn_id` when given: a turn
+    /// that has ended or been cancelled is no longer waiting on anything.
+    pub fn clear_permissions(&mut self, thread_id: &str, turn_id: Option<&str>) {
+        let before = self.pending_permissions.len();
+        self.pending_permissions.retain(|prompt| {
+            prompt.thread_id != thread_id || turn_id.is_some_and(|turn| prompt.turn_id != turn)
+        });
+        if self.pending_permissions.len() != before {
+            self.bump_revision();
+        }
     }
 
     pub fn preferred_thread_id(&self) -> Option<&str> {
@@ -988,6 +1255,7 @@ impl ChatPaneState {
         self.active_skills.clear();
         self.expanded_steps.clear();
         self.last_sequences.clear();
+        self.pending_permissions.clear();
         self.cancel_requested = false;
         self.chat_error = None;
         self.bump_revision();
@@ -998,6 +1266,7 @@ impl ChatPaneState {
     pub(crate) fn mark_disconnected(&mut self, reason: Option<String>) {
         self.cancel_requested = false;
         self.last_sequences.clear();
+        self.pending_permissions.clear();
         if let Some(thread) = self.active_thread.as_mut() {
             for turn in &mut thread.turns {
                 if turn.status == ChatTurnStatus::Running {
@@ -1101,6 +1370,14 @@ impl ChatPaneState {
         sequence: u64,
         event: ChatAgentEvent,
     ) -> bool {
+        // A turn that has ended is no longer waiting on any question, whichever thread is
+        // on screen.
+        if matches!(
+            event,
+            ChatAgentEvent::TurnCompleted { .. } | ChatAgentEvent::TurnFailed { .. }
+        ) {
+            self.clear_permissions(thread_id, Some(turn_id));
+        }
         let Some(thread) = self.active_thread.as_mut() else {
             return false;
         };
@@ -1648,6 +1925,358 @@ mod tests {
         assert_eq!(previews.len(), 1);
         assert_eq!(previews[0].deliverable_id.as_deref(), Some("deliv-1"));
         assert_eq!(previews[0].width, Some(120));
+    }
+
+    #[test]
+    fn agent_check_is_sent_once_and_repeated_only_when_it_could_change_the_answer() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::ClaudeCode);
+        let claude = ChatAgentProfile::ClaudeCode;
+        assert_eq!(state.agent_status(claude), None);
+
+        // First look: check, and show that a check is in flight.
+        assert!(state.begin_agent_check(claude, false));
+        assert_eq!(state.agent_status(claude), Some(&ChatAgentStatus::Checking));
+        // A check in flight is never doubled, even when forced.
+        assert!(!state.begin_agent_check(claude, false));
+        assert!(!state.begin_agent_check(claude, true));
+
+        // A ready agent is left alone unless the caller has reason to doubt it.
+        state.set_agent_status(claude, ChatAgentStatus::Ready);
+        assert!(!state.begin_agent_check(claude, false));
+        assert_eq!(state.agent_status(claude), Some(&ChatAgentStatus::Ready));
+        assert!(state.begin_agent_check(claude, true));
+        assert_eq!(state.agent_status(claude), Some(&ChatAgentStatus::Checking));
+
+        // A problem is re-checked whenever the agent is picked again: it may have been fixed.
+        for problem in [
+            ChatAgentStatus::NotInstalled {
+                program: "claude-agent-acp".to_string(),
+                package: None,
+            },
+            ChatAgentStatus::Failed {
+                reason: "exited".to_string(),
+            },
+        ] {
+            state.set_agent_status(claude, problem);
+            assert!(state.begin_agent_check(claude, false));
+        }
+
+        // Each agent keeps its own status.
+        assert_eq!(state.agent_status(ChatAgentProfile::Codex), None);
+        assert!(state.begin_agent_check(ChatAgentProfile::Codex, false));
+
+        // The mock agent ships with Zonda and is never checked.
+        assert!(!state.begin_agent_check(ChatAgentProfile::Mock, true));
+        assert_eq!(state.agent_status(ChatAgentProfile::Mock), None);
+    }
+
+    #[test]
+    fn agent_status_survives_a_project_switch_and_bumps_the_revision() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Codex);
+        let before = state.revision();
+        state.set_agent_status(ChatAgentProfile::Codex, ChatAgentStatus::Ready);
+        assert_ne!(state.revision(), before, "a status change must redraw the pane");
+
+        state.reset_for_project();
+        assert_eq!(
+            state.agent_status(ChatAgentProfile::Codex),
+            Some(&ChatAgentStatus::Ready),
+            "whether an agent is installed does not depend on the open project"
+        );
+    }
+
+    #[test]
+    fn an_install_starts_only_where_one_is_offered_and_is_not_interrupted() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Codex);
+        let codex = ChatAgentProfile::Codex;
+        let missing = |package: Option<&str>| ChatAgentStatus::NotInstalled {
+            program: "codex-acp".to_string(),
+            package: package.map(ToOwned::to_owned),
+        };
+
+        // Nothing is known yet, a check is running, the agent works, or it is installed but
+        // broken: none of these is a reason to download anything.
+        assert!(!state.begin_agent_install(codex));
+        for not_offered in [
+            ChatAgentStatus::Checking,
+            ChatAgentStatus::Ready,
+            ChatAgentStatus::Failed {
+                reason: "exited".to_string(),
+            },
+            missing(None),
+        ] {
+            state.set_agent_status(codex, not_offered.clone());
+            assert!(!state.begin_agent_install(codex), "{not_offered:?}");
+            assert_eq!(state.agent_status(codex), Some(&not_offered));
+        }
+
+        // A missing agent Zonda knows how to install, and an install worth retrying.
+        for offered in [
+            missing(Some("@agentclientprotocol/codex-acp@2.16.1")),
+            ChatAgentStatus::NpmMissing,
+            ChatAgentStatus::InstallFailed {
+                reason: "network down".to_string(),
+            },
+        ] {
+            state.set_agent_status(codex, offered);
+            assert!(state.begin_agent_install(codex));
+            assert_eq!(state.agent_status(codex), Some(&ChatAgentStatus::Installing));
+        }
+
+        // While it downloads, neither a second install nor a check gets in the way.
+        assert!(!state.begin_agent_install(codex));
+        assert!(!state.begin_agent_check(codex, true));
+        assert_eq!(state.agent_status(codex), Some(&ChatAgentStatus::Installing));
+    }
+
+    #[test]
+    fn every_status_has_its_own_key_and_label() {
+        let statuses = [
+            ChatAgentStatus::Checking,
+            ChatAgentStatus::Ready,
+            ChatAgentStatus::NotInstalled {
+                program: "gemini".to_string(),
+                package: None,
+            },
+            ChatAgentStatus::Failed {
+                reason: "exited".to_string(),
+            },
+            ChatAgentStatus::Installing,
+            ChatAgentStatus::NpmMissing,
+            ChatAgentStatus::InstallFailed {
+                reason: "network down".to_string(),
+            },
+        ];
+        let keys: HashSet<&str> = statuses.iter().map(ChatAgentStatus::as_key_str).collect();
+        let labels: HashSet<&str> = statuses.iter().map(ChatAgentStatus::label_key).collect();
+        assert_eq!(keys.len(), statuses.len());
+        assert_eq!(labels.len(), statuses.len());
+    }
+
+    fn empty_thread(id: &str) -> ChatThread {
+        ChatThread {
+            schema_version: 1,
+            id: id.to_string(),
+            project_dir: "/tmp/proj".to_string(),
+            profile: ChatAgentProfile::Mock,
+            title: None,
+            created_at: "2026-12-15T00:00:00Z".to_string(),
+            updated_at: "2026-12-15T00:00:00Z".to_string(),
+            turns: Vec::new(),
+        }
+    }
+
+    fn permission_request(request_id: &str) -> ChatPermissionRequest {
+        ChatPermissionRequest {
+            request_id: request_id.to_string(),
+            tool_call_id: "tc-1".to_string(),
+            title: Some("Write notes.txt".to_string()),
+            kind: Some("edit".to_string()),
+            options: vec![
+                ChatPermissionOption {
+                    option_id: "allow".to_string(),
+                    name: "Allow".to_string(),
+                    kind: ChatPermissionOptionKind::AllowOnce,
+                },
+                ChatPermissionOption {
+                    option_id: "reject".to_string(),
+                    name: "Reject".to_string(),
+                    kind: ChatPermissionOptionKind::RejectOnce,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn permission_questions_queue_per_thread_and_show_oldest_first() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        assert!(
+            state.push_permission_request("thread-1", "turn-1", permission_request("perm-1")),
+            "a question is kept even before its thread is on screen"
+        );
+        assert!(state.current_permission().is_none(), "no thread is on screen");
+
+        state.select_loaded_thread(empty_thread("thread-1"));
+        let before = state.revision();
+        assert!(state.push_permission_request("thread-1", "turn-1", permission_request("perm-2")));
+        assert_ne!(state.revision(), before, "a new question must redraw the pane");
+        assert!(
+            !state.push_permission_request("thread-1", "turn-1", permission_request("perm-2")),
+            "the same question is not queued twice"
+        );
+        assert!(state.push_permission_request("thread-2", "turn-1", permission_request("perm-1")));
+
+        let shown = state.current_permission().map(|p| p.request.request_id.clone());
+        assert_eq!(shown.as_deref(), Some("perm-1"));
+        assert!(state.take_permission("thread-1", "perm-1").is_some());
+        assert!(state.take_permission("thread-1", "perm-1").is_none());
+        let shown = state.current_permission().map(|p| p.request.request_id.clone());
+        assert_eq!(shown.as_deref(), Some("perm-2"));
+
+        // The other thread's question is its own, and appears when that thread is opened.
+        assert!(state.take_permission("thread-1", "perm-2").is_some());
+        assert!(state.current_permission().is_none());
+        state.select_loaded_thread(empty_thread("thread-2"));
+        assert_eq!(
+            state.current_permission().map(|p| p.thread_id.as_str()),
+            Some("thread-2")
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ends_or_a_lost_daemon_leaves_no_question_open() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        state.select_loaded_thread(empty_thread("thread-1"));
+        state.push_permission_request("thread-1", "turn-1", permission_request("perm-1"));
+        state.push_permission_request("thread-2", "turn-7", permission_request("perm-1"));
+
+        // A turn ending on a thread that is not on screen still closes its question.
+        state.apply_agent_event(
+            "thread-2",
+            "turn-7",
+            1,
+            ChatAgentEvent::TurnFailed {
+                error: "agent exited".to_string(),
+            },
+        );
+        state.apply_agent_event(
+            "thread-1",
+            "turn-0",
+            1,
+            ChatAgentEvent::TurnCompleted {
+                stop_reason: ChatStopReason::EndTurn,
+            },
+        );
+        assert!(
+            state.current_permission().is_some(),
+            "another turn ending does not close this turn's question"
+        );
+        state.apply_agent_event(
+            "thread-1",
+            "turn-1",
+            1,
+            ChatAgentEvent::TurnCompleted {
+                stop_reason: ChatStopReason::Cancelled,
+            },
+        );
+        assert!(state.current_permission().is_none());
+        state.select_loaded_thread(empty_thread("thread-2"));
+        assert!(state.current_permission().is_none());
+
+        state.push_permission_request("thread-2", "turn-8", permission_request("perm-2"));
+        state.clear_permissions("thread-2", None);
+        assert!(state.current_permission().is_none(), "cancelling clears the thread");
+
+        state.push_permission_request("thread-2", "turn-9", permission_request("perm-3"));
+        state.mark_disconnected(None);
+        assert!(state.current_permission().is_none());
+
+        state.push_permission_request("thread-2", "turn-9", permission_request("perm-4"));
+        state.reset_for_project();
+        state.select_loaded_thread(empty_thread("thread-2"));
+        assert!(state.current_permission().is_none());
+    }
+
+    #[test]
+    fn an_option_keeps_zondas_label_unless_two_share_a_kind() {
+        let mut request = permission_request("perm-1");
+        assert!(request.options.iter().all(|o| !request.uses_agent_wording(o)));
+
+        request.options.push(ChatPermissionOption {
+            option_id: "allow_edits".to_string(),
+            name: "Yes, and accept edits".to_string(),
+            kind: ChatPermissionOptionKind::AllowOnce,
+        });
+        request.options.push(ChatPermissionOption {
+            option_id: "unnamed".to_string(),
+            name: String::new(),
+            kind: ChatPermissionOptionKind::AllowOnce,
+        });
+        let wording: Vec<bool> = request
+            .options
+            .iter()
+            .map(|o| request.uses_agent_wording(o))
+            .collect();
+        assert_eq!(
+            wording,
+            [true, false, true, false],
+            "shared kinds use the agent's words; an unnamed option falls back to Zonda's"
+        );
+
+        let kinds = [
+            ChatPermissionOptionKind::AllowOnce,
+            ChatPermissionOptionKind::AllowAlways,
+            ChatPermissionOptionKind::RejectOnce,
+            ChatPermissionOptionKind::RejectAlways,
+        ];
+        let labels: HashSet<_> = kinds.iter().map(ChatPermissionOptionKind::label_key).collect();
+        let tooltips: HashSet<_> = kinds
+            .iter()
+            .map(ChatPermissionOptionKind::tooltip_key)
+            .collect();
+        assert_eq!(labels.len(), kinds.len());
+        assert_eq!(tooltips.len(), kinds.len());
+    }
+
+    #[test]
+    fn the_primary_answer_is_allow_once_unless_the_agent_leads_with_a_refusal() {
+        let option = |id: &str, kind| ChatPermissionOption {
+            option_id: id.to_string(),
+            name: id.to_string(),
+            kind,
+        };
+        let mut request = permission_request("perm-1");
+        assert_eq!(request.primary_option_index(), Some(0));
+
+        request.options = vec![
+            option("always", ChatPermissionOptionKind::AllowAlways),
+            option("once", ChatPermissionOptionKind::AllowOnce),
+            option("no", ChatPermissionOptionKind::RejectOnce),
+        ];
+        assert_eq!(request.primary_option_index(), Some(1));
+
+        request.options = vec![
+            option("no", ChatPermissionOptionKind::RejectOnce),
+            option("once", ChatPermissionOptionKind::AllowOnce),
+        ];
+        assert_eq!(
+            request.primary_option_index(),
+            None,
+            "an agent that opens on \"no\" gets no highlighted \"yes\""
+        );
+
+        request.options = vec![option("always", ChatPermissionOptionKind::AllowAlways)];
+        assert_eq!(request.primary_option_index(), None);
+        request.options.clear();
+        assert_eq!(request.primary_option_index(), None);
+    }
+
+    #[test]
+    fn a_permission_request_from_the_daemon_decodes_with_and_without_a_title() {
+        let full: ChatPermissionRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "perm-1",
+            "tool_call_id": "tc-1",
+            "title": "Write notes.txt",
+            "kind": "edit",
+            "options": [
+                { "option_id": "allow", "name": "Allow", "kind": "allow_once" },
+                { "option_id": "never", "name": "Never", "kind": "reject_always" }
+            ]
+        }))
+        .expect("decode full request");
+        assert_eq!(full.title.as_deref(), Some("Write notes.txt"));
+        assert_eq!(
+            full.options.last().map(|o| o.kind),
+            Some(ChatPermissionOptionKind::RejectAlways)
+        );
+
+        let bare: ChatPermissionRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "perm-2",
+            "tool_call_id": "tc-2",
+            "options": [{ "option_id": "allow", "name": "Allow", "kind": "allow_once" }]
+        }))
+        .expect("decode request without title or kind");
+        assert!(bare.title.is_none() && bare.kind.is_none());
     }
 
     #[test]

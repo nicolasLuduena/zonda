@@ -9,7 +9,7 @@ Finished examples to copy from:
 - `crates/zonda-ui/src/theme.rs`: every colour, each with one meaning.
 - `crates/zonda-ui/src/deliverables_view.rs`: a sidebar panel (input, buttons, list rows, plain-text kind label, empty state).
 - `crates/zonda-ui/src/chat_view.rs`: segmented choices, quiet buttons, a banner, a composer.
-- `crates/zonda-ui/src/shell.rs`, `view_resource_sections` and `view_slide_strip`: section rows and list rows with a selection edge.
+- `crates/zonda-ui/src/shell.rs`, `view_resource_sections` and `view_slide_strip`: section rows and list rows.
 
 To see a change without opening the app, use `scripts/ui-snap.sh` (see the header of that file).
 
@@ -47,7 +47,7 @@ Each accent has a `_soft` variant, an opaque tint used only as a banner fill.
 - No box that only groups. A fill is allowed on inputs, buttons, the selected row, banners,
   thumbnails and media wells, and the panel of a drawer or dialog. Group with spacing instead.
 - Borders are `border_sides` hairlines in `border_subtle` that separate two regions (a header
-  from its body, a drawer from the page), plus the two 2px edges below. No full outline, except
+  from its body, a drawer from the page), plus the tab edge below. No full outline, except
   around a colour swatch or thumbnail.
 - A filled child paints over its parent's border. When a row of filled children sits on a
   hairline, each child draws its own share of it (see the chat tabs).
@@ -66,13 +66,17 @@ Buttons never have a border and never a tinted `_soft` fill.
 | Segment or toggle, unselected | the parent's background | `bg_surface_hover` | `text_secondary` |
 
 - Inputs are a `bg_input` well with no border on `bg_surface`, and a `bg_surface` well on `bg_canvas`.
-- List rows: the selected row is `bg_surface_raised` with a 2px `accent_amber` left edge.
-  Unselected rows carry the same edge in the parent's background so text does not shift.
+- List rows: the selected row is `bg_surface_raised`, and that fill is the whole selection
+  mark. No coloured stripe down the left of a row, a card or a banner.
 - Tabs: the selected tab has a 2px `accent_amber` bottom edge.
 - Badges, pills and chips that only label something are plain text in the meaning colour. No
   fill, no border, no leading dot.
-- Banners: a `_soft` fill with a 2px left edge in the status colour (`status_error`, `status_ok`,
-  or `accent_amber` for a warning). Banner text is `text_primary`.
+- Banners: a `_soft` fill in the status colour (`status_error_soft`, `status_ok_soft`, or
+  `accent_amber_soft` for a warning). Banner text is `text_primary`.
+- A question from the agent ("Allow Claude Code to do this?") is an `accent_amber_soft` banner
+  on the chat composer, the one banner that holds buttons. Its answers keep the agent's order.
+  The first `Allow` is the primary button, unless the agent lists a refusal first: that is how
+  an agent marks a risky request, and then no answer is highlighted.
 - A meter or progress bar is a neutral track with a fill in the meaning colour.
 
 ## Type and spacing
@@ -91,6 +95,10 @@ Buttons never have a border and never a tinted `_soft` fill.
   sits in. If the removed text named a region, keep it as that region's `.label(…)` for
   assistive technology.
 - A healthy state says nothing. Status earns visible text only when the user can act on it.
+  The exception is the chat agent: one word beside the choice says whether it can be reached
+  (`Connecting…`, `Ready`, `Not installed`, `Installing…`, `Not responding`), because picking
+  an agent starts a program that may not be there. A missing agent offers `Install`; nothing is
+  downloaded until that is pressed.
 - Empty states are one plain sentence saying what is missing and what to do.
 - Tooltips say what the control does in the user's terms. No `zondad`, `ACP`, `transaction` or
   refresh rates.

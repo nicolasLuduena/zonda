@@ -50,8 +50,8 @@ use crate::commands::{CommandRegistry, CommandRegistryResponse, SearchableProjec
 use crate::context::assemble_project_session_context;
 use crate::discovery::{
     DAEMON_PROTOCOL_VERSION, DiscoveryInfo, InstanceLock, ensure_runtime_dir_0700,
-    generate_bearer_token, remove_discovery_if_owned, resolve_config_dir, resolve_projects_dir,
-    write_discovery_atomic,
+    generate_bearer_token, remove_discovery_if_owned, resolve_agents_dir, resolve_config_dir,
+    resolve_projects_dir, write_discovery_atomic,
 };
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
@@ -59,7 +59,9 @@ use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
+    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
+    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
@@ -678,7 +680,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     initial_plugins.insert((key_cfg, None), registry);
                 }
 
-                let chats = Arc::new(ChatManager::with_mcp_security(security.clone()));
+                let mut chat_manager = ChatManager::with_mcp_security(security.clone());
+                if let Ok(agents_dir) = resolve_agents_dir(thread_cfg_dir.clone()) {
+                    chat_manager = chat_manager.with_agents_dir(agents_dir);
+                }
+                let chats = Arc::new(chat_manager);
                 let chats_for_shutdown = Arc::clone(&chats);
                 let exports = Arc::new(ExportJobManager::new());
                 let exports_for_shutdown = Arc::clone(&exports);
@@ -778,6 +784,9 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/prompt", post(handle_chat_prompt))
                     .route("/v1/chats/cancel", post(handle_chat_cancel))
                     .route("/v1/chats/close", post(handle_chat_close))
+                    .route("/v1/chats/agent-status", post(handle_chat_agent_status))
+                    .route("/v1/chats/agent-install", post(handle_chat_agent_install))
+                    .route("/v1/chats/permission", post(handle_chat_permission))
                     .route("/v1/exports/start", post(handle_export_start))
                     .route("/v1/exports/list", post(handle_export_list))
                     .route("/v1/exports/get", post(handle_export_get))
@@ -2902,6 +2911,36 @@ async fn handle_chat_close(
     Ok(Json(resp))
 }
 
+async fn handle_chat_agent_status(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatAgentStatusResponse>, ApiError> {
+    let req: ChatAgentStatusRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.agent_status(&canonical_dir, &req).await;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_agent_install(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatAgentStatusResponse>, ApiError> {
+    let req: ChatAgentInstallRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.install_agent(&canonical_dir, &req).await;
+    Ok(Json(resp))
+}
+
+async fn handle_chat_permission(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatPermissionAnswerResponse>, ApiError> {
+    let req: ChatPermissionAnswerRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.chats.answer_permission(&canonical_dir, &req).await?;
+    Ok(Json(resp))
+}
+
 async fn handle_export_start(
     State(state): State<AppState>,
     body: Body,
@@ -3024,6 +3063,7 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::Diff { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ResyncRequired { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::AgentEvent { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. }) => true,
                         };
@@ -3198,7 +3238,11 @@ impl IntoResponse for ApiError {
                 | MediaError::RelinkCandidateNotFound { .. },
             )
             | DaemonError::Engine(EngineError::SnapshotNotFound { .. })
-            | DaemonError::Acp(AcpError::ThreadNotFound { .. } | AcpError::HostNotFound { .. }) => {
+            | DaemonError::Acp(
+                AcpError::ThreadNotFound { .. }
+                | AcpError::HostNotFound { .. }
+                | AcpError::UnknownPermissionRequest { .. },
+            ) => {
                 StatusCode::NOT_FOUND
             }
             DaemonError::Doc(DocError::Io { source, .. })
@@ -3255,6 +3299,7 @@ impl IntoResponse for ApiError {
                 | AcpError::ThreadIdMismatch { .. }
                 | AcpError::InvalidUtf8 { .. }
                 | AcpError::MalformedJson { .. }
+                | AcpError::PermissionOptionNotOffered { .. }
                 | AcpError::HostRejected { .. },
             )
             | DaemonError::InvalidChatPrompt { .. }
@@ -3275,6 +3320,7 @@ impl IntoResponse for ApiError {
                 AcpError::Protocol { .. }
                 | AcpError::RpcError { .. }
                 | AcpError::SessionClosed
+                | AcpError::AgentExited { .. }
                 | AcpError::MockBinaryNotFound
                 | AcpError::RandomFailure { .. }
                 | AcpError::Io { .. },

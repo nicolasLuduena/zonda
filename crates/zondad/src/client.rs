@@ -25,7 +25,9 @@ use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatCancelResponse, ChatCloseResponse,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
+    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
+    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
@@ -637,6 +639,36 @@ impl DaemonClient {
         req: &ChatStartRequest,
     ) -> Result<ChatThreadResponse, DaemonError> {
         self.request_json(Method::POST, "/v1/chats/start", req)
+            .await
+    }
+
+    /// Asks whether an agent can be reached (`POST /v1/chats/agent-status`). The daemon
+    /// launches the agent and completes its handshake before answering.
+    pub async fn chat_agent_status(
+        &self,
+        req: &ChatAgentStatusRequest,
+    ) -> Result<ChatAgentStatusResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/chats/agent-status", req)
+            .await
+    }
+
+    /// Installs an agent into Zonda's own folder, then reports whether it can be reached
+    /// (`POST /v1/chats/agent-install`). The daemon answers when npm is done, which can take
+    /// minutes.
+    pub async fn chat_agent_install(
+        &self,
+        req: &ChatAgentInstallRequest,
+    ) -> Result<ChatAgentStatusResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/chats/agent-install", req)
+            .await
+    }
+
+    /// Answers a permission request an agent is waiting on (`POST /v1/chats/permission`).
+    pub async fn chat_answer_permission(
+        &self,
+        req: &ChatPermissionAnswerRequest,
+    ) -> Result<ChatPermissionAnswerResponse, DaemonError> {
+        self.request_json(Method::POST, "/v1/chats/permission", req)
             .await
     }
 

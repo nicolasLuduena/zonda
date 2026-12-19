@@ -75,7 +75,18 @@ pub enum AcpError {
     #[error("ACP session is closed")]
     SessionClosed,
 
-    #[error("could not locate zonda-mock-acp binary (set ZONDA_MOCK_ACP_BIN or build zonda-mock-acp)")]
+    #[error("no permission request `{request_id}` is waiting for an answer")]
+    UnknownPermissionRequest { request_id: String },
+
+    #[error("permission option `{option_id}` was not offered by the agent")]
+    PermissionOptionNotOffered { option_id: String },
+
+    #[error("`{}` exited before it was ready: {detail}", program.display())]
+    AgentExited { program: PathBuf, detail: String },
+
+    #[error(
+        "could not locate zonda-mock-acp binary (set ZONDA_MOCK_ACP_BIN or build zonda-mock-acp)"
+    )]
     MockBinaryNotFound,
 
     #[error("cryptographic random generator failed: {reason}")]

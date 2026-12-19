@@ -107,7 +107,6 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
                 .px(12.0)
                 .py(8.0)
                 .fill(t.status_error_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_error)
                 .child(
                     text(err.to_string())
                         .w_full()
@@ -125,7 +124,6 @@ pub(crate) fn view_transcript_panel<S: TranscriptHost>(s: &S, deliverable_badge:
                 .px(12.0)
                 .py(8.0)
                 .fill(t.status_ok_soft)
-                .border_sides([0.0, 0.0, 0.0, 2.0], t.status_ok)
                 .child(
                     text(notice.to_string())
                         .w_full()
@@ -640,14 +638,6 @@ fn view_word_list<S: TranscriptHost>(
                 t.bg_canvas
             })
             .hover_fill(t.bg_surface_hover)
-            .border_sides(
-                [0.0, 0.0, 0.0, 2.0],
-                if is_selected {
-                    t.accent_amber
-                } else {
-                    t.bg_canvas
-                },
-            )
             .items_center()
             .gap(8.0)
             .motion(Spring::NONE)

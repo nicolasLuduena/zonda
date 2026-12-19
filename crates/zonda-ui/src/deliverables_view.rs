@@ -185,14 +185,6 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState) -> El {
                     t.bg_surface
                 })
                 .hover_fill(t.bg_surface_hover)
-                .border_sides(
-                    [0.0, 0.0, 0.0, 2.0],
-                    if is_active {
-                        t.accent_amber
-                    } else {
-                        t.bg_surface
-                    },
-                )
                 .items_center()
                 .justify_between()
                 .gap(6.0)

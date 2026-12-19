@@ -123,16 +123,15 @@ fn claim_track_keys(keys: &mut KeyDisambiguator, track_id: &str) -> TrackRenderK
     }
 }
 
-/// Width of the selection edge a selectable row draws on its left. The edge is painted over the
-/// row's own fill and takes no layout space, so a row with filled children pads them past it.
-const EDGE_W: f32 = 2.0;
+/// Left inset of a row's content from the panel edge.
+const ROW_INSET: f32 = 2.0;
 /// Width of the collapse toggle that hangs in the gutter of a page or track header.
 const TOGGLE_W: f32 = 20.0;
 /// Gap between the gutter and a name.
 const NAME_GAP: f32 = 6.0;
 /// Distance from the panel's left edge to the column every page, track, layer and clip name
 /// starts in.
-const NAME_X: f32 = EDGE_W + TOGGLE_W + NAME_GAP;
+const NAME_X: f32 = ROW_INSET + TOGGLE_W + NAME_GAP;
 
 /// Renders the interactive Left Sidebar hierarchical Layers tree panel for the active Composition
 /// (collapsible Page/Track containers, front-to-back stacking order, move up/down reorder,
@@ -366,16 +365,8 @@ fn view_static_page_group(
         .w_full()
         .min_w(0.0)
         .h(26.0)
-        .pl(EDGE_W)
+        .pl(ROW_INSET)
         .fill(row_fill)
-        .border_sides(
-            [0.0, 0.0, 0.0, EDGE_W],
-            if page.is_active_page {
-                t.accent_amber
-            } else {
-                t.bg_surface
-            },
-        )
         .items_center()
         .child(toggle_btn)
         .child(header_title_btn);
@@ -444,7 +435,7 @@ fn view_layer_entry_card(
         .w_full()
         .min_w(0.0)
         .h(26.0)
-        .pl(NAME_X - EDGE_W)
+        .pl(NAME_X - ROW_INSET)
         .pr(8.0)
         .fill(row_fill)
         .hover_fill(t.bg_surface_hover)
@@ -702,7 +693,7 @@ fn view_layer_entry_card(
         .w_full()
         .min_w(0.0)
         .h(24.0)
-        .pl(NAME_X - EDGE_W - 8.0)
+        .pl(NAME_X - ROW_INSET - 8.0)
         .pr(8.0)
         .items_center()
         .gap(4.0)
@@ -715,16 +706,8 @@ fn view_layer_entry_card(
         .key(layer_keys.card)
         .w_full()
         .min_w(0.0)
-        .pl(EDGE_W)
+        .pl(ROW_INSET)
         .fill(row_fill)
-        .border_sides(
-            [0.0, 0.0, 0.0, EDGE_W],
-            if entry.is_selected {
-                t.accent_amber
-            } else {
-                t.bg_surface
-            },
-        )
         .child(top_row)
         .child(controls_row)
 }
@@ -783,7 +766,7 @@ fn view_timed_track_group(
         .w_full()
         .min_w(0.0)
         .h(26.0)
-        .pl(EDGE_W)
+        .pl(ROW_INSET)
         .pr(8.0)
         .items_center()
         .justify_between()
@@ -844,14 +827,6 @@ fn view_timed_track_group(
                             t.bg_surface
                         })
                         .hover_fill(t.bg_surface_hover)
-                        .border_sides(
-                            [0.0, 0.0, 0.0, EDGE_W],
-                            if clip.is_selected {
-                                t.accent_amber
-                            } else {
-                                t.bg_surface
-                            },
-                        )
                         .items_center()
                         .motion(Spring::NONE)
                         .on_press(move |s: &mut ShellState, tx: &mut Tx| {

@@ -446,6 +446,13 @@ fn main() {
                     continue;
                 }
 
+                if prompt_text.contains("[permission]") {
+                    match run_permission_turn(&mut out, &rx, &session_id, turn_counter, &id) {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+
                 let tool_call_id = format!("tc-{turn_counter}-1");
 
                 // 1. Emit structured tool_call step (in_progress).
@@ -646,6 +653,118 @@ fn main() {
             }
         }
     }
+}
+
+/// Plays a turn that asks the client for permission before "writing" a file, then reports what
+/// the client answered. Returns `Ok(false)` when stdin closed while waiting.
+fn run_permission_turn(
+    out: &mut impl Write,
+    rx: &mpsc::Receiver<StdinMsg>,
+    session_id: &str,
+    turn_counter: u64,
+    prompt_id: &Value,
+) -> io::Result<bool> {
+    let tool_call_id = format!("tc-{turn_counter}-perm");
+    let permission_rpc_id = format!("mock-permission-{turn_counter}");
+    let update = |fields: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": session_id, "update": fields }
+        })
+    };
+
+    write_json(
+        out,
+        &update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": tool_call_id,
+            "title": "Write notes.txt",
+            "kind": "edit",
+            "status": "pending",
+            "rawInput": { "path": "notes.txt" }
+        })),
+    )?;
+    write_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": permission_rpc_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": tool_call_id,
+                    "title": "Write notes.txt",
+                    "kind": "edit"
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "allow_always", "name": "Always Allow", "kind": "allow_always" },
+                    { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
+                ]
+            }
+        }),
+    )?;
+
+    // Wait for the answer, or for the turn to be cancelled instead.
+    let mut turn_cancelled = false;
+    let answer = loop {
+        match rx.recv() {
+            Ok(StdinMsg::Line(extra)) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&extra) else {
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                    turn_cancelled = true;
+                    continue;
+                }
+                if msg.get("id").and_then(Value::as_str) == Some(permission_rpc_id.as_str()) {
+                    break msg;
+                }
+            }
+            Ok(StdinMsg::Eof) | Err(_) => return Ok(false),
+        }
+    };
+
+    let outcome = answer.get("result").and_then(|r| r.get("outcome"));
+    let chosen = outcome
+        .filter(|o| o.get("outcome").and_then(Value::as_str) == Some("selected"))
+        .and_then(|o| o.get("optionId"))
+        .and_then(Value::as_str);
+    let (status, report) = match chosen {
+        Some(option_id) if option_id.starts_with("allow") => {
+            ("completed", format!("Permission granted ({option_id})."))
+        }
+        Some(option_id) => ("failed", format!("Permission denied ({option_id}).")),
+        None => ("cancelled", "Permission request cancelled.".to_string()),
+    };
+    write_json(
+        out,
+        &update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tool_call_id,
+            "status": status,
+            "rawOutput": { "decision": chosen }
+        })),
+    )?;
+    write_json(
+        out,
+        &update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": report }
+        })),
+    )?;
+    let stop_reason = if turn_cancelled { "cancelled" } else { "end_turn" };
+    write_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt_id,
+            "result": { "stopReason": stop_reason }
+        }),
+    )?;
+    Ok(true)
 }
 
 fn is_session_context_block(item: &Value) -> bool {
