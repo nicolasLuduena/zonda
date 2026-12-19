@@ -209,6 +209,81 @@ pub struct InjectedBrandKit {
     pub truncated: bool,
 }
 
+/// Bounded, sanitized selection and playhead snapshot of the user's active workspace, injected
+/// into `<zonda-session-context>` so chat agents can resolve natural references like "this
+/// headline" or "cut right here" using exact `zonda-time` integer ticks (`705_600_000` ticks/sec).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveWorkspaceContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_deliverable_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_composition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_page_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playhead_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_range_start_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_range_end_ticks: Option<i64>,
+}
+
+impl ActiveWorkspaceContext {
+    /// Returns `true` when no workspace selection, tick, or page-index field is present.
+    pub fn is_empty(&self) -> bool {
+        self.active_deliverable_id.is_none()
+            && self.active_composition_id.is_none()
+            && self.active_page_id.is_none()
+            && self.active_page_index.is_none()
+            && self.selected_layer_id.is_none()
+            && self.selected_track_id.is_none()
+            && self.selected_clip_id.is_none()
+            && self.playhead_ticks.is_none()
+            && self.selected_range_start_ticks.is_none()
+            && self.selected_range_end_ticks.is_none()
+    }
+
+    /// Sanitizes all identifier fields into bounded single-line values, dropping empty IDs while
+    /// preserving exact integer page-index and tick fields. Idempotent.
+    pub fn sanitize(self) -> Self {
+        let Self {
+            active_deliverable_id,
+            active_composition_id,
+            active_page_id,
+            active_page_index,
+            selected_layer_id,
+            selected_track_id,
+            selected_clip_id,
+            playhead_ticks,
+            selected_range_start_ticks,
+            selected_range_end_ticks,
+        } = self;
+        Self {
+            active_deliverable_id: active_deliverable_id
+                .and_then(|raw| sanitize_workspace_id(&raw)),
+            active_composition_id: active_composition_id
+                .and_then(|raw| sanitize_workspace_id(&raw)),
+            active_page_id: active_page_id.and_then(|raw| sanitize_workspace_id(&raw)),
+            active_page_index,
+            selected_layer_id: selected_layer_id.and_then(|raw| sanitize_workspace_id(&raw)),
+            selected_track_id: selected_track_id.and_then(|raw| sanitize_workspace_id(&raw)),
+            selected_clip_id: selected_clip_id.and_then(|raw| sanitize_workspace_id(&raw)),
+            playhead_ticks,
+            selected_range_start_ticks,
+            selected_range_end_ticks,
+        }
+    }
+}
+
 /// Raw inputs for assembling a bounded, deterministic ACP [`RenderedSessionContext`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +293,8 @@ pub struct SessionContextInput {
     pub locale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand_kit: Option<InjectedBrandKitInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_context: Option<ActiveWorkspaceContext>,
     #[serde(default)]
     pub skills: Vec<InjectedSkillInput>,
 }
@@ -232,6 +309,8 @@ pub struct RenderedSessionContext {
     pub locale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand_kit: Option<InjectedBrandKit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_context: Option<ActiveWorkspaceContext>,
     #[serde(default)]
     pub skills: Vec<InjectedSkill>,
     #[serde(default)]
@@ -262,11 +341,21 @@ impl RenderedSessionContext {
             project_title,
             locale,
             brand_kit,
+            workspace_context,
             skills,
         } = input;
 
         validate_bcp47_locale(&locale)?;
         let clean_locale = locale.trim().to_string();
+
+        let clean_workspace_context = match workspace_context {
+            Some(raw) => {
+                validate_workspace_context(&raw)?;
+                let clean = raw.sanitize();
+                if clean.is_empty() { None } else { Some(clean) }
+            }
+            None => None,
+        };
 
         let (clean_title, title_trunc) = sanitize_single_line(&project_title, MAX_SINGLE_LINE_META_BYTES);
         if clean_title.is_empty() {
@@ -335,7 +424,21 @@ impl RenderedSessionContext {
             overall_truncated = true;
         }
 
-        // 1. Assemble and render active Brand Kit section (if present).
+        // 1. Assemble and render active workspace selection section (if present).
+        let mut final_workspace_context: Option<ActiveWorkspaceContext> = None;
+        if let Some(workspace) = clean_workspace_context {
+            let section = render_workspace_selection_markdown(&workspace);
+            let remaining = max_body_end.saturating_sub(rendered.len());
+            if section.len().saturating_add(1) <= remaining {
+                rendered.push('\n');
+                rendered.push_str(&section);
+                final_workspace_context = Some(workspace);
+            } else {
+                overall_truncated = true;
+            }
+        }
+
+        // 2. Assemble and render active Brand Kit section (if present).
         let mut final_brand_kit: Option<InjectedBrandKit> = None;
         if let Some(kit_in) = brand_kit {
             let remaining = max_body_end.saturating_sub(rendered.len());
@@ -351,7 +454,7 @@ impl RenderedSessionContext {
             }
         }
 
-        // 2. Assemble and render active Skills in deterministic sorted ID order within budgets.
+        // 3. Assemble and render active Skills in deterministic sorted ID order within budgets.
         let mut final_skills: Vec<InjectedSkill> = Vec::new();
 
         let total_candidates = dedup_skills.len();
@@ -418,6 +521,7 @@ impl RenderedSessionContext {
             project_title: clean_title,
             locale: clean_locale,
             brand_kit: final_brand_kit,
+            workspace_context: final_workspace_context,
             skills: final_skills,
             omitted_skills,
             truncated: overall_truncated,
@@ -580,6 +684,91 @@ pub fn validate_bcp47_locale(tag: &str) -> Result<(), AcpError> {
     }
 
     Ok(())
+}
+
+fn validate_workspace_context(raw: &ActiveWorkspaceContext) -> Result<(), AcpError> {
+    if raw.playhead_ticks.is_some_and(|ticks| ticks < 0) {
+        return Err(AcpError::InvalidContext {
+            field: "workspace_context.playhead_ticks",
+            reason: "playhead_ticks cannot be negative",
+        });
+    }
+    if raw
+        .selected_range_start_ticks
+        .is_some_and(|ticks| ticks < 0)
+    {
+        return Err(AcpError::InvalidContext {
+            field: "workspace_context.selected_range_start_ticks",
+            reason: "selected_range_start_ticks cannot be negative",
+        });
+    }
+    if raw.selected_range_end_ticks.is_some_and(|ticks| ticks < 0) {
+        return Err(AcpError::InvalidContext {
+            field: "workspace_context.selected_range_end_ticks",
+            reason: "selected_range_end_ticks cannot be negative",
+        });
+    }
+    match (raw.selected_range_start_ticks, raw.selected_range_end_ticks) {
+        (Some(_), None) | (None, Some(_)) => Err(AcpError::InvalidContext {
+            field: "workspace_context.selected_range",
+            reason: "selected range requires both start and end ticks",
+        }),
+        (Some(start), Some(end)) if end < start => Err(AcpError::InvalidContext {
+            field: "workspace_context.selected_range",
+            reason: "selected_range_end_ticks must be greater than or equal to selected_range_start_ticks",
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn sanitize_workspace_id(raw: &str) -> Option<String> {
+    let cleaned = sanitize_single_line_unbounded(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let neutralized = neutralize_context_tags(&cleaned);
+    let (bounded, _) = truncate_utf8_bytes(
+        &neutralized,
+        MAX_SINGLE_LINE_META_BYTES,
+        INLINE_TRUNCATION_MARKER,
+    );
+    let trimmed = bounded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn push_workspace_id_line(lines: &mut Vec<String>, label: &str, value: &Option<String>) {
+    if let Some(id) = value {
+        lines.push(format!("{label}: {}", neutralize_context_tags(id)));
+    }
+}
+
+fn render_workspace_selection_markdown(ctx: &ActiveWorkspaceContext) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    push_workspace_id_line(&mut lines, "Active deliverable", &ctx.active_deliverable_id);
+    push_workspace_id_line(&mut lines, "Active composition", &ctx.active_composition_id);
+    push_workspace_id_line(&mut lines, "Active page", &ctx.active_page_id);
+    if let Some(page_index) = ctx.active_page_index {
+        lines.push(format!("Active page index: {page_index}"));
+    }
+    push_workspace_id_line(&mut lines, "Selected layer", &ctx.selected_layer_id);
+    push_workspace_id_line(&mut lines, "Selected track", &ctx.selected_track_id);
+    push_workspace_id_line(&mut lines, "Selected clip", &ctx.selected_clip_id);
+    if let Some(ticks) = ctx.playhead_ticks {
+        lines.push(format!("Playhead ticks: {ticks}"));
+    }
+    if let (Some(start), Some(end)) = (ctx.selected_range_start_ticks, ctx.selected_range_end_ticks)
+    {
+        lines.push(format!("Selected range ticks: {start}..{end}"));
+    }
+
+    let mut out = String::from("<zonda-workspace-selection>\n");
+    out.push_str(&lines.join("\n"));
+    out.push_str("\n</zonda-workspace-selection>");
+    out
 }
 
 fn build_brand_kit_section(
@@ -914,9 +1103,11 @@ fn escape_attr(raw: &str) -> String {
 /// Neutralizes untrusted `<zonda-*` and `</zonda-*` envelope delimiters (case-insensitive)
 /// so untrusted `.md` skills or Brand Kit voice notes cannot break out of their data wrapper.
 fn neutralize_context_tags(input: &str) -> String {
-    const PREFIXES: [&str; 6] = [
+    const PREFIXES: [&str; 8] = [
         "<zonda-session-context",
         "</zonda-session-context",
+        "<zonda-workspace-selection",
+        "</zonda-workspace-selection",
         "<zonda-skill",
         "</zonda-skill",
         "<zonda-brand-kit",

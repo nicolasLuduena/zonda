@@ -37,19 +37,31 @@ pub use bounds::{
 };
 pub use client::{AcpSession, PromptTurnHandle};
 pub use context::{
-    BrandTokenEntry, ContextSkillSource, DEFAULT_MAX_BRAND_TOKENS, DEFAULT_MAX_BRAND_VOICE_BYTES,
-    DEFAULT_MAX_CONTEXT_SKILLS, DEFAULT_MAX_SESSION_CONTEXT_BYTES, DEFAULT_MAX_SKILL_BODY_BYTES,
-    DEFAULT_MAX_TOKEN_VALUE_BYTES, InjectedBrandKit, InjectedBrandKitInput, InjectedSkill,
-    InjectedSkillInput, MIN_SESSION_CONTEXT_BYTES, RenderedSessionContext,
-    SESSION_CONTEXT_PROMPT_ROLE, SESSION_CONTEXT_SCHEMA_VERSION, SessionContextInput,
-    SessionContextLimits, validate_bcp47_locale,
+    ActiveWorkspaceContext, BrandTokenEntry, ContextSkillSource, DEFAULT_MAX_BRAND_TOKENS,
+    DEFAULT_MAX_BRAND_VOICE_BYTES, DEFAULT_MAX_CONTEXT_SKILLS, DEFAULT_MAX_SESSION_CONTEXT_BYTES,
+    DEFAULT_MAX_SKILL_BODY_BYTES, DEFAULT_MAX_TOKEN_VALUE_BYTES, InjectedBrandKit,
+    InjectedBrandKitInput, InjectedSkill, InjectedSkillInput, MIN_SESSION_CONTEXT_BYTES,
+    RenderedSessionContext, SESSION_CONTEXT_PROMPT_ROLE, SESSION_CONTEXT_SCHEMA_VERSION,
+    SessionContextInput, SessionContextLimits, validate_bcp47_locale,
 };
 pub use error::AcpError;
 pub use host::{
-    AgentHost, HostFuture, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_INSPECT_COPY_DOCS,
-    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
-    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RUN_MEDIA_TOOL, McpToolDescriptor,
-    RenderFrameRequest, RenderFrameResult, RenderFrameTarget, TurnSnapshotContext,
+    AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
+    ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
+    ConsolidateMediaHostRequest, CreateSnapshotHostRequest, DescribeCommandsRequest,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
+    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
+    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
+    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_SNAPSHOT,
+    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
+    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
+    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA,
+    MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT,
+    MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor,
+    RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderFrameTarget,
+    RestoreSnapshotHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
     ZONDA_MCP_SERVER_NAME, ZONDA_MCP_TOOL_NAMES, build_zonda_mcp_server_config,
     validate_mcp_server_config, zonda_mcp_tool_descriptors,
 };

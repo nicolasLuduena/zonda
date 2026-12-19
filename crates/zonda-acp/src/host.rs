@@ -14,6 +14,15 @@ use crate::profile::{McpServerConfig, McpTransport};
 /// Object-safe boxed future returned by [`AgentHost`] methods (zero external async-trait crate).
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AcpError>> + Send + 'a>>;
 
+/// Default fail-closed result for optional [`AgentHost`] capabilities not implemented by a host.
+fn capability_not_implemented<'a, T: 'a>() -> HostFuture<'a, T> {
+    Box::pin(async {
+        Err(AcpError::HostRejected {
+            reason: "capability not implemented by this AgentHost".to_string(),
+        })
+    })
+}
+
 /// Canonical MCP server name passed inside ACP `session/new` (`mcpServers`).
 pub const ZONDA_MCP_SERVER_NAME: &str = "zonda";
 
@@ -33,9 +42,53 @@ pub const MCP_TOOL_RUN_MEDIA_TOOL: &str = "run_media_tool";
 pub const MCP_TOOL_RELOAD_PLUGINS: &str = "reload_plugins";
 /// Canonical MCP tool name for rendering a Deliverable Page or exact `zonda-time` frame to PNG for visual QA.
 pub const MCP_TOOL_RENDER_FRAME: &str = "render_frame";
+/// Canonical MCP tool name for describing `zonda-proto` command JSON Schemas.
+pub const MCP_TOOL_DESCRIBE_COMMANDS: &str = "describe_commands";
+/// Canonical MCP tool name for listing loaded declarative plugins, presets, shaders, media tools, and skills.
+pub const MCP_TOOL_LIST_PLUGINS: &str = "list_plugins";
+/// Canonical MCP tool name for applying a declarative Brand Kit to the active Project.
+pub const MCP_TOOL_APPLY_BRAND_KIT: &str = "apply_brand_kit";
+/// Canonical MCP tool name for applying a Platform Preset to a Composition.
+pub const MCP_TOOL_APPLY_PLATFORM_PRESET: &str = "apply_platform_preset";
+/// Canonical MCP tool name for applying a caption style preset to caption clips.
+pub const MCP_TOOL_APPLY_CAPTION_STYLE: &str = "apply_caption_style";
+/// Canonical MCP tool name for applying a declarative WGSL shader filter to a target.
+pub const MCP_TOOL_APPLY_SHADER_FILTER: &str = "apply_shader_filter";
+/// Canonical MCP tool name for applying a declarative shader transition between two clips.
+pub const MCP_TOOL_APPLY_CLIP_TRANSITION: &str = "apply_clip_transition";
+/// Canonical MCP tool name for instantiating a Copy Template as a Copy Doc.
+pub const MCP_TOOL_INSTANTIATE_COPY_TEMPLATE: &str = "instantiate_copy_template";
+/// Canonical MCP tool name for evaluating Copy Guide checks against a Copy Doc or content.
+pub const MCP_TOOL_EVALUATE_COPY_GUIDE: &str = "evaluate_copy_guide";
+/// Canonical MCP tool name for transcribing media audio via a configured media tool.
+pub const MCP_TOOL_TRANSCRIBE_MEDIA: &str = "transcribe_media";
+/// Canonical MCP tool name for non-destructively importing media into Smart Media.
+pub const MCP_TOOL_IMPORT_MEDIA: &str = "import_media";
+/// Canonical MCP tool name for reporting Smart Media status for the Project.
+pub const MCP_TOOL_MEDIA_STATUS: &str = "media_status";
+/// Canonical MCP tool name for relinking a Smart Media record to a new source path.
+pub const MCP_TOOL_RELINK_MEDIA: &str = "relink_media";
+/// Canonical MCP tool name for consolidating path-referenced media into `<project>/assets/`.
+pub const MCP_TOOL_CONSOLIDATE_MEDIA: &str = "consolidate_media";
+/// Canonical MCP tool name for starting an asynchronous Export Job.
+pub const MCP_TOOL_EXPORT_START: &str = "export_start";
+/// Canonical MCP tool name for inspecting one or all tracked Export Jobs.
+pub const MCP_TOOL_EXPORT_STATUS: &str = "export_status";
+/// Canonical MCP tool name for cancelling a tracked Export Job.
+pub const MCP_TOOL_EXPORT_CANCEL: &str = "export_cancel";
+/// Canonical MCP tool name for undoing the last Project revision.
+pub const MCP_TOOL_UNDO: &str = "undo";
+/// Canonical MCP tool name for redoing the last undone Project revision.
+pub const MCP_TOOL_REDO: &str = "redo";
+/// Canonical MCP tool name for listing Time Travel Snapshots for the Project.
+pub const MCP_TOOL_LIST_SNAPSHOTS: &str = "list_snapshots";
+/// Canonical MCP tool name for creating a named Time Travel Snapshot.
+pub const MCP_TOOL_CREATE_SNAPSHOT: &str = "create_snapshot";
+/// Canonical MCP tool name for restoring a Time Travel Snapshot by ID.
+pub const MCP_TOOL_RESTORE_SNAPSHOT: &str = "restore_snapshot";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 8] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 30] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -44,6 +97,28 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 8] = [
     MCP_TOOL_RUN_MEDIA_TOOL,
     MCP_TOOL_RELOAD_PLUGINS,
     MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_DESCRIBE_COMMANDS,
+    MCP_TOOL_LIST_PLUGINS,
+    MCP_TOOL_APPLY_BRAND_KIT,
+    MCP_TOOL_APPLY_PLATFORM_PRESET,
+    MCP_TOOL_APPLY_CAPTION_STYLE,
+    MCP_TOOL_APPLY_SHADER_FILTER,
+    MCP_TOOL_APPLY_CLIP_TRANSITION,
+    MCP_TOOL_INSTANTIATE_COPY_TEMPLATE,
+    MCP_TOOL_EVALUATE_COPY_GUIDE,
+    MCP_TOOL_TRANSCRIBE_MEDIA,
+    MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_RELINK_MEDIA,
+    MCP_TOOL_CONSOLIDATE_MEDIA,
+    MCP_TOOL_EXPORT_START,
+    MCP_TOOL_EXPORT_STATUS,
+    MCP_TOOL_EXPORT_CANCEL,
+    MCP_TOOL_UNDO,
+    MCP_TOOL_REDO,
+    MCP_TOOL_LIST_SNAPSHOTS,
+    MCP_TOOL_CREATE_SNAPSHOT,
+    MCP_TOOL_RESTORE_SNAPSHOT,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -109,6 +184,177 @@ pub struct RenderFrameResult {
     pub png_base64: Option<String>,
 }
 
+/// Request payload for [`AgentHost::describe_commands`] (optional command name/category filter).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeCommandsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+}
+
+/// Request payload for [`AgentHost::list_plugins`] (optional plugin category filter).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPluginsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// Request payload for [`AgentHost::apply_brand_kit`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyBrandKitHostRequest {
+    pub brand_kit_id: String,
+}
+
+/// Request payload for [`AgentHost::apply_platform_preset`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPlatformPresetHostRequest {
+    pub composition_id: String,
+    pub preset_id: String,
+}
+
+/// Request payload for [`AgentHost::apply_caption_style`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyCaptionStyleHostRequest {
+    pub composition_id: String,
+    pub track_id: String,
+    pub preset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_ids: Option<Vec<String>>,
+}
+
+/// Request payload for [`AgentHost::apply_shader_filter`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyShaderFilterHostRequest {
+    pub shader_id: String,
+    pub target: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Request payload for [`AgentHost::apply_clip_transition`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyClipTransitionHostRequest {
+    pub shader_id: String,
+    pub composition_id: String,
+    pub from_track_id: String,
+    pub from_clip_id: String,
+    pub to_track_id: String,
+    pub to_clip_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_id: Option<String>,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Request payload for [`AgentHost::instantiate_copy_template`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstantiateCopyTemplateHostRequest {
+    pub deliverable_id: String,
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwrite_existing: Option<bool>,
+}
+
+/// Request payload for [`AgentHost::evaluate_copy_guide`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateCopyGuideHostRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_doc_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
+}
+
+/// Request payload for [`AgentHost::transcribe_media`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscribeMediaHostRequest {
+    pub composition_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<String>,
+}
+
+/// Request payload for [`AgentHost::import_media`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMediaHostRequest {
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+}
+
+/// Request payload for [`AgentHost::relink_media`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelinkMediaHostRequest {
+    pub media_id: String,
+    pub new_source_path: String,
+}
+
+/// Request payload for [`AgentHost::consolidate_media`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidateMediaHostRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+}
+
+/// Request payload for [`AgentHost::export_start`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportStartHostRequest {
+    pub deliverable_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+}
+
+/// Request payload for [`AgentHost::create_snapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSnapshotHostRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Request payload for [`AgentHost::restore_snapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreSnapshotHostRequest {
+    pub snapshot_id: String,
+}
+
 /// Host capability boundary defined in L5 `zonda-acp` and implemented by L5 `zondad` (ADR-0001 §3),
 /// eliminating any `zondad <-> zonda-acp` dependency cycle while backing Zonda's token-gated MCP server.
 pub trait AgentHost: Send + Sync {
@@ -163,9 +409,206 @@ pub trait AgentHost: Send + Sync {
         project_dir: &'a Path,
         request: RenderFrameRequest,
     ) -> HostFuture<'a, RenderFrameResult>;
+
+    /// Describes available `zonda-proto` commands and their exact JSON Schemas/examples.
+    fn describe_commands<'a>(&'a self, _request: DescribeCommandsRequest) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Lists loaded declarative plugins, shader specs, presets, media tools, and skills.
+    fn list_plugins<'a>(
+        &'a self,
+        _project_dir: Option<&'a Path>,
+        _request: ListPluginsRequest,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Applies a declarative Brand Kit to the active Project.
+    fn apply_brand_kit<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ApplyBrandKitHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Applies a declarative Platform Preset to a Composition.
+    fn apply_platform_preset<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ApplyPlatformPresetHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Applies a caption style preset to caption clips on a track.
+    fn apply_caption_style<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ApplyCaptionStyleHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Applies a declarative WGSL shader filter to a target binding.
+    fn apply_shader_filter<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ApplyShaderFilterHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Applies a declarative shader transition between two clips.
+    fn apply_clip_transition<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ApplyClipTransitionHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Instantiates a Copy Template into a Copy Doc for a Deliverable.
+    fn instantiate_copy_template<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: InstantiateCopyTemplateHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Evaluates Copy Guide checks against a Copy Doc or inline content.
+    fn evaluate_copy_guide<'a>(
+        &'a self,
+        _project_dir: Option<&'a Path>,
+        _request: EvaluateCopyGuideHostRequest,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Transcribes media audio through a configured media tool.
+    fn transcribe_media<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: TranscribeMediaHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Non-destructively imports media into Smart Media.
+    fn import_media<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ImportMediaHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Reports missing, broken, and path-referenced Smart Media records.
+    fn media_status<'a>(&'a self, _project_dir: &'a Path) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Relinks a Smart Media record to a new source path.
+    fn relink_media<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: RelinkMediaHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Consolidates path-referenced Smart Media into `<project>/assets/`.
+    fn consolidate_media<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ConsolidateMediaHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Starts a tracked asynchronous Export Job into `<project>/exports/`.
+    fn export_start<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ExportStartHostRequest,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Gets one Export Job or lists all tracked Export Jobs for the Project.
+    fn export_status<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _job_id: Option<&'a str>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Cancels a tracked Export Job.
+    fn export_cancel<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _job_id: &'a str,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Undoes the last Project revision.
+    fn undo<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Redoes the last undone Project revision.
+    fn redo<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Lists Time Travel Snapshots for the Project.
+    fn list_snapshots<'a>(&'a self, _project_dir: &'a Path) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Creates a named Time Travel Snapshot.
+    fn create_snapshot<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: CreateSnapshotHostRequest,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Restores a Time Travel Snapshot by ID.
+    fn restore_snapshot<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: RestoreSnapshotHostRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 8 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 30 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -225,7 +668,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_DISPATCH_TRANSACTION.to_string(),
-            description: "Dispatch an atomic, validated zonda-proto Transaction editing Compositions, Deliverables, Layers, ext metadata, and/or Copy Docs (`docs/*.md`). Automatically records pre-turn and post-turn Time Travel Snapshots during AI turns.".to_string(),
+            description: "Dispatch an atomic, validated zonda-proto Transaction editing Project settings, Deliverables, Compositions, static Pages/Layers, timed Tracks/Clips, Audio, Variables, and/or Copy Docs (`docs/*.md`). Call `describe_commands` for exact command JSON Schemas and examples; all timed values use exact integer zonda-time ticks (705_600_000 ticks/sec). Automatically records pre-turn and post-turn Time Travel Snapshots during AI turns.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -245,14 +688,14 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RUN_MEDIA_TOOL.to_string(),
-            description: "Run a non-destructive project-scoped media inspection tool (`list_media`, `verify_media`, `probe_media`).".to_string(),
+            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`); source media files are never mutated.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_dir": { "type": "string" },
                     "tool_name": {
                         "type": "string",
-                        "enum": ["list_media", "verify_media", "probe_media"]
+                        "enum": ["list_media", "verify_media", "probe_media", "transcribe_media"]
                     },
                     "args": { "type": "object" }
                 },
@@ -325,6 +768,353 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["deliverable_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_DESCRIBE_COMMANDS.to_string(),
+            description: "Describe available zonda-proto Transaction commands and return exact JSON Schemas and examples (optionally filtered by command name or category).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "description": "Optional command name or category filter (for example `audio`, `layer`, `timeline`, or `update_clip`)."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_LIST_PLUGINS.to_string(),
+            description: "List loaded declarative packs (Brand Kits, Platform Presets, caption styles, shaders, social copy templates, media tools, and active/disabled skills).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "brand_kits",
+                            "platform_presets",
+                            "caption_styles",
+                            "shaders",
+                            "social_copy",
+                            "media_tools",
+                            "skills"
+                        ],
+                        "description": "Optional plugin category to list; defaults to `all`."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_APPLY_BRAND_KIT.to_string(),
+            description: "Apply a declarative Brand Kit to the active Project, binding its tokens and metadata into Project Variables.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "brand_kit_id": { "type": "string", "description": "Brand Kit identifier (for example `zonda.brand.studio-ember`)." }
+                },
+                "required": ["brand_kit_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_APPLY_PLATFORM_PRESET.to_string(),
+            description: "Apply a declarative Platform Preset (dimensions, frame rate, duration, safe zones) to a Composition.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "composition_id": { "type": "string" },
+                    "preset_id": { "type": "string", "description": "Platform Preset identifier such as `9:16` or `1:1`." }
+                },
+                "required": ["composition_id", "preset_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_APPLY_CAPTION_STYLE.to_string(),
+            description: "Apply a declarative caption style preset to caption clips on a timed Composition track.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "composition_id": { "type": "string" },
+                    "track_id": { "type": "string" },
+                    "preset_id": { "type": "string" },
+                    "clip_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional caption clip IDs to style; defaults to all caption clips on the track."
+                    }
+                },
+                "required": ["composition_id", "track_id", "preset_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_APPLY_SHADER_FILTER.to_string(),
+            description: "Apply a declarative WGSL shader filter to a page layer, clip, composition, or deliverable target with validated parameter overrides.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "shader_id": { "type": "string" },
+                    "target": {
+                        "type": "object",
+                        "description": "Target binding selector (for example a page layer, track clip, composition, or deliverable)."
+                    },
+                    "binding_id": { "type": "string", "description": "Optional existing binding identifier to update." },
+                    "params": { "type": "object", "description": "Shader parameter overrides matching the shader's declared parameter specs." }
+                },
+                "required": ["shader_id", "target"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_APPLY_CLIP_TRANSITION.to_string(),
+            description: "Apply a declarative shader transition between two clips in a timed Composition.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "shader_id": { "type": "string" },
+                    "composition_id": { "type": "string" },
+                    "from_track_id": { "type": "string" },
+                    "from_clip_id": { "type": "string" },
+                    "to_track_id": { "type": "string" },
+                    "to_clip_id": { "type": "string" },
+                    "transition_id": { "type": "string", "description": "Optional existing transition identifier to update." },
+                    "params": { "type": "object", "description": "Shader parameter overrides matching the transition shader's declared parameter specs." }
+                },
+                "required": [
+                    "shader_id",
+                    "composition_id",
+                    "from_track_id",
+                    "from_clip_id",
+                    "to_track_id",
+                    "to_clip_id"
+                ],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_INSTANTIATE_COPY_TEMPLATE.to_string(),
+            description: "Instantiate a declarative Copy Template into a Markdown Copy Doc attached to a Deliverable.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "deliverable_id": { "type": "string" },
+                    "template_id": { "type": "string" },
+                    "copy_doc_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "path": { "type": "string", "description": "Optional project-relative Copy Doc path under `docs/`." },
+                    "language": { "type": "string", "description": "Optional BCP-47 content language tag." },
+                    "overwrite_existing": { "type": "boolean" }
+                },
+                "required": ["deliverable_id", "template_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_EVALUATE_COPY_GUIDE.to_string(),
+            description: "Evaluate Copy Guide rules and platform constraints against a Deliverable Copy Doc, a Copy Doc path, or inline content.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "deliverable_id": { "type": "string" },
+                    "copy_doc_id": { "type": "string" },
+                    "copy_doc_path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "platform_id": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_TRANSCRIBE_MEDIA.to_string(),
+            description: "Transcribe audio from Smart Media or a source path via a configured media tool (direct OS argv, bounded timeout) and persist the transcript for captions.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "composition_id": { "type": "string" },
+                    "media_id": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "language": { "type": "string", "description": "BCP-47 language tag for transcription (for example `en` or `es-419`)." },
+                    "tool_id": { "type": "string" },
+                    "model_path": { "type": "string" }
+                },
+                "required": ["composition_id", "language"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_IMPORT_MEDIA.to_string(),
+            description: "Non-destructively import a source media file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "source_path": { "type": "string", "description": "Source media file path (canonical traversal guards apply)." },
+                    "media_id": { "type": "string", "description": "Optional explicit Smart Media record identifier." }
+                },
+                "required": ["source_path"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_MEDIA_STATUS.to_string(),
+            description: "Report Smart Media status for the Project, including missing, broken, and path-referenced media records.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_RELINK_MEDIA.to_string(),
+            description: "Relink an existing Smart Media record to a new canonical source path and refresh its metadata.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "media_id": { "type": "string" },
+                    "new_source_path": { "type": "string" }
+                },
+                "required": ["media_id", "new_source_path"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_CONSOLIDATE_MEDIA.to_string(),
+            description: "Consolidate path-referenced Smart Media records into `<project>/assets/` without mutating source files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "media_id": { "type": "string", "description": "Optional single Smart Media record to consolidate; defaults to all path-referenced records." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_EXPORT_START.to_string(),
+            description: "Start a tracked asynchronous Export Job for a Deliverable into `<project>/exports/` and broadcast export progress updates.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "deliverable_id": { "type": "string" },
+                    "format": { "type": "string", "description": "Optional export format override such as `png`, `mp4`, or `jpg`." },
+                    "output_name": { "type": "string", "description": "Optional output file name without directories." }
+                },
+                "required": ["deliverable_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_EXPORT_STATUS.to_string(),
+            description: "Get the status of one tracked Export Job by `job_id`, or list all tracked Export Jobs for the Project when omitted.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_EXPORT_CANCEL.to_string(),
+            description: "Request cancellation of a tracked Export Job.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_UNDO.to_string(),
+            description: "Undo the last Project revision with automatic Time Travel Snapshot capture during AI turns.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_REDO.to_string(),
+            description: "Redo the last undone Project revision with automatic Time Travel Snapshot capture during AI turns.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_LIST_SNAPSHOTS.to_string(),
+            description: "List Time Travel Snapshots recorded for the Project.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_CREATE_SNAPSHOT.to_string(),
+            description: "Create a named Time Travel Snapshot of the current Project state.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_RESTORE_SNAPSHOT.to_string(),
+            description: "Restore the Project to a Time Travel Snapshot by ID with automatic Time Travel Snapshot capture during AI turns.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "snapshot_id": { "type": "string" }
+                },
+                "required": ["snapshot_id"],
                 "additionalProperties": false
             }),
         },
