@@ -35,6 +35,8 @@ Zonda enforces a strict acyclic downward dependency graph via Cargo workspace de
 | **L5** | `zondad` | `zonda-engine`, `zonda-render`, `zonda-media`, `zonda-proto`, `zonda-plugin`, `zonda-acp`, `zonda-doc`, `zonda-time` | No `rune` |
 | **L6** | `zonda-ui` | `rune`, `zonda-proto`, `zonda-render`, `zonda-media`, `zonda-doc` *(read-only mirror)*, `zonda-time` | Never `zonda-engine` (all mutations flow through `zondad` Commands) |
 
+*(Note: `zonda-proto` is a pure command/diff schema crate depending only on `zonda-doc` and `zonda-time`, so `zonda-engine -> zonda-proto` remains strictly acyclic beneath L2–L6.)*
+
 ### 2. Pure `eval(doc, t)` in `zonda-doc`
 
 Scene evaluation `eval(doc, t)` lives as a pure, deterministic function in `zonda-doc` (using `zonda-time`), producing an evaluated scene description consumed by `zonda-render`, `zonda-media`, and `zonda-ui`. Neither rendering nor media decoding depends on `zonda-engine` or SQLite.

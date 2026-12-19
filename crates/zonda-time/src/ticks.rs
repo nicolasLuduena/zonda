@@ -1182,14 +1182,14 @@ fn div_round_nearest_i128(num: i128, den: i128) -> (r: Result<i128, TimeError>)
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawFrameRate {
+struct RawFrameRate {
     num: u32,
     den: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawTimeRange {
+struct RawTimeRange {
     start: Ticks,
     end: Ticks,
 }
@@ -1231,42 +1231,6 @@ impl<'de> Deserialize<'de> for TimeRange {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawTimeRange::deserialize(deserializer)?;
         TimeRange::new(raw.start, raw.end).map_err(serde::de::Error::custom)
-    }
-}
-
-// TRUSTED: this serde adapter delegates to the verified FrameRate::new, which rejects non-positive rates; serde tests cover validation.
-impl TryFrom<RawFrameRate> for FrameRate {
-    type Error = TimeError;
-
-    fn try_from(raw: RawFrameRate) -> Result<Self, Self::Error> {
-        let RawFrameRate { num, den } = raw;
-        Self::new(num, den)
-    }
-}
-
-// TRUSTED: this serde adapter delegates to the verified TimeRange::new, which rejects inverted ranges; serde tests cover validation.
-impl TryFrom<RawTimeRange> for TimeRange {
-    type Error = TimeError;
-
-    fn try_from(raw: RawTimeRange) -> Result<Self, Self::Error> {
-        let RawTimeRange { start, end } = raw;
-        Self::new(start, end)
-    }
-}
-
-// TRUSTED: RawFrameRate is a transparent serde wire mirror of FrameRate; this conversion copies the two fields unchanged and serde tests exercise it.
-impl From<FrameRate> for RawFrameRate {
-    fn from(fps: FrameRate) -> Self {
-        let FrameRate { num, den } = fps;
-        Self { num, den }
-    }
-}
-
-// TRUSTED: RawTimeRange is a transparent serde wire mirror of TimeRange; this conversion copies both endpoints unchanged and serde tests exercise it.
-impl From<TimeRange> for RawTimeRange {
-    fn from(range: TimeRange) -> Self {
-        let TimeRange { start, end } = range;
-        Self { start, end }
     }
 }
 

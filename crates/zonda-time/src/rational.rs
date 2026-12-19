@@ -876,14 +876,6 @@ impl PartialOrd for Rational {
     }
 }
 
-// TRUSTED: RawRational is a transparent serde wire mirror of Rational; this conversion copies the two canonical fields unchanged and serde tests exercise it.
-impl From<Rational> for RawRational {
-    fn from(value: Rational) -> Self {
-        let Rational { num, den } = value;
-        Self { num, den }
-    }
-}
-
 impl Rational {
     pub const ZERO: Self = Self { num: 0, den: 1 };
     pub const ONE: Self = Self { num: 1, den: 1 };
@@ -891,7 +883,7 @@ impl Rational {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawRational {
+struct RawRational {
     num: i64,
     den: i64,
 }
@@ -907,16 +899,6 @@ impl<'de> Deserialize<'de> for Rational {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawRational::deserialize(deserializer)?;
         Rational::new(raw.num, raw.den).map_err(serde::de::Error::custom)
-    }
-}
-
-// TRUSTED: this serde adapter delegates to the verified Rational::new, which validates the denominator and normalizes; serde tests cover invalid and unreduced inputs.
-impl TryFrom<RawRational> for Rational {
-    type Error = TimeError;
-
-    fn try_from(raw: RawRational) -> Result<Self, Self::Error> {
-        let RawRational { num, den } = raw;
-        Self::new(num, den)
     }
 }
 
