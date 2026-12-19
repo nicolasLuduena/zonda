@@ -574,11 +574,10 @@ pub fn validate_brand_logo_path(raw: &str) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Checks that if `logo_path` exists under `canonical_root`, neither the target nor any
-/// intermediate directory component is a symlink escaping `canonical_root` (or a dangling symlink).
-pub(crate) fn check_optional_logo_within_root(
+fn check_optional_logo_within_root_inner(
     canonical_root: &Path,
     logo_path: &str,
+    reject_all_symlinks: bool,
 ) -> Result<(), PluginError> {
     validate_brand_logo_path(logo_path)?;
 
@@ -588,6 +587,9 @@ pub(crate) fn check_optional_logo_within_root(
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
+                    if reject_all_symlinks {
+                        return Err(PluginError::PathTraversal { path: cursor });
+                    }
                     let resolved = fs::canonicalize(&cursor).map_err(|_| {
                         PluginError::PathTraversal {
                             path: cursor.clone(),
@@ -623,6 +625,15 @@ pub(crate) fn check_optional_logo_within_root(
     Ok(())
 }
 
+/// Checks that if `logo_path` exists under `canonical_root`, neither the target nor any
+/// intermediate directory component is a symlink escaping `canonical_root` (or a dangling symlink).
+pub(crate) fn check_optional_logo_within_root(
+    canonical_root: &Path,
+    logo_path: &str,
+) -> Result<(), PluginError> {
+    check_optional_logo_within_root_inner(canonical_root, logo_path, false)
+}
+
 /// Strictly validates an optional project-relative `logo_path` against `root`:
 /// rejects path traversal, absolute paths, any symlink component along the path (escaping,
 /// dangling, or intra-project), and non-regular files when the target already exists.
@@ -633,45 +644,11 @@ pub fn validate_optional_brand_logo_within_root(
     validate_no_traversal(root).map_err(|_| PluginError::PathTraversal {
         path: root.to_path_buf(),
     })?;
-    validate_brand_logo_path(logo_path)?;
-
     let canonical_root = fs::canonicalize(root).map_err(|source| PluginError::Io {
         path: root.to_path_buf(),
         source,
     })?;
-
-    let mut cursor = canonical_root.clone();
-    for segment in logo_path.split('/') {
-        cursor.push(segment);
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(PluginError::PathTraversal { path: cursor });
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(source) => {
-                return Err(PluginError::Io {
-                    path: cursor,
-                    source,
-                });
-            }
-        }
-    }
-
-    let resolved = fs::canonicalize(&cursor).map_err(|_| PluginError::PathTraversal {
-        path: cursor.clone(),
-    })?;
-    if !resolved.starts_with(&canonical_root) {
-        return Err(PluginError::PathTraversal { path: cursor });
-    }
-    if !resolved.is_file() {
-        return Err(PluginError::InvalidField {
-            field: "brand_kit.logo_path",
-            reason: "resolved logo_path must be a regular file",
-        });
-    }
-    Ok(())
+    check_optional_logo_within_root_inner(&canonical_root, logo_path, true)
 }
 
 /// Resolves an existing Brand Kit logo file strictly inside `root`, rejecting path traversal,
