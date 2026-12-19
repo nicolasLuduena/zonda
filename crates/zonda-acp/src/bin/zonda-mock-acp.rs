@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use zonda_acp::ZONDA_MCP_TOOL_NAMES;
 
 #[derive(Clone)]
 struct HttpMcpEndpoint {
@@ -1530,16 +1531,7 @@ fn execute_mcp_steps(
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    for required in [
-        "inspect_project",
-        "inspect_deliverable",
-        "inspect_copy_docs",
-        "inspect_transcript",
-        "dispatch_transaction",
-        "run_media_tool",
-        "reload_plugins",
-        "render_frame",
-    ] {
+    for required in ZONDA_MCP_TOOL_NAMES {
         if !tool_names.contains(&required) {
             return Err(format!("MCP server missing required tool `{required}`"));
         }
@@ -2250,16 +2242,7 @@ fn execute_mcp_script(
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    for required in [
-        "inspect_project",
-        "inspect_deliverable",
-        "inspect_copy_docs",
-        "inspect_transcript",
-        "dispatch_transaction",
-        "run_media_tool",
-        "reload_plugins",
-        "render_frame",
-    ] {
+    for required in ZONDA_MCP_TOOL_NAMES {
         if !tool_names.contains(&required) {
             return Err(format!("MCP server missing required tool `{required}`"));
         }
