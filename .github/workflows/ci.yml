@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   check-and-test:
-    name: Check, Test, and Architecture (Rust 1.99.1 + ael)
+    name: Check, Test, and Architecture (Rust 1.99.1 + Architecture)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -39,7 +39,140 @@ jobs:
         run: cargo test --workspace
 
       - name: Architecture boundary check (architecture-check)
-        run: ael check
+        run: cargo test -p zonda --test acceptance_workspace_architecture
+
+  verus-trust-gate:
+    name: Verus Formal Verification and Trust Gate (Rust 1.99.1 + 1.100.0, Verus 0.2026.11.29.f823b28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.99.1 workspace build toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Install Rust 1.100.0 with rust-src for Verus
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          components: rust-src
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: verus-trust-gate
+
+      - name: Cache pinned Verus 0.2026.11.29.f823b28
+        id: cache-verus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pdd-kit/tools/verus/0.2026.11.29.f823b28/.verus
+          key: verus-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+
+      - name: Provision pinned Verus 0.2026.11.29.f823b28
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache-verus.outputs.cache-hit }}
+          VERUS_VERSION: "0.2026.11.29.f823b28"
+          VERUS_ARCHIVE: "verus-0.2026.11.29.f823b28-x86-linux.zip"
+          VERUS_SHA256: "1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16"
+        run: |
+          set -euo pipefail
+          VERUS_DIR="${HOME}/.pdd-kit/tools/verus/${VERUS_VERSION}/.verus"
+
+          if [ "$CACHE_HIT" != "true" ] || [ ! -x "${VERUS_DIR}/verus-x86-linux/verus" ]; then
+            ARCHIVE_PATH="${RUNNER_TEMP}/${VERUS_ARCHIVE}"
+            URL="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/${VERUS_ARCHIVE}"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$URL" -o "$ARCHIVE_PATH"
+            printf '%s  %s\n' "$VERUS_SHA256" "$ARCHIVE_PATH" | sha256sum -c -
+            rm -rf "$VERUS_DIR"
+            mkdir -p "$VERUS_DIR"
+            unzip -q "$ARCHIVE_PATH" -d "$VERUS_DIR"
+            chmod +x \
+              "${VERUS_DIR}/verus-x86-linux/verus" \
+              "${VERUS_DIR}/verus-x86-linux/cargo-verus" \
+              "${VERUS_DIR}/verus-x86-linux/rust_verify" \
+              "${VERUS_DIR}/verus-x86-linux/z3"
+            rm -f "$ARCHIVE_PATH"
+          fi
+
+          echo "${VERUS_DIR}/verus-x86-linux" >> "$GITHUB_PATH"
+          echo "VERUS_Z3_PATH=${VERUS_DIR}/verus-x86-linux/z3" >> "$GITHUB_ENV"
+
+      - name: Smoke-check Node.js, Verus, and cargo-verus
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Node.js ==="
+          node --version
+          echo "=== Verus ==="
+          verus --version
+          verus --version | grep -Fq "0.2026.11.29.f823b28"
+          echo "=== cargo verus ==="
+          cargo verus --help >/dev/null
+
+      - name: Run Verus trust gate on every [package.metadata.verus] crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          list="$(mktemp)"
+          trap 'rm -f "$list"' EXIT
+          tracked() {
+            git ls-files -z -- "$@" > "$list" || { printf '%s\n' "git couldn't list the files it tracks" >&2; exit 1; }
+            tr -d '\n' < "$list" | cmp -s - "$list" || { printf '%s\n' "git tracks a file whose name holds a newline" >&2; exit 1; }
+            tr '\000' '\n' < "$list"
+          }
+          manifests="$(tracked 'Cargo.toml' '*/Cargo.toml')"
+          sources="$(tracked '*.rs')"
+          unread() { printf '%s is tracked by git, but this step cannot read it\n' "$1" >&2; exit 1; }
+
+          crates=''
+          while IFS= read -r manifest; do
+            [ -n "$manifest" ] || continue
+            if grep -q -e '^\[package\.metadata\.verus\]' -- "$manifest"; then :; else found=$?; [ "$found" = 1 ] && continue; unread "$manifest"; fi
+            crates="${crates}$(dirname -- "$manifest")
+          "
+          done <<EOF
+          $manifests
+          EOF
+
+          unchecked=''
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if grep -Eq -e 'verus!|vstd::' -- "$file"; then :; else found=$?; [ "$found" = 1 ] && continue; unread "$file"; fi
+            dir="$(dirname -- "$file")"
+            owner=''
+            while :; do
+              if [ "$dir" = . ]; then manifest=Cargo.toml; else manifest="$dir/Cargo.toml"; fi
+              if printf '%s\n' "$manifests" | grep -qxF -e "$manifest"; then owner="$dir"; break; fi
+              [ "$dir" != . ] || break
+              dir="$(dirname -- "$dir")"
+            done
+            [ -n "$owner" ] && printf '%s\n' "$crates" | grep -qxF -e "$owner" || unchecked="$unchecked  $file
+          "
+          done <<EOF
+          $sources
+          EOF
+
+          [ -z "$unchecked" ] || {
+            printf 'Verus code that no crate with [package.metadata.verus] holds:\n%sAdd [package.metadata.verus] with verify = true to its crate Cargo.toml.\n' "$unchecked" >&2
+            exit 1
+          }
+
+          while IFS= read -r crate; do
+            [ -n "$crate" ] || continue
+            echo "== $crate"
+            if [ -s "$crate/trusted.txt" ]; then
+              node .github/pdd-kit/trust-gate.mjs verus --crate "$crate" --expect "$crate/trusted.txt"
+            else
+              node .github/pdd-kit/trust-gate.mjs verus --crate "$crate"
+            fi
+          done <<EOF
+          $crates
+          EOF
 
   ui-headless-ci:
     name: Headless UI CI (lavapipe, no 120Hz frame-budget gate)

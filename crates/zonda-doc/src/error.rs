@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::variables::{LayerProperty, VariableType};
 
 /// Structured errors returned by `zonda-doc` persistence, validation, and path guards.
+// TRUSTED: thiserror's `#[from]` on TimeError generates `impl From<TimeError> for DocError`, which wraps the error unchanged with no logic of its own; acceptance tests cover the error surface.
 #[derive(Debug, thiserror::Error)]
 pub enum DocError {
     #[error("invalid project name `{name}`: {reason}")]

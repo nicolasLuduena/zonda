@@ -73,7 +73,8 @@ confirm **zero** `warning: Patch ... was not used in the crate graph` lines and
 ## 2. Strict Rune Isolation (ADR-0001)
 
 `anomalyco/rune` is strictly confined to **`zonda-ui` (L6)**. Enforced by Cargo
-dependencies and `ael check`:
+dependencies and `crates/zonda/tests/acceptance_workspace_architecture.rs`
+(Cargo metadata dependency-graph checks plus source scans):
 
 - **Never import `rune`** in `zonda-time`, `zonda-doc`, `zonda-engine`, `zonda-render`,
   `zonda-media`, `zonda-proto`, `zonda-plugin`, `zonda-acp`, or `zondad`.

@@ -8,6 +8,9 @@
     )
 )]
 
+#[cfg(verus_only)]
+mod verus_specs;
+
 mod error;
 mod rational;
 mod ticks;
