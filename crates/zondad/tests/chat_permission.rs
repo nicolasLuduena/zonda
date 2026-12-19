@@ -107,6 +107,7 @@ impl Harness {
                 profile: None,
                 program: None,
                 args: None,
+                workspace_context: None,
             })
             .await
             .expect("send prompt")

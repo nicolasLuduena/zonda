@@ -1765,6 +1765,7 @@ fn view_turn<S: ChatHost>(
     if !turn.assistant_text.is_empty() {
         reply = reply.child(
             Markdown::new(turn.assistant_text.clone())
+                .wrap_anywhere(true)
                 .key(format!("chat-turn-markdown-{turn_idx}"))
                 .style(zonda_markdown_style(kit, &t))
                 .build(kit)

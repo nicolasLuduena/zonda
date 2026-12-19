@@ -813,6 +813,7 @@ async fn e2e_mock_acp_agent_calls_render_frame_for_static_page_and_timed_video_t
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send render-frame prompt");

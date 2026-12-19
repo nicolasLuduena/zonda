@@ -223,6 +223,7 @@ async fn per_session_mcp_token_is_scoped_to_mcp_and_project_and_revoked_on_threa
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send prompt");
@@ -367,6 +368,7 @@ async fn multi_tx_ai_turn_creates_single_pre_and_post_snapshot_and_restore_is_un
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send prompt");
@@ -745,6 +747,7 @@ async fn zondad_omits_http_mcp_server_when_agent_does_not_advertise_mcp_http_cap
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send echo prompt");

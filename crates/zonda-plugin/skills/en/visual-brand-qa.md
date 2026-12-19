@@ -13,7 +13,7 @@ Perform a rigorous visual and brand-consistency audit on a Zonda Project prior t
 
 ## Audit Checklist
 
-1. **Inspect Project & Deliverables**: Call `inspect_project`, `inspect_deliverable`, and `inspect_copy_docs` to examine every Composition, Page, Timeline Track, Layer, Variable binding, and applied Platform Preset metadata.
+1. **Inspect Project & Deliverables**: Call `inspect_project`, `inspect_deliverable`, and `inspect_copy_docs` to examine every Composition, Page, Timeline Track, Layer, Variable binding, and applied Platform Preset metadata. Use `list_plugins` to confirm loaded brand kits, presets, caption styles, and shader packs, and `describe_commands` when proposing fixes to layers, clips, audio tracks, or settings.
 2. **Brand Kit & Token Consistency**:
    - Verify text and fill colors resolve through bound Brand Kit Variables/Tokens rather than ad-hoc off-brand literals.
    - Confirm font families, weights, and Brand Kit tone/voice conventions match across all Deliverables.
@@ -22,5 +22,6 @@ Perform a rigorous visual and brand-consistency audit on a Zonda Project prior t
    - Flag text overflow, overlapping layers, or clipping across every Page and keyframe.
 4. **Legibility & Media Hygiene**:
    - Check foreground/background contrast for headlines, body copy, and captions.
-   - Run `run_media_tool` (`verify_media`) to confirm all referenced Smart Media assets exist on disk with valid SHA-256 checksums.
-5. **Report & Fix Cleanly**: Summarize pass/warn/fail findings with exact Composition/Layer IDs, and when asked to fix issues, apply corrections inside a single atomic `dispatch_transaction`.
+   - Run `run_media_tool` (`verify_media`) to confirm all referenced Smart Media video and audio assets exist on disk with valid SHA-256 checksums, and verify audio gain/mute levels and video clip bounds are within timeline duration.
+5. **Report & Fix Cleanly**: Summarize pass/warn/fail findings with exact Composition/Layer/Track/Clip IDs, and when asked to fix issues, apply corrections inside a single atomic `dispatch_transaction`.
+6. **Visual Verification & Export Gate**: Call `render_frame` on each static Page and key timed video frame to confirm the rendered pixels match the audit, then call `export_start` only after the checks pass.

@@ -4,9 +4,7 @@ use zonda_doc::{
     AudioClip, Clip, Composition, CompositionKind, DocError, MAX_AUDIO_CLIPS_PER_TRACK, MediaKind,
     Project, SmartMedia, Timeline, Track, TrackKind, TranscriptAsset,
 };
-use zonda_proto::{
-    AudioTrackClipsTransition, DiffOp, RippleDeleteTarget, TrackClipsTransition,
-};
+use zonda_proto::{AudioTrackClipsTransition, DiffOp, RippleDeleteTarget, TrackClipsTransition};
 use zonda_time::{Rational, Ticks, TimeError, TimeRange};
 
 use crate::error::EngineError;
@@ -15,14 +13,13 @@ pub(crate) fn find_timeline_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Timeline, EngineError> {
-    let composition =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| EngineError::NotFound {
-                kind: "composition",
-                id: composition_id.to_string(),
-            })?;
+    let composition = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "composition",
+            id: composition_id.to_string(),
+        })?;
     let Composition {
         id: _,
         name: _,
@@ -70,7 +67,9 @@ pub(crate) struct SourceBoundsCheck<'a> {
     pub(crate) require_video_duration: bool,
 }
 
-pub(crate) fn validate_clip_source_bounds(check: &SourceBoundsCheck<'_>) -> Result<(), EngineError> {
+pub(crate) fn validate_clip_source_bounds(
+    check: &SourceBoundsCheck<'_>,
+) -> Result<(), EngineError> {
     let SourceBoundsCheck {
         clip_id,
         track_kind,
@@ -257,7 +256,8 @@ pub(crate) fn apply_trim_clip(
     duration: Ticks,
     source_in: Ticks,
 ) -> Result<(DiffOp, DiffOp), EngineError> {
-    let new_range = TimeRange::from_start_duration(timeline_in, duration).map_err(DocError::Time)?;
+    let new_range =
+        TimeRange::from_start_duration(timeline_in, duration).map_err(DocError::Time)?;
     if timeline_in < Ticks::ZERO || duration <= Ticks::ZERO {
         return Err(EngineError::InvalidTimelineEdit {
             reason: "trim requires non-negative timeline_in and strictly positive duration",
@@ -285,10 +285,13 @@ pub(crate) fn apply_trim_clip(
     let clip_idx = find_clip_index(track, &clip_id)?;
 
     let (old_timeline_in, old_duration, old_source_in, media_id, playback_rate) = {
-        let clip = track.clips.get(clip_idx).ok_or_else(|| EngineError::NotFound {
-            kind: "clip",
-            id: clip_id.clone(),
-        })?;
+        let clip = track
+            .clips
+            .get(clip_idx)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "clip",
+                id: clip_id.clone(),
+            })?;
         (
             clip.timeline_in,
             clip.duration,
@@ -470,7 +473,9 @@ pub(crate) fn apply_split_clip(
             id: clip_id.clone(),
         })?;
     left_clip.duration = left_duration;
-    track.clips.insert(clip_idx.saturating_add(1), right_clip.clone());
+    track
+        .clips
+        .insert(clip_idx.saturating_add(1), right_clip.clone());
 
     Ok((
         DiffOp::ClipSplit {
@@ -517,13 +522,14 @@ pub(crate) fn apply_move_clip(
     let to_track_idx = find_track_index(timeline, &to_track_id)?;
 
     let (from_track_kind, from_index, old_timeline_in, clip_duration, media_id) = {
-        let from_track = timeline
-            .tracks
-            .get(from_track_idx)
-            .ok_or_else(|| EngineError::NotFound {
-                kind: "track",
-                id: track_id.clone(),
-            })?;
+        let from_track =
+            timeline
+                .tracks
+                .get(from_track_idx)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
         let from_index = find_clip_index(from_track, &clip_id)?;
         let clip = from_track
             .clips
@@ -827,7 +833,7 @@ pub(crate) fn compute_ripple_deleted_clips_for_range(
     Ok(out)
 }
 
-fn validate_audio_clip_source_bounds(
+pub(crate) fn validate_audio_clip_source_bounds(
     clip_id: &str,
     media: &BTreeMap<String, SmartMedia>,
     media_id: &str,
@@ -1057,19 +1063,23 @@ pub(crate) fn apply_ripple_delete(
         RippleDeleteTarget::Clip { track_id, clip_id } => {
             let timeline = find_timeline_mut(project, &composition_id)?;
             let track_idx = find_track_index(timeline, &track_id)?;
-            let track = timeline
-                .tracks
-                .get_mut(track_idx)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "track",
-                    id: track_id.clone(),
-                })?;
+            let track =
+                timeline
+                    .tracks
+                    .get_mut(track_idx)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "track",
+                        id: track_id.clone(),
+                    })?;
             let clip_idx = find_clip_index(track, &clip_id)?;
             let (removed_range, removed_dur) = {
-                let clip = track.clips.get(clip_idx).ok_or_else(|| EngineError::NotFound {
-                    kind: "clip",
-                    id: clip_id.clone(),
-                })?;
+                let clip = track
+                    .clips
+                    .get(clip_idx)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "clip",
+                        id: clip_id.clone(),
+                    })?;
                 (clip.timeline_range()?, clip.duration)
             };
 
@@ -1212,12 +1222,11 @@ pub(crate) fn apply_ripple_delete(
 
             let mut audio_transitions = Vec::with_capacity(computed_audio_tracks.len());
             if !computed_audio_tracks.is_empty() {
-                let audio_tracks = project
-                    .audio_tracks
-                    .get_mut(&composition_id)
-                    .ok_or(EngineError::InvalidTimelineEdit {
+                let audio_tracks = project.audio_tracks.get_mut(&composition_id).ok_or(
+                    EngineError::InvalidTimelineEdit {
                         reason: "composition audio tracks disappeared during ripple delete",
-                    })?;
+                    },
+                )?;
                 for (audio_idx, transition) in computed_audio_tracks {
                     let audio_track = audio_tracks.get_mut(audio_idx).ok_or(
                         EngineError::InvalidTimelineEdit {
@@ -1297,9 +1306,10 @@ pub(crate) fn replay_clip_trimmed(
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipTrimmed: timed composition not found",
         })?;
-    let track_idx = find_track_index(timeline, track_id).map_err(|_| EngineError::CorruptHistory {
-        reason: "cannot replay ClipTrimmed: track not found",
-    })?;
+    let track_idx =
+        find_track_index(timeline, track_id).map_err(|_| EngineError::CorruptHistory {
+            reason: "cannot replay ClipTrimmed: track not found",
+        })?;
     let track = timeline
         .tracks
         .get_mut(track_idx)
@@ -1356,9 +1366,10 @@ pub(crate) fn replay_clip_split(
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipSplit: timed composition not found",
         })?;
-    let track_idx = find_track_index(timeline, track_id).map_err(|_| EngineError::CorruptHistory {
-        reason: "cannot replay ClipSplit: track not found",
-    })?;
+    let track_idx =
+        find_track_index(timeline, track_id).map_err(|_| EngineError::CorruptHistory {
+            reason: "cannot replay ClipSplit: track not found",
+        })?;
     let track = timeline
         .tracks
         .get_mut(track_idx)
@@ -1410,9 +1421,10 @@ pub(crate) fn replay_clip_split_reverted(
         find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
             reason: "cannot replay ClipSplitReverted: timed composition not found",
         })?;
-    let track_idx = find_track_index(timeline, track_id).map_err(|_| EngineError::CorruptHistory {
-        reason: "cannot replay ClipSplitReverted: track not found",
-    })?;
+    let track_idx =
+        find_track_index(timeline, track_id).map_err(|_| EngineError::CorruptHistory {
+            reason: "cannot replay ClipSplitReverted: track not found",
+        })?;
     let track = timeline
         .tracks
         .get_mut(track_idx)
@@ -1498,12 +1510,13 @@ pub(crate) fn replay_clip_moved(
     }
 
     let mut clip = {
-        let from_track = timeline
-            .tracks
-            .get_mut(from_track_idx)
-            .ok_or(EngineError::CorruptHistory {
-                reason: "cannot replay ClipMoved: source track not found",
-            })?;
+        let from_track =
+            timeline
+                .tracks
+                .get_mut(from_track_idx)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipMoved: source track not found",
+                })?;
         let existing = from_track
             .clips
             .get(from_index)
@@ -1538,10 +1551,11 @@ pub(crate) fn replay_timeline_ripple_applied(
     // Pre-validate all timeline and audio track targets before mutating any state.
     let mut track_indices = Vec::with_capacity(track_transitions.len());
     {
-        let timeline =
-            find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
+        let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+            EngineError::CorruptHistory {
                 reason: "cannot replay TimelineRippleApplied: timed composition not found",
-            })?;
+            }
+        })?;
         for transition in track_transitions {
             let track_idx = find_track_index(timeline, &transition.track_id).map_err(|_| {
                 EngineError::CorruptHistory {
@@ -1565,13 +1579,11 @@ pub(crate) fn replay_timeline_ripple_applied(
 
     let mut audio_track_indices = Vec::with_capacity(audio_track_transitions.len());
     if !audio_track_transitions.is_empty() {
-        let audio_tracks =
-            project
-                .audio_tracks
-                .get(composition_id)
-                .ok_or(EngineError::CorruptHistory {
-                    reason: "cannot replay TimelineRippleApplied: composition audio tracks not found",
-                })?;
+        let audio_tracks = project.audio_tracks.get(composition_id).ok_or(
+            EngineError::CorruptHistory {
+                reason: "cannot replay TimelineRippleApplied: composition audio tracks not found",
+            },
+        )?;
         for transition in audio_track_transitions {
             let audio_idx = audio_tracks
                 .iter()
@@ -1579,12 +1591,11 @@ pub(crate) fn replay_timeline_ripple_applied(
                 .ok_or(EngineError::CorruptHistory {
                     reason: "cannot replay TimelineRippleApplied: audio track not found",
                 })?;
-            let audio_track =
-                audio_tracks
-                    .get(audio_idx)
-                    .ok_or(EngineError::CorruptHistory {
-                        reason: "cannot replay TimelineRippleApplied: audio track not found",
-                    })?;
+            let audio_track = audio_tracks
+                .get(audio_idx)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay TimelineRippleApplied: audio track not found",
+                })?;
             if audio_track.clips != transition.old_clips {
                 return Err(EngineError::CorruptHistory {
                     reason: "audio track clips diverged from undo history during ripple replay",
@@ -1595,10 +1606,11 @@ pub(crate) fn replay_timeline_ripple_applied(
     }
 
     {
-        let timeline =
-            find_timeline_mut(project, composition_id).map_err(|_| EngineError::CorruptHistory {
+        let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+            EngineError::CorruptHistory {
                 reason: "cannot replay TimelineRippleApplied: timed composition not found",
-            })?;
+            }
+        })?;
         for (track_idx, transition) in track_indices.into_iter().zip(track_transitions.iter()) {
             let track = timeline
                 .tracks
@@ -1611,12 +1623,11 @@ pub(crate) fn replay_timeline_ripple_applied(
     }
 
     if !audio_track_transitions.is_empty() {
-        let audio_tracks = project
-            .audio_tracks
-            .get_mut(composition_id)
-            .ok_or(EngineError::CorruptHistory {
+        let audio_tracks = project.audio_tracks.get_mut(composition_id).ok_or(
+            EngineError::CorruptHistory {
                 reason: "cannot replay TimelineRippleApplied: composition audio tracks not found",
-            })?;
+            },
+        )?;
         for (audio_idx, transition) in audio_track_indices
             .into_iter()
             .zip(audio_track_transitions.iter())

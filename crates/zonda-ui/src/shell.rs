@@ -40,6 +40,7 @@ use crate::copy_doc_editor::{
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
     CommandRegistryResponse, DaemonBridge, DaemonPaths, ReadOnlyMirror, RegistryEntry,
+    WorkspaceContextPayload,
 };
 use crate::deliverables::{
     DeliverableActionError, DeliverableCompositionKind, DeliverableListItem,
@@ -3288,6 +3289,53 @@ impl ShellState {
         )
     }
 
+    fn capture_workspace_context(&self) -> WorkspaceContextPayload {
+        let active_deliverable_id = self.active_deliverable_item().map(|item| item.id);
+        let active_composition_id = self.active_composition_id();
+        let active_page_id = self.selected_page_id.clone().or_else(|| {
+            self.active_static_canvas
+                .as_ref()
+                .map(|canvas| canvas.page_id.clone())
+        });
+        let active_page_index = self
+            .active_static_canvas
+            .as_ref()
+            .map(|canvas| canvas.page_index);
+        let selected_layer_id = self
+            .layout
+            .selection()
+            .selected_layer_id
+            .clone()
+            .or_else(|| {
+                self.canvas_manipulation
+                    .selected_layer_id()
+                    .map(ToOwned::to_owned)
+            });
+        let (selected_track_id, selected_clip_id) = match self.selected_timeline_clip.as_ref() {
+            Some(selected) => (
+                Some(selected.track_id.clone()),
+                Some(selected.clip_id.clone()),
+            ),
+            None => (None, None),
+        };
+        let playhead_ticks = self
+            .video_playback
+            .as_ref()
+            .map(|video| video.playhead().as_i64());
+        WorkspaceContextPayload {
+            active_deliverable_id,
+            active_composition_id,
+            active_page_id,
+            active_page_index,
+            selected_layer_id,
+            selected_track_id,
+            selected_clip_id,
+            playhead_ticks,
+            selected_range_start_ticks: None,
+            selected_range_end_ticks: None,
+        }
+    }
+
     fn trigger_apply_brand_kit(&mut self, brand_kit_id: String) {
         self.dispatch_bridge_command(BridgeCommand::ApplyBrandKit { brand_kit_id });
     }
@@ -4600,6 +4648,7 @@ impl ChatHost for ShellState {
         if !self.chat.can_submit_prompt(&self.chat_input.text) {
             return;
         }
+        let workspace_context = self.capture_workspace_context();
         let staged = self.chat.staged_attachments().to_vec();
         let attachments: Vec<ChatAttachmentInput> =
             staged.iter().map(chat_attachment_input).collect();
@@ -4623,6 +4672,7 @@ impl ChatHost for ShellState {
             profile,
             prompt: trimmed,
             attachments,
+            workspace_context: Some(Box::new(workspace_context)),
         });
     }
 

@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
-    Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
-    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
-    MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project, Timeline, TranscriptDocument,
-    sha256_bytes, validate_copy_doc_content, validate_copy_doc_path, validate_ext_map,
-    validate_label,
+    AudioClip, AudioTrack, Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
+    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS, MAX_COPY_DOCS_PER_DELIVERABLE,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page,
+    Project, Timeline, TranscriptDocument, sha256_bytes, validate_copy_doc_content,
+    validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
     TranscriptDocDelta,
 };
+use zonda_time::Ticks;
 
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
@@ -18,6 +19,7 @@ use crate::timeline::{
     ClipMovedReplay, ClipSplitReplay, ClipSplitRevertedReplay, ClipTrimmedReplay, apply_move_clip,
     apply_ripple_delete, apply_split_clip, apply_trim_clip, replay_clip_moved, replay_clip_split,
     replay_clip_split_reverted, replay_clip_trimmed, replay_timeline_ripple_applied,
+    validate_audio_clip_source_bounds,
 };
 use crate::transcript_cut::{
     TranscriptCutReplay, apply_transcript_cut, replay_transcript_cut_applied,
@@ -400,10 +402,7 @@ impl CommandBus {
         };
         diff.validate()?;
 
-        let popped = self
-            .undo_stack
-            .pop()
-            .ok_or(EngineError::NothingToUndo)?;
+        let popped = self.undo_stack.pop().ok_or(EngineError::NothingToUndo)?;
         self.redo_stack.push(popped);
         self.project = candidate;
         self.copy_docs = candidate_copy_docs;
@@ -458,10 +457,7 @@ impl CommandBus {
         };
         diff.validate()?;
 
-        let popped = self
-            .redo_stack
-            .pop()
-            .ok_or(EngineError::NothingToRedo)?;
+        let popped = self.redo_stack.pop().ok_or(EngineError::NothingToRedo)?;
         self.undo_stack.push(popped);
         self.project = candidate;
         self.copy_docs = candidate_copy_docs;
@@ -498,12 +494,10 @@ fn find_page<'a>(
                 kind: "page",
                 id: page_id.to_string(),
             }),
-        CompositionKind::Timed { timeline: _ } => {
-            Err(EngineError::Doc(DocError::InvalidField {
-                field: "composition_id",
-                reason: "page commands require a static composition",
-            }))
-        }
+        CompositionKind::Timed { timeline: _ } => Err(EngineError::Doc(DocError::InvalidField {
+            field: "composition_id",
+            reason: "page commands require a static composition",
+        })),
     }
 }
 
@@ -511,14 +505,13 @@ fn find_timeline_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Timeline, EngineError> {
-    let composition =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| EngineError::NotFound {
-                kind: "composition",
-                id: composition_id.to_string(),
-            })?;
+    let composition = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "composition",
+            id: composition_id.to_string(),
+        })?;
     let Composition {
         id: _,
         name: _,
@@ -526,12 +519,10 @@ fn find_timeline_mut<'a>(
     } = composition;
     match body {
         CompositionKind::Timed { timeline } => Ok(timeline),
-        CompositionKind::Static { pages: _ } => {
-            Err(EngineError::Doc(DocError::InvalidField {
-                field: "composition_id",
-                reason: "track commands require a timed composition",
-            }))
-        }
+        CompositionKind::Static { pages: _ } => Err(EngineError::Doc(DocError::InvalidField {
+            field: "composition_id",
+            reason: "track commands require a timed composition",
+        })),
     }
 }
 
@@ -539,14 +530,13 @@ fn find_static_pages_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Vec<Page>, EngineError> {
-    let composition =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| EngineError::NotFound {
-                kind: "composition",
-                id: composition_id.to_string(),
-            })?;
+    let composition = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "composition",
+            id: composition_id.to_string(),
+        })?;
     let Composition {
         id: _,
         name: _,
@@ -596,6 +586,134 @@ fn find_layer_mut<'a>(page: &'a mut Page, layer_id: &str) -> Result<&'a mut Laye
             kind: "layer",
             id: layer_id.to_string(),
         })
+}
+
+fn find_timeline_ref<'a>(
+    project: &'a Project,
+    composition_id: &str,
+) -> Result<&'a Timeline, EngineError> {
+    let composition =
+        project
+            .compositions
+            .get(composition_id)
+            .ok_or_else(|| EngineError::NotFound {
+                kind: "composition",
+                id: composition_id.to_string(),
+            })?;
+    match &composition.body {
+        CompositionKind::Timed { timeline } => Ok(timeline),
+        CompositionKind::Static { pages: _ } => Err(EngineError::Doc(DocError::InvalidField {
+            field: "composition_id",
+            reason: "timeline commands require a timed composition",
+        })),
+    }
+}
+
+fn timeline_duration(project: &Project, composition_id: &str) -> Result<Ticks, EngineError> {
+    Ok(find_timeline_ref(project, composition_id)?.duration)
+}
+
+fn find_audio_track_index(
+    project: &Project,
+    composition_id: &str,
+    track_id: &str,
+) -> Result<usize, EngineError> {
+    let tracks = project
+        .audio_tracks
+        .get(composition_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "audio_track",
+            id: track_id.to_string(),
+        })?;
+    tracks
+        .iter()
+        .position(|track| track.id == track_id)
+        .ok_or_else(|| EngineError::NotFound {
+            kind: "audio_track",
+            id: track_id.to_string(),
+        })
+}
+
+fn composition_has_track_id(project: &Project, composition_id: &str, track_id: &str) -> bool {
+    let in_timeline = match project
+        .compositions
+        .get(composition_id)
+        .map(|composition| &composition.body)
+    {
+        Some(CompositionKind::Timed { timeline }) => {
+            timeline.tracks.iter().any(|track| track.id == track_id)
+        }
+        Some(CompositionKind::Static { pages: _ }) | None => false,
+    };
+    in_timeline
+        || project
+            .audio_tracks(composition_id)
+            .iter()
+            .any(|track| track.id == track_id)
+}
+
+fn composition_has_clip_id(project: &Project, composition_id: &str, clip_id: &str) -> bool {
+    let in_timeline = match project
+        .compositions
+        .get(composition_id)
+        .map(|composition| &composition.body)
+    {
+        Some(CompositionKind::Timed { timeline }) => timeline
+            .tracks
+            .iter()
+            .any(|track| track.clips.iter().any(|clip| clip.id == clip_id)),
+        Some(CompositionKind::Static { pages: _ }) | None => false,
+    };
+    in_timeline
+        || project
+            .audio_tracks(composition_id)
+            .iter()
+            .any(|track| track.clips.iter().any(|clip| clip.id == clip_id))
+}
+
+fn validate_audio_gain_engine(gain: f32, field: &'static str) -> Result<(), EngineError> {
+    if !gain.is_finite() || !(0.0..=MAX_AUDIO_GAIN).contains(&gain) {
+        return Err(EngineError::Doc(DocError::InvalidField {
+            field,
+            reason: "audio gain must be finite and within [0.0, MAX_AUDIO_GAIN]",
+        }));
+    }
+    Ok(())
+}
+
+fn validate_audio_clip_dynamic(
+    project: &Project,
+    clip: &AudioClip,
+    timeline_duration: Ticks,
+) -> Result<(), EngineError> {
+    let _ = clip.validate(&project.media, timeline_duration)?;
+    validate_audio_clip_source_bounds(
+        &clip.id,
+        &project.media,
+        &clip.media_id,
+        clip.duration,
+        clip.source_in,
+        clip.playback_rate,
+    )
+}
+
+fn validate_audio_track_dynamic(
+    project: &Project,
+    track: &AudioTrack,
+    timeline_duration: Ticks,
+) -> Result<(), EngineError> {
+    track.validate(&project.media, timeline_duration)?;
+    for clip in &track.clips {
+        validate_audio_clip_source_bounds(
+            &clip.id,
+            &project.media,
+            &clip.media_id,
+            clip.duration,
+            clip.source_in,
+            clip.playback_rate,
+        )?;
+    }
+    Ok(())
 }
 
 fn apply_command(
@@ -746,13 +864,12 @@ fn apply_command(
             to_index,
         } => {
             let pages = find_static_pages_mut(project, &composition_id)?;
-            let from_index = pages
-                .iter()
-                .position(|p| p.id == page_id)
-                .ok_or_else(|| EngineError::NotFound {
+            let from_index = pages.iter().position(|p| p.id == page_id).ok_or_else(|| {
+                EngineError::NotFound {
                     kind: "page",
                     id: page_id.clone(),
-                })?;
+                }
+            })?;
             let len = pages.len();
             if to_index >= len {
                 return Err(EngineError::IndexOutOfBounds {
@@ -1098,13 +1215,14 @@ fn apply_command(
             content,
         } => {
             validate_copy_doc_content(&content)?;
-            let deliverable = project
-                .deliverables
-                .get(&deliverable_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "deliverable",
-                    id: deliverable_id.clone(),
-                })?;
+            let deliverable =
+                project
+                    .deliverables
+                    .get(&deliverable_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "deliverable",
+                        id: deliverable_id.clone(),
+                    })?;
             let copy_doc = deliverable
                 .copy_docs
                 .iter()
@@ -1139,14 +1257,13 @@ fn apply_command(
             width,
             height,
         } => {
-            let composition =
-                project
-                    .compositions
-                    .get_mut(&composition_id)
-                    .ok_or_else(|| EngineError::NotFound {
-                        kind: "composition",
-                        id: composition_id.clone(),
-                    })?;
+            let composition = project
+                .compositions
+                .get_mut(&composition_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "composition",
+                    id: composition_id.clone(),
+                })?;
             let (old_dimensions, new_dimensions) = match &mut composition.body {
                 CompositionKind::Static { pages } => {
                     let old_pages: Vec<PageDimensions> = pages
@@ -1253,13 +1370,14 @@ fn apply_command(
             if let Some(ref map) = ext {
                 validate_ext_map(map, "variable.ext", DEFAULT_MAX_JSON_DEPTH)?;
             }
-            let existing = project
-                .variables
-                .get_mut(&variable_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    kind: "variable",
-                    id: variable_id.as_str().to_string(),
-                })?;
+            let existing =
+                project
+                    .variables
+                    .get_mut(&variable_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "variable",
+                        id: variable_id.as_str().to_string(),
+                    })?;
             let expected_type = existing.value_type();
             let actual_type = value.value_type();
             if actual_type != expected_type {
@@ -1317,12 +1435,14 @@ fn apply_command(
             property.validate_target_layer(layer)?;
 
             if let Some(ref target_var_id) = variable_id {
-                let variable = project.variables.get(target_var_id).ok_or_else(|| {
-                    EngineError::NotFound {
-                        kind: "variable",
-                        id: target_var_id.as_str().to_string(),
-                    }
-                })?;
+                let variable =
+                    project
+                        .variables
+                        .get(target_var_id)
+                        .ok_or_else(|| EngineError::NotFound {
+                            kind: "variable",
+                            id: target_var_id.as_str().to_string(),
+                        })?;
                 let expected = property.expected_type();
                 let actual = variable.value_type();
                 if actual != expected {
@@ -1393,21 +1513,22 @@ fn apply_command(
             ))
         }
         Command::DeleteCopyDoc { path } => {
-            if project.deliverables.values().any(|deliv| {
-                deliv
-                    .copy_docs
-                    .iter()
-                    .any(|existing| existing.path == path)
-            }) {
+            if project
+                .deliverables
+                .values()
+                .any(|deliv| deliv.copy_docs.iter().any(|existing| existing.path == path))
+            {
                 return Err(EngineError::Doc(DocError::InvalidField {
                     field: "copy_docs",
                     reason: "cannot delete Copy Doc that is still attached to a Deliverable",
                 }));
             }
-            let old_content = copy_docs.remove(&path).ok_or_else(|| EngineError::NotFound {
-                kind: "copy_doc",
-                id: path.clone(),
-            })?;
+            let old_content = copy_docs
+                .remove(&path)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "copy_doc",
+                    id: path.clone(),
+                })?;
             Ok((
                 DiffOp::CopyDocUpdated {
                     path: path.clone(),
@@ -1609,6 +1730,1184 @@ fn apply_command(
                 },
             ))
         }
+        Command::UpdateLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            name,
+            opacity,
+            transform,
+            content,
+        } => {
+            let old_layer = {
+                let page = find_page(project, &composition_id, &page_id)?;
+                page.layers
+                    .iter()
+                    .find(|layer| layer.id == layer_id)
+                    .cloned()
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "layer",
+                        id: layer_id.clone(),
+                    })?
+            };
+            if old_layer.locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: layer_id.clone(),
+                });
+            }
+            let mut new_layer = old_layer.clone();
+            if let Some(name) = name {
+                new_layer.name = name;
+            }
+            if let Some(opacity) = opacity {
+                new_layer.opacity = opacity;
+            }
+            if let Some(transform) = transform {
+                new_layer.transform = transform;
+            }
+            if let Some(content) = content {
+                new_layer.content = content;
+            }
+            new_layer.validate(&project.media)?;
+            {
+                let page = find_page_mut(project, &composition_id, &page_id)?;
+                let layer = find_layer_mut(page, &layer_id)?;
+                *layer = new_layer.clone();
+            }
+            Ok((
+                DiffOp::LayerUpdated {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    old_layer: old_layer.clone(),
+                    new_layer: new_layer.clone(),
+                },
+                DiffOp::LayerUpdated {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    old_layer: new_layer,
+                    new_layer: old_layer,
+                },
+            ))
+        }
+        Command::RemoveLayer {
+            composition_id,
+            page_id,
+            layer_id,
+        } => {
+            let (index, is_locked) = {
+                let page = find_page(project, &composition_id, &page_id)?;
+                let index = page
+                    .layers
+                    .iter()
+                    .position(|layer| layer.id == layer_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "layer",
+                        id: layer_id.clone(),
+                    })?;
+                let locked = page
+                    .layers
+                    .get(index)
+                    .map(|layer| layer.locked)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "layer",
+                        id: layer_id.clone(),
+                    })?;
+                (index, locked)
+            };
+            if is_locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: layer_id.clone(),
+                });
+            }
+            let has_pruned_bindings = project.variable_bindings.iter().any(|binding| {
+                binding.composition_id == composition_id
+                    && binding.page_id == page_id
+                    && binding.layer_id == layer_id
+            });
+            let before = has_pruned_bindings.then(|| project.clone());
+            let removed_layer = {
+                let page = find_page_mut(project, &composition_id, &page_id)?;
+                if index >= page.layers.len() {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index,
+                        len: page.layers.len(),
+                    });
+                }
+                page.layers.remove(index)
+            };
+            let inverse = if let Some(before) = before {
+                project.variable_bindings.retain(|binding| {
+                    !(binding.composition_id == composition_id
+                        && binding.page_id == page_id
+                        && binding.layer_id == layer_id)
+                });
+                let after = project.clone();
+                DiffOp::DocumentReplaced {
+                    previous: Box::new(after),
+                    next: Box::new(before),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::LayerAdded {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    index,
+                    layer: removed_layer,
+                }
+            };
+            Ok((
+                DiffOp::LayerRemoved {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    index,
+                    layer_id: layer_id.clone(),
+                },
+                inverse,
+            ))
+        }
+        Command::RemovePage {
+            composition_id,
+            page_id,
+        } => {
+            let index = {
+                let composition = project.compositions.get(&composition_id).ok_or_else(|| {
+                    EngineError::NotFound {
+                        kind: "composition",
+                        id: composition_id.clone(),
+                    }
+                })?;
+                match &composition.body {
+                    CompositionKind::Static { pages } => {
+                        let index = pages
+                            .iter()
+                            .position(|page| page.id == page_id)
+                            .ok_or_else(|| EngineError::NotFound {
+                                kind: "page",
+                                id: page_id.clone(),
+                            })?;
+                        if pages.len() <= 1 {
+                            return Err(EngineError::Doc(DocError::InvalidField {
+                                field: "composition.pages",
+                                reason: "cannot remove the last remaining page from a static composition",
+                            }));
+                        }
+                        index
+                    }
+                    CompositionKind::Timed { timeline: _ } => {
+                        return Err(EngineError::Doc(DocError::InvalidField {
+                            field: "composition_id",
+                            reason: "page commands require a static composition",
+                        }));
+                    }
+                }
+            };
+            let has_pruned_bindings = project.variable_bindings.iter().any(|binding| {
+                binding.composition_id == composition_id && binding.page_id == page_id
+            });
+            let before = has_pruned_bindings.then(|| project.clone());
+            let removed_page = {
+                let pages = find_static_pages_mut(project, &composition_id)?;
+                if index >= pages.len() {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index,
+                        len: pages.len(),
+                    });
+                }
+                pages.remove(index)
+            };
+            let inverse = if let Some(before) = before {
+                project.variable_bindings.retain(|binding| {
+                    !(binding.composition_id == composition_id && binding.page_id == page_id)
+                });
+                let after = project.clone();
+                DiffOp::DocumentReplaced {
+                    previous: Box::new(after),
+                    next: Box::new(before),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::PageAdded {
+                    composition_id: composition_id.clone(),
+                    index,
+                    page: removed_page,
+                }
+            };
+            Ok((
+                DiffOp::PageRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    page_id: page_id.clone(),
+                },
+                inverse,
+            ))
+        }
+        Command::SetPageBackground {
+            composition_id,
+            page_id,
+            background,
+        } => {
+            background.validate()?;
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            let old_background = page.background;
+            page.background = background;
+            Ok((
+                DiffOp::PageBackgroundUpdated {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    old_background,
+                    new_background: background,
+                },
+                DiffOp::PageBackgroundUpdated {
+                    composition_id,
+                    page_id,
+                    old_background: background,
+                    new_background: old_background,
+                },
+            ))
+        }
+        Command::AddClip {
+            composition_id,
+            track_id,
+            clip,
+        } => {
+            let timeline = find_timeline_ref(project, &composition_id)?;
+            let timeline_duration = timeline.duration;
+            let track_kind = timeline
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .map(|track| track.kind)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            if composition_has_clip_id(project, &composition_id, &clip.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "clip",
+                    id: clip.id.clone(),
+                });
+            }
+            let clip_range = clip.validate_with_transcripts(
+                &project.media,
+                &project.transcripts,
+                timeline_duration,
+                track_kind,
+            )?;
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == track_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            for existing in &track.clips {
+                let existing_range = existing.timeline_range()?;
+                if existing_range.intersects(clip_range) {
+                    return Err(EngineError::ClipOverlap {
+                        track_id: track.id.clone(),
+                        clip_id: clip.id.clone(),
+                        conflicting_clip_id: existing.id.clone(),
+                    });
+                }
+            }
+            if track.clips.len() >= MAX_AUDIO_CLIPS_PER_TRACK {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "track.clips",
+                    reason: "track exceeds maximum allowed clip count",
+                }));
+            }
+            let index = track.clips.len();
+            track.clips.push(clip.clone());
+            Ok((
+                DiffOp::ClipAdded {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+                DiffOp::ClipRemoved {
+                    composition_id,
+                    track_id,
+                    index,
+                    clip,
+                },
+            ))
+        }
+        Command::UpdateClip {
+            composition_id,
+            track_id,
+            clip_id,
+            name,
+            media_id,
+            timeline_in,
+            duration,
+            source_in,
+            playback_rate,
+            opacity,
+            transform,
+        } => {
+            let timeline = find_timeline_ref(project, &composition_id)?;
+            let timeline_duration = timeline.duration;
+            let track_kind = timeline
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .map(|track| track.kind)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            let old_clip = timeline
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .cloned()
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })?;
+            let mut new_clip = old_clip.clone();
+            if let Some(name) = name {
+                new_clip.name = name;
+            }
+            if let Some(media_id) = media_id {
+                new_clip.media_id = media_id;
+            }
+            if let Some(timeline_in) = timeline_in {
+                new_clip.timeline_in = timeline_in;
+            }
+            if let Some(duration) = duration {
+                new_clip.duration = duration;
+            }
+            if let Some(source_in) = source_in {
+                new_clip.source_in = source_in;
+            }
+            if let Some(playback_rate) = playback_rate {
+                new_clip.playback_rate = playback_rate;
+            }
+            if let Some(opacity) = opacity {
+                new_clip.opacity = opacity;
+            }
+            if let Some(transform) = transform {
+                new_clip.transform = transform;
+            }
+            let new_range = new_clip.validate_with_transcripts(
+                &project.media,
+                &project.transcripts,
+                timeline_duration,
+                track_kind,
+            )?;
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == track_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            for existing in &track.clips {
+                if existing.id == clip_id {
+                    continue;
+                }
+                let existing_range = existing.timeline_range()?;
+                if existing_range.intersects(new_range) {
+                    return Err(EngineError::ClipOverlap {
+                        track_id: track.id.clone(),
+                        clip_id: clip_id.clone(),
+                        conflicting_clip_id: existing.id.clone(),
+                    });
+                }
+            }
+            let clip = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })?;
+            *clip = new_clip.clone();
+            Ok((
+                DiffOp::ClipUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    old_clip: old_clip.clone(),
+                    new_clip: new_clip.clone(),
+                },
+                DiffOp::ClipUpdated {
+                    composition_id,
+                    track_id,
+                    clip_id,
+                    old_clip: new_clip,
+                    new_clip: old_clip,
+                },
+            ))
+        }
+        Command::RemoveClip {
+            composition_id,
+            track_id,
+            clip_id,
+        } => {
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == track_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            let index = track
+                .clips
+                .iter()
+                .position(|clip| clip.id == clip_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })?;
+            if index >= track.clips.len() {
+                return Err(EngineError::IndexOutOfBounds {
+                    index,
+                    len: track.clips.len(),
+                });
+            }
+            let clip = track.clips.remove(index);
+            Ok((
+                DiffOp::ClipRemoved {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+                DiffOp::ClipAdded {
+                    composition_id,
+                    track_id,
+                    index,
+                    clip,
+                },
+            ))
+        }
+        Command::RemoveTrack {
+            composition_id,
+            track_id,
+        } => {
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            let index = timeline
+                .tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            if index >= timeline.tracks.len() {
+                return Err(EngineError::IndexOutOfBounds {
+                    index,
+                    len: timeline.tracks.len(),
+                });
+            }
+            let track = timeline.tracks.remove(index);
+            Ok((
+                DiffOp::TrackRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    track_id: track.id.clone(),
+                },
+                DiffOp::TrackAdded {
+                    composition_id,
+                    index,
+                    track,
+                },
+            ))
+        }
+        Command::ReorderTrack {
+            composition_id,
+            track_id,
+            to_index,
+        } => {
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            let from_index = timeline
+                .tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            let len = timeline.tracks.len();
+            if to_index >= len {
+                return Err(EngineError::IndexOutOfBounds {
+                    index: to_index,
+                    len,
+                });
+            }
+            if from_index >= len {
+                return Err(EngineError::IndexOutOfBounds {
+                    index: from_index,
+                    len,
+                });
+            }
+            let moved = timeline.tracks.remove(from_index);
+            timeline.tracks.insert(to_index, moved);
+            Ok((
+                DiffOp::TrackReordered {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    from_index,
+                    to_index,
+                },
+                DiffOp::TrackReordered {
+                    composition_id,
+                    track_id,
+                    from_index: to_index,
+                    to_index: from_index,
+                },
+            ))
+        }
+        Command::SetTrackVisibility {
+            composition_id,
+            track_id,
+            visible,
+        } => {
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == track_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "track",
+                    id: track_id.clone(),
+                })?;
+            let old_visible = track.visible;
+            track.visible = visible;
+            Ok((
+                DiffOp::TrackVisibilityChanged {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    old_visible,
+                    new_visible: visible,
+                },
+                DiffOp::TrackVisibilityChanged {
+                    composition_id,
+                    track_id,
+                    old_visible: visible,
+                    new_visible: old_visible,
+                },
+            ))
+        }
+        Command::UpdateTimeline {
+            composition_id,
+            duration,
+            frame_rate,
+            background,
+        } => {
+            let old_timeline = find_timeline_ref(project, &composition_id)?.clone();
+            let mut new_timeline = old_timeline.clone();
+            if let Some(duration) = duration {
+                new_timeline.duration = duration;
+            }
+            if let Some(frame_rate) = frame_rate {
+                new_timeline.frame_rate = frame_rate;
+            }
+            if let Some(background) = background {
+                new_timeline.background = background;
+            }
+            new_timeline.background.validate()?;
+            new_timeline
+                .frame_rate
+                .validate()
+                .map_err(|err| EngineError::Doc(DocError::Time(err)))?;
+            if new_timeline.duration <= Ticks::ZERO {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "timeline.duration",
+                    reason: "timeline duration must be strictly positive",
+                }));
+            }
+            new_timeline.validate_with_transcripts(&project.media, &project.transcripts)?;
+            for track in project.audio_tracks(&composition_id) {
+                track.validate(&project.media, new_timeline.duration)?;
+            }
+            let timeline = find_timeline_mut(project, &composition_id)?;
+            *timeline = new_timeline.clone();
+            Ok((
+                DiffOp::TimelineUpdated {
+                    composition_id: composition_id.clone(),
+                    old_timeline: old_timeline.clone(),
+                    new_timeline: new_timeline.clone(),
+                },
+                DiffOp::TimelineUpdated {
+                    composition_id,
+                    old_timeline: new_timeline,
+                    new_timeline: old_timeline,
+                },
+            ))
+        }
+        Command::AddAudioTrack {
+            composition_id,
+            track,
+            index,
+        } => {
+            let timeline_duration = timeline_duration(project, &composition_id)?;
+            validate_audio_track_dynamic(project, &track, timeline_duration)?;
+            let existing_len = project.audio_tracks(&composition_id).len();
+            if existing_len >= MAX_AUDIO_TRACKS {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "audio_tracks",
+                    reason: "composition exceeds maximum allowed audio tracks",
+                }));
+            }
+            if composition_has_track_id(project, &composition_id, &track.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "track",
+                    id: track.id.clone(),
+                });
+            }
+            let mut seen_clip_ids = BTreeSet::new();
+            for clip in &track.clips {
+                if !seen_clip_ids.insert(clip.id.as_str()) {
+                    return Err(EngineError::Doc(DocError::InvalidField {
+                        field: "audio_tracks",
+                        reason: "duplicate clip id within audio track",
+                    }));
+                }
+                if composition_has_clip_id(project, &composition_id, &clip.id) {
+                    return Err(EngineError::DuplicateId {
+                        kind: "clip",
+                        id: clip.id.clone(),
+                    });
+                }
+            }
+            let insert_idx = match index {
+                Some(idx) => {
+                    if idx > existing_len {
+                        return Err(EngineError::IndexOutOfBounds {
+                            index: idx,
+                            len: existing_len,
+                        });
+                    }
+                    idx
+                }
+                None => existing_len,
+            };
+            project
+                .audio_tracks
+                .entry(composition_id.clone())
+                .or_default()
+                .insert(insert_idx, track.clone());
+            Ok((
+                DiffOp::AudioTrackAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    track: track.clone(),
+                },
+                DiffOp::AudioTrackRemoved {
+                    composition_id,
+                    index: insert_idx,
+                    track,
+                },
+            ))
+        }
+        Command::UpdateAudioTrack {
+            composition_id,
+            track_id,
+            name,
+            gain,
+            muted,
+        } => {
+            let timeline_duration = timeline_duration(project, &composition_id)?;
+            let track_index = find_audio_track_index(project, &composition_id, &track_id)?;
+            let old_track = project
+                .audio_tracks(&composition_id)
+                .get(track_index)
+                .cloned()
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "audio_track",
+                    id: track_id.clone(),
+                })?;
+            let mut new_track = old_track.clone();
+            if let Some(name) = name {
+                validate_label(&name, "audio_track.name")?;
+                new_track.name = name;
+            }
+            if let Some(gain) = gain {
+                validate_audio_gain_engine(gain, "audio_track.gain")?;
+                new_track.gain = gain;
+            }
+            if let Some(muted) = muted {
+                new_track.muted = muted;
+            }
+            new_track.validate(&project.media, timeline_duration)?;
+            let tracks = project
+                .audio_tracks
+                .get_mut(&composition_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "audio_track",
+                    id: track_id.clone(),
+                })?;
+            let slot = tracks
+                .get_mut(track_index)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "audio_track",
+                    id: track_id.clone(),
+                })?;
+            *slot = new_track.clone();
+            Ok((
+                DiffOp::AudioTrackUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    old_track: old_track.clone(),
+                    new_track: new_track.clone(),
+                },
+                DiffOp::AudioTrackUpdated {
+                    composition_id,
+                    track_id,
+                    old_track: new_track,
+                    new_track: old_track,
+                },
+            ))
+        }
+        Command::RemoveAudioTrack {
+            composition_id,
+            track_id,
+        } => {
+            let (index, removed, became_empty) = {
+                let tracks = project
+                    .audio_tracks
+                    .get_mut(&composition_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "audio_track",
+                        id: track_id.clone(),
+                    })?;
+                let index = tracks
+                    .iter()
+                    .position(|track| track.id == track_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "audio_track",
+                        id: track_id.clone(),
+                    })?;
+                if index >= tracks.len() {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index,
+                        len: tracks.len(),
+                    });
+                }
+                let removed = tracks.remove(index);
+                (index, removed, tracks.is_empty())
+            };
+            if became_empty {
+                let _ = project.audio_tracks.remove(&composition_id);
+            }
+            Ok((
+                DiffOp::AudioTrackRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    track: removed.clone(),
+                },
+                DiffOp::AudioTrackAdded {
+                    composition_id,
+                    index,
+                    track: removed,
+                },
+            ))
+        }
+        Command::AddAudioClip {
+            composition_id,
+            track_id,
+            clip,
+        } => {
+            let timeline_duration = timeline_duration(project, &composition_id)?;
+            if composition_has_clip_id(project, &composition_id, &clip.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "clip",
+                    id: clip.id.clone(),
+                });
+            }
+            validate_audio_clip_dynamic(project, &clip, timeline_duration)?;
+            let track_index = find_audio_track_index(project, &composition_id, &track_id)?;
+            let clip_range = clip.timeline_range()?;
+            let index = {
+                let track = project
+                    .audio_tracks(&composition_id)
+                    .get(track_index)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "audio_track",
+                        id: track_id.clone(),
+                    })?;
+                if track.clips.len() >= MAX_AUDIO_CLIPS_PER_TRACK {
+                    return Err(EngineError::Doc(DocError::InvalidField {
+                        field: "audio_tracks",
+                        reason: "audio track exceeds maximum allowed clip count",
+                    }));
+                }
+                for existing in &track.clips {
+                    let existing_range = existing.timeline_range()?;
+                    if existing_range.intersects(clip_range) {
+                        return Err(EngineError::ClipOverlap {
+                            track_id: track.id.clone(),
+                            clip_id: clip.id.clone(),
+                            conflicting_clip_id: existing.id.clone(),
+                        });
+                    }
+                }
+                track.clips.len()
+            };
+            let track = project
+                .audio_tracks
+                .get_mut(&composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "audio_track",
+                    id: track_id.clone(),
+                })?;
+            track.clips.push(clip.clone());
+            Ok((
+                DiffOp::AudioClipAdded {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+                DiffOp::AudioClipRemoved {
+                    composition_id,
+                    track_id,
+                    index,
+                    clip,
+                },
+            ))
+        }
+        Command::UpdateAudioClip {
+            composition_id,
+            track_id,
+            clip_id,
+            name,
+            media_id,
+            timeline_in,
+            duration,
+            source_in,
+            playback_rate,
+            gain,
+            muted,
+        } => {
+            let timeline_duration = timeline_duration(project, &composition_id)?;
+            let track_index = find_audio_track_index(project, &composition_id, &track_id)?;
+            let old_clip = project
+                .audio_tracks(&composition_id)
+                .get(track_index)
+                .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+                .cloned()
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })?;
+            let mut new_clip = old_clip.clone();
+            if let Some(name) = name {
+                validate_label(&name, "audio_clip.name")?;
+                new_clip.name = name;
+            }
+            if let Some(media_id) = media_id {
+                new_clip.media_id = media_id;
+            }
+            if let Some(timeline_in) = timeline_in {
+                new_clip.timeline_in = timeline_in;
+            }
+            if let Some(duration) = duration {
+                new_clip.duration = duration;
+            }
+            if let Some(source_in) = source_in {
+                new_clip.source_in = source_in;
+            }
+            if let Some(playback_rate) = playback_rate {
+                new_clip.playback_rate = playback_rate;
+            }
+            if let Some(gain) = gain {
+                validate_audio_gain_engine(gain, "audio_clip.gain")?;
+                new_clip.gain = gain;
+            }
+            if let Some(muted) = muted {
+                new_clip.muted = muted;
+            }
+            validate_audio_clip_dynamic(project, &new_clip, timeline_duration)?;
+            let new_range = new_clip.timeline_range()?;
+            {
+                let track = project
+                    .audio_tracks(&composition_id)
+                    .get(track_index)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "audio_track",
+                        id: track_id.clone(),
+                    })?;
+                for existing in &track.clips {
+                    if existing.id == clip_id {
+                        continue;
+                    }
+                    let existing_range = existing.timeline_range()?;
+                    if existing_range.intersects(new_range) {
+                        return Err(EngineError::ClipOverlap {
+                            track_id: track.id.clone(),
+                            clip_id: clip_id.clone(),
+                            conflicting_clip_id: existing.id.clone(),
+                        });
+                    }
+                }
+            }
+            let track = project
+                .audio_tracks
+                .get_mut(&composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "audio_track",
+                    id: track_id.clone(),
+                })?;
+            let clip = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == clip_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })?;
+            *clip = new_clip.clone();
+            Ok((
+                DiffOp::AudioClipUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    old_clip: old_clip.clone(),
+                    new_clip: new_clip.clone(),
+                },
+                DiffOp::AudioClipUpdated {
+                    composition_id,
+                    track_id,
+                    clip_id,
+                    old_clip: new_clip,
+                    new_clip: old_clip,
+                },
+            ))
+        }
+        Command::RemoveAudioClip {
+            composition_id,
+            track_id,
+            clip_id,
+        } => {
+            let track_index = find_audio_track_index(project, &composition_id, &track_id)?;
+            let track = project
+                .audio_tracks
+                .get_mut(&composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "audio_track",
+                    id: track_id.clone(),
+                })?;
+            let index = track
+                .clips
+                .iter()
+                .position(|clip| clip.id == clip_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "clip",
+                    id: clip_id.clone(),
+                })?;
+            if index >= track.clips.len() {
+                return Err(EngineError::IndexOutOfBounds {
+                    index,
+                    len: track.clips.len(),
+                });
+            }
+            let clip = track.clips.remove(index);
+            Ok((
+                DiffOp::AudioClipRemoved {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+                DiffOp::AudioClipAdded {
+                    composition_id,
+                    track_id,
+                    index,
+                    clip,
+                },
+            ))
+        }
+        Command::SetProjectTitle { title } => {
+            validate_label(&title, "project.title")?;
+            let old_title = std::mem::replace(&mut project.title, title.clone());
+            Ok((
+                DiffOp::ProjectTitleUpdated {
+                    old_title: old_title.clone(),
+                    new_title: title.clone(),
+                },
+                DiffOp::ProjectTitleUpdated {
+                    old_title: title,
+                    new_title: old_title,
+                },
+            ))
+        }
+        Command::UpdateDeliverable {
+            deliverable_id,
+            name,
+            composition_id,
+            format,
+            width,
+            height,
+        } => {
+            let old_deliverable = project
+                .deliverables
+                .get(&deliverable_id)
+                .cloned()
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "deliverable",
+                    id: deliverable_id.clone(),
+                })?;
+            let mut new_deliverable = old_deliverable.clone();
+            if let Some(name) = name {
+                new_deliverable.name = name;
+            }
+            if let Some(composition_id) = composition_id {
+                new_deliverable.composition_id = composition_id;
+            }
+            if let Some(format) = format {
+                new_deliverable.format = format;
+            }
+            if let Some(width) = width {
+                new_deliverable.width = width;
+            }
+            if let Some(height) = height {
+                new_deliverable.height = height;
+            }
+            new_deliverable.validate(&project.compositions)?;
+            let _ = project
+                .deliverables
+                .insert(deliverable_id.clone(), new_deliverable.clone());
+            Ok((
+                DiffOp::DeliverableUpdated {
+                    deliverable_id: deliverable_id.clone(),
+                    old_deliverable: old_deliverable.clone(),
+                    new_deliverable: new_deliverable.clone(),
+                },
+                DiffOp::DeliverableUpdated {
+                    deliverable_id,
+                    old_deliverable: new_deliverable,
+                    new_deliverable: old_deliverable,
+                },
+            ))
+        }
+        Command::RemoveDeliverable { deliverable_id } => {
+            let old_deliverable =
+                project
+                    .deliverables
+                    .remove(&deliverable_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "deliverable",
+                        id: deliverable_id.clone(),
+                    })?;
+            Ok((
+                DiffOp::DeliverableRemoved {
+                    deliverable_id: deliverable_id.clone(),
+                },
+                DiffOp::DeliverableCreated {
+                    deliverable: old_deliverable,
+                },
+            ))
+        }
+        Command::RemoveComposition { composition_id } => {
+            if !project.compositions.contains_key(&composition_id) {
+                return Err(EngineError::NotFound {
+                    kind: "composition",
+                    id: composition_id.clone(),
+                });
+            }
+            if project
+                .deliverables
+                .values()
+                .any(|deliverable| deliverable.composition_id == composition_id)
+            {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "composition_id",
+                    reason: "cannot remove composition still referenced by a Deliverable",
+                }));
+            }
+            let has_pruned_bindings = project
+                .variable_bindings
+                .iter()
+                .any(|binding| binding.composition_id == composition_id);
+            let has_audio_tracks = project.audio_tracks.contains_key(&composition_id);
+            let before = (has_pruned_bindings || has_audio_tracks).then(|| project.clone());
+            let Some(composition) = project.compositions.remove(&composition_id) else {
+                return Err(EngineError::NotFound {
+                    kind: "composition",
+                    id: composition_id.clone(),
+                });
+            };
+            let _ = project.audio_tracks.remove(&composition_id);
+            project
+                .variable_bindings
+                .retain(|binding| binding.composition_id != composition_id);
+            let inverse = if let Some(before) = before {
+                let after = project.clone();
+                DiffOp::DocumentReplaced {
+                    previous: Box::new(after),
+                    next: Box::new(before),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::CompositionCreated { composition }
+            };
+            Ok((
+                DiffOp::CompositionRemoved {
+                    composition_id: composition_id.clone(),
+                },
+                inverse,
+            ))
+        }
+        Command::DeleteVariable { variable_id } => {
+            if !project.variables.contains_key(&variable_id) {
+                return Err(EngineError::NotFound {
+                    kind: "variable",
+                    id: variable_id.as_str().to_string(),
+                });
+            }
+            let has_pruned_bindings = project
+                .variable_bindings
+                .iter()
+                .any(|binding| binding.variable_id == variable_id);
+            let before = has_pruned_bindings.then(|| project.clone());
+            let Some(variable) = project.variables.remove(&variable_id) else {
+                return Err(EngineError::NotFound {
+                    kind: "variable",
+                    id: variable_id.as_str().to_string(),
+                });
+            };
+            project
+                .variable_bindings
+                .retain(|binding| binding.variable_id != variable_id);
+            let inverse = if let Some(before) = before {
+                let after = project.clone();
+                DiffOp::DocumentReplaced {
+                    previous: Box::new(after),
+                    next: Box::new(before),
+                    previous_copy_docs: BTreeMap::new(),
+                    next_copy_docs: BTreeMap::new(),
+                }
+            } else {
+                DiffOp::VariableDefined { variable }
+            };
+            Ok((
+                DiffOp::VariableRemoved {
+                    variable_id: variable_id.clone(),
+                },
+                inverse,
+            ))
+        }
     }
 }
 
@@ -1638,14 +2937,9 @@ fn apply_diff_op(
                 .deliverables
                 .values()
                 .any(|d| d.composition_id == *composition_id)
-                || project.audio_tracks.contains_key(composition_id)
-                || project
-                    .variable_bindings
-                    .iter()
-                    .any(|b| b.composition_id == *composition_id)
             {
                 return Err(EngineError::CorruptHistory {
-                    reason: "cannot replay CompositionRemoved while still referenced",
+                    reason: "cannot replay CompositionRemoved while still referenced by a Deliverable",
                 });
             }
             if project.compositions.remove(composition_id).is_none() {
@@ -1653,6 +2947,10 @@ fn apply_diff_op(
                     reason: "cannot replay CompositionRemoved: composition not found",
                 });
             }
+            let _ = project.audio_tracks.remove(composition_id);
+            project
+                .variable_bindings
+                .retain(|binding| binding.composition_id != *composition_id);
             Ok(())
         }
         DiffOp::DeliverableCreated { deliverable } => {
@@ -1680,12 +2978,11 @@ fn apply_diff_op(
             old_name,
             new_name,
         } => {
-            let deliverable = project
-                .deliverables
-                .get_mut(deliverable_id)
-                .ok_or(EngineError::CorruptHistory {
+            let deliverable = project.deliverables.get_mut(deliverable_id).ok_or(
+                EngineError::CorruptHistory {
                     reason: "cannot replay DeliverableRenamed: deliverable not found",
-                })?;
+                },
+            )?;
             if deliverable.name != *old_name {
                 return Err(EngineError::CorruptHistory {
                     reason: "deliverable name diverged from undo history",
@@ -1747,27 +3044,32 @@ fn apply_diff_op(
             index,
             page_id,
         } => {
-            let pages = find_static_pages_mut(project, composition_id).map_err(|_| {
-                EngineError::CorruptHistory {
-                    reason: "cannot replay PageRemoved: static composition not found",
+            {
+                let pages = find_static_pages_mut(project, composition_id).map_err(|_| {
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay PageRemoved: static composition not found",
+                    }
+                })?;
+                if pages.len() <= 1 {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay PageRemoved: static composition must retain at least one page",
+                    });
                 }
-            })?;
-            if pages.len() <= 1 {
-                return Err(EngineError::CorruptHistory {
-                    reason: "cannot replay PageRemoved: static composition must retain at least one page",
-                });
+                let Some(existing) = pages.get(*index) else {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay PageRemoved: index out of bounds",
+                    });
+                };
+                if existing.id != *page_id {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay PageRemoved: page id at index diverged",
+                    });
+                }
+                let _ = pages.remove(*index);
             }
-            let Some(existing) = pages.get(*index) else {
-                return Err(EngineError::CorruptHistory {
-                    reason: "cannot replay PageRemoved: index out of bounds",
-                });
-            };
-            if existing.id != *page_id {
-                return Err(EngineError::CorruptHistory {
-                    reason: "cannot replay PageRemoved: page id at index diverged",
-                });
-            }
-            let _ = pages.remove(*index);
+            project.variable_bindings.retain(|binding| {
+                !(binding.composition_id == *composition_id && binding.page_id == *page_id)
+            });
             Ok(())
         }
         DiffOp::PageReordered {
@@ -1831,22 +3133,29 @@ fn apply_diff_op(
             index,
             layer_id,
         } => {
-            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
-                EngineError::CorruptHistory {
-                    reason: "cannot replay LayerRemoved: composition or page not found",
+            {
+                let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay LayerRemoved: composition or page not found",
+                    }
+                })?;
+                let Some(existing) = page.layers.get(*index) else {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay LayerRemoved: index out of bounds",
+                    });
+                };
+                if existing.id != *layer_id {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay LayerRemoved: layer id at index diverged",
+                    });
                 }
-            })?;
-            let Some(existing) = page.layers.get(*index) else {
-                return Err(EngineError::CorruptHistory {
-                    reason: "cannot replay LayerRemoved: index out of bounds",
-                });
-            };
-            if existing.id != *layer_id {
-                return Err(EngineError::CorruptHistory {
-                    reason: "cannot replay LayerRemoved: layer id at index diverged",
-                });
+                let _ = page.layers.remove(*index);
             }
-            let _ = page.layers.remove(*index);
+            project.variable_bindings.retain(|binding| {
+                !(binding.composition_id == *composition_id
+                    && binding.page_id == *page_id
+                    && binding.layer_id == *layer_id)
+            });
             Ok(())
         }
         DiffOp::LayerTransformed {
@@ -1862,11 +3171,10 @@ fn apply_diff_op(
                     reason: "cannot replay LayerTransformed: composition or page not found",
                 }
             })?;
-            let layer = find_layer_mut(page, layer_id).map_err(|_| {
-                EngineError::CorruptHistory {
+            let layer =
+                find_layer_mut(page, layer_id).map_err(|_| EngineError::CorruptHistory {
                     reason: "cannot replay LayerTransformed: layer not found",
-                }
-            })?;
+                })?;
             if layer.transform != *old_transform {
                 return Err(EngineError::CorruptHistory {
                     reason: "layer transform diverged from undo history",
@@ -1919,11 +3227,10 @@ fn apply_diff_op(
                     reason: "cannot replay LayerVisibilityChanged: composition or page not found",
                 }
             })?;
-            let layer = find_layer_mut(page, layer_id).map_err(|_| {
-                EngineError::CorruptHistory {
+            let layer =
+                find_layer_mut(page, layer_id).map_err(|_| EngineError::CorruptHistory {
                     reason: "cannot replay LayerVisibilityChanged: layer not found",
-                }
-            })?;
+                })?;
             if layer.visible != *old_visible {
                 return Err(EngineError::CorruptHistory {
                     reason: "layer visibility diverged from undo history",
@@ -1944,11 +3251,10 @@ fn apply_diff_op(
                     reason: "cannot replay LayerLockChanged: composition or page not found",
                 }
             })?;
-            let layer = find_layer_mut(page, layer_id).map_err(|_| {
-                EngineError::CorruptHistory {
+            let layer =
+                find_layer_mut(page, layer_id).map_err(|_| EngineError::CorruptHistory {
                     reason: "cannot replay LayerLockChanged: layer not found",
-                }
-            })?;
+                })?;
             if layer.locked != *old_locked {
                 return Err(EngineError::CorruptHistory {
                     reason: "layer lock state diverged from undo history",
@@ -2017,12 +3323,11 @@ fn apply_diff_op(
                     reason: "cannot replay CopyDocCreated: copy doc path already exists",
                 });
             }
-            let deliverable = project
-                .deliverables
-                .get_mut(deliverable_id)
-                .ok_or(EngineError::CorruptHistory {
+            let deliverable = project.deliverables.get_mut(deliverable_id).ok_or(
+                EngineError::CorruptHistory {
                     reason: "cannot replay CopyDocCreated: deliverable not found",
-                })?;
+                },
+            )?;
             if deliverable.copy_docs.len() >= MAX_COPY_DOCS_PER_DELIVERABLE {
                 return Err(EngineError::CorruptHistory {
                     reason: "cannot replay CopyDocCreated: deliverable copy doc limit exceeded",
@@ -2046,12 +3351,11 @@ fn apply_diff_op(
             copy_doc_id,
             path,
         } => {
-            let deliverable = project
-                .deliverables
-                .get_mut(deliverable_id)
-                .ok_or(EngineError::CorruptHistory {
+            let deliverable = project.deliverables.get_mut(deliverable_id).ok_or(
+                EngineError::CorruptHistory {
                     reason: "cannot replay CopyDocRemoved: deliverable not found",
-                })?;
+                },
+            )?;
             let Some(pos) = deliverable
                 .copy_docs
                 .iter()
@@ -2083,12 +3387,11 @@ fn apply_diff_op(
             old_dimensions,
             new_dimensions,
         } => {
-            let composition = project
-                .compositions
-                .get_mut(composition_id)
-                .ok_or(EngineError::CorruptHistory {
+            let composition = project.compositions.get_mut(composition_id).ok_or(
+                EngineError::CorruptHistory {
                     reason: "cannot replay CompositionResized: composition not found",
-                })?;
+                },
+            )?;
             match (&mut composition.body, old_dimensions, new_dimensions) {
                 (
                     CompositionKind::Static { pages },
@@ -2140,7 +3443,7 @@ fn apply_diff_op(
                     Ok(())
                 }
                 (
-                    CompositionKind::Static { .. } | CompositionKind::Timed { .. },
+                    CompositionKind::Static { pages: _ } | CompositionKind::Timed { timeline: _ },
                     CompositionDimensions::Static { .. } | CompositionDimensions::Timed { .. },
                     CompositionDimensions::Static { .. } | CompositionDimensions::Timed { .. },
                 ) => Err(EngineError::CorruptHistory {
@@ -2186,6 +3489,9 @@ fn apply_diff_op(
                     reason: "cannot replay VariableRemoved: variable not found",
                 });
             }
+            project
+                .variable_bindings
+                .retain(|binding| binding.variable_id != *variable_id);
             Ok(())
         }
         DiffOp::VariableUpdated {
@@ -2248,8 +3554,7 @@ fn apply_diff_op(
             }
             match new_content {
                 Some(content) => {
-                    if !copy_docs.contains_key(path)
-                        && copy_docs.len() >= MAX_COPY_DOCS_PER_PROJECT
+                    if !copy_docs.contains_key(path) && copy_docs.len() >= MAX_COPY_DOCS_PER_PROJECT
                     {
                         return Err(EngineError::Doc(DocError::InvalidField {
                             field: "copy_docs",
@@ -2521,18 +3826,545 @@ fn apply_diff_op(
             old_media,
             new_media,
         } => {
-            let existing = project
-                .media
-                .get_mut(&old_media.id)
-                .ok_or(EngineError::CorruptHistory {
-                    reason: "cannot replay SmartMediaUpdated: smart media record not found",
-                })?;
+            let existing =
+                project
+                    .media
+                    .get_mut(&old_media.id)
+                    .ok_or(EngineError::CorruptHistory {
+                        reason: "cannot replay SmartMediaUpdated: smart media record not found",
+                    })?;
             if existing != old_media {
                 return Err(EngineError::CorruptHistory {
                     reason: "cannot replay SmartMediaUpdated: current smart media record diverged",
                 });
             }
             *existing = new_media.clone();
+            Ok(())
+        }
+        DiffOp::LayerUpdated {
+            composition_id,
+            page_id,
+            layer_id,
+            old_layer,
+            new_layer,
+        } => {
+            new_layer.validate(&project.media)?;
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay LayerUpdated: composition or page not found",
+                }
+            })?;
+            let layer =
+                find_layer_mut(page, layer_id).map_err(|_| EngineError::CorruptHistory {
+                    reason: "cannot replay LayerUpdated: layer not found",
+                })?;
+            if layer != old_layer {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay LayerUpdated: current layer state diverged",
+                });
+            }
+            *layer = new_layer.clone();
+            Ok(())
+        }
+        DiffOp::PageBackgroundUpdated {
+            composition_id,
+            page_id,
+            old_background,
+            new_background,
+        } => {
+            let page = find_page_mut(project, composition_id, page_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay PageBackgroundUpdated: composition or page not found",
+                }
+            })?;
+            if page.background != *old_background {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay PageBackgroundUpdated: background diverged",
+                });
+            }
+            page.background = *new_background;
+            Ok(())
+        }
+        DiffOp::ClipAdded {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            let timeline = find_timeline_ref(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay ClipAdded: timed composition not found",
+                }
+            })?;
+            let timeline_duration = timeline.duration;
+            let track_kind = timeline
+                .tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .map(|track| track.kind)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipAdded: track not found",
+                })?;
+            if composition_has_clip_id(project, composition_id, &clip.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipAdded: clip id already exists",
+                });
+            }
+            let clip_range = clip.validate_with_transcripts(
+                &project.media,
+                &project.transcripts,
+                timeline_duration,
+                track_kind,
+            )?;
+            {
+                let track = timeline
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .ok_or(EngineError::CorruptHistory {
+                        reason: "cannot replay ClipAdded: track not found",
+                    })?;
+                for existing in &track.clips {
+                    let existing_range = existing.timeline_range()?;
+                    if existing_range.intersects(clip_range) {
+                        return Err(EngineError::CorruptHistory {
+                            reason: "cannot replay ClipAdded: clip overlaps existing clip",
+                        });
+                    }
+                }
+            }
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay ClipAdded: timed composition not found",
+                }
+            })?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipAdded: track not found",
+                })?;
+            if *index > track.clips.len() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipAdded: insertion index out of bounds",
+                });
+            }
+            track.clips.insert(*index, clip.clone());
+            Ok(())
+        }
+        DiffOp::ClipUpdated {
+            composition_id,
+            track_id,
+            clip_id,
+            old_clip,
+            new_clip,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay ClipUpdated: timed composition not found",
+                }
+            })?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipUpdated: track not found",
+                })?;
+            let clip = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == *clip_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipUpdated: clip not found",
+                })?;
+            if clip != old_clip {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipUpdated: current clip state diverged",
+                });
+            }
+            *clip = new_clip.clone();
+            Ok(())
+        }
+        DiffOp::ClipRemoved {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay ClipRemoved: timed composition not found",
+                }
+            })?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipRemoved: track not found",
+                })?;
+            let Some(existing) = track.clips.get(*index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipRemoved: index out of bounds",
+                });
+            };
+            if existing != clip {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay ClipRemoved: clip at index diverged",
+                });
+            }
+            let _ = track.clips.remove(*index);
+            Ok(())
+        }
+        DiffOp::TrackReordered {
+            composition_id,
+            track_id,
+            from_index,
+            to_index,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TrackReordered: timed composition not found",
+                }
+            })?;
+            let len = timeline.tracks.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackReordered: index out of bounds",
+                });
+            }
+            let matches = timeline
+                .tracks
+                .get(*from_index)
+                .is_some_and(|track| track.id == *track_id);
+            if !matches {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackReordered: track id at source index diverged",
+                });
+            }
+            let moved = timeline.tracks.remove(*from_index);
+            timeline.tracks.insert(*to_index, moved);
+            Ok(())
+        }
+        DiffOp::TrackVisibilityChanged {
+            composition_id,
+            track_id,
+            old_visible,
+            new_visible,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TrackVisibilityChanged: timed composition not found",
+                }
+            })?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackVisibilityChanged: track not found",
+                })?;
+            if track.visible != *old_visible {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TrackVisibilityChanged: visibility diverged",
+                });
+            }
+            track.visible = *new_visible;
+            Ok(())
+        }
+        DiffOp::TimelineUpdated {
+            composition_id,
+            old_timeline,
+            new_timeline,
+        } => {
+            let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TimelineUpdated: timed composition not found",
+                }
+            })?;
+            if timeline != old_timeline {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TimelineUpdated: current timeline diverged",
+                });
+            }
+            *timeline = new_timeline.clone();
+            Ok(())
+        }
+        DiffOp::AudioTrackAdded {
+            composition_id,
+            index,
+            track,
+        } => {
+            let duration = timeline_duration(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackAdded: timed composition not found",
+                }
+            })?;
+            validate_audio_track_dynamic(project, track, duration)?;
+            if composition_has_track_id(project, composition_id, &track.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackAdded: track id already exists",
+                });
+            }
+            for clip in &track.clips {
+                if composition_has_clip_id(project, composition_id, &clip.id) {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay AudioTrackAdded: clip id already exists",
+                    });
+                }
+            }
+            let existing_len = project.audio_tracks(composition_id).len();
+            if *index > existing_len {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackAdded: insertion index out of bounds",
+                });
+            }
+            project
+                .audio_tracks
+                .entry(composition_id.clone())
+                .or_default()
+                .insert(*index, track.clone());
+            Ok(())
+        }
+        DiffOp::AudioTrackUpdated {
+            composition_id,
+            track_id,
+            old_track,
+            new_track,
+        } => {
+            let duration = timeline_duration(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: timed composition not found",
+                }
+            })?;
+            validate_audio_track_dynamic(project, new_track, duration)?;
+            let tracks = project.audio_tracks.get_mut(composition_id).ok_or(
+                EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: audio tracks not found",
+                },
+            )?;
+            let track = tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: track not found",
+                })?;
+            if track != old_track {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: current track state diverged",
+                });
+            }
+            *track = new_track.clone();
+            Ok(())
+        }
+        DiffOp::AudioTrackRemoved {
+            composition_id,
+            index,
+            track,
+        } => {
+            let became_empty = {
+                let tracks = project.audio_tracks.get_mut(composition_id).ok_or(
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay AudioTrackRemoved: audio tracks not found",
+                    },
+                )?;
+                let Some(existing) = tracks.get(*index) else {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay AudioTrackRemoved: index out of bounds",
+                    });
+                };
+                if existing != track {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay AudioTrackRemoved: track at index diverged",
+                    });
+                }
+                let _ = tracks.remove(*index);
+                tracks.is_empty()
+            };
+            if became_empty {
+                let _ = project.audio_tracks.remove(composition_id);
+            }
+            Ok(())
+        }
+        DiffOp::AudioClipAdded {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            let duration = timeline_duration(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: timed composition not found",
+                }
+            })?;
+            if composition_has_clip_id(project, composition_id, &clip.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: clip id already exists",
+                });
+            }
+            validate_audio_clip_dynamic(project, clip, duration)?;
+            let track_index =
+                find_audio_track_index(project, composition_id, track_id).map_err(|_| {
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay AudioClipAdded: audio track not found",
+                    }
+                })?;
+            let clip_range = clip.timeline_range()?;
+            {
+                let track = project
+                    .audio_tracks(composition_id)
+                    .get(track_index)
+                    .ok_or(EngineError::CorruptHistory {
+                        reason: "cannot replay AudioClipAdded: audio track not found",
+                    })?;
+                if *index > track.clips.len() {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay AudioClipAdded: insertion index out of bounds",
+                    });
+                }
+                for existing in &track.clips {
+                    let existing_range = existing.timeline_range()?;
+                    if existing_range.intersects(clip_range) {
+                        return Err(EngineError::CorruptHistory {
+                            reason: "cannot replay AudioClipAdded: clip overlaps existing clip",
+                        });
+                    }
+                }
+            }
+            let track = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: audio track not found",
+                })?;
+            track.clips.insert(*index, clip.clone());
+            Ok(())
+        }
+        DiffOp::AudioClipUpdated {
+            composition_id,
+            track_id,
+            clip_id,
+            old_clip,
+            new_clip,
+        } => {
+            let duration = timeline_duration(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: timed composition not found",
+                }
+            })?;
+            validate_audio_clip_dynamic(project, new_clip, duration)?;
+            let track_index =
+                find_audio_track_index(project, composition_id, track_id).map_err(|_| {
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay AudioClipUpdated: audio track not found",
+                    }
+                })?;
+            let new_range = new_clip.timeline_range()?;
+            {
+                let track = project
+                    .audio_tracks(composition_id)
+                    .get(track_index)
+                    .ok_or(EngineError::CorruptHistory {
+                        reason: "cannot replay AudioClipUpdated: audio track not found",
+                    })?;
+                for existing in &track.clips {
+                    if existing.id == *clip_id {
+                        continue;
+                    }
+                    let existing_range = existing.timeline_range()?;
+                    if existing_range.intersects(new_range) {
+                        return Err(EngineError::CorruptHistory {
+                            reason: "cannot replay AudioClipUpdated: clip overlaps existing clip",
+                        });
+                    }
+                }
+            }
+            let track = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: audio track not found",
+                })?;
+            let clip = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == *clip_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: clip not found",
+                })?;
+            if clip != old_clip {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: current clip state diverged",
+                });
+            }
+            *clip = new_clip.clone();
+            Ok(())
+        }
+        DiffOp::AudioClipRemoved {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            let track_index =
+                find_audio_track_index(project, composition_id, track_id).map_err(|_| {
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay AudioClipRemoved: audio track not found",
+                    }
+                })?;
+            let track = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: audio track not found",
+                })?;
+            let Some(existing) = track.clips.get(*index) else {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: index out of bounds",
+                });
+            };
+            if existing != clip {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: clip at index diverged",
+                });
+            }
+            let _ = track.clips.remove(*index);
+            Ok(())
+        }
+        DiffOp::ProjectTitleUpdated {
+            old_title,
+            new_title,
+        } => {
+            if project.title != *old_title {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay ProjectTitleUpdated: title diverged",
+                });
+            }
+            project.title = new_title.clone();
+            Ok(())
+        }
+        DiffOp::DeliverableUpdated {
+            deliverable_id,
+            old_deliverable,
+            new_deliverable,
+        } => {
+            new_deliverable.validate(&project.compositions)?;
+            let deliverable = project.deliverables.get_mut(deliverable_id).ok_or(
+                EngineError::CorruptHistory {
+                    reason: "cannot replay DeliverableUpdated: deliverable not found",
+                },
+            )?;
+            if deliverable != old_deliverable {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay DeliverableUpdated: current deliverable state diverged",
+                });
+            }
+            *deliverable = new_deliverable.clone();
             Ok(())
         }
     }

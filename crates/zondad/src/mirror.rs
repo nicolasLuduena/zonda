@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{
-    AudioClip, Clip, CompositionKind, MAX_STATIC_PAGES, Page, Project, Timeline,
+    AudioClip, AudioTrack, Clip, CompositionKind, MAX_STATIC_PAGES, Page, Project, Timeline,
     TranscriptDocument, sha256_bytes,
 };
 use zonda_proto::{
     CompositionDimensions, DiffOp, DocumentDiff, apply_audio_track_clips_delta,
     apply_track_clips_delta, apply_transcript_words_delta,
 };
+use zonda_time::Ticks;
 
 use crate::client::DaemonClient;
 use crate::error::DaemonError;
@@ -241,9 +242,7 @@ fn apply_diff_ops_with_assets(
             op,
         )?;
     }
-    if saw_document_replaced
-        && let Some(docs) = transcript_docs
-    {
+    if saw_document_replaced && let Some(docs) = transcript_docs {
         docs.retain(|id, doc| match project.transcripts.get(id) {
             Some(asset) => {
                 doc.id == *id
@@ -264,13 +263,12 @@ fn find_timeline_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Timeline, DaemonError> {
-    let comp =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| DaemonError::MirrorApply {
-                reason: format!("composition `{composition_id}` not found"),
-            })?;
+    let comp = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("composition `{composition_id}` not found"),
+        })?;
     match &mut comp.body {
         CompositionKind::Timed { timeline } => Ok(timeline),
         CompositionKind::Static { pages: _ } => Err(DaemonError::MirrorApply {
@@ -285,13 +283,12 @@ fn find_static_pages_mut<'a>(
     project: &'a mut Project,
     composition_id: &str,
 ) -> Result<&'a mut Vec<Page>, DaemonError> {
-    let comp =
-        project
-            .compositions
-            .get_mut(composition_id)
-            .ok_or_else(|| DaemonError::MirrorApply {
-                reason: format!("composition `{composition_id}` not found"),
-            })?;
+    let comp = project
+        .compositions
+        .get_mut(composition_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("composition `{composition_id}` not found"),
+        })?;
     match &mut comp.body {
         CompositionKind::Static { pages } => Ok(pages),
         CompositionKind::Timed { timeline: _ } => Err(DaemonError::MirrorApply {
@@ -316,6 +313,145 @@ fn find_page_mut<'a>(
         })
 }
 
+fn validate_mirror_op(op: &DiffOp) -> Result<(), DaemonError> {
+    op.validate().map_err(|err| DaemonError::MirrorApply {
+        reason: err.to_string(),
+    })
+}
+
+fn timed_timeline<'a>(
+    project: &'a Project,
+    composition_id: &str,
+) -> Result<&'a Timeline, DaemonError> {
+    let comp =
+        project
+            .compositions
+            .get(composition_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!("composition `{composition_id}` not found"),
+            })?;
+    match &comp.body {
+        CompositionKind::Timed { timeline } => Ok(timeline),
+        CompositionKind::Static { pages: _ } => Err(DaemonError::MirrorApply {
+            reason: format!(
+                "composition `{composition_id}` is static; timeline operations require a timed composition"
+            ),
+        }),
+    }
+}
+
+fn find_audio_track_index_mirror(
+    project: &Project,
+    composition_id: &str,
+    track_id: &str,
+) -> Result<usize, DaemonError> {
+    let tracks =
+        project
+            .audio_tracks
+            .get(composition_id)
+            .ok_or_else(|| DaemonError::MirrorApply {
+                reason: format!(
+                    "audio track `{track_id}` not found in composition `{composition_id}`"
+                ),
+            })?;
+    tracks
+        .iter()
+        .position(|track| track.id == track_id)
+        .ok_or_else(|| DaemonError::MirrorApply {
+            reason: format!("audio track `{track_id}` not found in composition `{composition_id}`"),
+        })
+}
+
+fn composition_has_track_id(project: &Project, composition_id: &str, track_id: &str) -> bool {
+    let in_timeline = match project
+        .compositions
+        .get(composition_id)
+        .map(|composition| &composition.body)
+    {
+        Some(CompositionKind::Timed { timeline }) => {
+            timeline.tracks.iter().any(|track| track.id == track_id)
+        }
+        Some(CompositionKind::Static { pages: _ }) | None => false,
+    };
+    in_timeline
+        || project
+            .audio_tracks(composition_id)
+            .iter()
+            .any(|track| track.id == track_id)
+}
+
+fn composition_has_clip_id(project: &Project, composition_id: &str, clip_id: &str) -> bool {
+    let in_timeline = match project
+        .compositions
+        .get(composition_id)
+        .map(|composition| &composition.body)
+    {
+        Some(CompositionKind::Timed { timeline }) => timeline
+            .tracks
+            .iter()
+            .any(|track| track.clips.iter().any(|clip| clip.id == clip_id)),
+        Some(CompositionKind::Static { pages: _ }) | None => false,
+    };
+    in_timeline
+        || project
+            .audio_tracks(composition_id)
+            .iter()
+            .any(|track| track.clips.iter().any(|clip| clip.id == clip_id))
+}
+
+fn validate_audio_clip_mirror(
+    project: &Project,
+    clip: &AudioClip,
+    timeline_duration: Ticks,
+) -> Result<(), DaemonError> {
+    let _ = clip
+        .validate(&project.media, timeline_duration)
+        .map_err(|err| DaemonError::MirrorApply {
+            reason: err.to_string(),
+        })?;
+    if let Some(asset) = project.media.get(&clip.media_id)
+        && let Some(media_duration) = asset.duration
+    {
+        let scaled = clip
+            .duration
+            .checked_mul_rational(clip.playback_rate)
+            .map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+        let source_out =
+            clip.source_in
+                .checked_add(scaled)
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+        if source_out > media_duration {
+            return Err(DaemonError::MirrorApply {
+                reason: format!(
+                    "audio clip `{}` source interval exceeds media duration",
+                    clip.id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_audio_track_mirror(
+    project: &Project,
+    track: &AudioTrack,
+    timeline_duration: Ticks,
+) -> Result<(), DaemonError> {
+    track
+        .validate(&project.media, timeline_duration)
+        .map_err(|err| DaemonError::MirrorApply {
+            reason: err.to_string(),
+        })?;
+    for clip in &track.clips {
+        validate_audio_clip_mirror(project, clip, timeline_duration)?;
+    }
+    Ok(())
+}
+
 fn apply_single_op(
     project: &mut Project,
     copy_docs: Option<&mut BTreeMap<String, String>>,
@@ -335,11 +471,27 @@ fn apply_single_op(
             Ok(())
         }
         DiffOp::CompositionRemoved { composition_id } => {
+            validate_mirror_op(op)?;
+            if project
+                .deliverables
+                .values()
+                .any(|deliverable| deliverable.composition_id == *composition_id)
+            {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!(
+                        "composition `{composition_id}` is still referenced by a deliverable in mirror"
+                    ),
+                });
+            }
             if project.compositions.remove(composition_id).is_none() {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("composition `{composition_id}` not found in mirror"),
                 });
             }
+            let _ = project.audio_tracks.remove(composition_id);
+            project
+                .variable_bindings
+                .retain(|binding| binding.composition_id != *composition_id);
             Ok(())
         }
         DiffOp::DeliverableCreated { deliverable } => {
@@ -357,11 +509,12 @@ fn apply_single_op(
             old_name: _,
             new_name,
         } => {
-            let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
-                DaemonError::MirrorApply {
+            let deliv = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
                     reason: format!("deliverable `{deliverable_id}` not found"),
-                }
-            })?;
+                })?;
             deliv.name = new_name.clone();
             Ok(())
         }
@@ -399,23 +552,29 @@ fn apply_single_op(
             index,
             page_id,
         } => {
-            let pages = find_static_pages_mut(project, composition_id)?;
-            if pages.len() <= 1 {
-                return Err(DaemonError::MirrorApply {
-                    reason: "cannot remove final page from static composition".to_string(),
-                });
+            validate_mirror_op(op)?;
+            {
+                let pages = find_static_pages_mut(project, composition_id)?;
+                if pages.len() <= 1 {
+                    return Err(DaemonError::MirrorApply {
+                        reason: "cannot remove final page from static composition".to_string(),
+                    });
+                }
+                let Some(existing) = pages.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page remove index {index} out of bounds"),
+                    });
+                };
+                if existing.id != *page_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("page id mismatch at index {index}"),
+                    });
+                }
+                let _ = pages.remove(*index);
             }
-            let Some(existing) = pages.get(*index) else {
-                return Err(DaemonError::MirrorApply {
-                    reason: format!("page remove index {index} out of bounds"),
-                });
-            };
-            if existing.id != *page_id {
-                return Err(DaemonError::MirrorApply {
-                    reason: format!("page id mismatch at index {index}"),
-                });
-            }
-            let _ = pages.remove(*index);
+            project.variable_bindings.retain(|binding| {
+                !(binding.composition_id == *composition_id && binding.page_id == *page_id)
+            });
             Ok(())
         }
         DiffOp::PageReordered {
@@ -465,18 +624,26 @@ fn apply_single_op(
             index,
             layer_id,
         } => {
-            let page = find_page_mut(project, composition_id, page_id)?;
-            let Some(existing) = page.layers.get(*index) else {
-                return Err(DaemonError::MirrorApply {
-                    reason: format!("layer remove index {index} out of bounds"),
-                });
-            };
-            if existing.id != *layer_id {
-                return Err(DaemonError::MirrorApply {
-                    reason: format!("layer id mismatch at index {index}"),
-                });
+            validate_mirror_op(op)?;
+            {
+                let page = find_page_mut(project, composition_id, page_id)?;
+                let Some(existing) = page.layers.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer remove index {index} out of bounds"),
+                    });
+                };
+                if existing.id != *layer_id {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("layer id mismatch at index {index}"),
+                    });
+                }
+                let _ = page.layers.remove(*index);
             }
-            let _ = page.layers.remove(*index);
+            project.variable_bindings.retain(|binding| {
+                !(binding.composition_id == *composition_id
+                    && binding.page_id == *page_id
+                    && binding.layer_id == *layer_id)
+            });
             Ok(())
         }
         DiffOp::LayerTransformed {
@@ -507,7 +674,9 @@ fn apply_single_op(
             let page = find_page_mut(project, composition_id, page_id)?;
             if *from_index >= page.layers.len() || *to_index >= page.layers.len() {
                 return Err(DaemonError::MirrorApply {
-                    reason: format!("layer reorder indices {from_index} -> {to_index} out of bounds"),
+                    reason: format!(
+                        "layer reorder indices {from_index} -> {to_index} out of bounds"
+                    ),
                 });
             }
             let Some(existing) = page.layers.get(*from_index) else {
@@ -570,9 +739,7 @@ fn apply_single_op(
                 for (path, expected_old) in previous_copy_docs {
                     if docs.get(path) != Some(expected_old) {
                         return Err(DaemonError::MirrorApply {
-                            reason: format!(
-                                "copy doc `{path}` diverged before DocumentReplaced"
-                            ),
+                            reason: format!("copy doc `{path}` diverged before DocumentReplaced"),
                         });
                     }
                 }
@@ -612,11 +779,12 @@ fn apply_single_op(
                     reason: format!("copy doc path `{}` already exists", copy_doc.path),
                 });
             }
-            let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
-                DaemonError::MirrorApply {
+            let deliv = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
                     reason: format!("deliverable `{deliverable_id}` not found"),
-                }
-            })?;
+                })?;
             if deliv
                 .copy_docs
                 .iter()
@@ -642,11 +810,12 @@ fn apply_single_op(
             copy_doc_id,
             path,
         } => {
-            let deliv = project.deliverables.get_mut(deliverable_id).ok_or_else(|| {
-                DaemonError::MirrorApply {
+            let deliv = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
                     reason: format!("deliverable `{deliverable_id}` not found"),
-                }
-            })?;
+                })?;
             let Some(pos) = deliv
                 .copy_docs
                 .iter()
@@ -720,15 +889,19 @@ fn apply_single_op(
                     Ok(())
                 }
                 (
-                    CompositionKind::Static { .. },
-                    CompositionDimensions::Timed { .. },
+                    CompositionKind::Static { pages: _ },
+                    CompositionDimensions::Timed { width: _, height: _ },
                 )
                 | (
-                    CompositionKind::Timed { .. },
-                    CompositionDimensions::Static { .. },
-                ) => Err(DaemonError::MirrorApply {
-                    reason: format!("composition `{composition_id}` kind mismatch during resize"),
-                }),
+                    CompositionKind::Timed { timeline: _ },
+                    CompositionDimensions::Static { pages: _ },
+                ) => {
+                    Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "composition `{composition_id}` kind mismatch during resize"
+                        ),
+                    })
+                }
             }
         }
         DiffOp::ProjectExtUpdated {
@@ -758,11 +931,15 @@ fn apply_single_op(
             Ok(())
         }
         DiffOp::VariableRemoved { variable_id } => {
+            validate_mirror_op(op)?;
             if project.variables.remove(variable_id).is_none() {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("variable `{variable_id}` not found"),
                 });
             }
+            project
+                .variable_bindings
+                .retain(|binding| binding.variable_id != *variable_id);
             Ok(())
         }
         DiffOp::VariableUpdated {
@@ -772,11 +949,13 @@ fn apply_single_op(
             old_ext,
             new_ext,
         } => {
-            let existing = project.variables.get_mut(variable_id).ok_or_else(|| {
-                DaemonError::MirrorApply {
-                    reason: format!("variable `{variable_id}` not found"),
-                }
-            })?;
+            let existing =
+                project
+                    .variables
+                    .get_mut(variable_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("variable `{variable_id}` not found"),
+                    })?;
             if existing.value != *old_value || existing.ext != *old_ext {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("variable `{variable_id}` state diverged in mirror"),
@@ -854,14 +1033,13 @@ fn apply_single_op(
                 let mut staged: Vec<(String, Option<TranscriptDocument>)> =
                     Vec::with_capacity(updates.len());
                 for (transcript_id, delta) in updates {
-                    let next_doc =
-                        delta
-                            .apply(docs.get(transcript_id))
-                            .map_err(|err| DaemonError::MirrorApply {
-                                reason: format!(
-                                    "transcript `{transcript_id}` document diverged in mirror: {err}"
-                                ),
-                            })?;
+                    let next_doc = delta.apply(docs.get(transcript_id)).map_err(|err| {
+                        DaemonError::MirrorApply {
+                            reason: format!(
+                                "transcript `{transcript_id}` document diverged in mirror: {err}"
+                            ),
+                        }
+                    })?;
                     staged.push((transcript_id.clone(), next_doc));
                 }
                 for (transcript_id, next_doc) in staged {
@@ -966,11 +1144,13 @@ fn apply_single_op(
                 .ok_or_else(|| DaemonError::MirrorApply {
                     reason: format!("track `{track_id}` not found"),
                 })?;
-            let clip = track.clips.get_mut(*clip_index).ok_or_else(|| {
-                DaemonError::MirrorApply {
-                    reason: format!("clip split index {clip_index} out of bounds"),
-                }
-            })?;
+            let clip =
+                track
+                    .clips
+                    .get_mut(*clip_index)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("clip split index {clip_index} out of bounds"),
+                    })?;
             if clip.id != *clip_id || clip.duration != *old_duration {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("clip `{clip_id}` diverged in mirror during split"),
@@ -1010,7 +1190,9 @@ fn apply_single_op(
                 .is_some_and(|c| c.id == *right_clip_id);
             if !left_ok || !right_ok {
                 return Err(DaemonError::MirrorApply {
-                    reason: format!("split clip pair `{clip_id}`/`{right_clip_id}` diverged in mirror"),
+                    reason: format!(
+                        "split clip pair `{clip_id}`/`{right_clip_id}` diverged in mirror"
+                    ),
                 });
             }
             let _ = track.clips.remove(right_index);
@@ -1044,45 +1226,43 @@ fn apply_single_op(
                 .ok_or_else(|| DaemonError::MirrorApply {
                     reason: format!("target track `{to_track_id}` not found"),
                 })?;
-            let target_len_after_remove = {
-                let to_track =
-                    timeline
-                        .tracks
-                        .get(to_track_idx)
-                        .ok_or_else(|| DaemonError::MirrorApply {
+            let target_len_after_remove =
+                {
+                    let to_track = timeline.tracks.get(to_track_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
                             reason: format!("target track `{to_track_id}` not found"),
-                        })?;
-                if from_track_idx == to_track_idx {
-                    to_track.clips.len().saturating_sub(1)
-                } else {
-                    to_track.clips.len()
-                }
-            };
+                        }
+                    })?;
+                    if from_track_idx == to_track_idx {
+                        to_track.clips.len().saturating_sub(1)
+                    } else {
+                        to_track.clips.len()
+                    }
+                };
             if *to_index > target_len_after_remove {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("clip move target index {to_index} out of bounds"),
                 });
             }
-            let mut clip = {
-                let from_track =
-                    timeline
-                        .tracks
-                        .get_mut(from_track_idx)
-                        .ok_or_else(|| DaemonError::MirrorApply {
+            let mut clip =
+                {
+                    let from_track = timeline.tracks.get_mut(from_track_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
                             reason: format!("source track `{from_track_id}` not found"),
-                        })?;
-                let existing = from_track.clips.get(*from_index).ok_or_else(|| {
-                    DaemonError::MirrorApply {
-                        reason: format!("clip move source index {from_index} out of bounds"),
+                        }
+                    })?;
+                    let existing = from_track.clips.get(*from_index).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!("clip move source index {from_index} out of bounds"),
+                        }
+                    })?;
+                    if existing.id != *clip_id || existing.timeline_in != *old_timeline_in {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!("clip `{clip_id}` diverged in mirror during move"),
+                        });
                     }
-                })?;
-                if existing.id != *clip_id || existing.timeline_in != *old_timeline_in {
-                    return Err(DaemonError::MirrorApply {
-                        reason: format!("clip `{clip_id}` diverged in mirror during move"),
-                    });
-                }
-                from_track.clips.remove(*from_index)
-            };
+                    from_track.clips.remove(*from_index)
+                };
             clip.timeline_in = *new_timeline_in;
             let to_track =
                 timeline
@@ -1151,10 +1331,7 @@ fn apply_single_op(
                         audio_tracks
                             .get(audio_idx)
                             .ok_or_else(|| DaemonError::MirrorApply {
-                                reason: format!(
-                                    "audio track `{}` not found",
-                                    transition.track_id
-                                ),
+                                reason: format!("audio track `{}` not found", transition.track_id),
                             })?;
                     if audio_track.clips != transition.old_clips {
                         return Err(DaemonError::MirrorApply {
@@ -1170,27 +1347,28 @@ fn apply_single_op(
 
             {
                 let timeline = find_timeline_mut(project, composition_id)?;
-                for (track_idx, transition) in track_indices.into_iter().zip(track_transitions.iter()) {
-                    let track =
-                        timeline
-                            .tracks
-                            .get_mut(track_idx)
-                            .ok_or_else(|| DaemonError::MirrorApply {
-                                reason: format!("track `{}` not found", transition.track_id),
-                            })?;
+                for (track_idx, transition) in
+                    track_indices.into_iter().zip(track_transitions.iter())
+                {
+                    let track = timeline.tracks.get_mut(track_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!("track `{}` not found", transition.track_id),
+                        }
+                    })?;
                     track.clips = transition.new_clips.clone();
                 }
             }
 
             if !audio_track_transitions.is_empty() {
                 let audio_tracks =
-                    project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
-                        DaemonError::MirrorApply {
+                    project
+                        .audio_tracks
+                        .get_mut(composition_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
                             reason: format!(
                                 "composition `{composition_id}` audio tracks not found in mirror"
                             ),
-                        }
-                    })?;
+                        })?;
                 for (audio_idx, transition) in audio_track_indices
                     .into_iter()
                     .zip(audio_track_transitions.iter())
@@ -1223,11 +1401,13 @@ fn apply_single_op(
             op.validate().map_err(|err| DaemonError::MirrorApply {
                 reason: err.to_string(),
             })?;
-            let existing_asset = project.transcripts.get(transcript_id).ok_or_else(|| {
-                DaemonError::MirrorApply {
-                    reason: format!("transcript `{transcript_id}` not found in mirror"),
-                }
-            })?;
+            let existing_asset =
+                project
+                    .transcripts
+                    .get(transcript_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("transcript `{transcript_id}` not found in mirror"),
+                    })?;
             if existing_asset != old_transcript_asset.as_ref() {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("transcript `{transcript_id}` asset diverged in mirror"),
@@ -1235,13 +1415,13 @@ fn apply_single_op(
             }
 
             let rebuilt_doc = if let Some(docs) = transcript_docs.as_deref() {
-                let existing_doc = docs.get(transcript_id).ok_or_else(|| {
-                    DaemonError::MirrorApply {
-                        reason: format!(
-                            "transcript `{transcript_id}` document missing in mirror during cut"
-                        ),
-                    }
-                })?;
+                let existing_doc =
+                    docs.get(transcript_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
+                            reason: format!(
+                                "transcript `{transcript_id}` document missing in mirror during cut"
+                            ),
+                        })?;
                 let next_doc = apply_transcript_words_delta(
                     existing_doc,
                     transcript_removed_ranges,
@@ -1249,9 +1429,7 @@ fn apply_single_op(
                     *reverted,
                 )
                 .map_err(|err| DaemonError::MirrorApply {
-                    reason: format!(
-                        "transcript `{transcript_id}` delta failed in mirror: {err}"
-                    ),
+                    reason: format!("transcript `{transcript_id}` delta failed in mirror: {err}"),
                 })?;
                 let rendered = next_doc.to_json_pretty().map_err(|err| {
                     DaemonError::MirrorApply {
@@ -1275,8 +1453,7 @@ fn apply_single_op(
                 None
             };
 
-            let mut staged_tracks: Vec<(usize, Vec<Clip>)> =
-                Vec::with_capacity(track_deltas.len());
+            let mut staged_tracks: Vec<(usize, Vec<Clip>)> = Vec::with_capacity(track_deltas.len());
             {
                 let timeline = find_timeline_mut(project, composition_id)?;
                 if timeline.duration != *old_timeline_duration {
@@ -1341,10 +1518,7 @@ fn apply_single_op(
                         audio_tracks
                             .get(audio_idx)
                             .ok_or_else(|| DaemonError::MirrorApply {
-                                reason: format!(
-                                    "audio track `{}` not found",
-                                    delta.track_id
-                                ),
+                                reason: format!("audio track `{}` not found", delta.track_id),
                             })?;
                     let next_clips = apply_audio_track_clips_delta(
                         &audio_track.clips,
@@ -1366,27 +1540,25 @@ fn apply_single_op(
                 let timeline = find_timeline_mut(project, composition_id)?;
                 timeline.duration = *new_timeline_duration;
                 for (track_idx, next_clips) in staged_tracks {
-                    let track =
-                        timeline
-                            .tracks
-                            .get_mut(track_idx)
-                            .ok_or_else(|| DaemonError::MirrorApply {
-                                reason: "track disappeared during mirror transcript cut"
-                                    .to_string(),
-                            })?;
+                    let track = timeline.tracks.get_mut(track_idx).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: "track disappeared during mirror transcript cut".to_string(),
+                        }
+                    })?;
                     track.clips = next_clips;
                 }
             }
 
             if !staged_audio_tracks.is_empty() {
                 let audio_tracks =
-                    project.audio_tracks.get_mut(composition_id).ok_or_else(|| {
-                        DaemonError::MirrorApply {
+                    project
+                        .audio_tracks
+                        .get_mut(composition_id)
+                        .ok_or_else(|| DaemonError::MirrorApply {
                             reason: format!(
                                 "composition `{composition_id}` audio tracks not found in mirror"
                             ),
-                        }
-                    })?;
+                        })?;
                 for (audio_idx, next_clips) in staged_audio_tracks {
                     let audio_track = audio_tracks.get_mut(audio_idx).ok_or_else(|| {
                         DaemonError::MirrorApply {
@@ -1438,17 +1610,546 @@ fn apply_single_op(
             op.validate().map_err(|err| DaemonError::MirrorApply {
                 reason: err.to_string(),
             })?;
-            let existing = project.media.get_mut(&old_media.id).ok_or_else(|| {
-                DaemonError::MirrorApply {
-                    reason: format!("smart media `{}` not found in mirror", old_media.id),
-                }
-            })?;
+            let existing =
+                project
+                    .media
+                    .get_mut(&old_media.id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("smart media `{}` not found in mirror", old_media.id),
+                    })?;
             if existing != old_media {
                 return Err(DaemonError::MirrorApply {
                     reason: format!("smart media `{}` state diverged in mirror", old_media.id),
                 });
             }
             *existing = new_media.clone();
+            Ok(())
+        }
+        DiffOp::LayerUpdated {
+            composition_id,
+            page_id,
+            layer_id,
+            old_layer,
+            new_layer,
+        } => {
+            validate_mirror_op(op)?;
+            new_layer
+                .validate(&project.media)
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            let page = find_page_mut(project, composition_id, page_id)?;
+            let layer = page
+                .layers
+                .iter_mut()
+                .find(|layer| layer.id == *layer_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("layer `{layer_id}` not found"),
+                })?;
+            if layer != old_layer {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("layer `{layer_id}` state diverged in mirror"),
+                });
+            }
+            *layer = new_layer.clone();
+            Ok(())
+        }
+        DiffOp::PageBackgroundUpdated {
+            composition_id,
+            page_id,
+            old_background,
+            new_background,
+        } => {
+            validate_mirror_op(op)?;
+            let page = find_page_mut(project, composition_id, page_id)?;
+            if page.background != *old_background {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("page `{page_id}` background diverged in mirror"),
+                });
+            }
+            page.background = *new_background;
+            Ok(())
+        }
+        DiffOp::ClipAdded {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline = timed_timeline(project, composition_id)?;
+            let timeline_duration = timeline.duration;
+            let track_kind = timeline
+                .tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .map(|track| track.kind)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("track `{track_id}` not found"),
+                })?;
+            if composition_has_clip_id(project, composition_id, &clip.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip `{}` already exists in mirror", clip.id),
+                });
+            }
+            let clip_range = clip
+                .validate_with_transcripts(
+                    &project.media,
+                    &project.transcripts,
+                    timeline_duration,
+                    track_kind,
+                )
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            {
+                let track = timeline
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == *track_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("track `{track_id}` not found"),
+                    })?;
+                for existing in &track.clips {
+                    let existing_range =
+                        existing
+                            .timeline_range()
+                            .map_err(|err| DaemonError::MirrorApply {
+                                reason: err.to_string(),
+                            })?;
+                    if existing_range.intersects(clip_range) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "clip `{}` overlaps existing clip `{}` in mirror",
+                                clip.id, existing.id
+                            ),
+                        });
+                    }
+                }
+            }
+            let timeline = find_timeline_mut(project, composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("track `{track_id}` not found"),
+                })?;
+            if *index > track.clips.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip insert index {index} out of bounds"),
+                });
+            }
+            track.clips.insert(*index, clip.clone());
+            Ok(())
+        }
+        DiffOp::ClipUpdated {
+            composition_id,
+            track_id,
+            clip_id,
+            old_clip,
+            new_clip,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline = find_timeline_mut(project, composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("track `{track_id}` not found"),
+                })?;
+            let clip = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == *clip_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("clip `{clip_id}` not found"),
+                })?;
+            if clip != old_clip {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip `{clip_id}` state diverged in mirror"),
+                });
+            }
+            *clip = new_clip.clone();
+            Ok(())
+        }
+        DiffOp::ClipRemoved {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline = find_timeline_mut(project, composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("track `{track_id}` not found"),
+                })?;
+            let Some(existing) = track.clips.get(*index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip remove index {index} out of bounds"),
+                });
+            };
+            if existing != clip {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip at index {index} diverged in mirror"),
+                });
+            }
+            let _ = track.clips.remove(*index);
+            Ok(())
+        }
+        DiffOp::TrackReordered {
+            composition_id,
+            track_id,
+            from_index,
+            to_index,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline = find_timeline_mut(project, composition_id)?;
+            let len = timeline.tracks.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track reorder {from_index} -> {to_index} out of bounds"),
+                });
+            }
+            let matches = timeline
+                .tracks
+                .get(*from_index)
+                .is_some_and(|track| track.id == *track_id);
+            if !matches {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track id mismatch at reorder index {from_index}"),
+                });
+            }
+            let moved = timeline.tracks.remove(*from_index);
+            timeline.tracks.insert(*to_index, moved);
+            Ok(())
+        }
+        DiffOp::TrackVisibilityChanged {
+            composition_id,
+            track_id,
+            old_visible,
+            new_visible,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline = find_timeline_mut(project, composition_id)?;
+            let track = timeline
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("track `{track_id}` not found"),
+                })?;
+            if track.visible != *old_visible {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track `{track_id}` visibility diverged in mirror"),
+                });
+            }
+            track.visible = *new_visible;
+            Ok(())
+        }
+        DiffOp::TimelineUpdated {
+            composition_id,
+            old_timeline,
+            new_timeline,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline = find_timeline_mut(project, composition_id)?;
+            if timeline != old_timeline {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("timeline of `{composition_id}` diverged in mirror"),
+                });
+            }
+            *timeline = new_timeline.clone();
+            Ok(())
+        }
+        DiffOp::AudioTrackAdded {
+            composition_id,
+            index,
+            track,
+        } => {
+            validate_mirror_op(op)?;
+            let duration = timed_timeline(project, composition_id)?.duration;
+            validate_audio_track_mirror(project, track, duration)?;
+            if composition_has_track_id(project, composition_id, &track.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("track `{}` already exists in mirror", track.id),
+                });
+            }
+            for clip in &track.clips {
+                if composition_has_clip_id(project, composition_id, &clip.id) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("clip `{}` already exists in mirror", clip.id),
+                    });
+                }
+            }
+            let existing_len = project.audio_tracks(composition_id).len();
+            if *index > existing_len {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("audio track insert index {index} out of bounds"),
+                });
+            }
+            project
+                .audio_tracks
+                .entry(composition_id.clone())
+                .or_default()
+                .insert(*index, track.clone());
+            Ok(())
+        }
+        DiffOp::AudioTrackUpdated {
+            composition_id,
+            track_id,
+            old_track,
+            new_track,
+        } => {
+            validate_mirror_op(op)?;
+            let duration = timed_timeline(project, composition_id)?.duration;
+            validate_audio_track_mirror(project, new_track, duration)?;
+            let tracks = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!(
+                        "audio track `{track_id}` not found in composition `{composition_id}`"
+                    ),
+                })?;
+            let track = tracks
+                .iter_mut()
+                .find(|track| track.id == *track_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("audio track `{track_id}` not found"),
+                })?;
+            if track != old_track {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("audio track `{track_id}` state diverged in mirror"),
+                });
+            }
+            *track = new_track.clone();
+            Ok(())
+        }
+        DiffOp::AudioTrackRemoved {
+            composition_id,
+            index,
+            track,
+        } => {
+            validate_mirror_op(op)?;
+            let became_empty = {
+                let tracks = project
+                    .audio_tracks
+                    .get_mut(composition_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("composition `{composition_id}` audio tracks not found"),
+                    })?;
+                let Some(existing) = tracks.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("audio track remove index {index} out of bounds"),
+                    });
+                };
+                if existing != track {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("audio track at index {index} diverged in mirror"),
+                    });
+                }
+                let _ = tracks.remove(*index);
+                tracks.is_empty()
+            };
+            if became_empty {
+                let _ = project.audio_tracks.remove(composition_id);
+            }
+            Ok(())
+        }
+        DiffOp::AudioClipAdded {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            validate_mirror_op(op)?;
+            let duration = timed_timeline(project, composition_id)?.duration;
+            if composition_has_clip_id(project, composition_id, &clip.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("clip `{}` already exists in mirror", clip.id),
+                });
+            }
+            validate_audio_clip_mirror(project, clip, duration)?;
+            let track_index = find_audio_track_index_mirror(project, composition_id, track_id)?;
+            let clip_range = clip
+                .timeline_range()
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            {
+                let track = project
+                    .audio_tracks(composition_id)
+                    .get(track_index)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("audio track `{track_id}` not found"),
+                    })?;
+                if *index > track.clips.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("audio clip insert index {index} out of bounds"),
+                    });
+                }
+                for existing in &track.clips {
+                    let existing_range =
+                        existing
+                            .timeline_range()
+                            .map_err(|err| DaemonError::MirrorApply {
+                                reason: err.to_string(),
+                            })?;
+                    if existing_range.intersects(clip_range) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "audio clip `{}` overlaps existing clip `{}` in mirror",
+                                clip.id, existing.id
+                            ),
+                        });
+                    }
+                }
+            }
+            let track = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("audio track `{track_id}` not found"),
+                })?;
+            track.clips.insert(*index, clip.clone());
+            Ok(())
+        }
+        DiffOp::AudioClipUpdated {
+            composition_id,
+            track_id,
+            clip_id,
+            old_clip,
+            new_clip,
+        } => {
+            validate_mirror_op(op)?;
+            let duration = timed_timeline(project, composition_id)?.duration;
+            validate_audio_clip_mirror(project, new_clip, duration)?;
+            let track_index = find_audio_track_index_mirror(project, composition_id, track_id)?;
+            let new_range = new_clip
+                .timeline_range()
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            {
+                let track = project
+                    .audio_tracks(composition_id)
+                    .get(track_index)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!("audio track `{track_id}` not found"),
+                    })?;
+                for existing in &track.clips {
+                    if existing.id == *clip_id {
+                        continue;
+                    }
+                    let existing_range =
+                        existing
+                            .timeline_range()
+                            .map_err(|err| DaemonError::MirrorApply {
+                                reason: err.to_string(),
+                            })?;
+                    if existing_range.intersects(new_range) {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!(
+                                "audio clip `{clip_id}` overlaps existing clip `{}` in mirror",
+                                existing.id
+                            ),
+                        });
+                    }
+                }
+            }
+            let track = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("audio track `{track_id}` not found"),
+                })?;
+            let clip = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.id == *clip_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("audio clip `{clip_id}` not found"),
+                })?;
+            if clip != old_clip {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("audio clip `{clip_id}` state diverged in mirror"),
+                });
+            }
+            *clip = new_clip.clone();
+            Ok(())
+        }
+        DiffOp::AudioClipRemoved {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => {
+            validate_mirror_op(op)?;
+            let track_index = find_audio_track_index_mirror(project, composition_id, track_id)?;
+            let track = project
+                .audio_tracks
+                .get_mut(composition_id)
+                .and_then(|tracks| tracks.get_mut(track_index))
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("audio track `{track_id}` not found"),
+                })?;
+            let Some(existing) = track.clips.get(*index) else {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("audio clip remove index {index} out of bounds"),
+                });
+            };
+            if existing != clip {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("audio clip at index {index} diverged in mirror"),
+                });
+            }
+            let _ = track.clips.remove(*index);
+            Ok(())
+        }
+        DiffOp::ProjectTitleUpdated {
+            old_title,
+            new_title,
+        } => {
+            validate_mirror_op(op)?;
+            if project.title != *old_title {
+                return Err(DaemonError::MirrorApply {
+                    reason: "project title diverged in mirror".to_string(),
+                });
+            }
+            project.title = new_title.clone();
+            Ok(())
+        }
+        DiffOp::DeliverableUpdated {
+            deliverable_id,
+            old_deliverable,
+            new_deliverable,
+        } => {
+            validate_mirror_op(op)?;
+            new_deliverable
+                .validate(&project.compositions)
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            let deliverable = project
+                .deliverables
+                .get_mut(deliverable_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!("deliverable `{deliverable_id}` not found"),
+                })?;
+            if deliverable != old_deliverable {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("deliverable `{deliverable_id}` state diverged in mirror"),
+                });
+            }
+            *deliverable = new_deliverable.clone();
             Ok(())
         }
     }

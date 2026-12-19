@@ -16,6 +16,9 @@ pub mod discovery;
 pub mod error;
 pub mod export;
 pub mod mcp;
+pub mod mcp_history;
+pub mod mcp_media_export;
+pub mod mcp_plugins;
 pub mod media_tool;
 pub mod mirror;
 pub mod protocol;
@@ -23,6 +26,7 @@ pub mod registry;
 pub mod security;
 pub mod server;
 mod time;
+pub(crate) mod tx_commit;
 
 pub use chat::ChatManager;
 pub use client::{DaemonClient, WsEventStream, find_zondad_binary};
