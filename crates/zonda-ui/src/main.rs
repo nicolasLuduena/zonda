@@ -10,5 +10,6 @@
 )]
 
 fn main() {
+    zonda_ui::updater::early_startup_dispatch();
     zonda_ui::shell::run_shell();
 }
