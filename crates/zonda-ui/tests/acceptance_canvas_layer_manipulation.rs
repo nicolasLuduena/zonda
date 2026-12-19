@@ -1892,13 +1892,19 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
     }
 
     // --- Snapshot golden verification ---
+    let update_goldens = std::env::var("ZONDA_UPDATE_GOLDENS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let golden_checks = [
-        ("u4b_layer_selected_en_golden.png", &selected_img),
-        ("u4b_layer_dragged_en_golden.png", &dragged_img),
-        ("u4b_layer_undone_en_golden.png", &undone_img),
+        ("u4b_layer_selected_en_golden.png", &selected_snap_path, &selected_img),
+        ("u4b_layer_dragged_en_golden.png", &dragged_snap_path, &dragged_img),
+        ("u4b_layer_undone_en_golden.png", &undone_snap_path, &undone_img),
     ];
-    for (golden_name, actual_img) in golden_checks {
+    for (golden_name, actual_path, actual_img) in golden_checks {
         let golden_path = root.join("tests").join("snapshots").join(golden_name);
+        if update_goldens {
+            fs::copy(actual_path, &golden_path).expect("write U4b snapshot golden");
+        }
         assert!(
             golden_path.is_file(),
             "missing snapshot golden at {}",

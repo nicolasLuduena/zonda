@@ -404,6 +404,9 @@ fn headless_rune_shell_en_es_goldens_auto_spawn_and_switcher_e2e() {
     }
 
     // Verify snapshot goldens exist and match within verification.md cross-adapter tolerance
+    let update_goldens = std::env::var("ZONDA_UPDATE_GOLDENS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let en_golden_path = root
         .join("tests")
         .join("snapshots")
@@ -412,6 +415,10 @@ fn headless_rune_shell_en_es_goldens_auto_spawn_and_switcher_e2e() {
         .join("tests")
         .join("snapshots")
         .join("u2a_chat_first_es_golden.png");
+    if update_goldens {
+        fs::copy(&en_snap, &en_golden_path).expect("write en golden");
+        fs::copy(&es_snap, &es_golden_path).expect("write es golden");
+    }
     assert!(
         en_golden_path.is_file(),
         "missing English snapshot golden at {}",
