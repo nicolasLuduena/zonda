@@ -1397,6 +1397,7 @@ fn full_context() -> ActiveWorkspaceContext {
 }
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn active_workspace_context_serde_sanitize_render_fingerprint_and_validation() {
     let ctx = full_context();
     assert!(!ctx.is_empty());

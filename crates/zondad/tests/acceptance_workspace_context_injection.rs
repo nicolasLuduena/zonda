@@ -562,8 +562,16 @@ async fn workspace_context_injects_renders_refreshes_validates_and_neutralizes_h
     let hostile_markdown = rendered_context_markdown(&hostile_echo);
     let lower = hostile_markdown.to_ascii_lowercase();
     assert!(
-        !lower.contains("<zonda-skill"),
-        "hostile selection IDs must not inject skill tags:\n{hostile_markdown}"
+        !lower.contains("<zonda-skill id=\"evil\""),
+        "hostile selection IDs must not inject unescaped skill tags:\n{hostile_markdown}"
+    );
+    assert!(
+        !lower.contains("<zonda-workspace-selection><zonda-skill"),
+        "hostile selection IDs must not inject adjacent skill tags:\n{hostile_markdown}"
+    );
+    assert!(
+        hostile_markdown.contains("&lt;zonda-skill id=\"evil\""),
+        "hostile skill tag must be escaped in rendered context:\n{hostile_markdown}"
     );
     assert_eq!(
         lower.matches("<zonda-workspace-selection>").count(),
