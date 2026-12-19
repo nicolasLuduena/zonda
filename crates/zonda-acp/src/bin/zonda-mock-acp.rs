@@ -24,6 +24,20 @@ struct HttpMcpEndpoint {
     headers: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigMode {
+    Full,
+    Legacy,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionScenario {
+    Default,
+    Risky,
+    RejectOnly,
+}
+
 enum StdinMsg {
     Line(String),
     Eof,
@@ -48,6 +62,7 @@ fn main() {
     let mut label = String::from("zonda-mock-acp");
     let mut advertise_mcp_http = true;
     let mut script_path: Option<PathBuf> = None;
+    let mut config_mode = ConfigMode::None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--delay-ms" => {
@@ -68,6 +83,15 @@ fn main() {
             "--script" => {
                 if let Some(val) = args.next() {
                     script_path = Some(PathBuf::from(val));
+                }
+            }
+            "--config-mode" => {
+                if let Some(val) = args.next() {
+                    config_mode = match val.as_str() {
+                        "full" => ConfigMode::Full,
+                        "legacy" => ConfigMode::Legacy,
+                        _ => ConfigMode::None,
+                    };
                 }
             }
             _ => {}
@@ -103,6 +127,11 @@ fn main() {
     let mut latest_context: Option<Value> = None;
     let mut latest_context_text: Option<String> = None;
     let mut context_updates_received: u64 = 0;
+    let mut full_model = String::from("sonnet-4");
+    let mut full_effort = String::from("high");
+    let mut full_mode = String::from("ask");
+    let mut legacy_model = String::from("sonnet-4");
+    let mut legacy_mode = String::from("code");
 
     while let Ok(msg) = rx.recv() {
         let line = match msg {
@@ -123,15 +152,23 @@ fn main() {
         match method {
             "initialize" => {
                 if let Some(id) = req_id {
-                    let agent_capabilities = if advertise_mcp_http {
-                        json!({
-                            "mcpCapabilities": {
-                                "http": true
-                            }
-                        })
-                    } else {
-                        json!({})
-                    };
+                    let mut agent_capabilities = serde_json::Map::new();
+                    if advertise_mcp_http {
+                        agent_capabilities.insert(
+                            "mcpCapabilities".to_string(),
+                            json!({ "http": true }),
+                        );
+                    }
+                    if config_mode == ConfigMode::Full {
+                        agent_capabilities.insert(
+                            "promptCapabilities".to_string(),
+                            json!({
+                                "image": true,
+                                "audio": true,
+                                "embeddedContext": true
+                            }),
+                        );
+                    }
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -141,7 +178,7 @@ fn main() {
                                 "name": label,
                                 "version": env!("CARGO_PKG_VERSION")
                             },
-                            "agentCapabilities": agent_capabilities
+                            "agentCapabilities": Value::Object(agent_capabilities)
                         }
                     });
                     if write_json(&mut out, &resp).is_err() {
@@ -173,17 +210,168 @@ fn main() {
                 latest_context = initial_context.clone();
                 latest_context_text = None;
                 context_updates_received = 0;
+                full_model = String::from("sonnet-4");
+                full_effort = String::from("high");
+                full_mode = String::from("ask");
+                legacy_model = String::from("sonnet-4");
+                legacy_mode = String::from("code");
                 if let Some(id) = req_id {
+                    let result = match config_mode {
+                        ConfigMode::Full => json!({
+                            "sessionId": active_session_id,
+                            "configOptions": full_config_options(
+                                &full_model,
+                                &full_effort,
+                                &full_mode
+                            )
+                        }),
+                        ConfigMode::Legacy => json!({
+                            "sessionId": active_session_id,
+                            "models": legacy_models_json(&legacy_model),
+                            "modes": legacy_modes_json(&legacy_mode)
+                        }),
+                        ConfigMode::None => json!({ "sessionId": active_session_id }),
+                    };
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "sessionId": active_session_id
-                        }
+                        "result": result
                     });
                     if write_json(&mut out, &resp).is_err() {
                         break;
                     }
+                }
+            }
+            "session/set_config_option" => {
+                let Some(id) = req_id else {
+                    continue;
+                };
+                let params = req.get("params");
+                let config_id = params
+                    .and_then(|p| p.get("configId"))
+                    .and_then(Value::as_str);
+                let value = params.and_then(|p| p.get("value")).and_then(Value::as_str);
+                let resp = match (config_mode, config_id, value) {
+                    (ConfigMode::Full, Some(config_id), Some(value)) => {
+                        match apply_full_config_option(
+                            &mut full_model,
+                            &mut full_effort,
+                            &mut full_mode,
+                            config_id,
+                            value,
+                        ) {
+                            Ok(options) => {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": active_session_id,
+                                        "update": {
+                                            "sessionUpdate": "config_option_update",
+                                            "configOptions": options.clone()
+                                        }
+                                    }
+                                });
+                                if write_json(&mut out, &notif).is_err() {
+                                    break;
+                                }
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "configOptions": options }
+                                })
+                            }
+                            Err(message) => rpc_error_response(&id, -32602, &message),
+                        }
+                    }
+                    _ => rpc_error_response(
+                        &id,
+                        -32602,
+                        "session config option not supported in this config mode",
+                    ),
+                };
+                if write_json(&mut out, &resp).is_err() {
+                    break;
+                }
+            }
+            "session/set_model" => {
+                let Some(id) = req_id else {
+                    continue;
+                };
+                let model_id = req
+                    .get("params")
+                    .and_then(|p| p.get("modelId"))
+                    .and_then(Value::as_str);
+                let resp = match (config_mode, model_id) {
+                    (ConfigMode::Legacy, Some(model_id))
+                        if matches!(model_id, "sonnet-4" | "opus-4") =>
+                    {
+                        legacy_model = model_id.to_string();
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "models": legacy_models_json(&legacy_model)
+                            }
+                        })
+                    }
+                    (ConfigMode::Legacy, _) => {
+                        rpc_error_response(&id, -32602, "unknown legacy model")
+                    }
+                    _ => rpc_error_response(
+                        &id,
+                        -32602,
+                        "session/set_model not supported in this config mode",
+                    ),
+                };
+                if write_json(&mut out, &resp).is_err() {
+                    break;
+                }
+            }
+            "session/set_mode" => {
+                let Some(id) = req_id else {
+                    continue;
+                };
+                let mode_id = req
+                    .get("params")
+                    .and_then(|p| p.get("modeId"))
+                    .and_then(Value::as_str);
+                let resp = match (config_mode, mode_id) {
+                    (ConfigMode::Legacy, Some(mode_id)) if matches!(mode_id, "code" | "plan") => {
+                        legacy_mode = mode_id.to_string();
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": active_session_id,
+                                "update": {
+                                    "sessionUpdate": "current_mode_update",
+                                    "currentModeId": legacy_mode
+                                }
+                            }
+                        });
+                        if write_json(&mut out, &notif).is_err() {
+                            break;
+                        }
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "modes": legacy_modes_json(&legacy_mode)
+                            }
+                        })
+                    }
+                    (ConfigMode::Legacy, _) => {
+                        rpc_error_response(&id, -32602, "unknown legacy mode")
+                    }
+                    _ => rpc_error_response(
+                        &id,
+                        -32602,
+                        "session/set_mode not supported in this config mode",
+                    ),
+                };
+                if write_json(&mut out, &resp).is_err() {
+                    break;
                 }
             }
             "session/cancel" => {
@@ -218,6 +406,7 @@ fn main() {
                         latest_context_text = Some(ctx_text.clone());
                     }
                 }
+                let attachment_kinds = extract_attachment_block_kinds(&req);
 
                 if prompt_text.contains("[acp-echo-context]") {
                     let payload = json!({
@@ -255,6 +444,41 @@ fn main() {
                         "result": {
                             "stopReason": "end_turn"
                         }
+                    });
+                    if write_json(&mut out, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if prompt_text.contains("[acp-echo-config]") {
+                    let echoed_config = match config_mode {
+                        ConfigMode::Full => format!(
+                            "Active config: model={full_model} effort={full_effort} mode={full_mode}"
+                        ),
+                        ConfigMode::Legacy => {
+                            format!("Active config: model={legacy_model} mode={legacy_mode}")
+                        }
+                        ConfigMode::None => "Active config: none".to_string(),
+                    };
+                    let msg_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": echoed_config }
+                            }
+                        }
+                    });
+                    if write_json(&mut out, &msg_notif).is_err() {
+                        break;
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
                     });
                     if write_json(&mut out, &resp).is_err() {
                         break;
@@ -446,8 +670,43 @@ fn main() {
                     continue;
                 }
 
+                if prompt_text.contains("[permission-risky]") {
+                    match run_permission_turn(
+                        &mut out,
+                        &rx,
+                        &session_id,
+                        turn_counter,
+                        &id,
+                        PermissionScenario::Risky,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+
+                if prompt_text.contains("[permission-reject-only]") {
+                    match run_permission_turn(
+                        &mut out,
+                        &rx,
+                        &session_id,
+                        turn_counter,
+                        &id,
+                        PermissionScenario::RejectOnly,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+
                 if prompt_text.contains("[permission]") {
-                    match run_permission_turn(&mut out, &rx, &session_id, turn_counter, &id) {
+                    match run_permission_turn(
+                        &mut out,
+                        &rx,
+                        &session_id,
+                        turn_counter,
+                        &id,
+                        PermissionScenario::Default,
+                    ) {
                         Ok(true) => continue,
                         Ok(false) | Err(_) => break,
                     }
@@ -590,10 +849,13 @@ fn main() {
                 }
 
                 // 4. Emit ordered assistant text chunks.
-                let chunks = [
+                let mut chunks = vec![
                     format!("Turn {turn_counter}: "),
                     format!("processed '{prompt_text}'."),
                 ];
+                if !attachment_kinds.is_empty() {
+                    chunks.push(format!(" Attachments: [{}].", attachment_kinds.join(", ")));
+                }
                 let mut write_failed = false;
                 for chunk in chunks {
                     let msg_notif = json!({
@@ -655,6 +917,177 @@ fn main() {
     }
 }
 
+fn rpc_error_response(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn extract_attachment_block_kinds(req: &Value) -> Vec<String> {
+    let Some(items) = req
+        .get("params")
+        .and_then(|params| params.get("prompt"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut kinds: Vec<String> = Vec::new();
+    for item in items {
+        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(kind, "image" | "audio" | "resource" | "resource_link")
+            && !kinds.iter().any(|seen| seen.as_str() == kind)
+        {
+            kinds.push(kind.to_string());
+        }
+    }
+    kinds
+}
+
+fn effort_choices_for(model: &str) -> &'static [&'static str] {
+    match model {
+        "opus-4" => &["low", "high", "max"],
+        "sonnet-4" => &["low", "medium", "high"],
+        _ => &[],
+    }
+}
+
+fn full_config_options(model: &str, effort: &str, mode: &str) -> Value {
+    let model_option = json!({
+        "id": "model",
+        "name": "Model",
+        "description": "Choose the active model",
+        "category": "model",
+        "type": "select",
+        "currentValue": model,
+        "options": [
+            {
+                "group": "Anthropic",
+                "options": [
+                    { "value": "sonnet-4", "name": "Sonnet 4", "description": "Balanced" },
+                    { "value": "opus-4", "name": "Opus 4", "description": "Deep reasoning" }
+                ]
+            },
+            {
+                "group": "Fast",
+                "options": [
+                    { "value": "flash-lite", "name": "Flash Lite" }
+                ]
+            }
+        ]
+    });
+    let mode_option = json!({
+        "id": "mode",
+        "name": "Mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": mode,
+        "options": [
+            { "value": "ask", "name": "Ask" },
+            { "value": "plan", "name": "Plan" },
+            { "value": "code", "name": "Code" }
+        ]
+    });
+    match model {
+        "flash-lite" => json!([model_option, mode_option]),
+        "opus-4" => json!([
+            model_option,
+            {
+                "id": "thought_level",
+                "name": "Reasoning Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": effort,
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" },
+                    { "value": "max", "name": "Max" }
+                ]
+            },
+            mode_option
+        ]),
+        _ => json!([
+            model_option,
+            {
+                "id": "thought_level",
+                "name": "Reasoning Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": effort,
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            },
+            mode_option
+        ]),
+    }
+}
+
+fn legacy_models_json(model: &str) -> Value {
+    json!({
+        "currentModelId": model,
+        "availableModels": [
+            { "modelId": "sonnet-4", "name": "Sonnet 4", "description": "Default" },
+            { "modelId": "opus-4", "name": "Opus 4" }
+        ]
+    })
+}
+
+fn legacy_modes_json(mode: &str) -> Value {
+    json!({
+        "currentModeId": mode,
+        "availableModes": [
+            { "id": "code", "name": "Code" },
+            { "id": "plan", "name": "Plan" }
+        ]
+    })
+}
+
+fn apply_full_config_option(
+    model: &mut String,
+    effort: &mut String,
+    mode: &mut String,
+    config_id: &str,
+    value: &str,
+) -> Result<Value, String> {
+    match config_id {
+        "model" => {
+            if !matches!(value, "sonnet-4" | "flash-lite" | "opus-4") {
+                return Err(format!("unknown model `{value}`"));
+            }
+            *model = value.to_string();
+            let accepted = effort_choices_for(model).contains(&effort.as_str());
+            if !accepted {
+                *effort = "high".to_string();
+            }
+            Ok(full_config_options(model, effort, mode))
+        }
+        "thought_level" => {
+            if model == "flash-lite" {
+                return Err("reasoning effort is hidden for flash-lite".to_string());
+            }
+            if !effort_choices_for(model).contains(&value) {
+                return Err(format!("unknown effort `{value}`"));
+            }
+            *effort = value.to_string();
+            Ok(full_config_options(model, effort, mode))
+        }
+        "mode" => {
+            if !matches!(value, "ask" | "plan" | "code") {
+                return Err(format!("unknown mode `{value}`"));
+            }
+            *mode = value.to_string();
+            Ok(full_config_options(model, effort, mode))
+        }
+        _ => Err(format!("unknown config option `{config_id}`")),
+    }
+}
+
 /// Plays a turn that asks the client for permission before "writing" a file, then reports what
 /// the client answered. Returns `Ok(false)` when stdin closed while waiting.
 fn run_permission_turn(
@@ -663,6 +1096,7 @@ fn run_permission_turn(
     session_id: &str,
     turn_counter: u64,
     prompt_id: &Value,
+    scenario: PermissionScenario,
 ) -> io::Result<bool> {
     let tool_call_id = format!("tc-{turn_counter}-perm");
     let permission_rpc_id = format!("mock-permission-{turn_counter}");
@@ -685,6 +1119,22 @@ fn run_permission_turn(
             "rawInput": { "path": "notes.txt" }
         })),
     )?;
+    let options = match scenario {
+        PermissionScenario::Default => json!([
+            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "allow_always", "name": "Always Allow", "kind": "allow_always" },
+            { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
+        ]),
+        PermissionScenario::Risky => json!([
+            { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+            { "optionId": "allow", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "allow_always", "name": "Always Allow", "kind": "allow_always" }
+        ]),
+        PermissionScenario::RejectOnly => json!([
+            { "optionId": "reject", "name": "Reject once", "kind": "reject_once" },
+            { "optionId": "reject_always", "name": "Always reject", "kind": "reject_always" }
+        ]),
+    };
     write_json(
         out,
         &json!({
@@ -698,11 +1148,7 @@ fn run_permission_turn(
                     "title": "Write notes.txt",
                     "kind": "edit"
                 },
-                "options": [
-                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
-                    { "optionId": "allow_always", "name": "Always Allow", "kind": "allow_always" },
-                    { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
-                ]
+                "options": options
             }
         }),
     )?;

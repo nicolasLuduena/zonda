@@ -8,6 +8,7 @@
     )
 )]
 
+pub mod attachment;
 pub mod bounds;
 pub mod client;
 pub mod context;
@@ -17,12 +18,20 @@ pub mod managed;
 pub mod permission;
 pub mod profile;
 pub mod protocol;
+pub mod session_config;
 pub mod store;
 
+pub use attachment::{
+    AttachmentBlockKind, AttachmentSourceKind, ChatAttachmentRecord, PromptContentBlock,
+    detect_mime_type, encode_attachment_from_path, encode_text_attachment, path_to_file_uri,
+};
 pub use bounds::{
     AcpLimits, ChatParseLimits, DEFAULT_MAX_ACP_JSON_DEPTH, DEFAULT_MAX_ACP_MESSAGE_BYTES,
-    DEFAULT_MAX_CHAT_FILE_BYTES, DEFAULT_MAX_CHAT_JSON_DEPTH, DEFAULT_MAX_THREAD_ID_BYTES,
-    DEFAULT_MAX_TURNS_PER_THREAD, DEFAULT_SHUTDOWN_GRACE_MS, validate_json_depth,
+    DEFAULT_MAX_CHAT_FILE_BYTES, DEFAULT_MAX_CHAT_JSON_DEPTH, DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
+    DEFAULT_MAX_THREAD_ID_BYTES, DEFAULT_MAX_TURNS_PER_THREAD, DEFAULT_SHUTDOWN_GRACE_MS,
+    MAX_ATTACHMENTS_PER_PROMPT, MAX_AUDIO_ATTACHMENT_BYTES, MAX_CONFIG_CHOICES,
+    MAX_CONFIG_DESC_BYTES, MAX_CONFIG_ID_BYTES, MAX_CONFIG_LABEL_BYTES, MAX_CONFIG_OPTIONS,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, validate_json_depth,
     validate_no_traversal,
 };
 pub use client::{AcpSession, PromptTurnHandle};
@@ -56,10 +65,14 @@ pub use profile::{
     find_program_on_path,
 };
 pub use protocol::{
-    ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, StopReason, ToolCallStatus, ToolCallStep,
-    ToolCallUpdate, TurnStatus,
+    ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, PromptCapabilities, StopReason,
+    ToolCallStatus, ToolCallStep, ToolCallUpdate, TurnStatus,
+};
+pub use session_config::{
+    FallbackPermissionPolicy, LEGACY_MODE_CONFIG_ID, LEGACY_MODEL_CONFIG_ID, SessionConfigCategory,
+    SessionConfigChoice, SessionConfigMechanism, SessionConfigOption, SessionConfigState,
 };
 pub use store::{
-    CHAT_SCHEMA_VERSION, CHATS_DIR_NAME, ChatStore, ChatThread, ChatThreadSummary, ChatTurn,
-    ToolCallRecord, generate_thread_id, validate_thread_id,
+    CHAT_SCHEMA_VERSION, CHATS_DIR_NAME, ChatStore, ChatThread, ChatThreadPreferences,
+    ChatThreadSummary, ChatTurn, ToolCallRecord, generate_thread_id, validate_thread_id,
 };

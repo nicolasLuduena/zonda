@@ -13,7 +13,11 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::bounds::{AcpLimits, validate_json_depth, validate_no_traversal};
+use crate::attachment::PromptContentBlock;
+use crate::bounds::{
+    AcpLimits, MAX_ATTACHMENTS_PER_PROMPT, MAX_CONFIG_ID_BYTES, validate_json_depth,
+    validate_no_traversal,
+};
 use crate::context::{RenderedSessionContext, SESSION_CONTEXT_PROMPT_ROLE};
 use crate::error::AcpError;
 use crate::host::validate_mcp_server_config;
@@ -22,9 +26,10 @@ use crate::permission::{
 };
 use crate::profile::{AgentProfile, AgentProfileKind, McpServerConfig, McpTransport};
 use crate::protocol::{
-    ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, StopReason, parse_session_update,
-    parse_stop_reason,
+    ACP_PROTOCOL_VERSION, AgentEvent, InitializeResult, PromptCapabilities, StopReason,
+    parse_session_update, parse_stop_reason,
 };
+use crate::session_config::{SessionConfigMechanism, SessionConfigState};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TURN_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -54,6 +59,7 @@ struct ReaderState {
     active_turn: Option<ActiveTurn>,
     pending_permissions: BTreeMap<String, PendingPermission>,
     next_permission: u64,
+    session_config: SessionConfigState,
 }
 
 /// Handle for consuming the ordered [`TurnItem`]s streamed by an in-flight ACP `session/prompt`
@@ -137,6 +143,7 @@ pub struct AcpSession {
     shutdown_started: AtomicBool,
     initial_context_fingerprint: Option<String>,
     last_prompt_context_fingerprint: Mutex<Option<String>>,
+    config_mutation: Mutex<()>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     reader_state: Arc<Mutex<ReaderState>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
@@ -263,6 +270,7 @@ impl AcpSession {
                 agent_name: None,
                 agent_version: None,
                 supports_mcp_http: false,
+                prompt_capabilities: PromptCapabilities::default(),
             },
             session_id: String::new(),
             limits,
@@ -271,6 +279,7 @@ impl AcpSession {
             shutdown_started: AtomicBool::new(false),
             initial_context_fingerprint: initial_context.map(|ctx| ctx.fingerprint.clone()),
             last_prompt_context_fingerprint: Mutex::new(None),
+            config_mutation: Mutex::new(()),
             stdin: stdin_arc,
             reader_state,
             reader_task: Mutex::new(Some(reader_task)),
@@ -318,12 +327,14 @@ impl AcpSession {
             .and_then(|mcp| mcp.get("http"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let prompt_capabilities = parse_prompt_capabilities(&init_result);
 
         session.initialize = InitializeResult {
             protocol_version,
             agent_name,
             agent_version,
             supports_mcp_http,
+            prompt_capabilities,
         };
 
         // 2. ACP `session/new` handshake (passing standard `mcpServers` list, omitting HTTP MCP
@@ -379,8 +390,101 @@ impl AcpSession {
             });
         };
         session.session_id = session_id;
+        let initial_config = SessionConfigState::parse_from_session_new(&new_result);
+        {
+            let mut state = session.reader_state.lock().await;
+            state.session_config = initial_config;
+        }
 
         Ok(session)
+    }
+
+    /// Returns a snapshot of the latest session configuration options reported by the agent.
+    pub async fn session_config(&self) -> SessionConfigState {
+        let state = self.reader_state.lock().await;
+        state.session_config.clone()
+    }
+
+    /// Sets a session configuration option (modern `configOptions` or legacy `models`/`modes`),
+    /// validating the option and value against the agent's advertised choices first, and returns
+    /// the refreshed session config snapshot.
+    pub async fn set_config_option(
+        &self,
+        config_id: &str,
+        value: &str,
+    ) -> Result<SessionConfigState, AcpError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AcpError::SessionClosed);
+        }
+        let _mutation_guard = self.config_mutation.lock().await;
+        if config_id.is_empty() || config_id.len() > MAX_CONFIG_ID_BYTES {
+            return Err(AcpError::InvalidConfigOption {
+                reason: "config option ID is empty or exceeds maximum length".to_string(),
+            });
+        }
+        if value.is_empty() || value.len() > MAX_CONFIG_ID_BYTES {
+            return Err(AcpError::InvalidConfigOption {
+                reason: "config option value is empty or exceeds maximum length".to_string(),
+            });
+        }
+
+        let current = self.session_config().await;
+        let Some(option) = current.find_option(config_id) else {
+            return Err(AcpError::InvalidConfigOption {
+                reason: format!("unknown config option `{config_id}`"),
+            });
+        };
+        if option.options.is_empty()
+            || !option.options.iter().any(|choice| choice.value == value)
+        {
+            return Err(AcpError::InvalidConfigOption {
+                reason: format!("value `{value}` is not offered for config option `{config_id}`"),
+            });
+        }
+
+        let (method, params) = match option.mechanism {
+            SessionConfigMechanism::ConfigOption => (
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            ),
+            SessionConfigMechanism::LegacyModel => (
+                "session/set_model",
+                json!({
+                    "sessionId": self.session_id,
+                    "modelId": value,
+                }),
+            ),
+            SessionConfigMechanism::LegacyMode => (
+                "session/set_mode",
+                json!({
+                    "sessionId": self.session_id,
+                    "modeId": value,
+                }),
+            ),
+        };
+
+        let result = self.send_rpc(method, params).await?;
+
+        // Apply the response to the latest cached state under one lock so a notification or
+        // concurrent config read cannot be clobbered by a stale pre-RPC snapshot.
+        let mut state = self.reader_state.lock().await;
+        let mut next = state.session_config.clone();
+        if let Some(config_options) = result.get("configOptions").filter(|v| v.is_array()) {
+            next = SessionConfigState {
+                options: SessionConfigState::parse_config_options_array(config_options),
+            };
+        } else if result.get("models").is_some() || result.get("modes").is_some() {
+            let parsed = SessionConfigState::parse_from_session_new(&result);
+            merge_config_state(&mut next, parsed);
+        }
+        apply_selected_value(&mut next, config_id, value);
+        state.session_config = next.clone();
+        drop(state);
+        Ok(next)
     }
 
     pub fn session_id(&self) -> &str {
@@ -423,13 +527,110 @@ impl AcpSession {
         prompt: &str,
         context: Option<&RenderedSessionContext>,
     ) -> Result<PromptTurnHandle, AcpError> {
+        let blocks = vec![PromptContentBlock::Text {
+            text: prompt.to_string(),
+        }];
+        self.start_prompt_blocks_with_limit(
+            blocks,
+            context,
+            self.limits.max_outbound_prompt_bytes,
+        )
+        .await
+    }
+
+    /// Starts a new ACP `session/prompt` turn with pre-built [`PromptContentBlock`]s (text,
+    /// capability-gated images/audio/resources/resource links) and optional
+    /// [`RenderedSessionContext`]. Enforces [`crate::AcpLimits::max_outbound_prompt_bytes`]
+    /// (default 16 MiB) while inbound transport frames remain capped by `max_message_bytes`.
+    pub async fn start_prompt_blocks_with_context(
+        &self,
+        blocks: Vec<PromptContentBlock>,
+        context: Option<&RenderedSessionContext>,
+    ) -> Result<PromptTurnHandle, AcpError> {
+        self.start_prompt_blocks_with_limit(
+            blocks,
+            context,
+            self.limits.max_outbound_prompt_bytes,
+        )
+        .await
+    }
+
+    async fn start_prompt_blocks_with_limit(
+        &self,
+        blocks: Vec<PromptContentBlock>,
+        context: Option<&RenderedSessionContext>,
+        outbound_limit: usize,
+    ) -> Result<PromptTurnHandle, AcpError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(AcpError::SessionClosed);
         }
 
-        let mut prompt_blocks = Vec::with_capacity(2);
+        let attachment_count = blocks
+            .iter()
+            .filter(|block| !matches!(block, PromptContentBlock::Text { .. }))
+            .count();
+        if attachment_count > MAX_ATTACHMENTS_PER_PROMPT {
+            return Err(AcpError::AttachmentRejected {
+                reason: format!(
+                    "prompt has {attachment_count} attachments, exceeding maximum of {MAX_ATTACHMENTS_PER_PROMPT}"
+                ),
+            });
+        }
+
+        // Cheap lower-bound preflight before cloning/serializing giant inline payloads: JSON
+        // wire encoding is always at least the raw string payload byte sum plus envelope.
+        let payload_lower_bound = blocks
+            .iter()
+            .fold(0usize, |total, block| {
+                let block_bytes = match block {
+                    PromptContentBlock::Text { text } => text.len(),
+                    PromptContentBlock::Image {
+                        data_base64,
+                        mime_type,
+                        uri,
+                    } => data_base64
+                        .len()
+                        .saturating_add(mime_type.len())
+                        .saturating_add(uri.as_ref().map_or(0, String::len)),
+                    PromptContentBlock::Audio {
+                        data_base64,
+                        mime_type,
+                    } => data_base64.len().saturating_add(mime_type.len()),
+                    PromptContentBlock::Resource {
+                        uri,
+                        mime_type,
+                        text,
+                    } => uri
+                        .len()
+                        .saturating_add(mime_type.as_ref().map_or(0, String::len))
+                        .saturating_add(text.len()),
+                    PromptContentBlock::ResourceLink {
+                        uri,
+                        name,
+                        mime_type,
+                        description,
+                        ..
+                    } => uri
+                        .len()
+                        .saturating_add(name.len())
+                        .saturating_add(mime_type.as_ref().map_or(0, String::len))
+                        .saturating_add(description.as_ref().map_or(0, String::len)),
+                };
+                total.saturating_add(block_bytes)
+            });
+        if payload_lower_bound > outbound_limit {
+            return Err(AcpError::MessageTooLarge {
+                actual: payload_lower_bound,
+                max: outbound_limit,
+            });
+        }
+
+        let user_blocks: Vec<Value> = blocks
+            .iter()
+            .map(PromptContentBlock::to_acp_json)
+            .collect();
+        let mut prompt_blocks = Vec::with_capacity(user_blocks.len().saturating_add(1));
         let mut delivered_fingerprint: Option<String> = None;
-        let mut meta_context: Option<Value> = None;
 
         if let Some(ctx) = context {
             let needs_delivery = {
@@ -437,8 +638,6 @@ impl AcpSession {
                 last.as_deref() != Some(ctx.fingerprint.as_str())
             };
             if needs_delivery {
-                let ctx_val =
-                    serde_json::to_value(ctx).map_err(|source| AcpError::MalformedJson { source })?;
                 prompt_blocks.push(json!({
                     "type": "text",
                     "text": ctx.rendered_markdown,
@@ -447,20 +646,22 @@ impl AcpSession {
                         "fingerprint": ctx.fingerprint,
                     }
                 }));
-                meta_context = Some(ctx_val);
                 delivered_fingerprint = Some(ctx.fingerprint.clone());
             }
         }
-        prompt_blocks.push(json!({ "type": "text", "text": prompt }));
+        prompt_blocks.extend(user_blocks.iter().cloned());
 
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut params = json!({
             "sessionId": self.session_id,
             "prompt": prompt_blocks,
         });
-        if let Some(ctx_val) = meta_context
+        if delivered_fingerprint.is_some()
+            && let Some(ctx) = context
             && let Some(obj) = params.as_object_mut()
         {
+            let ctx_val =
+                serde_json::to_value(ctx).map_err(|source| AcpError::MalformedJson { source })?;
             obj.insert("_meta".to_string(), json!({ "zondaContext": ctx_val }));
         }
 
@@ -473,7 +674,7 @@ impl AcpSession {
         let mut encoded_len = serde_json::to_vec(&msg)
             .map_err(|source| AcpError::MalformedJson { source })?
             .len();
-        if encoded_len > self.limits.max_message_bytes && delivered_fingerprint.is_some() {
+        if encoded_len > outbound_limit && delivered_fingerprint.is_some() {
             // Preserve the user prompt by omitting optional session context when the combined
             // message exceeds wire limits; leave `delivered_fingerprint = None` so context is
             // retried on a subsequent turn once wire headroom allows.
@@ -483,9 +684,7 @@ impl AcpSession {
                 "method": "session/prompt",
                 "params": {
                     "sessionId": self.session_id,
-                    "prompt": [
-                        { "type": "text", "text": prompt }
-                    ]
+                    "prompt": user_blocks,
                 }
             });
             delivered_fingerprint = None;
@@ -493,10 +692,10 @@ impl AcpSession {
                 .map_err(|source| AcpError::MalformedJson { source })?
                 .len();
         }
-        if encoded_len > self.limits.max_message_bytes {
+        if encoded_len > outbound_limit {
             return Err(AcpError::MessageTooLarge {
                 actual: encoded_len,
-                max: self.limits.max_message_bytes,
+                max: outbound_limit,
             });
         }
 
@@ -828,6 +1027,66 @@ async fn decline_pending_permissions(
     }
 }
 
+fn parse_prompt_capabilities(init_result: &Value) -> PromptCapabilities {
+    let Some(caps) = init_result
+        .get("agentCapabilities")
+        .and_then(|caps| caps.get("promptCapabilities"))
+    else {
+        return PromptCapabilities::default();
+    };
+    PromptCapabilities {
+        image: caps.get("image").and_then(Value::as_bool).unwrap_or(false),
+        audio: caps.get("audio").and_then(Value::as_bool).unwrap_or(false),
+        embedded_context: caps
+            .get("embeddedContext")
+            .or_else(|| caps.get("embedded_context"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn merge_config_state(existing: &mut SessionConfigState, incoming: SessionConfigState) {
+    for option in incoming.options {
+        if let Some(slot) = existing
+            .options
+            .iter_mut()
+            .find(|current| current.id == option.id)
+        {
+            *slot = option;
+            continue;
+        }
+        let is_synthetic_legacy = matches!(
+            option.mechanism,
+            SessionConfigMechanism::LegacyModel | SessionConfigMechanism::LegacyMode
+        );
+        if is_synthetic_legacy
+            && let Some(slot) = existing
+                .options
+                .iter_mut()
+                .find(|current| current.category == option.category)
+        {
+            *slot = option;
+            continue;
+        }
+        if existing.options.len() < crate::bounds::MAX_CONFIG_OPTIONS {
+            existing.options.push(option);
+        }
+    }
+}
+
+fn apply_selected_value(state: &mut SessionConfigState, config_id: &str, value: &str) {
+    let Some(option) = state
+        .options
+        .iter_mut()
+        .find(|option| option.id == config_id)
+    else {
+        return;
+    };
+    if option.options.iter().any(|choice| choice.value == value) {
+        option.current_value = value.to_string();
+    }
+}
+
 fn is_broken_pipe(err: &AcpError) -> bool {
     matches!(
         err,
@@ -1020,7 +1279,18 @@ async fn handle_incoming_json(
                 && let Some(event) = parse_session_update(update)
             {
                 let turn_tx = {
-                    let guard = state.lock().await;
+                    let mut guard = state.lock().await;
+                    match &event {
+                        AgentEvent::ConfigOptionsUpdated { config } => {
+                            guard.session_config = config.clone();
+                        }
+                        AgentEvent::CurrentModeUpdated { mode_id } => {
+                            guard
+                                .session_config
+                                .apply_current_mode_update(mode_id);
+                        }
+                        _ => {}
+                    }
                     guard.active_turn.as_ref().map(|t| t.tx.clone())
                 };
                 if let Some(tx) = turn_tx {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::attachment::ChatAttachmentRecord;
 use crate::bounds::{
     ChatParseLimits, DEFAULT_MAX_THREAD_ID_BYTES, random_hex, read_bounded_file,
     validate_json_depth, validate_no_traversal, verify_existing_child_within_root, write_atomic,
@@ -12,6 +13,7 @@ use crate::bounds::{
 use crate::error::AcpError;
 use crate::profile::AgentProfileKind;
 use crate::protocol::{StopReason, ToolCallStatus, TurnStatus};
+use crate::session_config::FallbackPermissionPolicy;
 
 /// Subdirectory name under `<project>/.zonda/` storing persisted ACP chat threads.
 pub const CHATS_DIR_NAME: &str = "chats";
@@ -49,6 +51,8 @@ pub struct ChatTurn {
     pub thought_text: Option<String>,
     #[serde(default)]
     pub steps: Vec<ToolCallRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachmentRecord>,
     pub status: TurnStatus,
     #[serde(default)]
     pub stop_reason: Option<StopReason>,
@@ -57,6 +61,26 @@ pub struct ChatTurn {
     pub started_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+}
+
+/// Persisted per-thread composer preferences for model, effort, mode, and fallback permissions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatThreadPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default)]
+    pub fallback_permission_policy: FallbackPermissionPolicy,
+}
+
+impl ChatThreadPreferences {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Persisted project-scoped ACP chat thread stored at `<project>/.zonda/chats/<id>.json`.
@@ -69,6 +93,8 @@ pub struct ChatThread {
     pub profile: AgentProfileKind,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "ChatThreadPreferences::is_default")]
+    pub preferences: ChatThreadPreferences,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -91,6 +117,7 @@ impl ChatThread {
             project_dir,
             profile,
             title,
+            preferences: ChatThreadPreferences::default(),
             created_at: now_rfc3339.clone(),
             updated_at: now_rfc3339,
             turns: Vec::new(),

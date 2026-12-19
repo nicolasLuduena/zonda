@@ -4,6 +4,18 @@ use serde_json::Value;
 /// ACP protocol version negotiated during `initialize`.
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 
+/// Prompt content capabilities advertised by an ACP agent during `initialize`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCapabilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
+
 /// Negotiated metadata returned by the external ACP agent on `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +27,8 @@ pub struct InitializeResult {
     pub agent_version: Option<String>,
     #[serde(default)]
     pub supports_mcp_http: bool,
+    #[serde(default)]
+    pub prompt_capabilities: PromptCapabilities,
 }
 
 /// Lifecycle state of an agent tool-call step.
@@ -83,6 +97,8 @@ pub enum AgentEvent {
     ThoughtChunk { text: String },
     ToolCall(ToolCallStep),
     ToolCallUpdate(ToolCallUpdate),
+    ConfigOptionsUpdated { config: crate::session_config::SessionConfigState },
+    CurrentModeUpdated { mode_id: String },
     TurnCompleted { stop_reason: StopReason },
     TurnFailed { error: String },
 }
@@ -145,6 +161,55 @@ pub(crate) fn parse_session_update(update: &Value) -> Option<AgentEvent> {
                 status,
                 raw_output,
             }))
+        }
+        "config_option_update" => {
+            // Ignore malformed updates that carry no usable config payload instead of wiping
+            // cached state. An explicit empty `configOptions: []` array is still a valid clear.
+            let has_config_array = obj.get("configOptions").is_some_and(Value::is_array)
+                || obj
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .and_then(|config| {
+                        config.get("configOptions").or_else(|| config.get("options"))
+                    })
+                    .is_some_and(Value::is_array);
+            let has_legacy_map = obj
+                .get("models")
+                .and_then(Value::as_object)
+                .is_some_and(|models| {
+                    models
+                        .get("availableModels")
+                        .is_some_and(Value::is_array)
+                })
+                || obj
+                    .get("modes")
+                    .and_then(Value::as_object)
+                    .is_some_and(|modes| {
+                        modes.get("availableModes").is_some_and(Value::is_array)
+                    });
+            if !has_config_array && !has_legacy_map {
+                return None;
+            }
+            Some(AgentEvent::ConfigOptionsUpdated {
+                config: crate::session_config::SessionConfigState::parse_from_update(update),
+            })
+        }
+        "current_mode_update" => {
+            let mode_id = obj
+                .get("currentModeId")
+                .or_else(|| obj.get("modeId"))
+                .and_then(Value::as_str)
+                .filter(|mode_id| {
+                    !mode_id.is_empty()
+                        && mode_id.len() <= crate::bounds::MAX_CONFIG_ID_BYTES
+                        && crate::session_config::safe_identifier(
+                            mode_id,
+                            crate::bounds::MAX_CONFIG_ID_BYTES,
+                        )
+                        .is_some()
+                })?
+                .to_string();
+            Some(AgentEvent::CurrentModeUpdated { mode_id })
         }
         _ => None,
     }
@@ -235,6 +300,32 @@ mod tests {
                 ..
             }))
         ));
+
+        let mode = json!({
+            "sessionUpdate": "current_mode_update",
+            "currentModeId": "plan"
+        });
+        assert_eq!(
+            parse_session_update(&mode),
+            Some(AgentEvent::CurrentModeUpdated {
+                mode_id: "plan".to_string()
+            })
+        );
+
+        let config = json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": []
+        });
+        assert!(matches!(
+            parse_session_update(&config),
+            Some(AgentEvent::ConfigOptionsUpdated { .. })
+        ));
+
+        let malformed_config = json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": "not-an-array"
+        });
+        assert!(parse_session_update(&malformed_config).is_none());
     }
 
     #[test]

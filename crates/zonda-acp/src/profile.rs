@@ -197,6 +197,12 @@ impl AgentProfile {
                 reason: "max_message_bytes must be greater than zero",
             });
         }
+        if self.limits.max_outbound_prompt_bytes == 0 {
+            return Err(AcpError::InvalidProfile {
+                field: "limits.max_outbound_prompt_bytes",
+                reason: "max_outbound_prompt_bytes must be greater than zero",
+            });
+        }
         if self.limits.max_json_depth == 0 {
             return Err(AcpError::InvalidProfile {
                 field: "limits.max_json_depth",

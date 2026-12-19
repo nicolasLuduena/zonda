@@ -234,6 +234,7 @@ fn chat_store_enforces_schema_version_id_match_turn_cap_delete_and_dir_symlinks(
             assistant_text: "ok".to_string(),
             thought_text: None,
             steps: Vec::new(),
+            attachments: Vec::new(),
             status: TurnStatus::Completed,
             stop_reason: Some(StopReason::EndTurn),
             error: None,
