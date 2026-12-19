@@ -624,6 +624,35 @@ struct ChatPermissionAnswerWireResponse {
     answered: bool,
 }
 
+/// Live workspace selection and playhead context forwarded to `zondad` with a chat prompt.
+///
+/// Kept local to `zonda-ui` (ADR-0001: `zonda-ui` must not depend on `zonda-acp`) while
+/// serializing to the same wire shape as `zondad`'s prompt request `workspace_context`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceContextPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_deliverable_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_composition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_page_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playhead_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_range_start_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_range_end_ticks: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 struct ChatPromptBody {
     project_dir: String,
@@ -633,6 +662,8 @@ struct ChatPromptBody {
     attachments: Vec<ChatAttachmentInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<ChatAgentProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_context: Option<WorkspaceContextPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1831,6 +1862,28 @@ impl DaemonConnection {
         profile: Option<ChatAgentProfile>,
         attachments: Vec<ChatAttachmentInput>,
     ) -> Result<ChatPromptAck, DaemonError> {
+        self.send_chat_prompt_with_context_and_attachments(
+            project_dir,
+            thread_id,
+            prompt,
+            profile,
+            attachments,
+            None,
+        )
+        .await
+    }
+
+    /// Submits a conversational prompt turn with staged attachments and live workspace selection
+    /// context to `zondad`.
+    pub async fn send_chat_prompt_with_context_and_attachments(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        prompt: &str,
+        profile: Option<ChatAgentProfile>,
+        attachments: Vec<ChatAttachmentInput>,
+        workspace_context: Option<WorkspaceContextPayload>,
+    ) -> Result<ChatPromptAck, DaemonError> {
         validate_no_traversal(project_dir)?;
         let body = ChatPromptBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
@@ -1838,6 +1891,7 @@ impl DaemonConnection {
             prompt: prompt.to_string(),
             attachments,
             profile,
+            workspace_context,
         };
         self.request_json(Method::POST, "/v1/chats/prompt", &body)
             .await
@@ -4355,6 +4409,7 @@ pub enum BridgeCommand {
         profile: ChatAgentProfile,
         prompt: String,
         attachments: Vec<ChatAttachmentInput>,
+        workspace_context: Option<WorkspaceContextPayload>,
     },
     /// Updates a chat thread's live session config option and/or fallback permission policy.
     SetChatConfig {
@@ -6185,6 +6240,7 @@ async fn handle_bridge_command(
             profile,
             prompt,
             attachments,
+            workspace_context,
         } => {
             let Some(project_dir) = active_mirror
                 .as_ref()
@@ -6242,12 +6298,13 @@ async fn handle_bridge_command(
             };
 
             match c
-                .send_chat_prompt_with_attachments(
+                .send_chat_prompt_with_context_and_attachments(
                     &project_dir,
                     &thread.id,
                     &prompt,
                     Some(profile),
                     attachments,
+                    workspace_context,
                 )
                 .await
             {
@@ -7235,6 +7292,55 @@ fn percent_encode_query_value(input: &str) -> String {
 mod tests {
     use super::*;
     use zonda_proto::DiffKind;
+
+    #[test]
+    fn workspace_context_payload_round_trips_and_omits_absent_fields() {
+        let ctx = WorkspaceContextPayload {
+            active_deliverable_id: Some("deliv-timed".to_string()),
+            active_composition_id: Some("comp-timed".to_string()),
+            active_page_id: None,
+            active_page_index: None,
+            selected_layer_id: None,
+            selected_track_id: Some("track-ov".to_string()),
+            selected_clip_id: Some("clip-ov".to_string()),
+            playhead_ticks: Some(705_600_000),
+            selected_range_start_ticks: None,
+            selected_range_end_ticks: None,
+        };
+        let json = serde_json::to_value(&ctx).expect("serialize workspace context");
+        assert_eq!(json["active_deliverable_id"], "deliv-timed");
+        assert_eq!(json["selected_track_id"], "track-ov");
+        assert_eq!(json["selected_clip_id"], "clip-ov");
+        assert_eq!(json["playhead_ticks"], 705_600_000_i64);
+        assert!(json.get("active_page_id").is_none());
+        assert!(json.get("active_page_index").is_none());
+        assert!(json.get("selected_layer_id").is_none());
+        assert!(json.get("selected_range_start_ticks").is_none());
+        assert!(json.get("selected_range_end_ticks").is_none());
+        let decoded: WorkspaceContextPayload =
+            serde_json::from_value(json).expect("deserialize workspace context");
+        assert_eq!(decoded, ctx);
+
+        let empty: WorkspaceContextPayload =
+            serde_json::from_str("{}").expect("default workspace context");
+        assert_eq!(empty, WorkspaceContextPayload::default());
+        assert!(
+            serde_json::from_str::<WorkspaceContextPayload>(r#"{"unexpected":1}"#).is_err(),
+            "unknown fields must be rejected"
+        );
+
+        let body_without = ChatPromptBody {
+            project_dir: "/tmp/project".to_string(),
+            thread_id: "thread-1".to_string(),
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+            profile: None,
+            workspace_context: None,
+        };
+        let body_json = serde_json::to_value(&body_without).expect("serialize prompt body");
+        assert!(body_json.get("workspace_context").is_none());
+        assert!(body_json.get("profile").is_none());
+    }
 
     #[test]
     fn local_tx_echo_queue_is_bounded_and_consumes_matching_ws_diff() {
