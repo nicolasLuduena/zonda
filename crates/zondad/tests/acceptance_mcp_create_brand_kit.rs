@@ -572,10 +572,9 @@ async fn create_brand_kit_happy_path_does_not_auto_apply_reloads_plugins_and_app
     );
     let (_, project_after_create) = load_project_dir(&project_a).expect("load project_a");
     assert!(
-        project_after_create
+        !project_after_create
             .ext
-            .get(BRAND_KIT_EXT_NAMESPACE)
-            .is_none(),
+            .contains_key(BRAND_KIT_EXT_NAMESPACE),
         "create_brand_kit must not auto-apply Project.ext[zonda.brand_kit]"
     );
     assert_eq!(
