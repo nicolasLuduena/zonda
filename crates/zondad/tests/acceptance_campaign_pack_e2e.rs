@@ -1098,6 +1098,7 @@ async fn run_campaign_pack_for_locale(
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send scripted ACP prompt");

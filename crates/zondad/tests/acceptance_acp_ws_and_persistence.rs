@@ -170,6 +170,7 @@ async fn multi_turn_mock_acp_streams_over_ws_cancels_in_flight_and_reloads_acros
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send turn 1 prompt");
@@ -221,6 +222,7 @@ async fn multi_turn_mock_acp_streams_over_ws_cancels_in_flight_and_reloads_acros
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send turn 2 prompt");
@@ -259,6 +261,7 @@ async fn multi_turn_mock_acp_streams_over_ws_cancels_in_flight_and_reloads_acros
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send turn 3 slow prompt");
@@ -359,6 +362,7 @@ async fn multi_turn_mock_acp_streams_over_ws_cancels_in_flight_and_reloads_acros
             profile: Some(AgentProfileKind::Mock),
             program: Some(mock_bin.to_string_lossy().into_owned()),
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send turn 4 after restart");

@@ -107,6 +107,7 @@ async fn run_echo_context_turn(
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send echo context prompt");

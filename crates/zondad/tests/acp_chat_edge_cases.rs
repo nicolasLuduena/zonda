@@ -116,6 +116,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("empty prompt must fail with 400");
@@ -163,6 +164,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("prompt proj B");
@@ -203,6 +205,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send malformed turn");
@@ -242,6 +245,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send recovery turn");
@@ -286,6 +290,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("start slow turn");
@@ -303,6 +308,7 @@ async fn duplicate_thread_empty_prompt_project_ws_isolation_and_failed_turn_reco
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("overlapping prompt must return 409 Conflict");
@@ -407,6 +413,7 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("exceeding max_turns must fail before spawning agent");
@@ -438,6 +445,7 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("missing agent binary must fail");
@@ -506,6 +514,7 @@ async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send turn 1");
@@ -542,6 +551,7 @@ async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("turn 2 must respawn transparently after idle exit");
@@ -576,6 +586,7 @@ async fn idle_exit_respawns_transparently_and_close_during_hang_persists_failed_
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("start unresponsive turn 3");
@@ -689,6 +700,7 @@ async fn remaining_file_budget_counts_step_payloads_and_persists_truncated_faile
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("start huge-step turn");
@@ -778,6 +790,7 @@ async fn failed_set_config_during_active_turn_preserves_runtime_and_persisted_pr
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("start slow turn");
@@ -848,6 +861,7 @@ async fn failed_set_config_during_active_turn_preserves_runtime_and_persisted_pr
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("send exit-after-turn");
@@ -880,6 +894,7 @@ async fn failed_set_config_during_active_turn_preserves_runtime_and_persisted_pr
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect("respawn must use original unpoisoned runtime profile");
@@ -965,6 +980,7 @@ async fn attachment_preflight_rejects_aggregate_over_16mib_with_413_and_leaf_sym
             profile: None,
             program: None,
             args: None,
+            workspace_context: None,
         })
         .await
         .expect_err("aggregate >16 MiB attachment payload must be rejected");
@@ -1002,6 +1018,7 @@ async fn attachment_preflight_rejects_aggregate_over_16mib_with_413_and_leaf_sym
                 profile: None,
                 program: None,
                 args: None,
+                workspace_context: None,
             })
             .await
             .expect_err("leaf symlink LocalFile must be rejected");
@@ -1246,6 +1263,7 @@ async fn failed_profile_switch_in_set_config_and_send_prompt_tears_down_respawne
             profile: Some(AgentProfileKind::Mock),
             program: Some(mock_bin_str),
             args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+            workspace_context: None,
         })
         .await
         .expect_err("oversized attachments on switched profile must fail with 413");

@@ -73,6 +73,7 @@ fn context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_gen
                 body: "Project hook instructions win.".to_string(),
             },
         ],
+        workspace_context: None,
     };
 
     // Reverse input ordering: output must be byte-identical and fingerprint-identical.
@@ -111,6 +112,7 @@ fn context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_gen
             locale: locale.to_string(),
             brand_kit: None,
             skills: Vec::new(),
+            workspace_context: None,
         })
         .unwrap_or_else(|err| panic!("locale `{locale}` must be accepted: {err}"));
         assert_eq!(res.locale, locale);
@@ -124,6 +126,7 @@ fn context_assembly_is_deterministic_respects_precedence_and_validates_bcp47_gen
             locale: bad.to_string(),
             brand_kit: None,
             skills: Vec::new(),
+            workspace_context: None,
         })
         .expect_err("invalid locale must fail");
         assert!(
@@ -213,6 +216,7 @@ fn context_assembly_enforces_byte_budgets_utf8_boundaries_and_neutralizes_untrus
                     body: "Tercera skill excede max_skills.".to_string(),
                 },
             ],
+            workspace_context: None,
         },
         limits,
     )
@@ -267,6 +271,7 @@ async fn acp_session_delivers_initial_context_deduplicates_unchanged_turns_and_r
             description: None,
             body: "Use V1 opening hook cadence.".to_string(),
         }],
+        workspace_context: None,
     })
     .expect("assemble v1");
 
@@ -333,6 +338,7 @@ async fn acp_session_delivers_initial_context_deduplicates_unchanged_turns_and_r
             description: None,
             body: "Use V2 refreshed hook cadence.".to_string(),
         }],
+        workspace_context: None,
     })
     .expect("assemble v2");
     assert_ne!(ctx_v1.fingerprint, ctx_v2.fingerprint);
@@ -411,6 +417,7 @@ fn malformed_untrusted_skills_and_brand_kit_are_skipped_without_failing_context_
                 body: "HEALTHY-SKILL-CONTENT".to_string(),
             },
         ],
+        workspace_context: None,
     })
     .expect("malformed untrusted items must be skipped rather than failing assembly");
 
@@ -469,6 +476,7 @@ fn long_skill_ids_deduplicate_by_full_id_and_unusable_project_override_preserves
                 body: "\u{0007}\u{0001}".to_string(),
             },
         ],
+        workspace_context: None,
     })
     .expect("assemble long IDs and override fallback");
 
@@ -518,6 +526,7 @@ async fn wire_budget_omits_optional_context_to_preserve_large_prompt_and_retries
                 description: None,
                 body: format!("WIRE-CTX-MARKER {}", "x".repeat(400)),
             }],
+            workspace_context: None,
         },
         SessionContextLimits {
             max_total_bytes: 768,
