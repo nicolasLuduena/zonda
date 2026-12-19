@@ -306,7 +306,7 @@ async fn collect_export_job_events_until_terminal(
     expected_job_id: &str,
     timeout: Duration,
 ) -> Vec<(u64, ExportJobRecord)> {
-    let mut collected = Vec::new();
+    let mut collected: Vec<(u64, ExportJobRecord)> = Vec::new();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
