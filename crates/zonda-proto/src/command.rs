@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    AudioClip, Clip, Composition, CompositionKind, CopyDoc, Deliverable, DocError, ExportFormat,
-    Layer, LayerKind, LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS,
-    MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT,
-    MAX_STATIC_PAGES, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia, Timeline, Track,
-    TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId, VariableValue,
-    validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
+    AudioClip, AudioTrack, Clip, ColorRgba, Composition, CompositionKind, CopyDoc, Deliverable,
+    DocError, ExportFormat, Layer, LayerKind, LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK,
+    MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia,
+    Timeline, Track, TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId,
+    VariableValue, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
     validate_json_value_depth as doc_validate_json_value_depth, validate_label,
 };
-use zonda_time::{Ticks, TimeRange};
+use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::error::ProtoError;
@@ -365,6 +365,199 @@ pub enum Command {
     /// Updates an existing [`SmartMedia`] record in `Project.media` (preserving its `id` and
     /// `MediaKind`) — used by Relink Missing Media and Consolidate Media Into Project workflows.
     UpdateSmartMedia { media: SmartMedia },
+
+    /// Updates mutable properties of an unlocked [`Layer`] within a static Page.
+    UpdateLayer {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<Transform2D>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<LayerKind>,
+    },
+
+    /// Removes an unlocked [`Layer`] from a Page and prunes its dangling variable bindings.
+    RemoveLayer {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+    },
+
+    /// Removes a Page from a static Composition (refusing to remove the final remaining page).
+    RemovePage {
+        composition_id: String,
+        page_id: String,
+    },
+
+    /// Sets the background [`ColorRgba`] of a Page within a static Composition.
+    SetPageBackground {
+        composition_id: String,
+        page_id: String,
+        background: ColorRgba,
+    },
+
+    /// Adds a new validated [`Clip`] to the end of a timed [`Track`].
+    AddClip {
+        composition_id: String,
+        track_id: String,
+        clip: Clip,
+    },
+
+    /// Updates mutable properties of an existing timed [`Clip`].
+    UpdateClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeline_in: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_in: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback_rate: Option<Rational>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<Transform2D>,
+    },
+
+    /// Removes an existing timed [`Clip`] from a [`Track`].
+    RemoveClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+    },
+
+    /// Removes a [`Track`] from a timed Composition's Timeline.
+    RemoveTrack {
+        composition_id: String,
+        track_id: String,
+    },
+
+    /// Reorders a [`Track`] within a timed Composition's Timeline.
+    ReorderTrack {
+        composition_id: String,
+        track_id: String,
+        to_index: usize,
+    },
+
+    /// Sets the visibility flag of a timed [`Track`].
+    SetTrackVisibility {
+        composition_id: String,
+        track_id: String,
+        visible: bool,
+    },
+
+    /// Updates duration, frame rate, and/or background color of a timed Composition's Timeline.
+    UpdateTimeline {
+        composition_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_rate: Option<FrameRate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<ColorRgba>,
+    },
+
+    /// Adds an [`AudioTrack`] to a timed Composition's audio_tracks list.
+    AddAudioTrack {
+        composition_id: String,
+        track: AudioTrack,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+
+    /// Updates mutable properties of an existing [`AudioTrack`].
+    UpdateAudioTrack {
+        composition_id: String,
+        track_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gain: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
+    },
+
+    /// Removes an [`AudioTrack`] from a timed Composition's audio_tracks list.
+    RemoveAudioTrack {
+        composition_id: String,
+        track_id: String,
+    },
+
+    /// Adds a new validated [`AudioClip`] to the end of an [`AudioTrack`].
+    AddAudioClip {
+        composition_id: String,
+        track_id: String,
+        clip: AudioClip,
+    },
+
+    /// Updates mutable properties of an existing [`AudioClip`].
+    UpdateAudioClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeline_in: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_in: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback_rate: Option<Rational>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gain: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
+    },
+
+    /// Removes an existing [`AudioClip`] from an [`AudioTrack`].
+    RemoveAudioClip {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+    },
+
+    /// Sets the top-level Project title.
+    SetProjectTitle { title: String },
+
+    /// Updates mutable properties of an existing [`Deliverable`].
+    UpdateDeliverable {
+        deliverable_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        composition_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<ExportFormat>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
+
+    /// Removes an existing [`Deliverable`] from the Project.
+    RemoveDeliverable { deliverable_id: String },
+
+    /// Removes an unreferenced [`Composition`] and cleans up its audio tracks and bindings.
+    RemoveComposition { composition_id: String },
+
+    /// Deletes a [`Variable`] and prunes any Layer bindings referencing it.
+    DeleteVariable { variable_id: VariableId },
 }
 
 impl Command {
@@ -620,7 +813,8 @@ impl Command {
                 validate_identifier(composition_id, "command.composition_id")?;
                 validate_identifier(track_id, "command.track_id")?;
                 validate_identifier(clip_id, "command.clip_id")?;
-                let _ = validate_clip_bounds_static(*timeline_in, *duration, *source_in, "command")?;
+                let _ =
+                    validate_clip_bounds_static(*timeline_in, *duration, *source_in, "command")?;
                 Ok(())
             }
             Self::SplitClip {
@@ -720,6 +914,314 @@ impl Command {
             }
             Self::AddSmartMedia { media } | Self::UpdateSmartMedia { media } => {
                 media.validate()?;
+                Ok(())
+            }
+            Self::UpdateLayer {
+                composition_id,
+                page_id,
+                layer_id,
+                name,
+                opacity,
+                transform,
+                content,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                if let Some(name) = name {
+                    validate_label(name, "command.name")?;
+                }
+                if let Some(opacity) = opacity {
+                    validate_opacity_proto(*opacity, "command.opacity")?;
+                }
+                if let Some(transform) = transform {
+                    transform.validate()?;
+                }
+                if let Some(content) = content {
+                    validate_layer_content_static(content)?;
+                }
+                Ok(())
+            }
+            Self::RemoveLayer {
+                composition_id,
+                page_id,
+                layer_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                Ok(())
+            }
+            Self::RemovePage {
+                composition_id,
+                page_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                Ok(())
+            }
+            Self::SetPageBackground {
+                composition_id,
+                page_id,
+                background,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                background.validate()?;
+                Ok(())
+            }
+            Self::AddClip {
+                composition_id,
+                track_id,
+                clip,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                let _ = validate_clip_static(clip)?;
+                Ok(())
+            }
+            Self::UpdateClip {
+                composition_id,
+                track_id,
+                clip_id,
+                name,
+                media_id,
+                timeline_in,
+                duration,
+                source_in,
+                playback_rate,
+                opacity,
+                transform,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                if let Some(name) = name {
+                    validate_label(name, "command.name")?;
+                }
+                if let Some(media_id) = media_id {
+                    validate_identifier(media_id, "command.media_id")?;
+                }
+                if let Some(timeline_in) = timeline_in {
+                    validate_non_negative_ticks(*timeline_in, "command.timeline_in")?;
+                }
+                if let Some(duration) = duration {
+                    validate_positive_ticks(*duration, "command.duration")?;
+                }
+                if let Some(source_in) = source_in {
+                    validate_non_negative_ticks(*source_in, "command.source_in")?;
+                }
+                if let Some(playback_rate) = playback_rate {
+                    validate_positive_rational_proto(*playback_rate, "command.playback_rate")?;
+                }
+                if let Some(opacity) = opacity {
+                    validate_opacity_proto(*opacity, "command.opacity")?;
+                }
+                if let Some(transform) = transform {
+                    transform.validate()?;
+                }
+                Ok(())
+            }
+            Self::RemoveClip {
+                composition_id,
+                track_id,
+                clip_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                Ok(())
+            }
+            Self::RemoveTrack {
+                composition_id,
+                track_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                Ok(())
+            }
+            Self::ReorderTrack {
+                composition_id,
+                track_id,
+                to_index,
+            } => {
+                let _ = to_index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                Ok(())
+            }
+            Self::SetTrackVisibility {
+                composition_id,
+                track_id,
+                visible,
+            } => {
+                let _ = visible;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                Ok(())
+            }
+            Self::UpdateTimeline {
+                composition_id,
+                duration,
+                frame_rate,
+                background,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                if let Some(duration) = duration {
+                    validate_positive_ticks(*duration, "command.duration")?;
+                }
+                if let Some(frame_rate) = frame_rate {
+                    frame_rate
+                        .validate()
+                        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+                }
+                if let Some(background) = background {
+                    background.validate()?;
+                }
+                Ok(())
+            }
+            Self::AddAudioTrack {
+                composition_id,
+                track,
+                index,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_audio_track_static(track)?;
+                Ok(())
+            }
+            Self::UpdateAudioTrack {
+                composition_id,
+                track_id,
+                name,
+                gain,
+                muted,
+            } => {
+                let _ = muted;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                if let Some(name) = name {
+                    validate_label(name, "command.name")?;
+                }
+                if let Some(gain) = gain {
+                    validate_gain_proto(*gain, "command.gain")?;
+                }
+                Ok(())
+            }
+            Self::RemoveAudioTrack {
+                composition_id,
+                track_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                Ok(())
+            }
+            Self::AddAudioClip {
+                composition_id,
+                track_id,
+                clip,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                let _ = validate_audio_clip_static(clip)?;
+                Ok(())
+            }
+            Self::UpdateAudioClip {
+                composition_id,
+                track_id,
+                clip_id,
+                name,
+                media_id,
+                timeline_in,
+                duration,
+                source_in,
+                playback_rate,
+                gain,
+                muted,
+            } => {
+                let _ = muted;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                if let Some(name) = name {
+                    validate_label(name, "command.name")?;
+                }
+                if let Some(media_id) = media_id {
+                    validate_identifier(media_id, "command.media_id")?;
+                }
+                if let Some(timeline_in) = timeline_in {
+                    validate_non_negative_ticks(*timeline_in, "command.timeline_in")?;
+                }
+                if let Some(duration) = duration {
+                    validate_positive_ticks(*duration, "command.duration")?;
+                }
+                if let Some(source_in) = source_in {
+                    validate_non_negative_ticks(*source_in, "command.source_in")?;
+                }
+                if let Some(playback_rate) = playback_rate {
+                    validate_positive_rational_proto(*playback_rate, "command.playback_rate")?;
+                }
+                if let Some(gain) = gain {
+                    validate_gain_proto(*gain, "command.gain")?;
+                }
+                Ok(())
+            }
+            Self::RemoveAudioClip {
+                composition_id,
+                track_id,
+                clip_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(track_id, "command.track_id")?;
+                validate_identifier(clip_id, "command.clip_id")?;
+                Ok(())
+            }
+            Self::SetProjectTitle { title } => {
+                validate_label(title, "command.title")?;
+                Ok(())
+            }
+            Self::UpdateDeliverable {
+                deliverable_id,
+                name,
+                composition_id,
+                format,
+                width,
+                height,
+            } => {
+                validate_identifier(deliverable_id, "command.deliverable_id")?;
+                if let Some(name) = name {
+                    validate_label(name, "command.name")?;
+                }
+                if let Some(composition_id) = composition_id {
+                    validate_identifier(composition_id, "command.composition_id")?;
+                }
+                if let Some(format) = format {
+                    match format {
+                        ExportFormat::Png
+                        | ExportFormat::Jpg
+                        | ExportFormat::Webp
+                        | ExportFormat::Pdf
+                        | ExportFormat::Mp4 => {}
+                    }
+                }
+                if let Some(width) = width {
+                    validate_optional_dimension(*width, "command.width")?;
+                }
+                if let Some(height) = height {
+                    validate_optional_dimension(*height, "command.height")?;
+                }
+                Ok(())
+            }
+            Self::RemoveDeliverable { deliverable_id } => {
+                validate_identifier(deliverable_id, "command.deliverable_id")?;
+                Ok(())
+            }
+            Self::RemoveComposition { composition_id } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                Ok(())
+            }
+            Self::DeleteVariable { variable_id } => {
+                variable_id.validate("command.variable_id")?;
                 Ok(())
             }
         }
@@ -1050,63 +1552,66 @@ pub(crate) fn validate_composition_static(composition: &Composition) -> Result<(
                 }
             }
         }
-        CompositionKind::Timed { timeline } => {
-            let Timeline {
-                width,
-                height,
-                background,
-                frame_rate,
-                duration,
-                tracks,
-            } = timeline;
-            validate_canvas_dimensions(*width, *height, "timeline.dimensions")?;
-            background.validate()?;
-            frame_rate
-                .validate()
-                .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
-            if *duration <= Ticks::ZERO {
-                return Err(ProtoError::InvalidField {
-                    field: "timeline.duration",
-                    reason: "timeline duration must be strictly positive",
-                });
-            }
-            if tracks.len() > MAX_AUDIO_TRACKS {
+        CompositionKind::Timed { timeline } => validate_timeline_static(timeline)?,
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_timeline_static(timeline: &Timeline) -> Result<(), ProtoError> {
+    let Timeline {
+        width,
+        height,
+        background,
+        frame_rate,
+        duration,
+        tracks,
+    } = timeline;
+    validate_canvas_dimensions(*width, *height, "timeline.dimensions")?;
+    background.validate()?;
+    frame_rate
+        .validate()
+        .map_err(|err| ProtoError::Doc(DocError::Time(err)))?;
+    if *duration <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field: "timeline.duration",
+            reason: "timeline duration must be strictly positive",
+        });
+    }
+    if tracks.len() > MAX_AUDIO_TRACKS {
+        return Err(ProtoError::InvalidField {
+            field: "timeline.tracks",
+            reason: "timed composition exceeds maximum supported track count",
+        });
+    }
+    let mut seen_track_ids = BTreeSet::new();
+    let mut seen_clip_ids = BTreeSet::new();
+    for track in tracks {
+        if track.clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+            return Err(ProtoError::InvalidField {
+                field: "timeline.tracks",
+                reason: "track exceeds maximum supported clip count",
+            });
+        }
+        track.validate_structure()?;
+        if !seen_track_ids.insert(track.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "timeline.tracks",
+                reason: "duplicate track id within timeline",
+            });
+        }
+        for clip in &track.clips {
+            let clip_range = clip.timeline_range()?;
+            if clip_range.end > *duration {
                 return Err(ProtoError::InvalidField {
                     field: "timeline.tracks",
-                    reason: "timed composition exceeds maximum supported track count",
+                    reason: "clip end exceeds timeline duration",
                 });
             }
-            let mut seen_track_ids = BTreeSet::new();
-            let mut seen_clip_ids = BTreeSet::new();
-            for track in tracks {
-                if track.clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
-                    return Err(ProtoError::InvalidField {
-                        field: "timeline.tracks",
-                        reason: "track exceeds maximum supported clip count",
-                    });
-                }
-                track.validate_structure()?;
-                if !seen_track_ids.insert(track.id.as_str()) {
-                    return Err(ProtoError::InvalidField {
-                        field: "timeline.tracks",
-                        reason: "duplicate track id within timeline",
-                    });
-                }
-                for clip in &track.clips {
-                    let clip_range = clip.timeline_range()?;
-                    if clip_range.end > *duration {
-                        return Err(ProtoError::InvalidField {
-                            field: "timeline.tracks",
-                            reason: "clip end exceeds timeline duration",
-                        });
-                    }
-                    if !seen_clip_ids.insert(clip.id.as_str()) {
-                        return Err(ProtoError::InvalidField {
-                            field: "timeline.tracks",
-                            reason: "duplicate clip id across tracks in timeline",
-                        });
-                    }
-                }
+            if !seen_clip_ids.insert(clip.id.as_str()) {
+                return Err(ProtoError::InvalidField {
+                    field: "timeline.tracks",
+                    reason: "duplicate clip id across tracks in timeline",
+                });
             }
         }
     }
@@ -1193,6 +1698,11 @@ pub(crate) fn validate_layer_static(layer: &Layer) -> Result<(), ProtoError> {
         });
     }
     transform.validate()?;
+    validate_layer_content_static(content)?;
+    Ok(())
+}
+
+pub(crate) fn validate_layer_content_static(content: &LayerKind) -> Result<(), ProtoError> {
     match content {
         LayerKind::Image { media_id } => {
             validate_identifier(media_id, "layer.content.media_id")?;
@@ -1217,6 +1727,110 @@ pub(crate) fn validate_layer_static(layer: &Layer) -> Result<(), ProtoError> {
             validate_bcp47_language_tag(language)?;
             style.validate()?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_audio_track_static(track: &AudioTrack) -> Result<(), ProtoError> {
+    let AudioTrack {
+        id,
+        name,
+        gain,
+        muted,
+        clips,
+    } = track;
+    let _ = muted;
+    validate_identifier(id, "audio_track.id")?;
+    validate_label(name, "audio_track.name")?;
+    validate_gain_proto(*gain, "audio_track.gain")?;
+    if clips.len() > MAX_AUDIO_CLIPS_PER_TRACK {
+        return Err(ProtoError::InvalidField {
+            field: "audio_track.clips",
+            reason: "audio track exceeds maximum allowed clip count",
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut ranges: Vec<TimeRange> = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let range = validate_audio_clip_static(clip)?;
+        if !seen_ids.insert(clip.id.as_str()) {
+            return Err(ProtoError::InvalidField {
+                field: "audio_track.clips",
+                reason: "duplicate clip id within audio track",
+            });
+        }
+        for prev in &ranges {
+            if prev.intersects(range) {
+                return Err(ProtoError::InvalidField {
+                    field: "audio_track.clips",
+                    reason: "clips on the same audio track must not overlap",
+                });
+            }
+        }
+        ranges.push(range);
+    }
+    Ok(())
+}
+
+fn validate_opacity_proto(opacity: f32, field: &'static str) -> Result<(), ProtoError> {
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "opacity must be finite and within [0.0, 1.0]",
+        });
+    }
+    Ok(())
+}
+
+fn validate_gain_proto(gain: f32, field: &'static str) -> Result<(), ProtoError> {
+    if !gain.is_finite() || !(0.0..=MAX_AUDIO_GAIN).contains(&gain) {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "audio gain must be finite and within [0.0, MAX_AUDIO_GAIN]",
+        });
+    }
+    Ok(())
+}
+
+fn validate_non_negative_ticks(ticks: Ticks, field: &'static str) -> Result<(), ProtoError> {
+    if ticks < Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "tick value cannot be negative",
+        });
+    }
+    Ok(())
+}
+
+fn validate_positive_ticks(ticks: Ticks, field: &'static str) -> Result<(), ProtoError> {
+    if ticks <= Ticks::ZERO {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "tick duration must be strictly positive",
+        });
+    }
+    Ok(())
+}
+
+fn validate_positive_rational_proto(
+    rational: Rational,
+    field: &'static str,
+) -> Result<(), ProtoError> {
+    if !rational.is_positive() {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "rational rate must be strictly positive",
+        });
+    }
+    Ok(())
+}
+
+fn validate_optional_dimension(value: u32, field: &'static str) -> Result<(), ProtoError> {
+    if value == 0 || value > MAX_CANVAS_DIMENSION {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "dimension must be within 1..=MAX_CANVAS_DIMENSION",
+        });
     }
     Ok(())
 }

@@ -2,21 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
-    AudioClip, Clip, Composition, CopyDoc, Deliverable, DocError, Layer, LayerProperty,
-    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES, MAX_TRANSCRIPT_WORDS, Page,
-    Project, SmartMedia, Track, TranscriptAsset, TranscriptWord, Transform2D, Variable, VariableId,
-    VariableValue, validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
-    validate_identifier, validate_label,
+    AudioClip, AudioTrack, Clip, ColorRgba, Composition, CopyDoc, Deliverable, DocError, Layer,
+    LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES,
+    MAX_TRANSCRIPT_WORDS, Page, Project, SmartMedia, Timeline, Track, TranscriptAsset,
+    TranscriptWord, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
+    validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
 use crate::bounds::{DEFAULT_MAX_PROTO_JSON_DEPTH, ProtoParseLimits, decode_bounded_json};
 use crate::command::{
     MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, validate_audio_clip_static,
-    validate_canvas_dimensions, validate_clip_bounds_static, validate_clip_static,
-    validate_composition_static, validate_deliverable_static, validate_document_replaced_copy_docs,
-    validate_ext_map_proto, validate_ext_namespace, validate_json_value_depth,
-    validate_layer_static, validate_positive_nonnegative_range, validate_variable_proto,
+    validate_audio_track_static, validate_canvas_dimensions, validate_clip_bounds_static,
+    validate_clip_static, validate_composition_static, validate_deliverable_static,
+    validate_document_replaced_copy_docs, validate_ext_map_proto, validate_ext_namespace,
+    validate_json_value_depth, validate_layer_static, validate_positive_nonnegative_range,
+    validate_timeline_static, validate_variable_proto,
 };
 use crate::error::ProtoError;
 use crate::transcript_delta::TranscriptDocDelta;
@@ -560,6 +561,99 @@ pub enum DiffOp {
         old_media: SmartMedia,
         new_media: SmartMedia,
     },
+    LayerUpdated {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        old_layer: Layer,
+        new_layer: Layer,
+    },
+    PageBackgroundUpdated {
+        composition_id: String,
+        page_id: String,
+        old_background: ColorRgba,
+        new_background: ColorRgba,
+    },
+    ClipAdded {
+        composition_id: String,
+        track_id: String,
+        index: usize,
+        clip: Clip,
+    },
+    ClipUpdated {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        old_clip: Clip,
+        new_clip: Clip,
+    },
+    ClipRemoved {
+        composition_id: String,
+        track_id: String,
+        index: usize,
+        clip: Clip,
+    },
+    TrackReordered {
+        composition_id: String,
+        track_id: String,
+        from_index: usize,
+        to_index: usize,
+    },
+    TrackVisibilityChanged {
+        composition_id: String,
+        track_id: String,
+        old_visible: bool,
+        new_visible: bool,
+    },
+    TimelineUpdated {
+        composition_id: String,
+        old_timeline: Timeline,
+        new_timeline: Timeline,
+    },
+    AudioTrackAdded {
+        composition_id: String,
+        index: usize,
+        track: AudioTrack,
+    },
+    AudioTrackUpdated {
+        composition_id: String,
+        track_id: String,
+        old_track: AudioTrack,
+        new_track: AudioTrack,
+    },
+    AudioTrackRemoved {
+        composition_id: String,
+        index: usize,
+        track: AudioTrack,
+    },
+    AudioClipAdded {
+        composition_id: String,
+        track_id: String,
+        index: usize,
+        clip: AudioClip,
+    },
+    AudioClipUpdated {
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+        old_clip: AudioClip,
+        new_clip: AudioClip,
+    },
+    AudioClipRemoved {
+        composition_id: String,
+        track_id: String,
+        index: usize,
+        clip: AudioClip,
+    },
+    ProjectTitleUpdated {
+        old_title: String,
+        new_title: String,
+    },
+    DeliverableUpdated {
+        deliverable_id: String,
+        old_deliverable: Deliverable,
+        new_deliverable: Deliverable,
+    },
 }
 
 impl DiffOp {
@@ -767,18 +861,10 @@ impl DiffOp {
                             });
                         }
                     }
-                    (
-                        CompositionDimensions::Timed { .. },
-                        CompositionDimensions::Timed { .. },
-                    ) => {}
-                    (
-                        CompositionDimensions::Static { .. },
-                        CompositionDimensions::Timed { .. },
-                    )
-                    | (
-                        CompositionDimensions::Timed { .. },
-                        CompositionDimensions::Static { .. },
-                    ) => {
+                    (CompositionDimensions::Timed { .. }, CompositionDimensions::Timed { .. }) => {}
+                    (CompositionDimensions::Static { .. }, CompositionDimensions::Timed { .. })
+                    | (CompositionDimensions::Timed { .. }, CompositionDimensions::Static { .. }) =>
+                    {
                         return Err(ProtoError::InvalidField {
                             field: "diff.dimensions",
                             reason: "old_dimensions and new_dimensions must have matching composition kind",
@@ -1214,12 +1300,11 @@ impl DiffOp {
                     prev_word_index = Some(word.index);
                     prev_word_end = Some(word.end);
                 }
-                let removed_count = u32::try_from(removed_words.len()).map_err(|_| {
-                    ProtoError::InvalidField {
+                let removed_count =
+                    u32::try_from(removed_words.len()).map_err(|_| ProtoError::InvalidField {
                         field: "diff.removed_words",
                         reason: "removed_words count overflow",
-                    }
-                })?;
+                    })?;
                 let (before_count, after_count) = if *reverted {
                     (
                         new_transcript_asset.word_count,
@@ -1267,6 +1352,220 @@ impl DiffOp {
                 }
                 Ok(())
             }
+            Self::LayerUpdated {
+                composition_id,
+                page_id,
+                layer_id,
+                old_layer,
+                new_layer,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(page_id, "diff.page_id")?;
+                validate_identifier(layer_id, "diff.layer_id")?;
+                validate_layer_static(old_layer)?;
+                validate_layer_static(new_layer)?;
+                if old_layer.id != *layer_id || new_layer.id != *layer_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.layer_id",
+                        reason: "old_layer.id and new_layer.id must match layer_id",
+                    });
+                }
+                Ok(())
+            }
+            Self::PageBackgroundUpdated {
+                composition_id,
+                page_id,
+                old_background,
+                new_background,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(page_id, "diff.page_id")?;
+                old_background.validate()?;
+                new_background.validate()?;
+                Ok(())
+            }
+            Self::ClipAdded {
+                composition_id,
+                track_id,
+                index,
+                clip,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                let _ = validate_clip_static(clip)?;
+                Ok(())
+            }
+            Self::ClipUpdated {
+                composition_id,
+                track_id,
+                clip_id,
+                old_clip,
+                new_clip,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                validate_identifier(clip_id, "diff.clip_id")?;
+                let _ = validate_clip_static(old_clip)?;
+                let _ = validate_clip_static(new_clip)?;
+                if old_clip.id != *clip_id || new_clip.id != *clip_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.clip_id",
+                        reason: "old_clip.id and new_clip.id must match clip_id",
+                    });
+                }
+                Ok(())
+            }
+            Self::ClipRemoved {
+                composition_id,
+                track_id,
+                index,
+                clip,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                let _ = validate_clip_static(clip)?;
+                Ok(())
+            }
+            Self::TrackReordered {
+                composition_id,
+                track_id,
+                from_index,
+                to_index,
+            } => {
+                let _ = (from_index, to_index);
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                Ok(())
+            }
+            Self::TrackVisibilityChanged {
+                composition_id,
+                track_id,
+                old_visible,
+                new_visible,
+            } => {
+                let _ = (old_visible, new_visible);
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                Ok(())
+            }
+            Self::TimelineUpdated {
+                composition_id,
+                old_timeline,
+                new_timeline,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_timeline_static(old_timeline)?;
+                validate_timeline_static(new_timeline)?;
+                Ok(())
+            }
+            Self::AudioTrackAdded {
+                composition_id,
+                index,
+                track,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_audio_track_static(track)?;
+                Ok(())
+            }
+            Self::AudioTrackUpdated {
+                composition_id,
+                track_id,
+                old_track,
+                new_track,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                validate_audio_track_static(old_track)?;
+                validate_audio_track_static(new_track)?;
+                if old_track.id != *track_id || new_track.id != *track_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.track_id",
+                        reason: "old_track.id and new_track.id must match track_id",
+                    });
+                }
+                Ok(())
+            }
+            Self::AudioTrackRemoved {
+                composition_id,
+                index,
+                track,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_audio_track_static(track)?;
+                Ok(())
+            }
+            Self::AudioClipAdded {
+                composition_id,
+                track_id,
+                index,
+                clip,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                let _ = validate_audio_clip_static(clip)?;
+                Ok(())
+            }
+            Self::AudioClipUpdated {
+                composition_id,
+                track_id,
+                clip_id,
+                old_clip,
+                new_clip,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                validate_identifier(clip_id, "diff.clip_id")?;
+                let _ = validate_audio_clip_static(old_clip)?;
+                let _ = validate_audio_clip_static(new_clip)?;
+                if old_clip.id != *clip_id || new_clip.id != *clip_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.clip_id",
+                        reason: "old_clip.id and new_clip.id must match clip_id",
+                    });
+                }
+                Ok(())
+            }
+            Self::AudioClipRemoved {
+                composition_id,
+                track_id,
+                index,
+                clip,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(track_id, "diff.track_id")?;
+                let _ = validate_audio_clip_static(clip)?;
+                Ok(())
+            }
+            Self::ProjectTitleUpdated {
+                old_title,
+                new_title,
+            } => {
+                validate_label(old_title, "diff.old_title")?;
+                validate_label(new_title, "diff.new_title")?;
+                Ok(())
+            }
+            Self::DeliverableUpdated {
+                deliverable_id,
+                old_deliverable,
+                new_deliverable,
+            } => {
+                validate_identifier(deliverable_id, "diff.deliverable_id")?;
+                validate_deliverable_static(old_deliverable)?;
+                validate_deliverable_static(new_deliverable)?;
+                if old_deliverable.id != *deliverable_id || new_deliverable.id != *deliverable_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.deliverable_id",
+                        reason: "old_deliverable.id and new_deliverable.id must match deliverable_id",
+                    });
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1308,10 +1607,12 @@ impl DocumentDiff {
         match kind {
             DiffKind::Commit | DiffKind::Undo | DiffKind::Redo => {}
         }
-        let expected_rev = base_revision.checked_add(1).ok_or(ProtoError::InvalidField {
-            field: "diff.revision",
-            reason: "base_revision overflowed u64",
-        })?;
+        let expected_rev = base_revision
+            .checked_add(1)
+            .ok_or(ProtoError::InvalidField {
+                field: "diff.revision",
+                reason: "base_revision overflowed u64",
+            })?;
         if *revision != expected_rev {
             return Err(ProtoError::InvalidField {
                 field: "diff.revision",

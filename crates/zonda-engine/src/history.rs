@@ -264,6 +264,99 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
         | DiffOp::SmartMediaUpdated {
             old_media: _,
             new_media: _,
+        }
+        | DiffOp::LayerUpdated {
+            composition_id: _,
+            page_id: _,
+            layer_id: _,
+            old_layer: _,
+            new_layer: _,
+        }
+        | DiffOp::PageBackgroundUpdated {
+            composition_id: _,
+            page_id: _,
+            old_background: _,
+            new_background: _,
+        }
+        | DiffOp::ClipAdded {
+            composition_id: _,
+            track_id: _,
+            index: _,
+            clip: _,
+        }
+        | DiffOp::ClipUpdated {
+            composition_id: _,
+            track_id: _,
+            clip_id: _,
+            old_clip: _,
+            new_clip: _,
+        }
+        | DiffOp::ClipRemoved {
+            composition_id: _,
+            track_id: _,
+            index: _,
+            clip: _,
+        }
+        | DiffOp::TrackReordered {
+            composition_id: _,
+            track_id: _,
+            from_index: _,
+            to_index: _,
+        }
+        | DiffOp::TrackVisibilityChanged {
+            composition_id: _,
+            track_id: _,
+            old_visible: _,
+            new_visible: _,
+        }
+        | DiffOp::TimelineUpdated {
+            composition_id: _,
+            old_timeline: _,
+            new_timeline: _,
+        }
+        | DiffOp::AudioTrackAdded {
+            composition_id: _,
+            index: _,
+            track: _,
+        }
+        | DiffOp::AudioTrackUpdated {
+            composition_id: _,
+            track_id: _,
+            old_track: _,
+            new_track: _,
+        }
+        | DiffOp::AudioTrackRemoved {
+            composition_id: _,
+            index: _,
+            track: _,
+        }
+        | DiffOp::AudioClipAdded {
+            composition_id: _,
+            track_id: _,
+            index: _,
+            clip: _,
+        }
+        | DiffOp::AudioClipUpdated {
+            composition_id: _,
+            track_id: _,
+            clip_id: _,
+            old_clip: _,
+            new_clip: _,
+        }
+        | DiffOp::AudioClipRemoved {
+            composition_id: _,
+            track_id: _,
+            index: _,
+            clip: _,
+        }
+        | DiffOp::ProjectTitleUpdated {
+            old_title: _,
+            new_title: _,
+        }
+        | DiffOp::DeliverableUpdated {
+            deliverable_id: _,
+            old_deliverable: _,
+            new_deliverable: _,
         } => true,
         DiffOp::CompositionRemoved { composition_id: _ }
         | DiffOp::DeliverableRemoved { deliverable_id: _ }
@@ -667,6 +760,176 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             old_media: new_media.clone(),
             new_media: old_media.clone(),
         }),
+        DiffOp::LayerUpdated {
+            composition_id,
+            page_id,
+            layer_id,
+            old_layer,
+            new_layer,
+        } => Some(DiffOp::LayerUpdated {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            old_layer: new_layer.clone(),
+            new_layer: old_layer.clone(),
+        }),
+        DiffOp::PageBackgroundUpdated {
+            composition_id,
+            page_id,
+            old_background,
+            new_background,
+        } => Some(DiffOp::PageBackgroundUpdated {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            old_background: *new_background,
+            new_background: *old_background,
+        }),
+        DiffOp::ClipAdded {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => Some(DiffOp::ClipRemoved {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            index: *index,
+            clip: clip.clone(),
+        }),
+        DiffOp::ClipUpdated {
+            composition_id,
+            track_id,
+            clip_id,
+            old_clip,
+            new_clip,
+        } => Some(DiffOp::ClipUpdated {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            old_clip: new_clip.clone(),
+            new_clip: old_clip.clone(),
+        }),
+        DiffOp::ClipRemoved {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => Some(DiffOp::ClipAdded {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            index: *index,
+            clip: clip.clone(),
+        }),
+        DiffOp::TrackReordered {
+            composition_id,
+            track_id,
+            from_index,
+            to_index,
+        } => Some(DiffOp::TrackReordered {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            from_index: *to_index,
+            to_index: *from_index,
+        }),
+        DiffOp::TrackVisibilityChanged {
+            composition_id,
+            track_id,
+            old_visible,
+            new_visible,
+        } => Some(DiffOp::TrackVisibilityChanged {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            old_visible: *new_visible,
+            new_visible: *old_visible,
+        }),
+        DiffOp::TimelineUpdated {
+            composition_id,
+            old_timeline,
+            new_timeline,
+        } => Some(DiffOp::TimelineUpdated {
+            composition_id: composition_id.clone(),
+            old_timeline: new_timeline.clone(),
+            new_timeline: old_timeline.clone(),
+        }),
+        DiffOp::AudioTrackAdded {
+            composition_id,
+            index,
+            track,
+        } => Some(DiffOp::AudioTrackRemoved {
+            composition_id: composition_id.clone(),
+            index: *index,
+            track: track.clone(),
+        }),
+        DiffOp::AudioTrackUpdated {
+            composition_id,
+            track_id,
+            old_track,
+            new_track,
+        } => Some(DiffOp::AudioTrackUpdated {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            old_track: new_track.clone(),
+            new_track: old_track.clone(),
+        }),
+        DiffOp::AudioTrackRemoved {
+            composition_id,
+            index,
+            track,
+        } => Some(DiffOp::AudioTrackAdded {
+            composition_id: composition_id.clone(),
+            index: *index,
+            track: track.clone(),
+        }),
+        DiffOp::AudioClipAdded {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => Some(DiffOp::AudioClipRemoved {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            index: *index,
+            clip: clip.clone(),
+        }),
+        DiffOp::AudioClipUpdated {
+            composition_id,
+            track_id,
+            clip_id,
+            old_clip,
+            new_clip,
+        } => Some(DiffOp::AudioClipUpdated {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            clip_id: clip_id.clone(),
+            old_clip: new_clip.clone(),
+            new_clip: old_clip.clone(),
+        }),
+        DiffOp::AudioClipRemoved {
+            composition_id,
+            track_id,
+            index,
+            clip,
+        } => Some(DiffOp::AudioClipAdded {
+            composition_id: composition_id.clone(),
+            track_id: track_id.clone(),
+            index: *index,
+            clip: clip.clone(),
+        }),
+        DiffOp::ProjectTitleUpdated {
+            old_title,
+            new_title,
+        } => Some(DiffOp::ProjectTitleUpdated {
+            old_title: new_title.clone(),
+            new_title: old_title.clone(),
+        }),
+        DiffOp::DeliverableUpdated {
+            deliverable_id,
+            old_deliverable,
+            new_deliverable,
+        } => Some(DiffOp::DeliverableUpdated {
+            deliverable_id: deliverable_id.clone(),
+            old_deliverable: new_deliverable.clone(),
+            new_deliverable: old_deliverable.clone(),
+        }),
     }
 }
 
@@ -860,6 +1123,10 @@ pub(crate) fn save_history_file(
     rendered_json: &str,
 ) -> Result<PathBuf, EngineError> {
     let internals_dir = verify_history_write_target(canonical_project_dir)?;
-    let saved = write_atomic(&internals_dir, UNDO_HISTORY_FILE_NAME, rendered_json.as_bytes())?;
+    let saved = write_atomic(
+        &internals_dir,
+        UNDO_HISTORY_FILE_NAME,
+        rendered_json.as_bytes(),
+    )?;
     Ok(saved)
 }
