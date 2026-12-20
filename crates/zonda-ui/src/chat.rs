@@ -1798,6 +1798,24 @@ impl ChatPaneState {
             .find(|prompt| prompt.thread_id == thread_id)
     }
 
+    /// Whether any thread currently has an unanswered agent permission request.
+    pub fn has_pending_permissions(&self) -> bool {
+        !self.pending_permissions.is_empty()
+    }
+
+    /// Returns the oldest pending permission across all threads, preferring the active thread.
+    pub fn next_pending_permission(&self) -> Option<&ChatPermissionPrompt> {
+        self.current_permission()
+            .or_else(|| self.pending_permissions.first())
+    }
+
+    /// Whether `thread_id` has an unanswered agent permission request.
+    pub fn thread_has_pending_permission(&self, thread_id: &str) -> bool {
+        self.pending_permissions
+            .iter()
+            .any(|prompt| prompt.thread_id == thread_id)
+    }
+
     /// Queues a question an agent is waiting on. Returns false for one already queued, or
     /// when too many are waiting.
     pub fn push_permission_request(
@@ -3749,6 +3767,33 @@ mod tests {
                 .and_then(|cfg| cfg.model_option())
                 .map(|opt| opt.current_value.as_str()),
             Some("opus-4")
+        );
+    }
+
+    #[test]
+    fn pending_permission_helpers_surface_background_thread_requests() {
+        let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+        assert!(!state.has_pending_permissions());
+        assert!(state.next_pending_permission().is_none());
+
+        let req = ChatPermissionRequest {
+            request_id: "req-1".to_string(),
+            tool_call_id: "tc-1".to_string(),
+            title: Some("Apply brand kit".to_string()),
+            kind: None,
+            options: vec![ChatPermissionOption {
+                option_id: "allow".to_string(),
+                name: "Allow".to_string(),
+                kind: ChatPermissionOptionKind::AllowOnce,
+            }],
+        };
+        assert!(state.push_permission_request("thread-bg", "turn-1", req));
+        assert!(state.has_pending_permissions());
+        assert!(state.thread_has_pending_permission("thread-bg"));
+        assert!(!state.thread_has_pending_permission("thread-other"));
+        assert_eq!(
+            state.next_pending_permission().map(|p| p.thread_id.as_str()),
+            Some("thread-bg")
         );
     }
 }

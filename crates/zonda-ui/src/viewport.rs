@@ -62,6 +62,10 @@ pub trait ViewportHost: 'static {
         1.0
     }
 
+    fn viewport_pan(&self) -> [f32; 2] {
+        [0.0, 0.0]
+    }
+
     fn viewport_site_metrics_slot(&self) -> Option<Arc<Mutex<Option<ViewportEffectSiteMetrics>>>> {
         None
     }
@@ -154,16 +158,38 @@ pub fn fit_canvas_rect_in_slot(
     fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, 1.0)
 }
 
-/// Computes an integer-snapped, centered, aspect-ratio-preserving destination rectangle `[x, y, w, h]`
-/// in device pixels for a `canvas_width x canvas_height` canvas fitted inside `slot_rect` and scaled
-/// by `zoom` (`zoom == 1.0` matches [`fit_canvas_rect_in_slot`] identically).
+/// Computes an aspect-ratio-preserving destination rectangle `[x, y, w, h]` for a
+/// `canvas_width x canvas_height` canvas fitted inside `slot_rect`, scaled by `zoom`
+/// (`zoom == 1.0` matches [`fit_canvas_rect_in_slot`] identically) and centered in `slot_rect`.
 pub fn fit_canvas_rect_in_slot_with_zoom(
     slot_rect: [f32; 4],
     canvas_width: u32,
     canvas_height: u32,
     zoom: f32,
 ) -> Option<[f32; 4]> {
+    fit_canvas_rect_in_slot_with_zoom_and_pan(slot_rect, canvas_width, canvas_height, zoom, [0.0, 0.0])
+}
+
+/// Single-source viewport fit math shared by both GPU compositing and interactive hit-testing:
+/// computes the destination rectangle `[x, y, w, h]` for a `canvas_width x canvas_height` canvas
+/// fitted inside `slot_rect`, scaled by `zoom` (clamped to [`MIN_VIEWPORT_ZOOM`]..=[`MAX_VIEWPORT_ZOOM`]),
+/// and translated by `pan` (in the same coordinate units as `slot_rect`).
+///
+/// At `zoom == 1.0` and `pan == [0.0, 0.0]`, this returns the exact integer-snapped fit of
+/// [`fit_canvas_rect_in_slot`]. Scaling the base fit directly guarantees 0.0px drift between
+/// `zonda-render` drawing and [`crate::canvas_transform::CanvasViewportTransform`].
+pub fn fit_canvas_rect_in_slot_with_zoom_and_pan(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+) -> Option<[f32; 4]> {
     if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let [pan_x, pan_y] = pan;
+    if !pan_x.is_finite() || !pan_y.is_finite() {
         return None;
     }
     if canvas_width == 0 || canvas_height == 0 {
@@ -177,33 +203,34 @@ pub fn fit_canvas_rect_in_slot_with_zoom(
         return None;
     }
 
-    let clamped_zoom = zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
-
     let cw = f64::from(canvas_width);
     let ch = f64::from(canvas_height);
     let sw = f64::from(slot_w);
     let sh = f64::from(slot_h);
     let base_scale = (sw / cw).min(sh / ch);
-    let is_unit_zoom = (clamped_zoom - 1.0).abs() <= f32::EPSILON;
-    let scale = if is_unit_zoom {
-        base_scale
-    } else {
-        base_scale * f64::from(clamped_zoom)
-    };
-    if !scale.is_finite() || scale <= 0.0 {
+    if !base_scale.is_finite() || base_scale <= 0.0 {
         return None;
     }
 
-    let mut fit_w = (cw * scale).floor().max(1.0);
-    let mut fit_h = (ch * scale).floor().max(1.0);
-    if is_unit_zoom {
-        fit_w = fit_w.min(sw.floor().max(1.0));
-        fit_h = fit_h.min(sh.floor().max(1.0));
-    }
-    let fit_x = (f64::from(slot_x) + (sw - fit_w) * 0.5).floor();
-    let fit_y = (f64::from(slot_y) + (sh - fit_h) * 0.5).floor();
+    let base_w = (cw * base_scale).floor().max(1.0).min(sw.floor().max(1.0));
+    let base_h = (ch * base_scale).floor().max(1.0).min(sh.floor().max(1.0));
+    let base_x = (f64::from(slot_x) + (sw - base_w) * 0.5).floor();
+    let base_y = (f64::from(slot_y) + (sh - base_h) * 0.5).floor();
 
-    let out = [fit_x as f32, fit_y as f32, fit_w as f32, fit_h as f32];
+    let clamped_zoom = zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
+    let is_unit_zoom = (clamped_zoom - 1.0).abs() <= f32::EPSILON;
+
+    let out = if is_unit_zoom && pan_x == 0.0 && pan_y == 0.0 {
+        [base_x as f32, base_y as f32, base_w as f32, base_h as f32]
+    } else {
+        let z = f64::from(clamped_zoom);
+        let fit_w = (base_w * z) as f32;
+        let fit_h = (base_h * z) as f32;
+        let fit_x = (base_x + base_w * 0.5 - f64::from(fit_w) * 0.5 + f64::from(pan_x)) as f32;
+        let fit_y = (base_y + base_h * 0.5 - f64::from(fit_h) * 0.5 + f64::from(pan_y)) as f32;
+        [fit_x, fit_y, fit_w, fit_h]
+    };
+
     if !out
         .iter()
         .all(|v| v.is_finite() && v.abs() <= MAX_FITTED_RECT_COORD)
@@ -260,6 +287,37 @@ pub fn build_viewport_draw_params_with_zoom(
     canvas_height: u32,
     zoom: f32,
 ) -> Option<ViewportDrawParams> {
+    build_viewport_draw_params_with_zoom_and_pan(
+        slot_rect,
+        origin,
+        target_size,
+        scissor,
+        format,
+        srgb_blend,
+        opacity,
+        canvas_width,
+        canvas_height,
+        zoom,
+        [0.0, 0.0],
+    )
+}
+
+/// Converts Rune's `EffectSite` metrics into `zonda-render`'s plain, Rune-free [`ViewportDrawParams`]
+/// using explicit viewport `zoom` and `pan` (in device pixels matching `slot_rect`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_viewport_draw_params_with_zoom_and_pan(
+    slot_rect: [f32; 4],
+    origin: [f32; 2],
+    target_size: [u32; 2],
+    scissor: [u32; 4],
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
+    opacity: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+) -> Option<ViewportDrawParams> {
     if !origin[0].is_finite() || !origin[1].is_finite() || !opacity.is_finite() {
         return None;
     }
@@ -267,7 +325,13 @@ pub fn build_viewport_draw_params_with_zoom(
         return None;
     }
     let _clamped = clamp_scissor(scissor, target_size)?;
-    let fitted = fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, zoom)?;
+    let fitted = fit_canvas_rect_in_slot_with_zoom_and_pan(
+        slot_rect,
+        canvas_width,
+        canvas_height,
+        zoom,
+        pan,
+    )?;
     Some(ViewportDrawParams {
         rect: fitted,
         origin,
@@ -738,6 +802,7 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
         if has_slot && let Some(video) = f.rt.state.active_video_viewport() {
             let active_guides = f.rt.state.active_guide_overlay();
             let zoom = f.rt.state.viewport_zoom();
+            let pan = f.rt.state.viewport_pan();
             self.is_playing = video.is_playing || video.is_scrubbing;
             self.last_drew_own = true;
             let render_key = RenderDeviceKey(f.device_key().as_u64());
@@ -787,7 +852,8 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 if site.mark != CANVAS_VIEWPORT_SLOT {
                     return;
                 }
-                let Some(params) = build_viewport_draw_params_with_zoom(
+                let device_pan = [pan[0] * site.scale, pan[1] * site.scale];
+                let Some(params) = build_viewport_draw_params_with_zoom_and_pan(
                     site.instance.rect,
                     site.origin,
                     site.size,
@@ -798,6 +864,7 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                     draw_frame_ref.canvas_width,
                     draw_frame_ref.canvas_height,
                     zoom,
+                    device_pan,
                 ) else {
                     return;
                 };
@@ -828,6 +895,7 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
 
         let active_guides = f.rt.state.active_guide_overlay();
         let zoom = f.rt.state.viewport_zoom();
+        let pan = f.rt.state.viewport_pan();
         self.last_drew_own = true;
         let render_key = RenderDeviceKey(f.device_key().as_u64());
         self.ensure_device(render_key, f.device);
@@ -859,7 +927,8 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                     scale: site.scale,
                 });
             }
-            let Some(params) = build_viewport_draw_params_with_zoom(
+            let device_pan = [pan[0] * site.scale, pan[1] * site.scale];
+            let Some(params) = build_viewport_draw_params_with_zoom_and_pan(
                 site.instance.rect,
                 site.origin,
                 site.size,
@@ -870,6 +939,7 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
                 scene.canvas_width,
                 scene.canvas_height,
                 zoom,
+                device_pan,
             ) else {
                 return;
             };
@@ -1108,5 +1178,47 @@ mod tests {
         );
         assert!(comp.uploaded_video_seq() >= 1);
         dec2.stop();
+    }
+
+    #[test]
+    fn gpu_draw_params_and_canvas_viewport_transform_have_zero_drift_under_zoom_and_pan() {
+        let slot = [120.0_f32, 80.0, 600.0, 400.0];
+        let zoom = 1.75_f32;
+        let pan = [42.5_f32, -18.25];
+        let gpu_params = build_viewport_draw_params_with_zoom_and_pan(
+            slot,
+            [0.0, 0.0],
+            [1280, 720],
+            [0, 0, 1280, 720],
+            wgpu::TextureFormat::Rgba8Unorm,
+            true,
+            1.0,
+            1080,
+            1350,
+            zoom,
+            pan,
+        )
+        .expect("gpu draw params");
+        let hit_transform = crate::canvas_transform::CanvasViewportTransform::new(
+            slot,
+            1080,
+            1350,
+            zoom,
+            pan,
+            [0.0, 0.0],
+            1.0,
+        )
+        .expect("canvas viewport transform");
+
+        assert_eq!(
+            gpu_params.rect, hit_transform.fitted_rect,
+            "GPU draw rect and CanvasViewportTransform fitted_rect must match bit-for-bit"
+        );
+
+        let unit_gpu = fit_canvas_rect_in_slot(slot, 1080, 1350).expect("unit fit");
+        let unit_zoom_pan =
+            fit_canvas_rect_in_slot_with_zoom_and_pan(slot, 1080, 1350, 1.0, [0.0, 0.0])
+                .expect("unit fit with zoom/pan");
+        assert_eq!(unit_gpu, unit_zoom_pan);
     }
 }

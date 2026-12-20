@@ -16,6 +16,7 @@ use zonda_media::{ExportJobProgress, ExportJobState};
 use crate::brand_presets::sanitize_key_segment;
 use crate::daemon::ExportJobRecord;
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::palette::format_shortcut_display;
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
     zonda_kit, zonda_scroll_bar_style, zonda_selectable,
@@ -668,7 +669,9 @@ pub fn view_export_trigger_button<S: 'static>(
 ) -> El {
     let kit = zonda_kit(&theme);
     let label = catalog.lookup("export-open-button");
-    let tooltip = catalog.lookup("export-open-tooltip");
+    let tooltip = catalog
+        .lookup("export-open-tooltip")
+        .replace("Mod+E", &format_shortcut_display("Mod+E"));
     // Amber marks the next thing worth doing; with nothing to export yet, that is not Export.
     let base = if has_deliverables {
         zonda_button_primary(label.clone(), &kit)

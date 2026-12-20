@@ -27,5 +27,8 @@ pub use renderer::{
     DeviceKey, GuideOverlayConfig, GuideRect, SceneRenderer, ViewportDrawParams, Yuv420pPlaneData,
     YuvColorRange, YuvColorSpace, clamp_scissor, yuv_layer_cache_key,
 };
-pub use text::{MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics};
+pub use text::{
+    MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics,
+    measure_text_layout_bounds,
+};
 pub use wgsl_runtime::validate_runtime_wgsl;

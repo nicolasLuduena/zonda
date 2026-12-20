@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use parley::fontique::{Blob, Collection, CollectionOptions, GenericFamily, Language, Script, SourceCache};
@@ -14,7 +15,7 @@ use zonda_doc::{
     CaptionShadowStyle, CaptionWordState, ColorRgba, EvaluatedCaptionLayer, EvaluatedTextLayer,
     MAX_CANVAS_DIMENSION, MAX_CAPTION_SCALE, MAX_CAPTION_WORDS_PER_LINE, MAX_FONT_FAMILY_BYTES,
     MAX_FONT_SIZE, MAX_FONT_WEIGHT, MAX_TEXT_LAYER_BYTES, MIN_CAPTION_SCALE, MIN_FONT_SIZE,
-    MIN_FONT_WEIGHT, TextAlignment, validate_bcp47_language_tag,
+    MIN_FONT_WEIGHT, TextAlignment, TextStyle, validate_bcp47_language_tag,
 };
 
 use crate::error::RenderError;
@@ -289,6 +290,24 @@ impl TextEngine {
     ) -> Result<TextLayoutMetrics, RenderError> {
         let (_, metrics) = self.shape_layout_inner(layer)?;
         Ok(metrics)
+    }
+
+    pub(crate) fn measure_text_layout_bounds(
+        &mut self,
+        text: &str,
+        language: &str,
+        style: &TextStyle,
+    ) -> Result<[f32; 2], RenderError> {
+        let (canonical_language, shaping_locale) = validate_text_inputs(text, language, style)?;
+        let (layout, _metrics) =
+            self.shape_validated_text(text, style, canonical_language, shaping_locale)?;
+        let [layout_width, layout_height] = compute_text_layout_bounds(&layout, style.max_width);
+        if !layout_width.is_finite() || !layout_height.is_finite() {
+            return Err(RenderError::InvalidTextLayer {
+                reason: "Parley produced non-finite layout dimensions".to_string(),
+            });
+        }
+        Ok([layout_width, layout_height])
     }
 
     pub(crate) fn shape_caption_layer(
@@ -766,12 +785,8 @@ impl TextEngine {
             return Ok(None);
         }
 
-        let layout_width = layer
-            .style
-            .max_width
-            .map_or_else(|| layout.full_width().max(layout.width()), |mw| mw.max(layout.full_width()))
-            .max(1.0);
-        let layout_height = layout.height().max(1.0);
+        let [layout_width, layout_height] =
+            compute_text_layout_bounds(&layout, layer.style.max_width);
 
         if !layout_width.is_finite()
             || !layout_height.is_finite()
@@ -1039,27 +1054,38 @@ impl TextEngine {
         layer: &EvaluatedTextLayer,
     ) -> Result<(Layout<[u8; 4]>, TextLayoutMetrics), RenderError> {
         let (canonical_language, shaping_locale) = validate_text_layer(layer)?;
+        self.shape_validated_text(
+            &layer.text,
+            &layer.style,
+            canonical_language,
+            shaping_locale,
+        )
+    }
 
-        let families = build_font_family_stack(&layer.style.font_family);
-        let mut builder =
-            self.layout_cx
-                .ranged_builder(&mut self.font_cx, &layer.text, 1.0, true);
+    fn shape_validated_text(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        canonical_language: String,
+        shaping_locale: Option<Language>,
+    ) -> Result<(Layout<[u8; 4]>, TextLayoutMetrics), RenderError> {
+        let families = build_font_family_stack(&style.font_family);
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, text, 1.0, true);
         builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Owned(
             families,
         ))));
-        builder.push_default(StyleProperty::FontSize(layer.style.font_size));
+        builder.push_default(StyleProperty::FontSize(style.font_size));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
-            layer.style.font_weight,
+            style.font_weight,
         ))));
         builder.push_default(StyleProperty::Locale(shaping_locale));
         builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
 
-        let mut layout = builder.build(&layer.text);
-        layout.break_all_lines(layer.style.max_width);
-        layout.align(
-            map_alignment(layer.style.alignment),
-            AlignmentOptions::default(),
-        );
+        let mut layout = builder.build(text);
+        layout.break_all_lines(style.max_width);
+        layout.align(map_alignment(style.alignment), AlignmentOptions::default());
 
         let mut line_count: usize = 0;
         let mut glyph_count: usize = 0;
@@ -1187,6 +1213,37 @@ impl TextEngine {
         };
         Ok((layout, metrics))
     }
+}
+
+thread_local! {
+    static TEXT_MEASURE_ENGINE: RefCell<TextEngine> = RefCell::new(TextEngine::new());
+}
+
+/// Measures the exact Parley/HarfRust layout box `[width, height]` in canvas pixels for styled
+/// text, matching the quad extents used when rasterizing a text layer.
+///
+/// Backed by a thread-local text engine so repeated measurements reuse the bundled font
+/// collection and shaping contexts without cross-thread lock contention.
+pub fn measure_text_layout_bounds(
+    text: &str,
+    language: &str,
+    style: &TextStyle,
+) -> Result<[f32; 2], RenderError> {
+    TEXT_MEASURE_ENGINE.with(|engine| match engine.try_borrow_mut() {
+        Ok(mut engine) => engine.measure_text_layout_bounds(text, language, style),
+        Err(_) => TextEngine::new().measure_text_layout_bounds(text, language, style),
+    })
+}
+
+fn compute_text_layout_bounds(layout: &Layout<[u8; 4]>, max_width: Option<f32>) -> [f32; 2] {
+    let layout_width = max_width
+        .map_or_else(
+            || layout.full_width().max(layout.width()),
+            |mw| mw.max(layout.full_width()),
+        )
+        .max(1.0);
+    let layout_height = layout.height().max(1.0);
+    [layout_width, layout_height]
 }
 
 pub(crate) fn validate_caption_layer(
@@ -1602,32 +1659,45 @@ fn composite_glyph_outline(
     }
 }
 
-pub(crate) fn validate_text_layer(
-    layer: &EvaluatedTextLayer,
+fn validate_text_inputs(
+    text: &str,
+    language: &str,
+    style: &TextStyle,
 ) -> Result<(String, Option<Language>), RenderError> {
-    if layer.text.len() > MAX_TEXT_LAYER_BYTES {
+    if text.len() > MAX_TEXT_LAYER_BYTES {
         return Err(RenderError::InvalidTextLayer {
             reason: format!(
                 "text length ({} bytes) exceeds maximum allowed limit ({MAX_TEXT_LAYER_BYTES} bytes)",
-                layer.text.len()
+                text.len()
             ),
         });
     }
-    if layer.text.contains('\0') {
+    if text.contains('\0') {
         return Err(RenderError::InvalidTextLayer {
             reason: "text layer content cannot contain NUL bytes".to_string(),
         });
     }
-    validate_bcp47_language_tag(&layer.language).map_err(|err| RenderError::InvalidTextLayer {
+    validate_bcp47_language_tag(language).map_err(|err| RenderError::InvalidTextLayer {
         reason: err.to_string(),
     })?;
-    let (canonical, shaping_locale) = resolve_bcp47_tag(&layer.language)?;
-    layer
-        .style
+    let (canonical, shaping_locale) = resolve_bcp47_tag(language)?;
+    style
         .validate()
         .map_err(|err| RenderError::InvalidTextLayer {
             reason: err.to_string(),
         })?;
+    if !style.font_size.is_finite() || style.font_size <= 0.0 {
+        return Err(RenderError::InvalidTextLayer {
+            reason: "font size must be finite and greater than zero".to_string(),
+        });
+    }
+    Ok((canonical, shaping_locale))
+}
+
+pub(crate) fn validate_text_layer(
+    layer: &EvaluatedTextLayer,
+) -> Result<(String, Option<Language>), RenderError> {
+    let validated = validate_text_inputs(&layer.text, &layer.language, &layer.style)?;
     layer
         .transform
         .validate()
@@ -1639,7 +1709,7 @@ pub(crate) fn validate_text_layer(
             reason: "text layer opacity must be finite and within [0.0, 1.0]".to_string(),
         });
     }
-    Ok((canonical, shaping_locale))
+    Ok(validated)
 }
 
 /// Canonicalizes a validated BCP-47 language tag per RFC 5646 §2.1.1 case rules and adapts it
@@ -1844,7 +1914,7 @@ fn blend_straight_rgba_over(dst: &mut [u8], src: [u8; 4]) {
 
 #[cfg(test)]
 mod tests {
-    use zonda_doc::{ColorRgba, TextStyle, Transform2D};
+    use zonda_doc::{ColorRgba, Transform2D};
 
     use super::*;
 
@@ -1922,5 +1992,93 @@ mod tests {
         let m_priv = engine.shape_text_layer(&priv_use).expect("shape private-use");
         assert_eq!(m_priv.language, "x-studio");
         assert!(m_priv.glyph_count > 0);
+    }
+
+    #[test]
+    fn measure_text_layout_bounds_matches_parley_shaping_and_raster_parity() {
+        let mut engine = TextEngine::new();
+
+        let english = sample_text_layer("Hello Zonda", "en", None);
+        let english_bounds =
+            measure_text_layout_bounds(&english.text, &english.language, &english.style)
+                .expect("measure english");
+        assert!(english_bounds[0].is_finite() && english_bounds[0] > 1.0);
+        assert!(english_bounds[1].is_finite() && english_bounds[1] > 1.0);
+
+        let spanish = sample_text_layer("¡Lanzamiento!", "es", None);
+        let spanish_bounds =
+            measure_text_layout_bounds(&spanish.text, &spanish.language, &spanish.style)
+                .expect("measure spanish");
+        assert!(spanish_bounds[0].is_finite() && spanish_bounds[0] > 1.0);
+        assert!(spanish_bounds[1].is_finite() && spanish_bounds[1] > 1.0);
+
+        let long_text = "Zonda renders deterministic multilingual typography across wrapped lines.";
+        let unwrapped = sample_text_layer(long_text, "en", None);
+        let wrapped = sample_text_layer(long_text, "en", Some(160.0));
+        let unwrapped_bounds =
+            measure_text_layout_bounds(&unwrapped.text, &unwrapped.language, &unwrapped.style)
+                .expect("measure unwrapped");
+        let wrapped_bounds =
+            measure_text_layout_bounds(&wrapped.text, &wrapped.language, &wrapped.style)
+                .expect("measure wrapped");
+        assert!(
+            wrapped_bounds[1] > unwrapped_bounds[1],
+            "wrapping at max_width must increase measured height ({} <= {})",
+            wrapped_bounds[1],
+            unwrapped_bounds[1]
+        );
+        assert!(wrapped_bounds[0] >= 160.0);
+
+        let mut doubled = spanish.clone();
+        doubled.style.font_size = spanish.style.font_size * 2.0;
+        let doubled_bounds =
+            measure_text_layout_bounds(&doubled.text, &doubled.language, &doubled.style)
+                .expect("measure doubled font_size");
+        let width_ratio = doubled_bounds[0] / spanish_bounds[0];
+        let height_ratio = doubled_bounds[1] / spanish_bounds[1];
+        assert!(
+            (1.75..=2.25).contains(&width_ratio),
+            "doubling font_size should roughly double width (ratio={width_ratio})"
+        );
+        assert!(
+            (1.75..=2.25).contains(&height_ratio),
+            "doubling font_size should roughly double height (ratio={height_ratio})"
+        );
+
+        for layer in [&spanish, &wrapped] {
+            let measured = measure_text_layout_bounds(&layer.text, &layer.language, &layer.style)
+                .expect("measure parity layer");
+            let shaped = engine.shape_text_layer(layer).expect("shape parity layer");
+            let rasterized = engine
+                .rasterize_text_layer(layer, 2048)
+                .expect("rasterize parity layer")
+                .expect("non-empty parity layer");
+
+            assert_eq!(measured[0], rasterized.layout_width);
+            assert_eq!(measured[1], rasterized.layout_height);
+            assert_eq!(measured[1], shaped.height.max(1.0));
+            assert!(measured[0] >= shaped.width.max(1.0));
+        }
+
+        let empty = sample_text_layer("", "en", None);
+        let empty_bounds = measure_text_layout_bounds(&empty.text, &empty.language, &empty.style)
+            .expect("measure empty");
+        assert!(empty_bounds[0].is_finite() && empty_bounds[0] >= 1.0);
+        assert!(empty_bounds[1].is_finite() && empty_bounds[1] >= 1.0);
+
+        let spaces = sample_text_layer("   ", "es", Some(120.0));
+        let spaces_bounds =
+            measure_text_layout_bounds(&spaces.text, &spaces.language, &spaces.style)
+                .expect("measure spaces");
+        assert!(spaces_bounds[0].is_finite() && spaces_bounds[0] >= 120.0);
+        assert!(spaces_bounds[1].is_finite() && spaces_bounds[1] >= 1.0);
+
+        for bad_size in [0.0, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_style = spanish.style.clone();
+            bad_style.font_size = bad_size;
+            let err = measure_text_layout_bounds(&spanish.text, &spanish.language, &bad_style)
+                .expect_err("invalid font_size must error");
+            assert!(matches!(err, RenderError::InvalidTextLayer { .. }));
+        }
     }
 }

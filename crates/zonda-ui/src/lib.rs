@@ -18,6 +18,7 @@ pub mod deliverables;
 mod deliverables_view;
 pub mod export;
 pub mod i18n;
+pub mod inspector_view;
 pub mod kit;
 pub mod layers;
 mod layers_view;

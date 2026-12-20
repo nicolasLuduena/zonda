@@ -14,10 +14,10 @@ use rune_kit_core::{
 
 use crate::chat::{
     ChatAgentProfile, ChatAgentStatus, ChatFallbackPermissionPolicy, ChatPaneState,
-    ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatThreadSummary,
-    ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnStatus, ProjectAttachableAsset,
-    RenderFramePreviewRef, StagedChatAttachment, StepRenderKeys, compute_unique_step_keys,
-    disambiguate_element_key, extract_render_frame_previews,
+    ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatStopReason,
+    ChatThreadSummary, ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnStatus,
+    ProjectAttachableAsset, RenderFramePreviewRef, StagedChatAttachment, StepRenderKeys,
+    compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
@@ -39,6 +39,16 @@ pub(crate) struct ChatComposerUiState {
     pub mode_picker: SelectState,
     pub attach_popover_open: bool,
     pub attach_asset_picker: ComboboxState,
+}
+
+impl ChatComposerUiState {
+    pub fn has_open_popover(&self) -> bool {
+        self.attach_popover_open
+            || self.model_picker.is_open()
+            || self.effort_picker.is_open()
+            || self.mode_picker.is_open()
+            || self.attach_asset_picker.is_open()
+    }
 }
 
 /// Minimal host trait implemented by `ShellState` so the ACP Chat Pane view builders remain
@@ -997,6 +1007,83 @@ fn view_attachment_strip<S: ChatHost>(
     Some(strip)
 }
 
+/// Renders a pane-level permission banner when a permission request would otherwise be hidden
+/// (because the user is viewing another Chat pane tab or a different thread).
+pub fn view_global_permission_banner<S: ChatHost>(
+    s: &S,
+    on_chat_tab: bool,
+    on_jump_to_chat: fn(&mut S),
+) -> Option<El> {
+    let chat = s.chat_state();
+    let kit = s.chat_kit();
+    let t = s.chat_theme();
+    let catalog = s.chat_catalog();
+
+    if !on_chat_tab && let Some(prompt) = chat.current_permission() {
+        return Some(
+            el().key("chat-global-permission-banner")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(8.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+                .child(view_permission_prompt(s, prompt, &kit)),
+        );
+    }
+
+    let pending = chat.next_pending_permission()?;
+    let active_thread_id = chat.active_thread().map(|thread| thread.id.as_str());
+    if on_chat_tab && active_thread_id == Some(pending.thread_id.as_str()) {
+        // Already rendered inside the active Chat composer.
+        return None;
+    }
+
+    let target_thread_id = pending.thread_id.clone();
+    let heading = catalog.lookup("chat-permission-other-thread");
+    let action = pending
+        .request
+        .title
+        .clone()
+        .unwrap_or_else(|| catalog.lookup("chat-permission-unnamed-action"));
+    let review_label = catalog.lookup("chat-permission-review-button");
+    let jump_btn = zonda_button_primary(review_label, &kit)
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            on_jump_to_chat(s);
+            s.chat_select_thread(target_thread_id.clone());
+        })
+        .build(&kit)
+        .key("chat-permission-review-btn");
+
+    Some(
+        el().key("chat-global-permission-banner")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+            .child(
+                zonda_callout_banner(
+                    "chat-permission-other-thread-banner",
+                    CalloutVariant::Warning,
+                    heading,
+                    &kit,
+                )
+                .child(zonda_selectable(
+                    text(action)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap()
+                        .font(DirectionCTheme::sans(12.0, 400.0).lh(17.0))
+                        .color(t.text_primary),
+                    &kit,
+                ))
+                .child(row().w_full().min_w(0.0).child(jump_btn)),
+            ),
+    )
+}
+
 /// The agent's question: what it wants to do, and one button per answer it offered, in the
 /// agent's order. Nothing happens until one is pressed.
 fn view_permission_prompt<S: ChatHost>(
@@ -1025,6 +1112,7 @@ fn view_permission_prompt<S: ChatHost>(
         .key("chat-permission-options")
         .w_full()
         .min_w(0.0)
+        .flex_wrap()
         .items_center()
         .gap(6.0);
     for (index, option) in request.options.iter().enumerate() {
@@ -1454,8 +1542,14 @@ fn view_thread_bar<S: ChatHost>(s: &S) -> Option<El> {
         if let Some(single_row) = rows.first() {
             for (idx, summary) in single_row.iter().enumerate() {
                 let safe_id = disambiguate_element_key(&mut used_thread_keys, &summary.id, idx);
+                let has_pending_perm = chat.thread_has_pending_permission(&summary.id);
                 chips = chips.child(view_thread_chip::<S>(
-                    t, active_id, &untitled, summary, safe_id,
+                    t,
+                    active_id,
+                    &untitled,
+                    summary,
+                    safe_id,
+                    has_pending_perm,
                 ));
             }
         }
@@ -1477,8 +1571,14 @@ fn view_thread_bar<S: ChatHost>(s: &S) -> Option<El> {
                 let safe_id =
                     disambiguate_element_key(&mut used_thread_keys, &summary.id, global_idx);
                 global_idx = global_idx.saturating_add(1);
+                let has_pending_perm = chat.thread_has_pending_permission(&summary.id);
                 chip_row = chip_row.child(view_thread_chip::<S>(
-                    t, active_id, &untitled, summary, safe_id,
+                    t,
+                    active_id,
+                    &untitled,
+                    summary,
+                    safe_id,
+                    has_pending_perm,
                 ));
             }
             chips_scroll = chips_scroll.child(chip_row);
@@ -1517,6 +1617,7 @@ fn view_thread_chip<S: ChatHost>(
     untitled: &str,
     summary: &ChatThreadSummary,
     safe_id: String,
+    has_pending_permission: bool,
 ) -> El {
     let is_selected = active_id == Some(summary.id.as_str());
     let display = summary
@@ -1558,9 +1659,13 @@ fn view_thread_chip<S: ChatHost>(
                 .truncate()
                 .font(DirectionCTheme::sans(
                     11.5,
-                    if is_selected { 600.0 } else { 500.0 },
+                    if is_selected || has_pending_permission {
+                        600.0
+                    } else {
+                        500.0
+                    },
                 ))
-                .color(if is_selected {
+                .color(if is_selected || has_pending_permission {
                     t.accent_amber
                 } else {
                     t.text_secondary
@@ -1627,8 +1732,16 @@ fn view_turn<S: ChatHost>(
     let catalog = s.chat_catalog();
     let you_label = catalog.lookup("chat-turn-you-label");
     let assistant_label = catalog.lookup("chat-turn-assistant-label");
-    let status_label = catalog.lookup(turn.status.label_key());
-    let status_fg = turn_status_color(turn.status, t);
+    let (status_key, status_fg) = match (turn.status, turn.stop_reason) {
+        (ChatTurnStatus::Completed, Some(ChatStopReason::MaxTokens)) => {
+            ("chat-turn-status-max-tokens", t.text_secondary)
+        }
+        (ChatTurnStatus::Completed, Some(ChatStopReason::Refusal)) => {
+            ("chat-turn-status-refusal", t.text_secondary)
+        }
+        _ => (turn.status.label_key(), turn_status_color(turn.status, t)),
+    };
+    let status_label = catalog.lookup(status_key);
 
     let mut prompt_col = col()
         .key(format!("chat-turn-prompt-{turn_idx}"))
@@ -1742,12 +1855,6 @@ fn view_turn<S: ChatHost>(
     }
 
     // The status word sits beside the speaker label, so a reply with no text yet needs no body.
-    let reply_body = if !turn.assistant_text.is_empty() {
-        Some(turn.assistant_text.clone())
-    } else {
-        turn.error.clone()
-    };
-
     let mut reply = col()
         .key(format!("chat-turn-reply-{turn_idx}"))
         .w_full()
@@ -1790,9 +1897,10 @@ fn view_turn<S: ChatHost>(
                 .w_full()
                 .min_w(0.0),
         );
-    } else if let Some(body) = reply_body {
+    }
+    if let Some(err) = turn.error.as_ref().filter(|e| !e.trim().is_empty()) {
         reply = reply.child(zonda_selectable(
-            text(body)
+            text(err.clone())
                 .key(format!("chat-turn-error-{turn_idx}"))
                 .w_full()
                 .min_w(0.0)

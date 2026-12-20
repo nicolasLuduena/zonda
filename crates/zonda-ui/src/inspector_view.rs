@@ -1,0 +1,1217 @@
+use rune::{El, Spring, Tx, col, el, row, text};
+use zonda_doc::{ColorRgba, CompositionKind, Layer, LayerKind, Page, Project, TextStyle, Transform2D};
+use zonda_proto::{Command, Transaction};
+
+use crate::daemon::ReadOnlyMirror;
+use crate::i18n::FluentArgs;
+use crate::playback::{format_frame_rate, format_timecode};
+use crate::shell::{ShellState, display_project_path_for_inspector};
+use crate::theme::{DirectionCTheme, doc_color_to_rune};
+use crate::timeline::{TimelineLaneKind, build_timeline_snapshot, resolve_selected_clip};
+
+const MIN_SCALE: f32 = 0.05;
+const MAX_SCALE: f32 = 64.0;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 256.0;
+const STEP_POS_PX: f32 = 10.0;
+const STEP_SCALE_DELTA: f32 = 0.10;
+const STEP_ROT_DEG: f32 = 15.0;
+const STEP_OPACITY_DELTA: f32 = 0.10;
+const STEP_FONT_SIZE_PT: f32 = 4.0;
+
+/// Builds a validated `Command::TransformLayer` transaction for a static page layer.
+pub fn build_inspector_transform_tx(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    transform: Transform2D,
+    tx_label: String,
+) -> Option<Transaction> {
+    if !transform.x.is_finite()
+        || !transform.y.is_finite()
+        || !transform.scale_x.is_finite()
+        || !transform.scale_y.is_finite()
+        || !transform.rotation_deg.is_finite()
+    {
+        return None;
+    }
+    let sanitized = Transform2D {
+        x: transform.x,
+        y: transform.y,
+        scale_x: transform.scale_x.clamp(MIN_SCALE, MAX_SCALE),
+        scale_y: transform.scale_y.clamp(MIN_SCALE, MAX_SCALE),
+        rotation_deg: normalize_rotation_deg(transform.rotation_deg),
+    };
+    Transaction::single(
+        tx_label,
+        Command::TransformLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            transform: sanitized,
+        },
+    )
+    .ok()
+}
+
+/// Builds a validated `Command::UpdateLayer` transaction updating `opacity` in `[0.0, 1.0]`.
+pub fn build_inspector_layer_opacity_tx(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    opacity: f32,
+    tx_label: String,
+) -> Option<Transaction> {
+    if !opacity.is_finite() {
+        return None;
+    }
+    let clamped = (opacity.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    Transaction::single(
+        tx_label,
+        Command::UpdateLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            name: None,
+            opacity: Some(clamped),
+            transform: None,
+            content: None,
+        },
+    )
+    .ok()
+}
+
+/// Builds a validated `Command::UpdateLayer` transaction updating a text layer's font size.
+#[allow(clippy::too_many_arguments)]
+pub fn build_inspector_text_font_size_tx(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    content_text: &str,
+    language: &str,
+    mut style: TextStyle,
+    next_font_size: f32,
+    tx_label: String,
+) -> Option<Transaction> {
+    if !next_font_size.is_finite() {
+        return None;
+    }
+    style.font_size = next_font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE).round();
+    Transaction::single(
+        tx_label,
+        Command::UpdateLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            name: None,
+            opacity: None,
+            transform: None,
+            content: Some(LayerKind::Text {
+                text: content_text.to_string(),
+                language: language.to_string(),
+                style,
+            }),
+        },
+    )
+    .ok()
+}
+
+/// Builds a validated `Command::UpdateClip` transaction updating a visual clip's opacity.
+pub fn build_inspector_clip_opacity_tx(
+    composition_id: &str,
+    track_id: &str,
+    clip_id: &str,
+    opacity: f32,
+    tx_label: String,
+) -> Option<Transaction> {
+    if !opacity.is_finite() {
+        return None;
+    }
+    let clamped = (opacity.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    Transaction::single(
+        tx_label,
+        Command::UpdateClip {
+            composition_id: composition_id.to_string(),
+            track_id: track_id.to_string(),
+            clip_id: clip_id.to_string(),
+            name: None,
+            media_id: None,
+            timeline_in: None,
+            duration: None,
+            source_in: None,
+            playback_rate: None,
+            opacity: Some(clamped),
+            transform: None,
+        },
+    )
+    .ok()
+}
+
+fn normalize_rotation_deg(deg: f32) -> f32 {
+    let mut r = deg % 360.0;
+    if r > 180.0 {
+        r -= 360.0;
+    } else if r <= -180.0 {
+        r += 360.0;
+    }
+    if r.abs() < 1e-4 { 0.0 } else { r }
+}
+
+fn format_hex_rgba(c: ColorRgba) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Renders the selection-driven Inspector pane, preserving the canonical `active-project-card`
+/// summary below the contextual Layer / Clip / Page inspector.
+pub(crate) fn view_inspector_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El {
+    let t = s.theme;
+    let proj = mirror.project();
+
+    let mut root = col()
+        .key("inspector-pane-body")
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0);
+
+    if let Some((comp_id, page, layer)) = resolve_selected_static_layer(s) {
+        root = root.child(view_layer_inspector(s, proj, comp_id, page, layer));
+    } else if let Some(clip_panel) = view_selected_clip_inspector(s, proj) {
+        root = root.child(clip_panel);
+    } else if let Some(ctx_panel) = view_active_context_inspector(s, proj) {
+        root = root.child(ctx_panel);
+    }
+
+    // Preserved project facts card separated by a hairline so frozen test keys remain intact.
+    let mut deliv_args = FluentArgs::new();
+    deliv_args.set("count", proj.deliverables.len() as i64);
+    let deliv_label = s
+        .catalog
+        .lookup_args("stage-deliverables-count", &deliv_args);
+    let mut comp_args = FluentArgs::new();
+    comp_args.set("count", proj.compositions.len() as i64);
+    let comp_label = s
+        .catalog
+        .lookup_args("stage-compositions-count", &comp_args);
+
+    let project_card = col()
+        .key("active-project-card")
+        .w_full()
+        .min_w(0.0)
+        .pt(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(4.0)
+        .child(
+            text(proj.title.clone())
+                .key("active-project-title")
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(15.0, 600.0))
+                .color(t.text_primary),
+        )
+        .child(
+            text(display_project_path_for_inspector(
+                mirror.project_dir(),
+                s.headless,
+            ))
+            .key("active-project-path-box")
+            .w_full()
+            .min_w(0.0)
+            .truncate()
+            .font(DirectionCTheme::mono_tabular(11.0, 400.0))
+            .color(t.text_muted),
+        )
+        .child(
+            text(format!("{deliv_label} · {comp_label}"))
+                .key("active-mirror-stats")
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .pt(4.0)
+                .font(DirectionCTheme::sans(12.0, 400.0))
+                .color(t.text_secondary),
+        );
+
+    root.child(project_card)
+}
+
+fn resolve_selected_static_layer(s: &ShellState) -> Option<(&str, &Page, &Layer)> {
+    let sel_id = s.selected_static_layer_id()?;
+    let (_, active, page) = s.active_static_page_ref()?;
+    let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+    Some((active.composition_id.as_str(), page, layer))
+}
+
+fn view_layer_inspector(
+    s: &ShellState,
+    proj: &Project,
+    comp_id: &str,
+    page: &Page,
+    layer: &Layer,
+) -> El {
+    let t = s.theme;
+    let editable = !layer.locked;
+    let effective_transform = s.effective_layer_transform_for_inspector(&layer.id, layer.transform);
+
+    let (kind_label, kind_color) = match &layer.content {
+        LayerKind::Image { .. } => (s.catalog.lookup("layers-kind-image"), t.status_ok),
+        LayerKind::Text { .. } => (s.catalog.lookup("layers-kind-text"), t.accent_blush),
+    };
+
+    let cid_vis = comp_id.to_string();
+    let pid_vis = page.id.clone();
+    let lid_vis = layer.id.clone();
+    let vis_label = if layer.visible {
+        s.catalog.lookup("layers-action-hide")
+    } else {
+        s.catalog.lookup("layers-action-show")
+    };
+    let vis_btn = inspector_small_btn(
+        "inspector-layer-vis-btn",
+        vis_label,
+        true,
+        t,
+        move |s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.trigger_toggle_layer_visibility(cid_vis.clone(), pid_vis.clone(), lid_vis.clone());
+        },
+    );
+
+    let cid_lock = comp_id.to_string();
+    let pid_lock = page.id.clone();
+    let lid_lock = layer.id.clone();
+    let lock_label = if layer.locked {
+        s.catalog.lookup("layers-action-unlock")
+    } else {
+        s.catalog.lookup("layers-action-lock")
+    };
+    let lock_btn = inspector_small_btn(
+        "inspector-layer-lock-btn",
+        lock_label,
+        true,
+        t,
+        move |s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.trigger_toggle_layer_lock(cid_lock.clone(), pid_lock.clone(), lid_lock.clone());
+        },
+    );
+
+    let mut panel = col()
+        .key("inspector-layer-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(layer.name.clone())
+                                .key("inspector-layer-name")
+                                .w_full()
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::sans(13.0, 600.0))
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(kind_label)
+                                .font(DirectionCTheme::sans(11.0, 500.0))
+                                .color(kind_color),
+                        ),
+                )
+                .child(row().gap(4.0).child(vis_btn).child(lock_btn)),
+        );
+
+    if layer.locked {
+        panel = panel.child(
+            text(s.catalog.lookup("inspector-layer-locked-hint"))
+                .key("inspector-layer-locked-hint")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        );
+    }
+
+    // Transform section
+    let cid_reset = comp_id.to_string();
+    let pid_reset = page.id.clone();
+    let lid_reset = layer.id.clone();
+    let reset_transform_btn = inspector_quiet_btn(
+        "inspector-transform-reset-btn",
+        s.catalog.lookup("inspector-reset-btn"),
+        editable,
+        t,
+        move |s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.trigger_inspector_layer_transform(
+                cid_reset.clone(),
+                pid_reset.clone(),
+                lid_reset.clone(),
+                Transform2D::identity(),
+            );
+        },
+    );
+
+    let mut transform_col = col()
+        .key("inspector-transform-group")
+        .w_full()
+        .min_w(0.0)
+        .pt(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(section_heading(
+                    s.catalog.lookup("inspector-transform-heading"),
+                    t,
+                ))
+                .child(reset_transform_btn),
+        );
+
+    // X stepper
+    {
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let tr_dec = Transform2D {
+            x: effective_transform.x - STEP_POS_PX,
+            ..effective_transform
+        };
+        let tr_inc = Transform2D {
+            x: effective_transform.x + STEP_POS_PX,
+            ..effective_transform
+        };
+        transform_col = transform_col.child(stepper_row(
+            "inspector-pos-x",
+            s.catalog.lookup("inspector-pos-x-label"),
+            format!("{:.0} px", effective_transform.x),
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c1.clone(), p1.clone(), l1.clone(), tr_dec);
+            },
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c2.clone(), p2.clone(), l2.clone(), tr_inc);
+            },
+        ));
+    }
+
+    // Y stepper
+    {
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let tr_dec = Transform2D {
+            y: effective_transform.y - STEP_POS_PX,
+            ..effective_transform
+        };
+        let tr_inc = Transform2D {
+            y: effective_transform.y + STEP_POS_PX,
+            ..effective_transform
+        };
+        transform_col = transform_col.child(stepper_row(
+            "inspector-pos-y",
+            s.catalog.lookup("inspector-pos-y-label"),
+            format!("{:.0} px", effective_transform.y),
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c1.clone(), p1.clone(), l1.clone(), tr_dec);
+            },
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c2.clone(), p2.clone(), l2.clone(), tr_inc);
+            },
+        ));
+    }
+
+    // Scale stepper (uniform ±10%)
+    {
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let sx_pct = (effective_transform.scale_x * 100.0).round() as i64;
+        let sy_pct = (effective_transform.scale_y * 100.0).round() as i64;
+        let scale_val = if sx_pct == sy_pct {
+            format!("{sx_pct}%")
+        } else {
+            format!("{sx_pct}% × {sy_pct}%")
+        };
+        let tr_dec = Transform2D {
+            scale_x: (effective_transform.scale_x - STEP_SCALE_DELTA).max(MIN_SCALE),
+            scale_y: (effective_transform.scale_y - STEP_SCALE_DELTA).max(MIN_SCALE),
+            ..effective_transform
+        };
+        let tr_inc = Transform2D {
+            scale_x: (effective_transform.scale_x + STEP_SCALE_DELTA).min(MAX_SCALE),
+            scale_y: (effective_transform.scale_y + STEP_SCALE_DELTA).min(MAX_SCALE),
+            ..effective_transform
+        };
+        transform_col = transform_col.child(stepper_row(
+            "inspector-scale",
+            s.catalog.lookup("inspector-scale-label"),
+            scale_val,
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c1.clone(), p1.clone(), l1.clone(), tr_dec);
+            },
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c2.clone(), p2.clone(), l2.clone(), tr_inc);
+            },
+        ));
+    }
+
+    // Rotation stepper (±15°)
+    {
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let tr_dec = Transform2D {
+            rotation_deg: normalize_rotation_deg(effective_transform.rotation_deg - STEP_ROT_DEG),
+            ..effective_transform
+        };
+        let tr_inc = Transform2D {
+            rotation_deg: normalize_rotation_deg(effective_transform.rotation_deg + STEP_ROT_DEG),
+            ..effective_transform
+        };
+        transform_col = transform_col.child(stepper_row(
+            "inspector-rotation",
+            s.catalog.lookup("inspector-rotation-label"),
+            format!("{:.0}°", effective_transform.rotation_deg),
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c1.clone(), p1.clone(), l1.clone(), tr_dec);
+            },
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_layer_transform(c2.clone(), p2.clone(), l2.clone(), tr_inc);
+            },
+        ));
+    }
+
+    // Opacity stepper + visual meter
+    {
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let op = layer.opacity.clamp(0.0, 1.0);
+        let op_dec = (op - STEP_OPACITY_DELTA).max(0.0);
+        let op_inc = (op + STEP_OPACITY_DELTA).min(1.0);
+        let op_pct = (op * 100.0).round() as i64;
+        transform_col = transform_col
+            .child(stepper_row(
+                "inspector-opacity",
+                s.catalog.lookup("inspector-opacity-label"),
+                format!("{op_pct}%"),
+                editable,
+                t,
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_layer_opacity(c1.clone(), p1.clone(), l1.clone(), op_dec);
+                },
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_layer_opacity(c2.clone(), p2.clone(), l2.clone(), op_inc);
+                },
+            ))
+            .child(opacity_meter("inspector-layer-opacity-meter", op, t));
+    }
+
+    panel = panel.child(transform_col);
+
+    // Layer content details
+    match &layer.content {
+        LayerKind::Text {
+            text: body,
+            language,
+            style,
+        } => {
+            let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            let (b1, lang1, st1) = (body.clone(), language.clone(), style.clone());
+            let (b2, lang2, st2) = (body.clone(), language.clone(), style.clone());
+            let fs_dec = (style.font_size - STEP_FONT_SIZE_PT).max(MIN_FONT_SIZE);
+            let fs_inc = (style.font_size + STEP_FONT_SIZE_PT).min(MAX_FONT_SIZE);
+            let swatch_color = doc_color_to_rune(style.color);
+
+            let text_group = col()
+                .key("inspector-text-group")
+                .w_full()
+                .min_w(0.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+                .gap(6.0)
+                .child(section_heading(
+                    s.catalog.lookup("inspector-text-heading"),
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-font-family-label"),
+                    style.font_family.clone(),
+                    false,
+                    t,
+                ))
+                .child(stepper_row(
+                    "inspector-font-size",
+                    s.catalog.lookup("inspector-font-size-label"),
+                    format!("{:.0} pt", style.font_size),
+                    editable,
+                    t,
+                    move |s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.trigger_inspector_text_font_size(
+                            c1.clone(),
+                            p1.clone(),
+                            l1.clone(),
+                            b1.clone(),
+                            lang1.clone(),
+                            st1.clone(),
+                            fs_dec,
+                        );
+                    },
+                    move |s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.trigger_inspector_text_font_size(
+                            c2.clone(),
+                            p2.clone(),
+                            l2.clone(),
+                            b2.clone(),
+                            lang2.clone(),
+                            st2.clone(),
+                            fs_inc,
+                        );
+                    },
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text(s.catalog.lookup("inspector-color-label"))
+                                .font(DirectionCTheme::sans(11.5, 400.0))
+                                .color(t.text_secondary),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    el().size(14.0, 14.0)
+                                        .fill(swatch_color)
+                                        .border(1.0, t.border_strong)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    text(format_hex_rgba(style.color))
+                                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                                        .color(t.text_primary),
+                                ),
+                        ),
+                )
+                .child(kv_row(
+                    s.catalog.lookup("inspector-language-label"),
+                    language.clone(),
+                    true,
+                    t,
+                ))
+                .child(
+                    el().w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .fill(t.bg_surface)
+                        .child(
+                            text(body.clone())
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap()
+                                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                                .color(t.accent_blush),
+                        ),
+                );
+            panel = panel.child(text_group);
+        }
+        LayerKind::Image { media_id } => {
+            let media_dims = proj.media.get(media_id).and_then(|m| {
+                (m.width > 0 && m.height > 0).then(|| format!("{} × {} px", m.width, m.height))
+            });
+            let mut img_group = col()
+                .key("inspector-image-group")
+                .w_full()
+                .min_w(0.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+                .gap(6.0)
+                .child(section_heading(
+                    s.catalog.lookup("inspector-media-heading"),
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-media-id-label"),
+                    media_id.clone(),
+                    true,
+                    t,
+                ));
+            if let Some(dims) = media_dims {
+                img_group = img_group.child(kv_row(
+                    s.catalog.lookup("inspector-dimensions-label"),
+                    dims,
+                    true,
+                    t,
+                ));
+            }
+            panel = panel.child(img_group);
+        }
+    }
+
+    panel
+}
+
+fn view_selected_clip_inspector(s: &ShellState, proj: &Project) -> Option<El> {
+    let comp_id = s.active_composition_id()?;
+    let comp = proj.compositions.get(&comp_id)?;
+    let CompositionKind::Timed { timeline } = &comp.body else {
+        return None;
+    };
+    let snapshot = build_timeline_snapshot(proj, &comp_id)?;
+    let resolved = resolve_selected_clip(proj, &comp_id, s.selected_timeline_clip.as_ref())?;
+    let (lane, sel) = snapshot.lanes.iter().find_map(|lane| {
+        let clip = lane.clips.iter().find(|c| {
+            c.track_id == resolved.track_id
+                && c.clip_id == resolved.clip_id
+                && c.is_audio == resolved.is_audio
+        })?;
+        Some((lane, clip))
+    })?;
+    let t = s.theme;
+
+    let lane_kind_color = match sel.lane_kind {
+        TimelineLaneKind::Video => t.status_ok,
+        TimelineLaneKind::Overlay => t.accent_amber,
+        TimelineLaneKind::Audio => t.accent_rose,
+        TimelineLaneKind::Captions => t.accent_blush,
+    };
+
+    let track_name = lane
+        .track_name
+        .clone()
+        .unwrap_or_else(|| sel.track_id.clone());
+
+    let mut panel = col()
+        .key("inspector-clip-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(sel.name.clone())
+                        .key("inspector-clip-name")
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.0, 600.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(format!(
+                        "{} · {track_name}",
+                        s.catalog.lookup(sel.lane_kind.label_key())
+                    ))
+                    .font(DirectionCTheme::sans(11.0, 500.0))
+                    .color(lane_kind_color),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+                .gap(6.0)
+                .child(section_heading(
+                    s.catalog.lookup("inspector-timing-heading"),
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-clip-in-label"),
+                    format_timecode(sel.timeline_in),
+                    true,
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-clip-duration-label"),
+                    format_timecode(sel.duration),
+                    true,
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-clip-source-in-label"),
+                    format_timecode(sel.source_in),
+                    true,
+                    t,
+                )),
+        );
+
+    if sel.is_audio {
+        panel = panel.child(
+            text(s.catalog.lookup("inspector-audio-readonly-hint"))
+                .key("inspector-audio-readonly-hint")
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        );
+    } else if let Some(clip) = timeline
+        .tracks
+        .iter()
+        .find(|tr| tr.id == sel.track_id)
+        .and_then(|tr| tr.clips.iter().find(|c| c.id == sel.clip_id))
+    {
+        let op = clip.opacity.clamp(0.0, 1.0);
+        let op_dec = (op - STEP_OPACITY_DELTA).max(0.0);
+        let op_inc = (op + STEP_OPACITY_DELTA).min(1.0);
+        let op_pct = (op * 100.0).round() as i64;
+        let (c1, tr1, cl1) = (comp_id.clone(), sel.track_id.clone(), sel.clip_id.clone());
+        let (c2, tr2, cl2) = (comp_id, sel.track_id.clone(), sel.clip_id.clone());
+
+        panel = panel
+            .child(kv_row(
+                s.catalog.lookup("inspector-clip-rate-label"),
+                format!("{:.2}×", clip.playback_rate.to_f64()),
+                true,
+                t,
+            ))
+            .child(stepper_row(
+                "inspector-clip-opacity",
+                s.catalog.lookup("inspector-opacity-label"),
+                format!("{op_pct}%"),
+                true,
+                t,
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_clip_opacity(c1.clone(), tr1.clone(), cl1.clone(), op_dec);
+                },
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_clip_opacity(c2.clone(), tr2.clone(), cl2.clone(), op_inc);
+                },
+            ))
+            .child(opacity_meter("inspector-clip-opacity-meter", op, t));
+    }
+
+    Some(panel)
+}
+
+fn view_active_context_inspector(s: &ShellState, proj: &Project) -> Option<El> {
+    let t = s.theme;
+    let deliv = s.active_deliverable_item();
+    let comp_id = s.active_composition_id()?;
+    let comp = proj.compositions.get(&comp_id)?;
+
+    let mut panel = col()
+        .key("inspector-context-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0);
+
+    if let Some(item) = deliv {
+        let (kind_label, kind_color) = match item.kind {
+            crate::deliverables::DeliverableCompositionKind::Static => {
+                (s.catalog.lookup("deliverables-kind-static"), t.status_ok)
+            }
+            crate::deliverables::DeliverableCompositionKind::Timed => {
+                (s.catalog.lookup("deliverables-kind-timed"), t.accent_rose)
+            }
+        };
+        panel = panel.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(item.name)
+                        .key("inspector-deliverable-name")
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(13.0, 600.0))
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(kind_label)
+                        .font(DirectionCTheme::sans(11.0, 500.0))
+                        .color(kind_color),
+                ),
+        );
+    }
+
+    match &comp.body {
+        CompositionKind::Static { pages } => {
+            if let Some((_, _, page)) = s.active_static_page_ref() {
+                let swatch = doc_color_to_rune(page.background);
+                panel = panel
+                    .child(kv_row(
+                        s.catalog.lookup("inspector-page-label"),
+                        format!("{} ({}/{})", page.name, s.active_static_page_index() + 1, pages.len()),
+                        false,
+                        t,
+                    ))
+                    .child(kv_row(
+                        s.catalog.lookup("inspector-dimensions-label"),
+                        format!("{} × {} px", page.width, page.height),
+                        true,
+                        t,
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                text(s.catalog.lookup("inspector-background-label"))
+                                    .font(DirectionCTheme::sans(11.5, 400.0))
+                                    .color(t.text_secondary),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(
+                                        el().size(14.0, 14.0)
+                                            .fill(swatch)
+                                            .border(1.0, t.border_strong)
+                                            .a11y_hidden(),
+                                    )
+                                    .child(
+                                        text(format_hex_rgba(page.background))
+                                            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                                            .color(t.text_primary),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text(s.catalog.lookup("inspector-select-layer-hint"))
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap()
+                            .font(DirectionCTheme::sans(11.0, 400.0))
+                            .color(t.text_muted),
+                    );
+            }
+        }
+        CompositionKind::Timed { timeline } => {
+            panel = panel
+                .child(kv_row(
+                    s.catalog.lookup("inspector-dimensions-label"),
+                    format!("{} × {} px", timeline.width, timeline.height),
+                    true,
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-clip-duration-label"),
+                    format_timecode(timeline.duration),
+                    true,
+                    t,
+                ))
+                .child(kv_row(
+                    s.catalog.lookup("inspector-fps-label"),
+                    format_frame_rate(timeline.frame_rate),
+                    true,
+                    t,
+                ));
+        }
+    }
+
+    Some(panel)
+}
+
+fn section_heading(label: String, t: DirectionCTheme) -> El {
+    text(label)
+        .font(DirectionCTheme::sans(11.0, 600.0))
+        .color(t.text_muted)
+}
+
+fn kv_row(label: String, value: String, mono: bool, t: DirectionCTheme) -> El {
+    let val_font = if mono {
+        DirectionCTheme::mono_tabular(10.5, 500.0)
+    } else {
+        DirectionCTheme::sans(11.5, 500.0)
+    };
+    row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(label)
+                .font(DirectionCTheme::sans(11.5, 400.0))
+                .color(t.text_secondary),
+        )
+        .child(
+            text(value)
+                .min_w(0.0)
+                .truncate()
+                .font(val_font)
+                .color(t.text_primary),
+        )
+}
+
+fn stepper_row<FDec, FInc>(
+    key_prefix: &str,
+    label: String,
+    value: String,
+    enabled: bool,
+    t: DirectionCTheme,
+    on_dec: FDec,
+    on_inc: FInc,
+) -> El
+where
+    FDec: Fn(&mut ShellState, &mut Tx) + 'static,
+    FInc: Fn(&mut ShellState, &mut Tx) + 'static,
+{
+    let dec_btn = inspector_small_btn(
+        format!("{key_prefix}-dec"),
+        "−".to_string(),
+        enabled,
+        t,
+        on_dec,
+    );
+    let inc_btn = inspector_small_btn(
+        format!("{key_prefix}-inc"),
+        "+".to_string(),
+        enabled,
+        t,
+        on_inc,
+    );
+    let value_well = el()
+        .key(format!("{key_prefix}-value"))
+        .min_w(72.0)
+        .h(24.0)
+        .px(8.0)
+        .fill(t.bg_surface)
+        .center()
+        .child(
+            text(value)
+                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                .color(if enabled {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }),
+        );
+
+    row()
+        .key(format!("{key_prefix}-row"))
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(label)
+                .font(DirectionCTheme::sans(11.5, 400.0))
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(dec_btn)
+                .child(value_well)
+                .child(inc_btn),
+        )
+}
+
+fn opacity_meter(key: &str, opacity: f32, t: DirectionCTheme) -> El {
+    let clamped = opacity.clamp(0.0, 1.0);
+    let fill_w = (clamped * 200.0).round();
+    el().key(key)
+        .w(200.0)
+        .h(4.0)
+        .fill(t.bg_surface)
+        .a11y_hidden()
+        .child(el().w(fill_w).h(4.0).fill(t.accent_amber))
+}
+
+fn inspector_small_btn<F>(
+    key: impl Into<String>,
+    label: String,
+    enabled: bool,
+    t: DirectionCTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut ShellState, &mut Tx) + 'static,
+{
+    let base = el()
+        .key(key.into())
+        .role("button")
+        .label(label.clone())
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .motion(Spring::NONE);
+    if enabled {
+        base.focusable(true)
+            .fill(t.bg_surface_raised)
+            .hover_fill(t.bg_surface_hover)
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .font(DirectionCTheme::sans(11.5, 500.0))
+                    .color(t.text_primary),
+            )
+    } else {
+        base.fill(t.bg_canvas).child(
+            text(label)
+                .font(DirectionCTheme::sans(11.5, 500.0))
+                .color(t.text_muted),
+        )
+    }
+}
+
+fn inspector_quiet_btn<F>(
+    key: impl Into<String>,
+    label: String,
+    enabled: bool,
+    t: DirectionCTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut ShellState, &mut Tx) + 'static,
+{
+    let base = el()
+        .key(key.into())
+        .role("button")
+        .label(label.clone())
+        .h(24.0)
+        .px(6.0)
+        .center()
+        .motion(Spring::NONE);
+    if enabled {
+        base.focusable(true)
+            .hover_fill(t.bg_surface_hover)
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .font(DirectionCTheme::sans(11.0, 500.0))
+                    .color(t.text_secondary),
+            )
+    } else {
+        base.child(
+            text(label)
+                .font(DirectionCTheme::sans(11.0, 500.0))
+                .color(t.text_muted),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_tx_builders_clamp_and_reject_non_finite_values() {
+        assert!(
+            build_inspector_transform_tx(
+                "comp-1",
+                "page-1",
+                "layer-1",
+                Transform2D {
+                    x: f32::NAN,
+                    ..Transform2D::identity()
+                },
+                "Transform".to_string(),
+            )
+            .is_none()
+        );
+
+        let tx = build_inspector_transform_tx(
+            "comp-1",
+            "page-1",
+            "layer-1",
+            Transform2D {
+                x: 40.0,
+                y: -20.0,
+                scale_x: 0.001,
+                scale_y: 999.0,
+                rotation_deg: 270.0,
+            },
+            "Transform".to_string(),
+        )
+        .expect("valid transform tx");
+        match tx.commands.first() {
+            Some(Command::TransformLayer { transform, .. }) => {
+                assert!((transform.scale_x - MIN_SCALE).abs() < 1e-6);
+                assert!((transform.scale_y - MAX_SCALE).abs() < 1e-6);
+                assert!((transform.rotation_deg - (-90.0)).abs() < 1e-6);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            build_inspector_layer_opacity_tx(
+                "comp-1",
+                "page-1",
+                "layer-1",
+                f32::INFINITY,
+                "Opacity".to_string(),
+            )
+            .is_none()
+        );
+        let op_tx = build_inspector_layer_opacity_tx(
+            "comp-1",
+            "page-1",
+            "layer-1",
+            1.4,
+            "Opacity".to_string(),
+        )
+        .expect("clamped opacity tx");
+        match op_tx.commands.first() {
+            Some(Command::UpdateLayer { opacity, .. }) => assert_eq!(*opacity, Some(1.0)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let clip_tx = build_inspector_clip_opacity_tx(
+            "comp-1",
+            "track-1",
+            "clip-1",
+            -0.5,
+            "Clip opacity".to_string(),
+        )
+        .expect("clamped clip opacity tx");
+        match clip_tx.commands.first() {
+            Some(Command::UpdateClip { opacity, .. }) => assert_eq!(*opacity, Some(0.0)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
