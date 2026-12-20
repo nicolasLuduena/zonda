@@ -12,7 +12,7 @@ use rune::{
 };
 use rune_update::machine::View as UpdaterView;
 use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
-use zonda_doc::{EvaluatedScene, Page, Transform2D};
+use zonda_doc::{EvaluatedScene, Page, TextStyle as DocTextStyle, Transform2D};
 use zonda_proto::TranscriptCutMode;
 use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
@@ -34,6 +34,7 @@ use crate::chat::{
 };
 use crate::chat_view::{
     ChatComposerUiState, ChatHost, view_acp_chat_body, view_acp_chat_composer,
+    view_global_permission_banner,
 };
 use crate::copy_doc_editor::{
     CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, is_copy_doc_save_shortcut,
@@ -57,6 +58,10 @@ use crate::export::{
     view_export_drawer_with_overlays, view_export_trigger_button,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::inspector_view::{
+    build_inspector_clip_opacity_tx, build_inspector_layer_opacity_tx,
+    build_inspector_text_font_size_tx, build_inspector_transform_tx, view_inspector_pane,
+};
 use crate::layers::{
     LayerReorderDirection, LayerTreeActionError, LayersPanelState,
     build_reorder_layer_transaction, build_toggle_layer_lock_transaction,
@@ -110,8 +115,9 @@ use crate::transcript::{
 use crate::transcript_view::{TranscriptHost, view_transcript_panel};
 use crate::updater::start_updater_service;
 use crate::viewport::{
-    ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, ViewportCompositor, ViewportHost,
-    build_add_page_transaction, build_reorder_page_transaction, evaluate_active_static_canvas,
+    ActiveStaticCanvas, CANVAS_VIEWPORT_SLOT, MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM,
+    ViewportCompositor, ViewportHost, build_add_page_transaction, build_reorder_page_transaction,
+    evaluate_active_static_canvas,
     resolve_active_static_composition,
 };
 
@@ -391,6 +397,8 @@ pub(crate) struct ShellState {
     active_static_canvas: Option<ActiveStaticCanvas>,
     base_static_scene: Option<EvaluatedScene>,
     static_viewport_rect: Option<[f32; 4]>,
+    canvas_zoom: f32,
+    canvas_pan: [f32; 2],
     viewport_site_metrics: Arc<Mutex<Option<ViewportEffectSiteMetrics>>>,
     canvas_manipulation: CanvasManipulationState,
     pending_layer_preview: Option<(String, String, String, Transform2D)>,
@@ -441,6 +449,17 @@ pub(crate) struct ShellState {
     updater_runtime_dir: Option<PathBuf>,
     updater_config_dir: Option<PathBuf>,
     updater_quit_requester: Arc<Mutex<Option<QuitRequester>>>,
+    video_hud_cache: VideoHudCache,
+    restore_in_flight: bool,
+}
+
+#[derive(Default)]
+struct VideoHudCache {
+    locale: String,
+    playhead: Option<Ticks>,
+    frame_idx: Option<u64>,
+    playing: Option<bool>,
+    fps: Option<(u32, u32)>,
 }
 
 impl ViewportHost for ShellState {
@@ -459,6 +478,14 @@ impl ViewportHost for ShellState {
             return None;
         }
         build_guide_overlay_config(true, self.active_safe_zone_preset.as_ref())
+    }
+
+    fn viewport_zoom(&self) -> f32 {
+        self.canvas_zoom
+    }
+
+    fn viewport_pan(&self) -> [f32; 2] {
+        self.canvas_pan
     }
 
     fn viewport_site_metrics_slot(&self) -> Option<Arc<Mutex<Option<ViewportEffectSiteMetrics>>>> {
@@ -618,6 +645,8 @@ impl ShellState {
             active_static_canvas: None,
             base_static_scene: None,
             static_viewport_rect: None,
+            canvas_zoom: 1.0,
+            canvas_pan: [0.0, 0.0],
             viewport_site_metrics: Arc::new(Mutex::new(None)),
             canvas_manipulation: CanvasManipulationState::new(),
             pending_layer_preview: None,
@@ -671,6 +700,8 @@ impl ShellState {
             updater_runtime_dir,
             updater_config_dir,
             updater_quit_requester: Arc::new(Mutex::new(None)),
+            video_hud_cache: VideoHudCache::default(),
+            restore_in_flight: false,
         };
 
         if let Some(ev) = initial_event {
@@ -956,7 +987,8 @@ impl ShellState {
                 self.pending_select_copy_doc_id = None;
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
-                self.copy_doc_edit_pending_sync = false;
+                self.restore_in_flight = false;
+                self.force_sync_copy_doc_draft_from_input();
             }
             BridgeEvent::ProjectsUpdated {
                 recent_projects,
@@ -986,10 +1018,13 @@ impl ShellState {
                     self.transcript_panel.reset();
                     self.pending_transcript_cut = None;
                     self.transcript_undo_pending = false;
+                    self.restore_in_flight = false;
+                    self.video_hud_cache = VideoHudCache::default();
                     self.layout.selection_mut().selected_deliverable_id = None;
                     self.selected_composition_id = None;
                     self.selected_page_id = None;
                     self.selected_timeline_clip = None;
+                    self.reset_canvas_viewport();
                 } else {
                     self.transcript_undo_pending = false;
                     self.transcript_panel.set_error(None);
@@ -1334,6 +1369,7 @@ impl ShellState {
                 self.time_travel.set_notice(Some(notice));
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
+                self.restore_in_flight = false;
                 force_copy_sync = true;
             }
             BridgeEvent::ExportJobsLoaded { jobs } => {
@@ -1695,6 +1731,10 @@ impl ShellState {
                 if kind == BridgeActionErrorKind::Undo {
                     self.transcript_undo_pending = false;
                 }
+                if kind == BridgeActionErrorKind::RestoreSnapshot {
+                    self.restore_in_flight = false;
+                }
+                let was_copy_doc_tx_in_flight = self.copy_doc_tx_in_flight;
                 if matches!(
                     kind,
                     BridgeActionErrorKind::Transaction
@@ -1810,7 +1850,9 @@ impl ShellState {
                 ) {
                     self.time_travel.set_error(Some(msg.clone()));
                 }
-                if kind == BridgeActionErrorKind::InstantiateCopyTemplate {
+                if kind == BridgeActionErrorKind::InstantiateCopyTemplate
+                    || (kind == BridgeActionErrorKind::Transaction && was_copy_doc_tx_in_flight)
+                {
                     self.copy_doc_editor.set_error_message(Some(msg));
                 }
                 self.pending_select_page_id = None;
@@ -1884,6 +1926,8 @@ impl ShellState {
                 self.selected_page_id = None;
                 self.selected_timeline_clip = None;
                 self.layers_panel.reset();
+                self.canvas_zoom = 1.0;
+                self.canvas_pan = [0.0, 0.0];
             }
         }
         let selected_deliv = self.layout.selection().selected_deliverable_id.clone();
@@ -2107,31 +2151,54 @@ impl ShellState {
         let Some(video) = self.video_playback.as_ref() else {
             return;
         };
-        let tc = format_timecode(video.playhead());
-        self.live_timecode.set(tc);
+        let locale = self.catalog.resolved_locale();
+        if self.video_hud_cache.locale != locale {
+            self.video_hud_cache = VideoHudCache {
+                locale: locale.to_string(),
+                ..VideoHudCache::default()
+            };
+        }
+
+        let playhead = video.playhead();
+        if self.video_hud_cache.playhead != Some(playhead) {
+            self.video_hud_cache.playhead = Some(playhead);
+            self.live_timecode.set(format_timecode(playhead));
+        }
 
         let frame_idx = video.current_frame_index();
-        let mut frame_args = FluentArgs::new();
-        frame_args.set("frame", format!("{frame_idx:04}"));
-        self.live_frame_badge.set(
-            self.catalog
-                .lookup_args("video-hud-frame-badge", &frame_args),
-        );
+        if self.video_hud_cache.frame_idx != Some(frame_idx) {
+            self.video_hud_cache.frame_idx = Some(frame_idx);
+            let mut frame_args = FluentArgs::new();
+            frame_args.set("frame", format!("{frame_idx:04}"));
+            self.live_frame_badge.set(
+                self.catalog
+                    .lookup_args("video-hud-frame-badge", &frame_args),
+            );
+        }
 
-        let status_key = if video.is_playing() {
-            "transport-status-playing"
-        } else {
-            "transport-status-paused"
-        };
-        self.live_transport_status
-            .set(self.catalog.lookup(status_key));
+        let playing = video.is_playing();
+        if self.video_hud_cache.playing != Some(playing) {
+            self.video_hud_cache.playing = Some(playing);
+            let status_key = if playing {
+                "transport-status-playing"
+            } else {
+                "transport-status-paused"
+            };
+            self.live_transport_status
+                .set(self.catalog.lookup(status_key));
+        }
 
-        let mut fps_args = FluentArgs::new();
-        fps_args.set("fps", format_frame_rate(video.frame_rate()));
-        self.live_video_telemetry.set(
-            self.catalog
-                .lookup_args("video-hud-telemetry-badge", &fps_args),
-        );
+        let fps = video.frame_rate();
+        let fps_key = (fps.num, fps.den);
+        if self.video_hud_cache.fps != Some(fps_key) {
+            self.video_hud_cache.fps = Some(fps_key);
+            let mut fps_args = FluentArgs::new();
+            fps_args.set("fps", format_frame_rate(fps));
+            self.live_video_telemetry.set(
+                self.catalog
+                    .lookup_args("video-hud-telemetry-badge", &fps_args),
+            );
+        }
 
         let progress = video.normalized_progress();
         self.live_playhead_progress.set(progress);
@@ -2182,10 +2249,12 @@ impl ShellState {
     }
 
     pub(crate) fn select_deliverable(&mut self, deliverable_id: String) {
+        self.force_sync_copy_doc_draft_from_input();
         self.layout.selection_mut().selected_deliverable_id = Some(deliverable_id);
         self.selected_composition_id = None;
         self.selected_page_id = None;
         self.selected_timeline_clip = None;
+        self.reset_canvas_viewport();
         self.canvas_manipulation.clear_selection();
         self.pending_layer_preview = None;
         self.pending_select_copy_doc_id = None;
@@ -2314,14 +2383,32 @@ impl ShellState {
             self.active_static_canvas.as_ref(),
             selected_deliv,
         ) {
-            let _ = self.canvas_manipulation.select_layer(page, &layer_id);
-            self.layout.selection_mut().selected_layer_id =
-                self.canvas_manipulation.selected_layer_id.clone();
+            let selectable = page
+                .layers
+                .iter()
+                .find(|l| l.id == layer_id)
+                .is_some_and(|l| l.visible && !l.locked);
+            if selectable {
+                let _ = self.canvas_manipulation.select_layer(page, &layer_id);
+                self.layout.selection_mut().selected_layer_id =
+                    self.canvas_manipulation.selected_layer_id.clone();
+            }
         }
     }
 
     pub(crate) fn select_timeline_clip_from_tree(&mut self, track_id: String, clip_id: String) {
-        self.select_timeline_clip(track_id, clip_id, false);
+        let is_audio = self
+            .active_mirror
+            .as_ref()
+            .zip(self.active_composition_id())
+            .is_some_and(|(mirror, comp_id)| {
+                mirror
+                    .project()
+                    .audio_tracks(&comp_id)
+                    .iter()
+                    .any(|track| track.id == track_id)
+            });
+        self.select_timeline_clip(track_id, clip_id, is_audio);
     }
 
     pub(crate) fn trigger_toggle_layer_visibility(
@@ -2604,13 +2691,149 @@ impl ShellState {
         self.canvas_manipulation.clear_selection();
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
+        self.reset_canvas_viewport();
+        self.force_sync_copy_doc_draft_from_input();
         self.refresh_active_canvas();
         self.sync_copy_doc_editor(false);
     }
 
-    fn set_static_viewport_rect(&mut self, rect: [f32; 4]) {
+    fn reset_canvas_viewport(&mut self) {
+        self.canvas_zoom = 1.0;
+        self.canvas_pan = [0.0, 0.0];
+    }
+
+    fn is_canvas_zoomed_or_panned(&self) -> bool {
+        (self.canvas_zoom - 1.0).abs() > 0.005
+            || self.canvas_pan[0].abs() > 0.5
+            || self.canvas_pan[1].abs() > 0.5
+    }
+
+    fn zoom_canvas_by(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let next = (self.canvas_zoom * factor).clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
+        self.canvas_zoom = if (next - 1.0).abs() < 0.01 { 1.0 } else { next };
+    }
+
+    fn pan_canvas_by(&mut self, dx: f32, dy: f32) {
+        const MAX_PAN_PT: f32 = 16_384.0;
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        self.canvas_pan = [
+            (self.canvas_pan[0] + dx).clamp(-MAX_PAN_PT, MAX_PAN_PT),
+            (self.canvas_pan[1] + dy).clamp(-MAX_PAN_PT, MAX_PAN_PT),
+        ];
+    }
+
+    pub(crate) fn selected_static_layer_id(&self) -> Option<&str> {
+        self.canvas_manipulation
+            .selected_layer_id()
+            .or(self.layout.selection().selected_layer_id.as_deref())
+    }
+
+    pub(crate) fn active_static_page_ref(
+        &self,
+    ) -> Option<(&zonda_doc::Project, &ActiveStaticCanvas, &Page)> {
+        self.active_static_page()
+    }
+
+    pub(crate) fn active_static_page_index(&self) -> usize {
+        self.active_static_canvas
+            .as_ref()
+            .map_or(0, |active| active.page_index)
+    }
+
+    pub(crate) fn effective_layer_transform_for_inspector(
+        &self,
+        layer_id: &str,
+        fallback: Transform2D,
+    ) -> Transform2D {
+        self.effective_selected_layer_transform(layer_id)
+            .unwrap_or(fallback)
+    }
+
+    pub(crate) fn trigger_inspector_layer_transform(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        transform: Transform2D,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-transform-layer");
+        if let Some(tx) =
+            build_inspector_transform_tx(&comp_id, &page_id, &layer_id, transform, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_inspector_layer_opacity(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        opacity: f32,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-layer-opacity");
+        if let Some(tx) =
+            build_inspector_layer_opacity_tx(&comp_id, &page_id, &layer_id, opacity, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trigger_inspector_text_font_size(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        content_text: String,
+        language: String,
+        style: DocTextStyle,
+        next_size: f32,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-text-font-size");
+        if let Some(tx) = build_inspector_text_font_size_tx(
+            &comp_id,
+            &page_id,
+            &layer_id,
+            &content_text,
+            &language,
+            style,
+            next_size,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_inspector_clip_opacity(
+        &mut self,
+        comp_id: String,
+        track_id: String,
+        clip_id: String,
+        opacity: f32,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-clip-opacity");
+        if let Some(tx) =
+            build_inspector_clip_opacity_tx(&comp_id, &track_id, &clip_id, opacity, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    fn set_static_viewport_rect(&mut self, rect: [f32; 4]) -> bool {
         if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            let changed = self
+                .static_viewport_rect
+                .is_none_or(|prev| prev.iter().zip(rect.iter()).any(|(a, b)| (a - b).abs() > 0.5));
             self.static_viewport_rect = Some(rect);
+            changed
+        } else {
+            false
         }
     }
 
@@ -2636,7 +2859,7 @@ impl ShellState {
             active.scene.canvas_width,
             active.scene.canvas_height,
             self.viewport_zoom(),
-            [0.0, 0.0],
+            self.viewport_pan(),
             pass_origin,
             scale,
         )
@@ -3293,7 +3516,7 @@ impl ShellState {
             .is_some_and(|desc| desc.enabled)
     }
 
-    fn active_composition_id(&self) -> Option<String> {
+    pub(crate) fn active_composition_id(&self) -> Option<String> {
         let mirror = self.active_mirror.as_ref()?;
         resolve_active_composition_id(
             mirror.project(),
@@ -3517,6 +3740,9 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_restore_time_travel_snapshot(&mut self, snapshot_id: String) {
+        if self.restore_in_flight {
+            return;
+        }
         if self.active_mirror.is_none() {
             let reason = self.catalog.lookup("time-travel-err-no-active-project");
             let mut args = FluentArgs::new();
@@ -3539,9 +3765,37 @@ impl ShellState {
             self.time_travel.set_error(Some(msg));
             return;
         }
+        if self.chat.is_turn_running() || self.chat_submit_pending {
+            let reason = self.catalog.lookup("time-travel-err-agent-running");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self
+                .catalog
+                .lookup_args("time-travel-restore-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        }
+        self.force_sync_copy_doc_draft_from_input();
+        if self.copy_doc_editor.has_any_dirty_draft() {
+            let reason = self.catalog.lookup("time-travel-err-unsaved-copy-doc");
+            let mut args = FluentArgs::new();
+            args.set("reason", reason);
+            let msg = self
+                .catalog
+                .lookup_args("time-travel-restore-failed", &args);
+            self.error_banner = Some(msg.clone());
+            self.time_travel.set_error(Some(msg));
+            return;
+        }
+        if self.canvas_manipulation.is_dragging() {
+            let _ = self.canvas_manipulation.cancel_drag();
+            self.restore_committed_canvas_scene();
+        }
         self.error_banner = None;
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
+        self.restore_in_flight = true;
         // Never block the 120Hz UI thread waiting on snapshot restore HTTP + SQLite I/O.
         self.bridge
             .send_async(BridgeCommand::RestoreSnapshot { snapshot_id });
@@ -3653,6 +3907,7 @@ impl ShellState {
     }
 
     pub(crate) fn select_copy_doc_tab(&mut self, copy_doc_id: String) {
+        self.force_sync_copy_doc_draft_from_input();
         self.pending_select_copy_doc_id = None;
         self.pending_copy_notice = None;
         let Some(mirror) = self.active_mirror.as_ref() else {
@@ -3825,6 +4080,11 @@ impl ShellState {
             self.toggle_time_travel_drawer(tx);
             return true;
         }
+        if is_export_shortcut(ev) {
+            tx.instant();
+            self.toggle_export_drawer();
+            return true;
+        }
         if is_copy_doc_save_shortcut(ev) {
             tx.instant();
             self.trigger_save_copy_doc();
@@ -3905,11 +4165,20 @@ impl ShellState {
                     self.toggle_safe_zones();
                 }
             }
-            PaletteAction::DaemonCommand { id: _ } => {
-                // Extensibility hook for commands registered by later slices.
+            PaletteAction::DaemonCommand { id } => {
+                let mut args = FluentArgs::new();
+                args.set("id", id);
+                self.error_banner = Some(
+                    self.catalog
+                        .lookup_args("palette-command-unsupported", &args),
+                );
             }
         }
     }
+}
+
+pub(crate) fn display_project_path_for_inspector(path: &Path, headless: bool) -> String {
+    display_project_path(path, headless)
 }
 
 fn display_project_path(path: &Path, headless: bool) -> String {
@@ -4029,6 +4298,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !s.export_drawer.is_open()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
+        && !ev.mods.shift
         && (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
         && matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("f"))
     {
@@ -4064,6 +4334,11 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.restore_committed_canvas_scene();
         return true;
     }
+    if !s.palette.is_open() && s.dragging_splitter.is_some() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.dragging_splitter = None;
+        return true;
+    }
     if s.handle_global_copy_doc_save_shortcut(ev) {
         tx.instant();
         return true;
@@ -4093,6 +4368,50 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.chat_composer_ui.has_open_popover()
+        && (s.active_static_canvas.is_some() || s.video_playback.is_some())
+    {
+        let mod_held = ev.mods.cmd || ev.mods.ctrl || ev.mods.logo;
+        if mod_held && !ev.mods.alt {
+            match &ev.key {
+                Key::Text(k) if k == "=" || k == "+" => {
+                    tx.instant();
+                    s.zoom_canvas_by(1.25);
+                    return true;
+                }
+                Key::Text(k) if k == "-" || k == "_" => {
+                    tx.instant();
+                    s.zoom_canvas_by(0.8);
+                    return true;
+                }
+                Key::Text(k) if k == "0" => {
+                    tx.instant();
+                    s.reset_canvas_viewport();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if ev.mods.alt && !mod_held {
+            const PAN_STEP_PT: f32 = 40.0;
+            let delta = match &ev.key {
+                Key::Left => Some([PAN_STEP_PT, 0.0]),
+                Key::Right => Some([-PAN_STEP_PT, 0.0]),
+                Key::Up => Some([0.0, PAN_STEP_PT]),
+                Key::Down => Some([0.0, -PAN_STEP_PT]),
+                _ => None,
+            };
+            if let Some([dx, dy]) = delta {
+                tx.instant();
+                s.pan_canvas_by(dx, dy);
+                return true;
+            }
+        }
+    }
+    if !s.palette.is_open()
+        && !s.time_travel.is_open()
+        && !s.export_drawer.is_open()
+        && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd
         && !ev.mods.ctrl
@@ -4753,8 +5072,30 @@ fn setup(s: &mut ShellState, waker: Waker) {
     }
 }
 
+fn updater_top_bar_key(s: &ShellState) -> Option<(u8, String, Option<i64>)> {
+    let snap = s.updater.as_ref()?.snapshot();
+    let pct = snap
+        .progress
+        .and_then(|p| p.fraction())
+        .map(|f| (f * 100.0).round() as i64);
+    match &snap.state {
+        UpdaterView::Starting
+        | UpdaterView::Disabled
+        | UpdaterView::Idle
+        | UpdaterView::Checking
+        | UpdaterView::UpToDate => None,
+        UpdaterView::Downloading(v) => Some((1, v.clone(), pct)),
+        UpdaterView::Ready(v) => Some((2, v.clone(), None)),
+        UpdaterView::DownloadRequired(v) => Some((3, v.clone(), None)),
+        UpdaterView::Installed(v) => Some((4, v.clone(), None)),
+        UpdaterView::Installing(v) => Some((5, v.clone(), pct)),
+        UpdaterView::Error(r) => Some((6, r.clone(), None)),
+    }
+}
+
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let prev_updater_key = updater_top_bar_key(s);
     if let Some(updater) = s.updater.as_mut() {
         if updater.poll() {
             changed = true;
@@ -4768,9 +5109,21 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    if updater_top_bar_key(s) != prev_updater_key {
+        changed = true;
+    }
     if s.pending_canvas_refresh {
         s.pending_canvas_refresh = false;
         s.refresh_active_canvas();
+        s.sync_copy_doc_editor(false);
+        if s.export_drawer.is_open()
+            && let Some(mirror) = &s.active_mirror
+        {
+            s.export_drawer.sync_with_project(
+                mirror.project(),
+                s.layout.selection().selected_deliverable_id.as_deref(),
+            );
+        }
         changed = true;
     }
     if !s.pending_timeline_cache_jobs.is_empty()
@@ -5121,8 +5474,7 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                 el().key("updater-status-chip")
                     .label(label.clone())
                     .h(26.0)
-                    .px(9.0)
-                    .fill(t.bg_surface_raised)
+                    .px(6.0)
                     .center()
                     .child(
                         text(label)
@@ -5146,7 +5498,6 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                     .px(10.0)
                     .fill(t.bg_surface_raised)
                     .hover_fill(t.bg_surface_hover)
-                    .border(1.0, t.accent_amber)
                     .center()
                     .motion(motion::SNAPPY)
                     .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -5158,7 +5509,7 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                     .child(
                         text(label)
                             .font(DirectionCTheme::sans(11.5, 600.0))
-                            .color(t.accent_amber),
+                            .color(t.text_primary),
                     ),
             )
         }
@@ -5181,7 +5532,6 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                     .px(10.0)
                     .fill(t.bg_surface_raised)
                     .hover_fill(t.bg_surface_hover)
-                    .border(1.0, t.accent_amber)
                     .center()
                     .motion(motion::SNAPPY)
                     .on_press(|s: &mut ShellState, tx: &mut Tx| {
@@ -5193,7 +5543,7 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                     .child(
                         text(label)
                             .font(DirectionCTheme::sans(11.5, 600.0))
-                            .color(t.accent_amber),
+                            .color(t.text_primary),
                     ),
             )
         }
@@ -5210,7 +5560,6 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                     .px(10.0)
                     .fill(t.bg_surface_raised)
                     .hover_fill(t.bg_surface_hover)
-                    .border(1.0, t.accent_amber)
                     .center()
                     .motion(motion::SNAPPY)
                     .on_press(|_s: &mut ShellState, tx: &mut Tx| {
@@ -5219,7 +5568,7 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                     .child(
                         text(label)
                             .font(DirectionCTheme::sans(11.5, 600.0))
-                            .color(t.accent_amber),
+                            .color(t.text_primary),
                     ),
             )
         }
@@ -5229,8 +5578,7 @@ fn view_updater_chip(s: &ShellState) -> Option<El> {
                 el().key("updater-status-chip")
                     .label(label.clone())
                     .h(26.0)
-                    .px(9.0)
-                    .fill(t.bg_surface_raised)
+                    .px(6.0)
                     .center()
                     .child(
                         text(label)
@@ -5694,55 +6042,68 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
     let active_tab = s.layout.selection().active_chat_tab;
 
     let locale = s.catalog.resolved_locale();
-    let tabs = rune::memo("chat-pane-tabs", (active_tab, locale), || {
-        let mut tabs = row().key("chat-pane-tabs").min_w(0.0).items_center();
+    let has_pending_permission = s.chat.has_pending_permissions();
+    let tabs = rune::memo(
+        "chat-pane-tabs",
+        (active_tab, locale, has_pending_permission),
+        || {
+            let mut tabs = row().key("chat-pane-tabs").min_w(0.0).items_center();
 
-        for tab in ChatPaneTab::ALL {
-            let is_selected = active_tab == tab;
-            let tab_label = s.catalog.lookup(tab.label_key());
-            tabs = tabs.child(
-                el().key(tab.element_key())
-                    .role("button")
-                    .label(tab_label.clone())
-                    .focusable(true)
-                    .focus_selected(is_selected)
-                    .h(36.0)
-                    .px(12.0)
-                    .fill(t.bg_canvas)
-                    .hover_fill(t.bg_surface_raised)
-                    // A filled child paints over its parent's border, so each tab draws its own
-                    // share of the header hairline; the selected tab thickens it to amber.
-                    .border_sides(
-                        [0.0, 0.0, if is_selected { 2.0 } else { 1.0 }, 0.0],
-                        if is_selected {
-                            t.accent_amber
-                        } else {
-                            t.border_subtle
-                        },
-                    )
-                    .center()
-                    .motion(Spring::NONE)
-                    .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                        tx.instant();
-                        s.layout.selection_mut().active_chat_tab = tab;
-                    })
-                    .child(
-                        text(tab_label)
-                            .truncate()
-                            .font(DirectionCTheme::sans(
-                                12.0,
-                                if is_selected { 600.0 } else { 500.0 },
-                            ))
-                            .color(if is_selected {
-                                t.text_primary
+            for tab in ChatPaneTab::ALL {
+                let is_selected = active_tab == tab;
+                let has_attention =
+                    has_pending_permission && tab == ChatPaneTab::Chat && !is_selected;
+                let tab_label = s.catalog.lookup(tab.label_key());
+                tabs = tabs.child(
+                    el().key(tab.element_key())
+                        .role("button")
+                        .label(tab_label.clone())
+                        .focusable(true)
+                        .focus_selected(is_selected)
+                        .h(36.0)
+                        .px(12.0)
+                        .fill(t.bg_canvas)
+                        .hover_fill(t.bg_surface_raised)
+                        // A filled child paints over its parent's border, so each tab draws its own
+                        // share of the header hairline; the selected tab thickens it to amber.
+                        .border_sides(
+                            [0.0, 0.0, if is_selected { 2.0 } else { 1.0 }, 0.0],
+                            if is_selected {
+                                t.accent_amber
                             } else {
-                                t.text_secondary
-                            }),
-                    ),
-            );
-        }
-        tabs
-    });
+                                t.border_subtle
+                            },
+                        )
+                        .center()
+                        .motion(Spring::NONE)
+                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                            tx.instant();
+                            s.layout.selection_mut().active_chat_tab = tab;
+                        })
+                        .child(
+                            text(tab_label)
+                                .truncate()
+                                .font(DirectionCTheme::sans(
+                                    12.0,
+                                    if is_selected || has_attention {
+                                        600.0
+                                    } else {
+                                        500.0
+                                    },
+                                ))
+                                .color(if is_selected {
+                                    t.text_primary
+                                } else if has_attention {
+                                    t.accent_amber
+                                } else {
+                                    t.text_secondary
+                                }),
+                        ),
+                );
+            }
+            tabs
+        },
+    );
 
     let show_acp_chat = s.active_mirror.is_some() && active_tab == ChatPaneTab::Chat;
     let show_transcript = s.active_mirror.is_some() && active_tab == ChatPaneTab::Transcript;
@@ -5880,54 +6241,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
         if active_tab == ChatPaneTab::CopyDoc {
             content = content.child(view_copy_doc_editor_pane(s, mirror, overlays));
         } else {
-            // Inspector: the open Project's facts, stated once and plainly.
-            let proj = mirror.project();
-            let mut deliv_args = FluentArgs::new();
-            deliv_args.set("count", proj.deliverables.len() as i64);
-            let deliv_label = s
-                .catalog
-                .lookup_args("stage-deliverables-count", &deliv_args);
-            let mut comp_args = FluentArgs::new();
-            comp_args.set("count", proj.compositions.len() as i64);
-            let comp_label = s
-                .catalog
-                .lookup_args("stage-compositions-count", &comp_args);
-
-            content = content.child(
-                col()
-                    .key("active-project-card")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(
-                        text(proj.title.clone())
-                            .key("active-project-title")
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(15.0, 600.0))
-                            .color(t.text_primary),
-                    )
-                    .child(
-                        text(display_project_path(mirror.project_dir(), s.headless))
-                            .key("active-project-path-box")
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::mono_tabular(11.0, 400.0))
-                            .color(t.text_muted),
-                    )
-                    .child(
-                        text(format!("{deliv_label} · {comp_label}"))
-                            .key("active-mirror-stats")
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate()
-                            .pt(4.0)
-                            .font(DirectionCTheme::sans(12.0, 400.0))
-                            .color(t.text_secondary),
-                    ),
-            );
+            content = content.child(view_inspector_pane(s, mirror));
         }
     } else {
         content = content.child(
@@ -5964,6 +6278,13 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
         .child(header);
     if let Some(badge_row) = badge_row {
         pane = pane.child(badge_row);
+    }
+    if s.active_mirror.is_some()
+        && let Some(perm_banner) = view_global_permission_banner(s, show_acp_chat, |s| {
+            s.layout.selection_mut().active_chat_tab = ChatPaneTab::Chat;
+        })
+    {
+        pane = pane.child(perm_banner);
     }
     pane = pane.child(content);
     if show_acp_chat {
@@ -6037,6 +6358,63 @@ fn view_static_gpu_viewport(
         );
     }
 
+    let mut bar_right = row()
+        .key("canvas-viewport-bar-right")
+        .items_center()
+        .gap(10.0);
+
+    if s.is_canvas_zoomed_or_panned() {
+        let pct = (s.canvas_zoom * 100.0).round() as i64;
+        let reset_label = s.catalog.lookup("viewport-zoom-reset");
+        let reset_tip = s
+            .catalog
+            .lookup("viewport-zoom-reset-tooltip")
+            .replace("Mod+0", &format_shortcut_display("Mod+0"));
+        bar_right = bar_right
+            .child(
+                text(format!("{pct}%"))
+                    .key("canvas-zoom-readout")
+                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .color(t.text_secondary),
+            )
+            .child(
+                el().key("canvas-zoom-reset-btn")
+                    .role("button")
+                    .label(reset_label.clone())
+                    .help(reset_tip)
+                    .focusable(true)
+                    .h(24.0)
+                    .px(6.0)
+                    .hover_fill(t.bg_surface_hover)
+                    .center()
+                    .motion(Spring::NONE)
+                    .on_press(|s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        s.reset_canvas_viewport();
+                    })
+                    .child(
+                        text(reset_label)
+                            .font(DirectionCTheme::sans(11.0, 500.0))
+                            .color(t.text_secondary),
+                    ),
+            );
+    }
+
+    bar_right = bar_right
+        .child(
+            text(page_pos_label)
+                .key("canvas-page-position-pill")
+                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                .color(t.text_secondary),
+        )
+        .child(
+            text(dims_label)
+                .key("canvas-dimensions-pill")
+                .font(DirectionCTheme::mono_tabular(10.5, 400.0))
+                .color(t.text_muted),
+        )
+        .child(safe_zone_btn);
+
     let info_bar = row()
         .key("canvas-viewport-bar")
         .w_full()
@@ -6048,25 +6426,7 @@ fn view_static_gpu_viewport(
         .justify_between()
         .gap(10.0)
         .child(bar_left)
-        .child(
-            row()
-                .key("canvas-viewport-bar-right")
-                .items_center()
-                .gap(10.0)
-                .child(
-                    text(page_pos_label)
-                        .key("canvas-page-position-pill")
-                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                        .color(t.text_secondary),
-                )
-                .child(
-                    text(dims_label)
-                        .key("canvas-dimensions-pill")
-                        .font(DirectionCTheme::mono_tabular(10.5, 400.0))
-                        .color(t.text_muted),
-                )
-                .child(safe_zone_btn),
-        );
+        .child(bar_right);
 
     // Place `El::effect(CANVAS_VIEWPORT_SLOT)` inside `.clip_rounded(0.0)` with 12pt inset
     // padding so Rune exercises its isolated layer path (`origin`, `size`, `format`, `scissor`,
@@ -6081,8 +6441,13 @@ fn view_static_gpu_viewport(
             .min_w(0.0)
             .min_h(116.0)
             .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
-                s.set_static_viewport_rect(rect);
-                tx.live_only();
+                if s.set_static_viewport_rect(rect)
+                    && s.canvas_manipulation.selected_layer_id().is_some()
+                {
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
             })
             .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
                 s.handle_canvas_viewport_drag(d);
@@ -6101,7 +6466,7 @@ fn view_static_gpu_viewport(
             &vp,
         )
     {
-        let [bx, by, bw, bh] = overlay.bounds_slot_local;
+        let [bx, by, bw, bh] = overlay.oriented_rect_slot_local;
         let bounds_label = s.catalog.lookup("canvas-selection-bounds-label");
         viewport_layer = viewport_layer.child(
             el().key(SELECTION_BOUNDS_KEY)
@@ -6109,7 +6474,8 @@ fn view_static_gpu_viewport(
                 .absolute(bx, by)
                 .size(bw.max(2.0), bh.max(2.0))
                 .border(1.5, t.accent_amber)
-                .fill(t.accent_amber_soft),
+                .rotate(overlay.transform.rotation_deg.to_radians())
+                .motion(Spring::NONE),
         );
 
         let half_handle = SELECTION_HANDLE_SIZE * 0.5;
@@ -7228,7 +7594,7 @@ fn view_splitter(s: &ShellState, handle: SplitterHandle, width: f32) -> El {
         } else {
             t.bg_canvas
         })
-        .hover_fill(t.accent_amber_soft)
+        .hover_fill(t.bg_surface_hover)
         .center()
         .on_drag(move |s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
             tx.instant();
@@ -7473,6 +7839,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             .as_ref()
             .is_some_and(|m| !m.project().deliverables.is_empty()),
         s.active_mirror.as_ref().map(|m| m.revision()),
+        updater_top_bar_key(s),
     );
     root = root
         .child(rune::memo("top-chrome-bar", top_bar_key, || {
@@ -7553,10 +7920,18 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
 }
 
 fn on_quit_request(s: &mut ShellState, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
-    if reason == QuitReason::Update && s.export_drawer.has_active_jobs() {
-        s.error_banner = Some(s.catalog.lookup("updater-export-in-progress"));
-        tx.cancel_quit();
-        return QuitResponse::Defer;
+    if reason == QuitReason::Update {
+        if s.export_drawer.has_active_jobs() {
+            s.error_banner = Some(s.catalog.lookup("updater-export-in-progress"));
+            tx.cancel_quit();
+            return QuitResponse::Defer;
+        }
+        s.force_sync_copy_doc_draft_from_input();
+        if s.copy_doc_editor.has_any_dirty_draft() {
+            s.error_banner = Some(s.catalog.lookup("updater-unsaved-copy-doc"));
+            tx.cancel_quit();
+            return QuitResponse::Defer;
+        }
     }
     QuitResponse::Allow
 }

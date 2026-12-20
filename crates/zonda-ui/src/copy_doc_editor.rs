@@ -20,6 +20,7 @@ use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
     zonda_markdown_style, zonda_scroll_bar_style,
 };
+use crate::palette::format_shortcut_display;
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
 
@@ -274,6 +275,9 @@ pub struct LiveCopyGuideMetrics {
     pub missing_cta: bool,
 }
 
+/// Maximum number of per-document unsaved drafts retained in memory when switching docs/deliverables.
+const MAX_STASHED_DRAFTS: usize = 64;
+
 /// Pure, deterministic state machine for the tabbed Markdown Copy Doc editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyDocEditorState {
@@ -282,6 +286,7 @@ pub struct CopyDocEditorState {
     active_copy_doc_path: Option<String>,
     committed_content: String,
     draft_content: String,
+    stashed_drafts: BTreeMap<(String, String), String>,
     dirty: bool,
     external_update: bool,
     selected_platform_id: String,
@@ -305,6 +310,7 @@ impl CopyDocEditorState {
             active_copy_doc_path: None,
             committed_content: String::new(),
             draft_content: String::new(),
+            stashed_drafts: BTreeMap::new(),
             dirty: false,
             external_update: false,
             selected_platform_id: DEFAULT_SELECTED_PLATFORM_ID.to_string(),
@@ -336,6 +342,47 @@ impl CopyDocEditorState {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Returns true if either the active Copy Doc or any stashed Copy Doc has unsaved edits.
+    pub fn has_any_dirty_draft(&self) -> bool {
+        self.dirty || !self.stashed_drafts.is_empty()
+    }
+
+    fn stash_active_draft(&mut self) {
+        let (Some(deliv_id), Some(doc_id)) = (
+            self.active_deliverable_id.as_ref(),
+            self.active_copy_doc_id.as_ref(),
+        ) else {
+            return;
+        };
+        let key = (deliv_id.clone(), doc_id.clone());
+        if self.dirty && self.draft_content != self.committed_content {
+            if self.stashed_drafts.len() >= MAX_STASHED_DRAFTS
+                && !self.stashed_drafts.contains_key(&key)
+                && let Some(oldest) = self.stashed_drafts.keys().next().cloned()
+            {
+                self.stashed_drafts.remove(&oldest);
+            }
+            self.stashed_drafts.insert(key, self.draft_content.clone());
+        } else {
+            self.stashed_drafts.remove(&key);
+        }
+    }
+
+    fn restore_draft_or_committed(
+        &mut self,
+        deliverable_id: &str,
+        copy_doc_id: &str,
+        committed: &str,
+    ) -> (String, bool) {
+        let key = (deliverable_id.to_string(), copy_doc_id.to_string());
+        if let Some(stashed) = self.stashed_drafts.remove(&key)
+            && stashed != committed
+        {
+            return (stashed, true);
+        }
+        (committed.to_string(), false)
     }
 
     pub fn has_external_update(&self) -> bool {
@@ -387,6 +434,7 @@ impl CopyDocEditorState {
         self.active_copy_doc_path = None;
         self.committed_content.clear();
         self.draft_content.clear();
+        self.stashed_drafts.clear();
         self.dirty = false;
         self.external_update = false;
         self.status_notice = None;
@@ -491,14 +539,24 @@ impl CopyDocEditorState {
             || self.active_copy_doc_path.as_deref() != Some(doc.path.as_str());
 
         if target_changed {
+            if force_replace_draft {
+                self.stashed_drafts.clear();
+            } else {
+                self.stash_active_draft();
+            }
+            let (draft, dirty) = if force_replace_draft {
+                (next_committed.clone(), false)
+            } else {
+                self.restore_draft_or_committed(deliverable_id, &doc.id, &next_committed)
+            };
             self.active_deliverable_id = Some(deliverable_id.to_string());
             self.active_copy_doc_id = Some(doc.id.clone());
             self.active_copy_doc_path = Some(doc.path.clone());
-            self.committed_content = next_committed.clone();
-            self.draft_content = next_committed.clone();
-            self.dirty = false;
+            self.committed_content = next_committed;
+            self.draft_content = draft.clone();
+            self.dirty = dirty;
             self.external_update = false;
-            return Some(next_committed);
+            return Some(draft);
         }
 
         let committed_changed = self.committed_content != next_committed;
@@ -554,16 +612,18 @@ impl CopyDocEditorState {
             .cloned()
             .unwrap_or_default();
 
+        self.stash_active_draft();
+        let (draft, dirty) = self.restore_draft_or_committed(deliverable_id, &doc.id, &committed);
         self.active_deliverable_id = Some(deliverable_id.to_string());
         self.active_copy_doc_id = Some(doc.id.clone());
         self.active_copy_doc_path = Some(doc.path.clone());
-        self.committed_content = committed.clone();
-        self.draft_content = committed.clone();
-        self.dirty = false;
+        self.committed_content = committed;
+        self.draft_content = draft.clone();
+        self.dirty = dirty;
         self.external_update = false;
         self.status_notice = None;
         self.error_message = None;
-        Some(committed)
+        Some(draft)
     }
 
     /// Validates the active Copy Doc target and draft body, building an atomic undoable
@@ -1317,7 +1377,9 @@ pub(crate) fn view_copy_doc_editor_pane(
     let can_redo = s.is_daemon_command_enabled("edit.redo");
 
     let save_label = catalog.lookup("copy-doc-save-btn");
-    let save_tooltip = catalog.lookup("copy-doc-save-tooltip");
+    let save_tooltip = catalog
+        .lookup("copy-doc-save-tooltip")
+        .replace("Mod+S", &format_shortcut_display("Mod+S"));
     let revert_label = catalog.lookup("copy-doc-revert-btn");
     let revert_tooltip = catalog.lookup("copy-doc-revert-tooltip");
     let undo_label = catalog.lookup("copy-doc-undo-btn");
@@ -2439,5 +2501,57 @@ mod tests {
         let m4 = cache.get_or_compute(&large_doc, &x_post);
         assert_eq!(m4.hashtag_count, 1);
         assert_eq!(cache.compute_count(), 3);
+    }
+
+    #[test]
+    fn switching_copy_docs_preserves_unsaved_drafts_per_document() {
+        let mirror = sample_mirror_with_docs(vec![
+            (
+                CopyDoc {
+                    id: "doc-1".to_string(),
+                    title: "Hook".to_string(),
+                    path: "docs/hook.md".to_string(),
+                    language: Some("en".to_string()),
+                },
+                "Original hook",
+            ),
+            (
+                CopyDoc {
+                    id: "doc-2".to_string(),
+                    title: "Caption".to_string(),
+                    path: "docs/caption.md".to_string(),
+                    language: Some("en".to_string()),
+                },
+                "Original caption",
+            ),
+        ]);
+
+        let mut editor = CopyDocEditorState::new();
+        assert_eq!(
+            editor.sync_with_mirror(&mirror, Some("deliv-social"), false),
+            Some("Original hook".to_string())
+        );
+        editor.set_draft_content("Unsaved hook draft".to_string());
+        assert!(editor.is_dirty());
+        assert!(editor.has_any_dirty_draft());
+
+        // Switching to doc-2 stashes doc-1's dirty draft instead of discarding it.
+        assert_eq!(
+            editor.select_copy_doc(&mirror, Some("deliv-social"), "doc-2"),
+            Some("Original caption".to_string())
+        );
+        assert!(!editor.is_dirty());
+        assert!(editor.has_any_dirty_draft());
+
+        // Switching back to doc-1 restores its unsaved draft cleanly.
+        assert_eq!(
+            editor.select_copy_doc(&mirror, Some("deliv-social"), "doc-1"),
+            Some("Unsaved hook draft".to_string())
+        );
+        assert!(editor.is_dirty());
+        assert_eq!(editor.draft_content(), "Unsaved hook draft");
+
+        editor.clear_for_project_switch();
+        assert!(!editor.has_any_dirty_draft());
     }
 }

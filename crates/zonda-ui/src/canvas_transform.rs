@@ -4,7 +4,9 @@ use zonda_doc::{
 };
 use zonda_proto::{Command, Transaction};
 
-use crate::viewport::fit_canvas_rect_in_slot;
+use crate::viewport::{
+    MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, fit_canvas_rect_in_slot_with_zoom_and_pan,
+};
 
 /// Minimum allowed absolute layer scale factor along either axis during interactive scaling.
 pub const MIN_LAYER_SCALE: f32 = 0.05;
@@ -148,32 +150,21 @@ impl CanvasViewportTransform {
             return None;
         }
 
-        let base_fit = fit_canvas_rect_in_slot(slot_rect, canvas_width, canvas_height)?;
-        let fitted_rect = if (zoom - 1.0).abs() <= f32::EPSILON && pan_x == 0.0 && pan_y == 0.0 {
-            base_fit
-        } else {
-            let [bx, by, bw, bh] = base_fit;
-            let fit_w = bw * zoom;
-            let fit_h = bh * zoom;
-            if !fit_w.is_finite() || !fit_h.is_finite() || fit_w <= 0.0 || fit_h <= 0.0 {
-                return None;
-            }
-            let center_x = bx + bw * 0.5;
-            let center_y = by + bh * 0.5;
-            let fit_x = center_x - fit_w * 0.5 + pan_x;
-            let fit_y = center_y - fit_h * 0.5 + pan_y;
-            if !fit_x.is_finite() || !fit_y.is_finite() {
-                return None;
-            }
-            [fit_x, fit_y, fit_w, fit_h]
-        };
+        let clamped_zoom = zoom.clamp(MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM);
+        let fitted_rect = fit_canvas_rect_in_slot_with_zoom_and_pan(
+            slot_rect,
+            canvas_width,
+            canvas_height,
+            clamped_zoom,
+            pan,
+        )?;
 
         Some(Self {
             slot_rect,
             fitted_rect,
             canvas_width,
             canvas_height,
-            zoom,
+            zoom: clamped_zoom,
             pan,
             pass_origin,
             scale,
@@ -590,6 +581,7 @@ pub struct SelectedLayerOverlay {
     pub layer_name: String,
     pub transform: Transform2D,
     pub bounds_slot_local: [f32; 4],
+    pub oriented_rect_slot_local: [f32; 4],
     pub handle_centers_slot_local: [(ScaleHandle, [f32; 2]); 4],
 }
 
@@ -610,6 +602,24 @@ pub fn compute_selected_layer_overlay(
     let natural_size = layer_natural_size(project, layer)?;
     let bounds = compute_layer_bounds(natural_size, effective_transform)?;
     let bounds_slot_local = viewport.canvas_rect_to_slot_local(bounds.aabb)?;
+
+    let [nat_w, nat_h] = natural_size;
+    let half_w = 0.5 * f64::from(nat_w) * f64::from(effective_transform.scale_x.abs());
+    let half_h = 0.5 * f64::from(nat_h) * f64::from(effective_transform.scale_y.abs());
+    let cx = f64::from(effective_transform.x);
+    let cy = f64::from(effective_transform.y);
+    let min_x = cx - half_w;
+    let min_y = cy - half_h;
+    let max_x = cx + half_w;
+    let max_y = cy + half_h;
+    let unrotated_canvas_rect = [
+        min_x as f32,
+        min_y as f32,
+        (max_x - min_x) as f32,
+        (max_y - min_y) as f32,
+    ];
+    let oriented_rect_slot_local = viewport.canvas_rect_to_slot_local(unrotated_canvas_rect)?;
+
     let [c_tl, c_tr, c_bl, c_br] = bounds.corners;
     let p_tl = viewport.canvas_to_slot_local(c_tl)?;
     let p_tr = viewport.canvas_to_slot_local(c_tr)?;
@@ -621,6 +631,7 @@ pub fn compute_selected_layer_overlay(
         layer_name: layer.name.clone(),
         transform: effective_transform,
         bounds_slot_local,
+        oriented_rect_slot_local,
         handle_centers_slot_local: [
             (ScaleHandle::TopLeft, p_tl),
             (ScaleHandle::TopRight, p_tr),
@@ -642,11 +653,22 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
         }
         LayerKind::Text {
             text,
-            language: _,
+            language,
             style,
         } => {
             if !style.font_size.is_finite() || style.font_size <= 0.0 {
                 return None;
+            }
+            if let Ok([w, h]) = zonda_render::measure_text_layout_bounds(text, language, style)
+                && w.is_finite()
+                && h.is_finite()
+                && w > 0.0
+                && h > 0.0
+            {
+                if text.trim().is_empty() {
+                    return Some([w.max(1.0), h.max(1.0)]);
+                }
+                return Some([w, h]);
             }
             let font_size = style.font_size;
             let char_advance = font_size * 0.6;
@@ -1056,6 +1078,147 @@ mod tests {
                 "canvas-handle-bottom-left",
                 "canvas-handle-bottom-right",
             ]
+        );
+    }
+
+    #[test]
+    fn selected_layer_overlay_oriented_rect_matches_unrotated_and_stays_compact_when_rotated() {
+        use zonda_doc::{ColorRgba, MediaKind, MediaStorage, SmartMedia};
+
+        let mut project =
+            Project::new("Overlay Test", "2026-01-01T00:00:00Z").expect("valid test project");
+        project.media.insert(
+            "media-box".to_string(),
+            SmartMedia {
+                id: "media-box".to_string(),
+                kind: MediaKind::Image,
+                storage: MediaStorage::CopiedAsset,
+                asset_path: "assets/box.png".to_string(),
+                sha256: "0".repeat(64),
+                size_bytes: 128,
+                width: 100,
+                height: 80,
+                duration: None,
+            },
+        );
+
+        let page = Page {
+            id: "page-1".to_string(),
+            name: "Page 1".to_string(),
+            width: 320,
+            height: 240,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![
+                Layer {
+                    id: "layer-upright".to_string(),
+                    name: "Upright".to_string(),
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: Transform2D {
+                        x: 160.0,
+                        y: 120.0,
+                        scale_x: 1.2,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    content: LayerKind::Image {
+                        media_id: "media-box".to_string(),
+                    },
+                },
+                Layer {
+                    id: "layer-rotated".to_string(),
+                    name: "Rotated".to_string(),
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: Transform2D {
+                        x: 160.0,
+                        y: 120.0,
+                        scale_x: 1.2,
+                        scale_y: 1.0,
+                        rotation_deg: 45.0,
+                    },
+                    content: LayerKind::Image {
+                        media_id: "media-box".to_string(),
+                    },
+                },
+            ],
+        };
+
+        let vp = CanvasViewportTransform::fit([40.0, 20.0, 640.0, 480.0], 320, 240)
+            .expect("viewport transform");
+
+        let upright = compute_selected_layer_overlay(&project, &page, "layer-upright", None, &vp)
+            .expect("upright overlay");
+        assert_eq!(upright.oriented_rect_slot_local, upright.bounds_slot_local);
+
+        let rotated = compute_selected_layer_overlay(&project, &page, "layer-rotated", None, &vp)
+            .expect("rotated overlay");
+        let [ox, oy, ow, oh] = rotated.oriented_rect_slot_local;
+        let [_, _, aabb_w, aabb_h] = rotated.bounds_slot_local;
+        let expected_center = vp
+            .canvas_to_slot_local([160.0, 120.0])
+            .expect("rotated center");
+        let expected_w = 100.0 * 1.2 * (vp.fitted_rect[2] / vp.canvas_width as f32);
+        let expected_h = 80.0 * 1.0 * (vp.fitted_rect[3] / vp.canvas_height as f32);
+
+        assert!((ow - expected_w).abs() < 1e-4);
+        assert!((oh - expected_h).abs() < 1e-4);
+        assert!(((ox + 0.5 * ow) - expected_center[0]).abs() < 1e-4);
+        assert!(((oy + 0.5 * oh) - expected_center[1]).abs() < 1e-4);
+        assert!(
+            ow < aabb_w && oh < aabb_h,
+            "oriented rect ({ow}x{oh}) must stay smaller than 45-deg expanded AABB ({aabb_w}x{aabb_h})"
+        );
+    }
+
+    #[test]
+    fn text_layer_natural_size_uses_parley_glyph_metrics() {
+        use zonda_doc::{ColorRgba, TextAlignment, TextStyle};
+
+        let project =
+            Project::new("Text Metrics Test", "2026-01-01T00:00:00Z").expect("valid test project");
+        let style = TextStyle {
+            font_family: "sans-serif".to_string(),
+            font_size: 48.0,
+            font_weight: 400,
+            color: ColorRgba::from_u8(255, 255, 255, 255),
+            alignment: TextAlignment::Left,
+            max_width: None,
+        };
+        let make_text_layer = |id: &str, text: &str| Layer {
+            id: id.to_string(),
+            name: id.to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 100.0,
+                y: 100.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: text.to_string(),
+                language: "en".to_string(),
+                style: style.clone(),
+            },
+        };
+
+        let narrow = make_text_layer("narrow", "iiiiii");
+        let wide = make_text_layer("wide", "WWWWWW");
+
+        let [narrow_w, narrow_h] =
+            layer_natural_size(&project, &narrow).expect("narrow text natural size");
+        let [wide_w, wide_h] = layer_natural_size(&project, &wide).expect("wide text natural size");
+
+        assert!(narrow_w > 0.0 && narrow_h > 0.0);
+        assert!(wide_w > 0.0 && wide_h > 0.0);
+        assert!(
+            wide_w > narrow_w * 2.0,
+            "Parley metrics must measure wide glyphs ({wide_w}) significantly wider than narrow glyphs ({narrow_w}) at equal char count"
         );
     }
 }
