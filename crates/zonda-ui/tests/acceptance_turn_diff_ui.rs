@@ -362,8 +362,8 @@ fn turn_compare_state_split_wipe_zoom_pan_alignment_and_dismiss() {
         "viewport-compare-mode-label"
     );
     assert!((DEFAULT_SPLIT_POSITION - 0.5).abs() < 1e-6);
-    assert!(MIN_SPLIT_POSITION > 0.0 && MIN_SPLIT_POSITION < DEFAULT_SPLIT_POSITION);
-    assert!(MAX_SPLIT_POSITION < 1.0 && MAX_SPLIT_POSITION > DEFAULT_SPLIT_POSITION);
+    const { assert!(MIN_SPLIT_POSITION > 0.0 && MIN_SPLIT_POSITION < DEFAULT_SPLIT_POSITION) };
+    const { assert!(MAX_SPLIT_POSITION < 1.0 && MAX_SPLIT_POSITION > DEFAULT_SPLIT_POSITION) };
 
     let mut state = TurnCompareState::new();
     assert!(!state.is_active());
