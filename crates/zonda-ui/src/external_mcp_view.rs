@@ -1,35 +1,23 @@
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, Spring, Tx, col, el, row, text};
-use rune_kit_core::{Button, CalloutVariant, ControlSize, ListRow, ScrollBar, TextInput};
+use rune::{El, Key, KeyEvent, ScrollSpec, Spring, Tx, col, el, row, text};
+use rune_kit_core::{CalloutVariant, ControlSize, ListRow, ScrollBar, TextInput};
 
 use crate::external_mcp::{
     EXTERNAL_MCP_ADD_BTN_KEY, EXTERNAL_MCP_ARGS_INPUT_KEY, EXTERNAL_MCP_CLOSE_BTN_KEY,
     EXTERNAL_MCP_DRAWER_KEY, EXTERNAL_MCP_ENDPOINT_INPUT_KEY, EXTERNAL_MCP_LIST_KEY,
-    EXTERNAL_MCP_NAME_INPUT_KEY, EXTERNAL_MCP_SECRET_KEY_INPUT_KEY,
-    EXTERNAL_MCP_SECRET_VALUE_INPUT_KEY, EXTERNAL_MCP_TRANSPORT_HTTP_BTN_KEY,
-    EXTERNAL_MCP_TRANSPORT_STDIO_BTN_KEY, ExternalMcpTransportKind, build_external_mcp_row_view,
+    EXTERNAL_MCP_LOOPBACK_BTN_KEY, EXTERNAL_MCP_NAME_INPUT_KEY,
+    EXTERNAL_MCP_SECRET_KEY_INPUT_KEY, EXTERNAL_MCP_SECRET_VALUE_INPUT_KEY,
+    EXTERNAL_MCP_TRANSPORT_HTTP_BTN_KEY, EXTERNAL_MCP_TRANSPORT_STDIO_BTN_KEY,
+    ExternalMcpTransportKind, build_external_mcp_row_view, external_mcp_edit_key,
     external_mcp_remove_key, external_mcp_row_key, external_mcp_toggle_key,
 };
 use crate::kit::{
-    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
-    zonda_scroll_bar_style,
+    ellipsize_button, zonda_button_primary, zonda_button_quiet, zonda_button_secondary,
+    zonda_callout_banner, zonda_scroll_bar_style,
 };
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
 
 const DRAWER_WIDTH: f32 = 440.0;
-
-fn ellipsize_button(button: Button, label: String, color: Option<Color>) -> Button {
-    button.label_with(move |font, ink| {
-        text(label)
-            .min_w(0.0)
-            .truncate()
-            .font(font)
-            .color(match color {
-                Some(color) => color,
-                None => ink,
-            })
-    })
-}
 
 /// Returns true when `ev` is `Ctrl+,` / `Cmd+,` (External MCP Settings toggle shortcut).
 pub(crate) fn is_external_mcp_shortcut(ev: &KeyEvent) -> bool {
@@ -294,6 +282,7 @@ fn view_add_server_form(s: &ShellState) -> El {
         .height(26.0)
         .width(None)
         .plain()
+        .secure()
         .on_edit(|s: &mut ShellState| &mut s.external_mcp_secret_value_input)
         .build(&s.kit)
         .key(EXTERNAL_MCP_SECRET_VALUE_INPUT_KEY)
@@ -349,6 +338,40 @@ fn view_add_server_form(s: &ShellState) -> El {
         .child(view_labeled_input(s, name_label, name_input))
         .child(view_labeled_input(s, endpoint_label, endpoint_input));
 
+    if kind == ExternalMcpTransportKind::Http {
+        let loopback_allowed = s.external_mcp.allow_insecure_loopback();
+        let loopback_label = s.catalog.lookup("external-mcp-loopback-label");
+        let loopback_btn = ellipsize_button(
+            if loopback_allowed {
+                zonda_button_secondary(loopback_label.clone(), &s.kit)
+            } else {
+                zonda_button_quiet(loopback_label.clone(), &s.kit)
+            },
+            loopback_label,
+            Some(if loopback_allowed {
+                t.accent_amber
+            } else {
+                t.text_secondary
+            }),
+        )
+        .control_size(ControlSize::Regular)
+        .pressed(loopback_allowed)
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            let next = !s.external_mcp.allow_insecure_loopback();
+            s.external_mcp.set_allow_insecure_loopback(next);
+        })
+        .build(&s.kit)
+        .key(EXTERNAL_MCP_LOOPBACK_BTN_KEY);
+        form_col = form_col.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .child(loopback_btn),
+        );
+    }
+
     if kind == ExternalMcpTransportKind::Stdio {
         let args_input = TextInput::new(&s.external_mcp_args_input)
             .label(args_label.clone())
@@ -399,22 +422,50 @@ fn view_servers_list(s: &ShellState) -> El {
         return list;
     }
 
+    let can_submit = s.is_daemon_connected() && !s.external_mcp.is_busy();
+    let edit_label = s.catalog.lookup("external-mcp-edit-btn");
+
     for entry in servers {
         let row_view = build_external_mcp_row_view(&s.catalog, entry);
         let row_key = external_mcp_row_key(&entry.name);
+        let edit_key = external_mcp_edit_key(&entry.name);
         let toggle_key = external_mcp_toggle_key(&entry.name);
         let remove_key = external_mcp_remove_key(&entry.name);
 
+        let entry_for_edit = entry.clone();
+        let edit_btn = ellipsize_button(
+            zonda_button_quiet(edit_label.clone(), &s.kit).disabled(!can_submit),
+            edit_label.clone(),
+            Some(if can_submit {
+                t.text_secondary
+            } else {
+                t.text_muted
+            }),
+        )
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            if can_submit {
+                tx.instant();
+                s.begin_edit_external_mcp_server(&entry_for_edit);
+            }
+        })
+        .build(&s.kit)
+        .key(edit_key);
+
         let toggle_name = entry.name.clone();
         let next_enabled = !entry.enabled;
+        let toggle_base = if entry.enabled {
+            zonda_button_secondary(row_view.toggle_label.clone(), &s.kit)
+        } else {
+            zonda_button_quiet(row_view.toggle_label.clone(), &s.kit)
+        }
+        .disabled(!can_submit);
         let toggle_btn = ellipsize_button(
-            if entry.enabled {
-                zonda_button_secondary(row_view.toggle_label.clone(), &s.kit)
-            } else {
-                zonda_button_quiet(row_view.toggle_label.clone(), &s.kit)
-            },
+            toggle_base,
             row_view.toggle_label.clone(),
-            Some(if entry.enabled {
+            Some(if !can_submit {
+                t.text_muted
+            } else if entry.enabled {
                 t.status_ok
             } else {
                 t.text_muted
@@ -423,22 +474,30 @@ fn view_servers_list(s: &ShellState) -> El {
         .control_size(ControlSize::Regular)
         .pressed(entry.enabled)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            tx.instant();
-            s.trigger_toggle_external_mcp_server(toggle_name.clone(), next_enabled);
+            if can_submit {
+                tx.instant();
+                s.trigger_toggle_external_mcp_server(toggle_name.clone(), next_enabled);
+            }
         })
         .build(&s.kit)
         .key(toggle_key);
 
         let remove_name = entry.name.clone();
         let remove_btn = ellipsize_button(
-            zonda_button_quiet(row_view.remove_label.clone(), &s.kit),
+            zonda_button_quiet(row_view.remove_label.clone(), &s.kit).disabled(!can_submit),
             row_view.remove_label.clone(),
-            Some(t.status_error),
+            Some(if can_submit {
+                t.status_error
+            } else {
+                t.text_muted
+            }),
         )
         .control_size(ControlSize::Regular)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-            tx.instant();
-            s.trigger_delete_external_mcp_server(remove_name.clone());
+            if can_submit {
+                tx.instant();
+                s.trigger_delete_external_mcp_server(remove_name.clone());
+            }
         })
         .build(&s.kit)
         .key(remove_key);
@@ -490,6 +549,7 @@ fn view_servers_list(s: &ShellState) -> El {
         let actions = row()
             .items_center()
             .gap(4.0)
+            .child(edit_btn)
             .child(toggle_btn)
             .child(remove_btn);
 

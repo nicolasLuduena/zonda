@@ -21,6 +21,7 @@ pub const EXTERNAL_MCP_ENDPOINT_INPUT_KEY: &str = "external-mcp-endpoint-input";
 pub const EXTERNAL_MCP_ARGS_INPUT_KEY: &str = "external-mcp-args-input";
 pub const EXTERNAL_MCP_SECRET_KEY_INPUT_KEY: &str = "external-mcp-secret-key-input";
 pub const EXTERNAL_MCP_SECRET_VALUE_INPUT_KEY: &str = "external-mcp-secret-value-input";
+pub const EXTERNAL_MCP_LOOPBACK_BTN_KEY: &str = "external-mcp-loopback-btn";
 pub const EXTERNAL_MCP_ADD_BTN_KEY: &str = "external-mcp-add-btn";
 pub const EXTERNAL_MCP_LIST_KEY: &str = "external-mcp-list";
 
@@ -28,7 +29,7 @@ fn default_enabled_true() -> bool {
     true
 }
 
-/// Wire transport mirror for `zondad`'s `/v1/external-mcp*` API (ADR-0001: zero `zonda-acp` dependency).
+/// Wire transport mirror for `zondad`'s `/v1/external-mcp*` API (strictly zero `zonda-acp` dependency).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExternalMcpTransport {
@@ -169,11 +170,15 @@ pub fn build_external_mcp_row_view(
 }
 
 /// Sanitizes a server name into a stable lowercase Rune element key segment.
+///
+/// Preserves `.`, `-`, and `_` so distinct valid server names such as `my.server` and `my-server`
+/// never collide on the same Rune element key.
 pub fn sanitize_external_mcp_key_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '-' | '_') {
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '-' | '_' | '.')
+        {
             out.push(lower);
         } else {
             out.push('-');
@@ -189,6 +194,14 @@ pub fn sanitize_external_mcp_key_segment(raw: &str) -> String {
 /// Stable Rune element key for a configured External MCP Server row.
 pub fn external_mcp_row_key(name: &str) -> String {
     format!("external-mcp-row-{}", sanitize_external_mcp_key_segment(name))
+}
+
+/// Stable Rune element key for a configured External MCP Server edit button.
+pub fn external_mcp_edit_key(name: &str) -> String {
+    format!(
+        "external-mcp-edit-{}",
+        sanitize_external_mcp_key_segment(name)
+    )
 }
 
 /// Stable Rune element key for a configured External MCP Server enable/disable toggle button.
@@ -353,5 +366,32 @@ mod acp_http_headers {
             }
         }
         Ok(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_key_segment_preserves_dot_to_avoid_sibling_key_collisions() {
+        assert_ne!(
+            external_mcp_row_key("my.server"),
+            external_mcp_row_key("my-server")
+        );
+        assert_ne!(
+            external_mcp_toggle_key("my.server"),
+            external_mcp_toggle_key("my-server")
+        );
+        assert_ne!(
+            external_mcp_edit_key("my.server"),
+            external_mcp_edit_key("my-server")
+        );
+        assert_ne!(
+            external_mcp_remove_key("my.server"),
+            external_mcp_remove_key("my-server")
+        );
+        assert_eq!(external_mcp_row_key("my.server"), "external-mcp-row-my.server");
+        assert_eq!(external_mcp_row_key("my-server"), "external-mcp-row-my-server");
     }
 }

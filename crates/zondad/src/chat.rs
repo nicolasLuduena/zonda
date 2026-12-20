@@ -149,6 +149,9 @@ impl ChatManager {
                 .collect()
         };
         for ((canonical_project, thread_id), runtime) in entries {
+            let Ok(_start_guard) = runtime.turn_start_lock.try_lock() else {
+                continue;
+            };
             if has_active_turn(&runtime).await {
                 continue;
             }
@@ -1352,10 +1355,50 @@ fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
     if secrets.is_empty() || text.is_empty() {
         return;
     }
-    for secret in secrets {
-        if !secret.is_empty() && text.contains(secret.as_str()) {
-            *text = text.replace(secret.as_str(), REDACTED_VALUE);
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some(haystack) = text.get(cursor..) else {
+            break;
+        };
+        let mut best: Option<(usize, usize)> = None;
+        for secret in secrets {
+            if secret.is_empty() {
+                continue;
+            }
+            if let Some(rel_pos) = haystack.find(secret.as_str()) {
+                let replace_better = match best {
+                    None => true,
+                    Some((best_pos, best_len)) => {
+                        rel_pos < best_pos || (rel_pos == best_pos && secret.len() > best_len)
+                    }
+                };
+                if replace_better {
+                    best = Some((rel_pos, secret.len()));
+                }
+            }
         }
+        let Some((rel_pos, match_len)) = best else {
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(haystack);
+            }
+            break;
+        };
+        let buf = out.get_or_insert_with(|| {
+            let mut s = String::with_capacity(text.len());
+            if let Some(prefix) = text.get(..cursor) {
+                s.push_str(prefix);
+            }
+            s
+        });
+        if let Some(before) = haystack.get(..rel_pos) {
+            buf.push_str(before);
+        }
+        buf.push_str(REDACTED_VALUE);
+        cursor = cursor.saturating_add(rel_pos).saturating_add(match_len);
+    }
+    if let Some(replaced) = out {
+        *text = replaced;
     }
 }
 
@@ -1368,8 +1411,11 @@ fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
             }
         }
         serde_json::Value::Object(map) => {
-            for v in map.values_mut() {
-                scrub_json_value_secrets(v, secrets);
+            let old = std::mem::take(map);
+            for (mut k, mut v) in old {
+                scrub_string_secrets(&mut k, secrets);
+                scrub_json_value_secrets(&mut v, secrets);
+                map.insert(k, v);
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
@@ -1388,13 +1434,55 @@ fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
         scrub_string_secrets(err, secrets);
     }
     for step in &mut turn.steps {
+        scrub_string_secrets(&mut step.tool_call_id, secrets);
         scrub_string_secrets(&mut step.title, secrets);
+        if let Some(kind) = step.kind.as_mut() {
+            scrub_string_secrets(kind, secrets);
+        }
         if let Some(raw_in) = step.raw_input.as_mut() {
             scrub_json_value_secrets(raw_in, secrets);
         }
         if let Some(raw_out) = step.raw_output.as_mut() {
             scrub_json_value_secrets(raw_out, secrets);
         }
+    }
+}
+
+fn scrub_non_message_agent_event(event: AgentEvent, secrets: &[String]) -> AgentEvent {
+    if secrets.is_empty() {
+        return event;
+    }
+    match event {
+        AgentEvent::ThoughtChunk { mut text } => {
+            scrub_string_secrets(&mut text, secrets);
+            AgentEvent::ThoughtChunk { text }
+        }
+        AgentEvent::ToolCall(mut step) => {
+            scrub_string_secrets(&mut step.tool_call_id, secrets);
+            scrub_string_secrets(&mut step.title, secrets);
+            if let Some(kind) = step.kind.as_mut() {
+                scrub_string_secrets(kind, secrets);
+            }
+            if let Some(raw_in) = step.raw_input.as_mut() {
+                scrub_json_value_secrets(raw_in, secrets);
+            }
+            AgentEvent::ToolCall(step)
+        }
+        AgentEvent::ToolCallUpdate(mut upd) => {
+            scrub_string_secrets(&mut upd.tool_call_id, secrets);
+            if let Some(title) = upd.title.as_mut() {
+                scrub_string_secrets(title, secrets);
+            }
+            if let Some(raw_out) = upd.raw_output.as_mut() {
+                scrub_json_value_secrets(raw_out, secrets);
+            }
+            AgentEvent::ToolCallUpdate(upd)
+        }
+        AgentEvent::TurnFailed { mut error } => {
+            scrub_string_secrets(&mut error, secrets);
+            AgentEvent::TurnFailed { error }
+        }
+        other => other,
     }
 }
 
@@ -1898,7 +1986,7 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event,
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                 }
                 AgentEvent::ToolCall(step) => {
@@ -1944,7 +2032,7 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event,
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                 }
                 AgentEvent::ToolCallUpdate(upd) => {
@@ -2028,7 +2116,7 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event,
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                 }
                 AgentEvent::ConfigOptionsUpdated { .. } | AgentEvent::CurrentModeUpdated { .. } => {
@@ -2210,7 +2298,7 @@ async fn drive_turn_stream(
             thread_id,
             turn_id,
             sequence,
-            event: final_ev,
+            event: scrub_non_message_agent_event(final_ev, &external_mcp_secrets),
         });
     }
 }
@@ -2240,4 +2328,81 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
         end = end.saturating_sub(1);
     }
     s.truncate(end);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scrub_string_secrets_is_single_pass_and_never_corrupts_redacted_marker() {
+        let secrets = vec![
+            "super-secret-token".to_string(),
+            "ED".to_string(),
+            "ACT".to_string(),
+            "E".to_string(),
+        ];
+        let mut text = "header=super-secret-token tail=ED-ok".to_string();
+        scrub_string_secrets(&mut text, &secrets);
+        assert_eq!(text, "header=[REDACTED] tail=[REDACTED]-ok");
+    }
+
+    #[test]
+    fn scrub_json_value_secrets_redacts_object_keys_and_nested_values() {
+        let secrets = vec!["tok-999".to_string()];
+        let mut val = json!({
+            "key-tok-999": ["ok", "bearer tok-999"],
+            "nested": {
+                "tok-999": "clean"
+            }
+        });
+        scrub_json_value_secrets(&mut val, &secrets);
+        let serialized = serde_json::to_string(&val).expect("serialize");
+        assert!(!serialized.contains("tok-999"));
+        assert!(val.get("key-[REDACTED]").is_some());
+        assert!(val["nested"].get("[REDACTED]").is_some());
+    }
+
+    #[test]
+    fn scrub_turn_and_non_message_events_redact_tool_metadata_and_errors() {
+        let secrets = vec!["api-secret-xyz".to_string()];
+        let mut turn = ChatTurn {
+            turn_id: "t1".to_string(),
+            turn_index: 0,
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+            assistant_text: "echo api-secret-xyz".to_string(),
+            thought_text: Some("thinking api-secret-xyz".to_string()),
+            status: TurnStatus::Failed,
+            stop_reason: Some(StopReason::Error),
+            error: Some("failed with api-secret-xyz".to_string()),
+            steps: vec![ToolCallRecord {
+                tool_call_id: "call-api-secret-xyz".to_string(),
+                title: "title api-secret-xyz".to_string(),
+                kind: Some("kind-api-secret-xyz".to_string()),
+                status: ToolCallStatus::Failed,
+                raw_input: Some(json!({"api-secret-xyz": "api-secret-xyz"})),
+                raw_output: Some(json!({"out": "api-secret-xyz"})),
+            }],
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: Some("2026-12-20T00:00:01Z".to_string()),
+        };
+        scrub_turn_secrets(&mut turn, &secrets);
+        let dumped = serde_json::to_string(&turn).expect("serialize turn");
+        assert!(!dumped.contains("api-secret-xyz"));
+        assert_eq!(turn.steps[0].tool_call_id, "call-[REDACTED]");
+        assert_eq!(turn.steps[0].kind.as_deref(), Some("kind-[REDACTED]"));
+
+        let failed = scrub_non_message_agent_event(
+            AgentEvent::TurnFailed {
+                error: "err api-secret-xyz".to_string(),
+            },
+            &secrets,
+        );
+        match failed {
+            AgentEvent::TurnFailed { error } => assert_eq!(error, "err [REDACTED]"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

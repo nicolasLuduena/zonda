@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zonda_proto::{DocumentDiff, Transaction};
 
-use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
 use crate::external_mcp::{
     is_shell_interpreter, validate_https_url, validate_loopback_http_url_str,
+    validate_stdio_command_no_traversal,
 };
 use crate::profile::{McpServerConfig, McpTransport};
 
@@ -1438,8 +1438,13 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
                     field: "mcp_server.url",
                     reason,
                 })?;
-            } else {
+            } else if url.starts_with("http://") {
                 validate_loopback_http_url(url)?;
+            } else {
+                return Err(AcpError::InvalidProfile {
+                    field: "mcp_server.url",
+                    reason: "MCP HTTP URL must use `https://` or loopback `http://`",
+                });
             }
             for (k, v) in headers {
                 if k.trim().is_empty()
@@ -1461,17 +1466,20 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
             Ok(())
         }
         McpTransport::Stdio { command, args, env } => {
-            if command.trim().is_empty() || command.contains('\0') {
+            if command.trim().is_empty()
+                || command.contains('\0')
+                || command.chars().any(char::is_control)
+            {
                 return Err(AcpError::InvalidProfile {
                     field: "mcp_server.command",
-                    reason: "stdio MCP command cannot be empty or contain NUL bytes",
+                    reason: "stdio MCP command cannot be empty or contain control/NUL characters",
                 });
             }
-            validate_no_traversal(Path::new(command))?;
+            validate_stdio_command_no_traversal(command)?;
             if is_shell_interpreter(command) {
                 return Err(AcpError::InvalidProfile {
                     field: "mcp_server.command",
-                    reason: "shell interpreters are forbidden for stdio MCP commands",
+                    reason: "shell interpreters and command wrappers are forbidden for stdio MCP commands",
                 });
             }
             for arg in args {

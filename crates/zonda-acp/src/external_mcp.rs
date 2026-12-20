@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bounds::{validate_json_depth, validate_no_traversal};
+use crate::bounds::{random_hex, read_bounded_file, validate_json_depth, validate_no_traversal};
 use crate::error::AcpError;
 use crate::host::{ZONDA_MCP_SERVER_NAME, validate_mcp_server_config};
 use crate::profile::{McpServerConfig, McpTransport};
@@ -29,6 +30,9 @@ const MAX_EXTERNAL_MCP_HEADERS: usize = 64;
 const MAX_EXTERNAL_MCP_ARGS: usize = 128;
 const MAX_EXTERNAL_MCP_ENV_VARS: usize = 128;
 const MAX_SECRET_REF_KEY_BYTES: usize = 128;
+const MAX_SECRET_REFS_PER_VALUE: usize = 8;
+const MAX_SECRET_REFS_PER_SERVER: usize = 64;
+const MAX_RESOLVED_VALUE_BYTES: usize = 16 * 1024;
 const MAX_USER_SECRET_STORE_BYTES: usize = 256 * 1024;
 const USER_SECRET_STORE_FILE_NAME: &str = "secrets.json";
 
@@ -113,8 +117,9 @@ pub struct RedactedExternalMcpServer {
 }
 
 impl ExternalMcpServer {
-    /// Validates server name, transport security rules (HTTPS default, no shell interpreters,
-    /// no traversal/NUL/CRLF injection), and symbolic secret reference syntax.
+    /// Validates server name, transport security rules (HTTPS default, no shell interpreters or
+    /// command wrappers, no traversal/NUL/CRLF injection), and symbolic secret reference syntax
+    /// and expansion count bounds.
     pub fn validate(&self) -> Result<(), AcpError> {
         let Self {
             name,
@@ -124,6 +129,8 @@ impl ExternalMcpServer {
         } = self;
 
         validate_external_mcp_name(name)?;
+
+        let mut total_secret_refs: usize = 0;
 
         match transport {
             McpTransport::Http { url, headers } => {
@@ -154,7 +161,16 @@ impl ExternalMcpServer {
                                 .to_string(),
                         });
                     }
-                    validate_secret_references(v, "headers")?;
+                    let count = validate_secret_references(v, "headers")?;
+                    total_secret_refs = total_secret_refs.saturating_add(count);
+                    if total_secret_refs > MAX_SECRET_REFS_PER_SERVER {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "headers",
+                            reason: format!(
+                                "too many secret references in server config (max {MAX_SECRET_REFS_PER_SERVER})"
+                            ),
+                        });
+                    }
                 }
             }
             McpTransport::Stdio { command, args, env } => {
@@ -172,7 +188,7 @@ impl ExternalMcpServer {
                 if is_shell_interpreter(command) {
                     return Err(AcpError::InvalidExternalMcp {
                         field: "command",
-                        reason: "shell interpreters are forbidden for External MCP stdio commands"
+                        reason: "shell interpreters and command wrappers are forbidden for External MCP stdio commands"
                             .to_string(),
                     });
                 }
@@ -219,7 +235,16 @@ impl ExternalMcpServer {
                             reason: "stdio env value cannot contain NUL bytes".to_string(),
                         });
                     }
-                    validate_secret_references(v, "env")?;
+                    let count = validate_secret_references(v, "env")?;
+                    total_secret_refs = total_secret_refs.saturating_add(count);
+                    if total_secret_refs > MAX_SECRET_REFS_PER_SERVER {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "env",
+                            reason: format!(
+                                "too many secret references in server config (max {MAX_SECRET_REFS_PER_SERVER})"
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -266,8 +291,9 @@ impl ExternalMcpServer {
     }
 
     /// Resolves `${env:VAR}` and `${secret:KEY}` references strictly in memory, returning both
-    /// the validated [`McpServerConfig`] and the non-empty secret/sensitive values that must be
-    /// scrubbed from persisted chat logs and diagnostics.
+    /// the validated [`McpServerConfig`] and the deduplicated set of secret/credential values
+    /// that must be scrubbed from persisted chat logs and diagnostics (without over-scrubbing
+    /// benign non-secret flags such as `NO_COLOR=1` or `CI=true`).
     pub fn resolve_to_mcp_config_with_secrets<F>(
         &self,
         mut lookup: F,
@@ -277,12 +303,12 @@ impl ExternalMcpServer {
     {
         self.validate()?;
 
-        let mut sensitive_values = Vec::new();
+        let mut sensitive_values = BTreeSet::new();
         let resolved_transport = match &self.transport {
             McpTransport::Http { url, headers } => {
                 let mut resolved_headers = BTreeMap::new();
                 for (k, raw_v) in headers {
-                    let resolved = resolve_secret_references(
+                    let (resolved, had_refs) = resolve_secret_references(
                         &self.name,
                         raw_v,
                         "headers",
@@ -296,8 +322,8 @@ impl ExternalMcpServer {
                                 .to_string(),
                         });
                     }
-                    if !resolved.is_empty() {
-                        sensitive_values.push(resolved.clone());
+                    if should_collect_resolved_value(k, &resolved, had_refs) {
+                        sensitive_values.insert(resolved.clone());
                     }
                     resolved_headers.insert(k.clone(), resolved);
                 }
@@ -309,7 +335,7 @@ impl ExternalMcpServer {
             McpTransport::Stdio { command, args, env } => {
                 let mut resolved_env = BTreeMap::new();
                 for (k, raw_v) in env {
-                    let resolved = resolve_secret_references(
+                    let (resolved, had_refs) = resolve_secret_references(
                         &self.name,
                         raw_v,
                         "env",
@@ -322,8 +348,8 @@ impl ExternalMcpServer {
                             reason: "resolved stdio env value cannot contain NUL bytes".to_string(),
                         });
                     }
-                    if !resolved.is_empty() {
-                        sensitive_values.push(resolved.clone());
+                    if should_collect_resolved_value(k, &resolved, had_refs) {
+                        sensitive_values.insert(resolved.clone());
                     }
                     resolved_env.insert(k.clone(), resolved);
                 }
@@ -340,8 +366,53 @@ impl ExternalMcpServer {
             transport: resolved_transport,
         };
         validate_mcp_server_config(&cfg)?;
-        Ok((cfg, sensitive_values))
+        Ok((cfg, sensitive_values.into_iter().collect()))
     }
+}
+
+fn should_collect_resolved_value(field_key: &str, resolved: &str, had_refs: bool) -> bool {
+    if resolved.len() < 4 {
+        return false;
+    }
+    if had_refs {
+        return true;
+    }
+    is_sensitive_field_name(field_key) || looks_like_credential_literal(resolved)
+}
+
+fn is_sensitive_field_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "auth",
+        "token",
+        "secret",
+        "key",
+        "pass",
+        "pwd",
+        "cred",
+        "cookie",
+        "private",
+        "bearer",
+        "jwt",
+        "oauth",
+        "signature",
+        "sig",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn looks_like_credential_literal(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("bearer ")
+        || lower.starts_with("basic ")
+        || lower.starts_with("token ")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("glpat-")
+        || trimmed.starts_with("xox")
 }
 
 /// User-scoped registry of External MCP Servers persisted atomically with `0600` permissions
@@ -475,7 +546,7 @@ impl ExternalMcpRegistry {
             });
         }
 
-        let bytes = read_bounded_bytes(&canonical_file, limits.max_bytes)?;
+        let bytes = read_bounded_file(&canonical_file, limits.max_bytes)?;
         validate_json_depth(&bytes, limits.max_depth)?;
         let text =
             std::str::from_utf8(&bytes).map_err(|source| AcpError::InvalidUtf8 { source })?;
@@ -486,7 +557,7 @@ impl ExternalMcpRegistry {
     }
 
     /// Atomically persists the registry to `<config_dir>/external-mcp.json` with `0600`
-    /// permissions on Unix (creating missing `config_dir` with `0700` permissions on Unix).
+    /// permissions on Unix and enforces `0700` permissions on `config_dir` on Unix.
     pub fn save(&self, config_dir: &Path) -> Result<PathBuf, AcpError> {
         validate_no_traversal(config_dir)?;
         self.validate()?;
@@ -499,8 +570,7 @@ impl ExternalMcpRegistry {
             });
         }
 
-        let created_dir = !config_dir.exists();
-        if created_dir {
+        if !config_dir.exists() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -531,7 +601,7 @@ impl ExternalMcpRegistry {
         }
 
         #[cfg(unix)]
-        if created_dir {
+        {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&canonical_cfg, fs::Permissions::from_mode(0o700)).map_err(
                 |source| AcpError::Io {
@@ -561,14 +631,10 @@ impl ExternalMcpRegistry {
             });
         }
 
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|err| AcpError::RandomFailure {
-            reason: err.to_string(),
-        })?;
+        let nonce = random_hex(8)?;
         let tmp_name = format!(
-            ".{EXTERNAL_MCP_FILE_NAME}.{}.{}.tmp",
+            ".{EXTERNAL_MCP_FILE_NAME}.{}.{nonce}.tmp",
             std::process::id(),
-            encode_hex_lower(&nonce)
         );
         let tmp_path = canonical_cfg.join(tmp_name);
 
@@ -700,7 +766,8 @@ impl ExternalMcpRegistry {
     }
 
     /// Resolves all enabled servers into validated wire [`McpServerConfig`] entries alongside
-    /// every sensitive/resolved string value that must be scrubbed from persisted chat logs.
+    /// every deduplicated sensitive/resolved string value that must be scrubbed from persisted
+    /// chat logs.
     pub fn resolve_enabled_servers_with_secrets<F>(
         &self,
         mut lookup: F,
@@ -710,22 +777,28 @@ impl ExternalMcpRegistry {
     {
         self.validate()?;
         let mut configs = Vec::new();
-        let mut sensitive_values = Vec::new();
+        let mut sensitive_values = BTreeSet::new();
         for server in self.servers.iter().filter(|s| s.enabled) {
             let (cfg, secrets) = server.resolve_to_mcp_config_with_secrets(&mut lookup)?;
             configs.push(cfg);
             sensitive_values.extend(secrets);
         }
-        Ok((configs, sensitive_values))
+        Ok((configs, sensitive_values.into_iter().collect()))
     }
 }
 
 /// Reads an optional user-scoped secret store map (`<config_dir>/secrets.json`) when present,
-/// enforcing traversal, symlink, size, and depth bounds (and `0600` mode check on Unix).
+/// enforcing traversal, symlink (both `config_dir` and `secrets.json`), size, and depth bounds
+/// (and `0600` mode check on Unix).
 ///
-/// Missing files return an empty map so `${env:...}` works without a secret store file.
+/// Missing or insecure files return an empty map so `${env:...}` works without a secret store file.
 pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, String> {
     if validate_no_traversal(config_dir).is_err() {
+        return BTreeMap::new();
+    }
+    if let Ok(cfg_meta) = fs::symlink_metadata(config_dir)
+        && cfg_meta.file_type().is_symlink()
+    {
         return BTreeMap::new();
     }
     let Ok(canonical_cfg) = fs::canonicalize(config_dir) else {
@@ -741,6 +814,12 @@ pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, St
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return BTreeMap::new();
     }
+    let Ok(canonical_file) = fs::canonicalize(&path) else {
+        return BTreeMap::new();
+    };
+    if !canonical_file.starts_with(&canonical_cfg) {
+        return BTreeMap::new();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -749,7 +828,7 @@ pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, St
             return BTreeMap::new();
         }
     }
-    let Ok(bytes) = read_bounded_bytes(&path, MAX_USER_SECRET_STORE_BYTES) else {
+    let Ok(bytes) = read_bounded_file(&canonical_file, MAX_USER_SECRET_STORE_BYTES) else {
         return BTreeMap::new();
     };
     if validate_json_depth(&bytes, 8).is_err() {
@@ -776,8 +855,10 @@ pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, St
     out
 }
 
-/// Returns `true` when `command` refers to a known shell interpreter (across POSIX and Windows
-/// paths/extensions) that must never be launched as an MCP stdio server.
+/// Returns `true` when `command` refers to a known shell interpreter (including versioned forms
+/// like `bash5`, `zsh-5.9`, `ksh93`, `pwsh-7`) or a command-trampoline wrapper binary (`env`,
+/// `busybox`, `toybox`, `xargs`, `nohup`, `timeout`, `sudo`, etc.) that must never be launched as
+/// an MCP stdio server.
 pub(crate) fn is_shell_interpreter(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -800,28 +881,87 @@ pub(crate) fn is_shell_interpreter(command: &str) -> bool {
         .or_else(|| basename.strip_suffix(".com"))
         .unwrap_or(basename.as_str());
 
-    matches!(
-        stem,
-        "sh" | "bash"
-            | "dash"
-            | "ash"
-            | "zsh"
-            | "fish"
-            | "ksh"
-            | "csh"
-            | "tcsh"
-            | "mksh"
-            | "rbash"
-            | "cmd"
-            | "powershell"
-            | "pwsh"
-            | "wsl"
-            | "nu"
-            | "nushell"
-            | "elvish"
-            | "xonsh"
-            | "ion"
-    )
+    const SHELL_STEMS: &[&str] = &[
+        "sh",
+        "bash",
+        "dash",
+        "ash",
+        "zsh",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "mksh",
+        "rbash",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wsl",
+        "nu",
+        "nushell",
+        "elvish",
+        "xonsh",
+        "ion",
+    ];
+    if SHELL_STEMS
+        .iter()
+        .any(|shell| matches_exact_or_versioned(stem, shell))
+    {
+        return true;
+    }
+
+    const WRAPPER_STEMS: &[&str] = &[
+        "env",
+        "busybox",
+        "toybox",
+        "xargs",
+        "nohup",
+        "timeout",
+        "stdbuf",
+        "setsid",
+        "chroot",
+        "nice",
+        "ionice",
+        "sudo",
+        "su",
+        "doas",
+        "runuser",
+        "script",
+        "expect",
+        "osascript",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+    ];
+    WRAPPER_STEMS
+        .iter()
+        .any(|wrapper| matches_exact_or_versioned(stem, wrapper))
+}
+
+fn matches_exact_or_versioned(stem: &str, base: &str) -> bool {
+    if stem == base {
+        return true;
+    }
+    let Some(suffix) = stem.strip_prefix(base) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    let version_part = suffix
+        .strip_prefix('-')
+        .or_else(|| suffix.strip_prefix('.'))
+        .unwrap_or(suffix);
+    !version_part.is_empty()
+        && version_part
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit())
+        && version_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
 /// Validates an HTTPS URL (non-empty host, optional valid port `1..=65535`, no userinfo/control).
@@ -916,11 +1056,7 @@ fn validate_host_port(authority: &str) -> Result<(), &'static str> {
         let host = after_open
             .get(..close_idx)
             .ok_or("malformed IPv6 host in MCP URL")?;
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        if host.parse::<Ipv6Addr>().is_err() {
             return Err("invalid IPv6 host in MCP URL");
         }
         let remainder = after_open
@@ -1018,7 +1154,7 @@ fn validate_external_mcp_name(name: &str) -> Result<(), AcpError> {
     Ok(())
 }
 
-fn validate_stdio_command_no_traversal(command: &str) -> Result<(), AcpError> {
+pub(crate) fn validate_stdio_command_no_traversal(command: &str) -> Result<(), AcpError> {
     validate_no_traversal(Path::new(command))?;
     if command
         .split(['/', '\\'])
@@ -1031,10 +1167,28 @@ fn validate_stdio_command_no_traversal(command: &str) -> Result<(), AcpError> {
     Ok(())
 }
 
-fn validate_secret_references(input: &str, field: &'static str) -> Result<(), AcpError> {
+enum SecretRefSegment<'a> {
+    Literal(&'a str),
+    Reference(SecretRefKind, &'a str),
+}
+
+fn visit_secret_references<'a, F>(
+    input: &'a str,
+    field: &'static str,
+    mut on_segment: F,
+) -> Result<usize, AcpError>
+where
+    F: FnMut(SecretRefSegment<'a>) -> Result<(), AcpError>,
+{
     let mut cursor = 0usize;
+    let mut ref_count = 0usize;
     while let Some(rel_start) = input.get(cursor..).and_then(|s| s.find("${")) {
         let start = cursor.saturating_add(rel_start);
+        if let Some(prefix) = input.get(cursor..start)
+            && !prefix.is_empty()
+        {
+            on_segment(SecretRefSegment::Literal(prefix))?;
+        }
         let body_start = start.saturating_add(2);
         let Some(after_open) = input.get(body_start..) else {
             return Err(AcpError::InvalidExternalMcp {
@@ -1054,10 +1208,29 @@ fn validate_secret_references(input: &str, field: &'static str) -> Result<(), Ac
                 reason: "malformed secret reference".to_string(),
             });
         };
-        let _ = parse_secret_ref_body(body, field)?;
+        ref_count = ref_count.saturating_add(1);
+        if ref_count > MAX_SECRET_REFS_PER_VALUE {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: format!(
+                    "too many secret references in a single value (max {MAX_SECRET_REFS_PER_VALUE})"
+                ),
+            });
+        }
+        let (kind, key) = parse_secret_ref_body(body, field)?;
+        on_segment(SecretRefSegment::Reference(kind, key))?;
         cursor = body_start.saturating_add(rel_end).saturating_add(1);
     }
-    Ok(())
+    if let Some(tail) = input.get(cursor..)
+        && !tail.is_empty()
+    {
+        on_segment(SecretRefSegment::Literal(tail))?;
+    }
+    Ok(ref_count)
+}
+
+fn validate_secret_references(input: &str, field: &'static str) -> Result<usize, AcpError> {
+    visit_secret_references(input, field, |_| Ok(()))
 }
 
 fn resolve_secret_references<F>(
@@ -1065,60 +1238,56 @@ fn resolve_secret_references<F>(
     input: &str,
     field: &'static str,
     lookup: &mut F,
-    sensitive_values: &mut Vec<String>,
-) -> Result<String, AcpError>
+    sensitive_values: &mut BTreeSet<String>,
+) -> Result<(String, bool), AcpError>
 where
     F: FnMut(SecretRefKind, &str) -> Option<String>,
 {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    while let Some(rel_start) = input.get(cursor..).and_then(|s| s.find("${")) {
-        let start = cursor.saturating_add(rel_start);
-        if let Some(prefix) = input.get(cursor..start) {
-            out.push_str(prefix);
+    let mut out = String::with_capacity(input.len().min(MAX_RESOLVED_VALUE_BYTES));
+    let ref_count = visit_secret_references(input, field, |segment| match segment {
+        SecretRefSegment::Literal(lit) => {
+            if out.len().saturating_add(lit.len()) > MAX_RESOLVED_VALUE_BYTES {
+                return Err(AcpError::InvalidExternalMcp {
+                    field,
+                    reason: format!(
+                        "resolved value exceeds maximum length ({MAX_RESOLVED_VALUE_BYTES} bytes)"
+                    ),
+                });
+            }
+            out.push_str(lit);
+            Ok(())
         }
-        let body_start = start.saturating_add(2);
-        let Some(after_open) = input.get(body_start..) else {
-            return Err(AcpError::InvalidExternalMcp {
-                field,
-                reason: "unclosed secret reference".to_string(),
-            });
-        };
-        let Some(rel_end) = after_open.find('}') else {
-            return Err(AcpError::InvalidExternalMcp {
-                field,
-                reason: "unclosed secret reference".to_string(),
-            });
-        };
-        let Some(body) = after_open.get(..rel_end) else {
-            return Err(AcpError::InvalidExternalMcp {
-                field,
-                reason: "malformed secret reference".to_string(),
-            });
-        };
-        let (kind, key) = parse_secret_ref_body(body, field)?;
-        let Some(resolved) = lookup(kind, key) else {
-            return Err(AcpError::MissingExternalMcpSecret {
-                server_name: server_name.to_string(),
-                kind,
-                key: key.to_string(),
-            });
-        };
-        if resolved.is_empty() {
-            return Err(AcpError::MissingExternalMcpSecret {
-                server_name: server_name.to_string(),
-                kind,
-                key: key.to_string(),
-            });
+        SecretRefSegment::Reference(kind, key) => {
+            let Some(resolved) = lookup(kind, key) else {
+                return Err(AcpError::MissingExternalMcpSecret {
+                    server_name: server_name.to_string(),
+                    kind,
+                    key: key.to_string(),
+                });
+            };
+            if resolved.is_empty() {
+                return Err(AcpError::MissingExternalMcpSecret {
+                    server_name: server_name.to_string(),
+                    kind,
+                    key: key.to_string(),
+                });
+            }
+            if out.len().saturating_add(resolved.len()) > MAX_RESOLVED_VALUE_BYTES {
+                return Err(AcpError::InvalidExternalMcp {
+                    field,
+                    reason: format!(
+                        "resolved value exceeds maximum length ({MAX_RESOLVED_VALUE_BYTES} bytes)"
+                    ),
+                });
+            }
+            if resolved.len() >= 2 {
+                sensitive_values.insert(resolved.clone());
+            }
+            out.push_str(&resolved);
+            Ok(())
         }
-        sensitive_values.push(resolved.clone());
-        out.push_str(&resolved);
-        cursor = body_start.saturating_add(rel_end).saturating_add(1);
-    }
-    if let Some(tail) = input.get(cursor..) {
-        out.push_str(tail);
-    }
-    Ok(out)
+    })?;
+    Ok((out, ref_count > 0))
 }
 
 fn parse_secret_ref_body<'a>(
@@ -1184,47 +1353,230 @@ fn parse_secret_ref_body<'a>(
     }
 }
 
-fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AcpError> {
-    let meta = fs::metadata(path).map_err(|source| AcpError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if meta.len() > max_bytes as u64 {
-        return Err(AcpError::FileTooLarge {
-            actual: meta.len(),
-            max: max_bytes,
-        });
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
 
-    let file = fs::File::open(path).map_err(|source| AcpError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    limited.read_to_end(&mut buf).map_err(|source| AcpError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if buf.len() > max_bytes {
-        return Err(AcpError::FileTooLarge {
-            actual: buf.len() as u64,
-            max: max_bytes,
-        });
-    }
-    Ok(buf)
-}
+    #[test]
+    fn shell_and_wrapper_denylist_blocks_versioned_shells_and_trampolines() {
+        for blocked in [
+            "env",
+            "/usr/bin/env",
+            "busybox",
+            "toybox",
+            "xargs",
+            "nohup",
+            "timeout",
+            "sudo",
+            "bash5",
+            "bash-5.2",
+            "zsh-5.9",
+            "ksh93",
+            "pwsh-7.4",
+            "powershell7.exe",
+            "command.com",
+            "osascript",
+        ] {
+            assert!(
+                is_shell_interpreter(blocked),
+                "expected `{blocked}` to be blocked as shell or command wrapper"
+            );
+        }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        let hi = usize::from(b >> 4);
-        let lo = usize::from(b & 0x0f);
-        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
-            out.push(char::from(c1));
-            out.push(char::from(c2));
+        for allowed in [
+            "npx",
+            "uvx",
+            "node",
+            "python3",
+            "zonda-helper",
+            "shader-mcp",
+            "envy-server",
+            "bashful-mcp",
+        ] {
+            assert!(
+                !is_shell_interpreter(allowed),
+                "expected `{allowed}` to be permitted as a regular executable"
+            );
         }
     }
-    out
+
+    #[test]
+    fn https_ipv6_validation_uses_strict_ipv6_parsing() {
+        assert!(validate_https_url("https://[::1]:8443/mcp").is_ok());
+        assert!(validate_https_url("https://[2001:db8::1]/mcp").is_ok());
+        assert!(validate_https_url("https://[::1::2]/mcp").is_err());
+        assert!(validate_https_url("https://[zzzz]/mcp").is_err());
+        assert!(validate_https_url("https://[:::]/mcp").is_err());
+    }
+
+    #[test]
+    fn secret_expansion_enforces_ref_count_and_output_size_limits() {
+        // Exceeding MAX_SECRET_REFS_PER_VALUE fails validation.
+        let mut too_many_refs = String::new();
+        for _ in 0..=MAX_SECRET_REFS_PER_VALUE {
+            too_many_refs.push_str("${env:TOK}");
+        }
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), too_many_refs);
+        let srv = ExternalMcpServer {
+            name: "dos-refs".to_string(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://mcp.example.com/v1".to_string(),
+                headers,
+            },
+            allow_insecure_loopback: false,
+        };
+        assert!(matches!(
+            srv.validate(),
+            Err(AcpError::InvalidExternalMcp { .. })
+        ));
+
+        // Exceeding MAX_RESOLVED_VALUE_BYTES fails during resolution before OOM.
+        let mut big_headers = BTreeMap::new();
+        big_headers.insert(
+            "Authorization".to_string(),
+            "${env:BIG}${env:BIG}${env:BIG}".to_string(),
+        );
+        let big_srv = ExternalMcpServer {
+            name: "dos-bytes".to_string(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://mcp.example.com/v1".to_string(),
+                headers: big_headers,
+            },
+            allow_insecure_loopback: false,
+        };
+        let huge = "A".repeat(MAX_RESOLVED_VALUE_BYTES / 2);
+        let err = big_srv
+            .resolve_to_mcp_config(|_, _| Some(huge.clone()))
+            .expect_err("expansion past MAX_RESOLVED_VALUE_BYTES must fail");
+        assert!(matches!(err, AcpError::InvalidExternalMcp { .. }));
+    }
+
+    #[test]
+    fn benign_literal_env_flags_are_not_collected_as_secrets_and_mcp_debug_is_redacted() {
+        let mut env = BTreeMap::new();
+        env.insert("NO_COLOR".to_string(), "1".to_string());
+        env.insert("CI".to_string(), "true".to_string());
+        env.insert("LOG_LEVEL".to_string(), "info".to_string());
+        env.insert("API_TOKEN".to_string(), "tok-sensitive-999".to_string());
+        env.insert("DYNAMIC".to_string(), "${env:DYN_SECRET}".to_string());
+
+        let srv = ExternalMcpServer {
+            name: "benign-check".to_string(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "zonda-helper".to_string(),
+                args: Vec::new(),
+                env,
+            },
+            allow_insecure_loopback: false,
+        };
+
+        let (cfg, secrets) = srv
+            .resolve_to_mcp_config_with_secrets(|_, _| Some("resolved-dyn-888".to_string()))
+            .expect("resolve");
+        assert!(!secrets.iter().any(|s| s == "1" || s == "true" || s == "info"));
+        assert!(secrets.iter().any(|s| s == "tok-sensitive-999"));
+        assert!(secrets.iter().any(|s| s == "resolved-dyn-888"));
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("tok-sensitive-999"));
+        assert!(!dbg.contains("resolved-dyn-888"));
+        assert!(dbg.contains(REDACTED_VALUE));
+    }
+
+    #[test]
+    fn load_optional_user_secret_store_handles_formats_permissions_symlinks_and_bounds() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Flat JSON with 0600 loads cleanly.
+        let flat_dir = tmp.path().join("flat");
+        fs::create_dir_all(&flat_dir).expect("mkdir flat");
+        let flat_file = flat_dir.join(USER_SECRET_STORE_FILE_NAME);
+        fs::write(&flat_file, r#"{"alpha_key": "secret-alpha"}"#).expect("write flat");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&flat_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+        let loaded_flat = load_optional_user_secret_store(&flat_dir);
+        assert_eq!(
+            loaded_flat.get("alpha_key").map(String::as_str),
+            Some("secret-alpha")
+        );
+
+        // 2. Nested `{"secrets": {...}}` with 0600 loads cleanly.
+        let nested_dir = tmp.path().join("nested");
+        fs::create_dir_all(&nested_dir).expect("mkdir nested");
+        let nested_file = nested_dir.join(USER_SECRET_STORE_FILE_NAME);
+        fs::write(&nested_file, r#"{"secrets": {"beta_key": "secret-beta"}}"#)
+            .expect("write nested");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&nested_file, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let loaded_nested = load_optional_user_secret_store(&nested_dir);
+        assert_eq!(
+            loaded_nested.get("beta_key").map(String::as_str),
+            Some("secret-beta")
+        );
+
+        // 3. Insecure 0644 permissions rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&flat_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+            assert!(load_optional_user_secret_store(&flat_dir).is_empty());
+
+            // 4. Symlinked config_dir and symlinked secrets.json rejected on Unix.
+            use std::os::unix::fs::symlink;
+            let sym_cfg = tmp.path().join("sym-cfg");
+            symlink(&nested_dir, &sym_cfg).expect("symlink config_dir");
+            assert!(load_optional_user_secret_store(&sym_cfg).is_empty());
+
+            let sym_file_dir = tmp.path().join("sym-file-dir");
+            fs::create_dir_all(&sym_file_dir).expect("mkdir sym-file-dir");
+            symlink(&nested_file, sym_file_dir.join(USER_SECRET_STORE_FILE_NAME))
+                .expect("symlink secrets.json");
+            assert!(load_optional_user_secret_store(&sym_file_dir).is_empty());
+        }
+
+        // 5. Oversized and deeply nested secrets.json rejected cleanly.
+        let deep_dir = tmp.path().join("deep-secrets");
+        fs::create_dir_all(&deep_dir).expect("mkdir deep-secrets");
+        let deep_file = deep_dir.join(USER_SECRET_STORE_FILE_NAME);
+        fs::write(&deep_file, format!("{}0{}", "[".repeat(20), "]".repeat(20)))
+            .expect("write deep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&deep_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+        assert!(load_optional_user_secret_store(&deep_dir).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_hardens_preexisting_config_dir_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().expect("tempdir");
+        let existing_cfg = tmp.path().join("preexisting-cfg");
+        fs::create_dir_all(&existing_cfg).expect("mkdir");
+        fs::set_permissions(&existing_cfg, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+
+        ExternalMcpRegistry::empty()
+            .save(&existing_cfg)
+            .expect("save into preexisting dir");
+        let mode = fs::metadata(&existing_cfg)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "pre-existing config_dir must be tightened to 0700");
+    }
 }

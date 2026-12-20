@@ -457,37 +457,43 @@ pub fn build_palette_items_with_snapshots(
         });
     }
 
-    // 5. User-scoped External MCP Servers settings drawer (also available anytime via Mod+,;
-    // omitted from the empty-workspace connected palette just like ToggleSafeZones so the
-    // empty-workspace palette stays focused and matches frozen U2b goldens).
+    // 5. User-scoped External MCP Servers settings drawer (also available anytime via Mod+, and
+    // via non-empty palette search even when connected with no active project; omitted from the
+    // empty-workspace empty-query palette just like ToggleSafeZones so the initial palette stays
+    // focused and matches frozen U2b goldens).
     let include_external_mcp = match registry {
         Some(reg) => active_project_dir.is_some() || reg.active_project.is_some(),
         None => true,
     };
     if include_external_mcp {
-        items.push(PaletteItem {
-            id: PALETTE_CMD_EXTERNAL_MCP_ID.to_string(),
-            title: catalog.lookup("cmd-settings-external-mcp-title"),
-            category: catalog.lookup("cmd-category-settings"),
-            subtitle: None,
-            shortcut: Some(format_shortcut_display("Mod+,")),
-            keywords: vec![
-                "mcp".to_string(),
-                "external".to_string(),
-                "server".to_string(),
-                "servers".to_string(),
-                "settings".to_string(),
-                "servidores".to_string(),
-                "externos".to_string(),
-                "configuracion".to_string(),
-                "configuración".to_string(),
-            ],
-            enabled: true,
-            action: PaletteAction::OpenExternalMcpSettings,
-        });
+        items.push(external_mcp_palette_item(catalog));
     }
 
     items
+}
+
+/// Builds the localized Command Palette item for opening the External MCP Servers settings drawer.
+pub(crate) fn external_mcp_palette_item(catalog: &I18nCatalog) -> PaletteItem {
+    PaletteItem {
+        id: PALETTE_CMD_EXTERNAL_MCP_ID.to_string(),
+        title: catalog.lookup("cmd-settings-external-mcp-title"),
+        category: catalog.lookup("cmd-category-settings"),
+        subtitle: None,
+        shortcut: Some(format_shortcut_display("Mod+,")),
+        keywords: vec![
+            "mcp".to_string(),
+            "external".to_string(),
+            "server".to_string(),
+            "servers".to_string(),
+            "settings".to_string(),
+            "servidores".to_string(),
+            "externos".to_string(),
+            "configuracion".to_string(),
+            "configuración".to_string(),
+        ],
+        enabled: true,
+        action: PaletteAction::OpenExternalMcpSettings,
+    }
 }
 
 fn arg_default(args: &[CommandArgSpec], name: &str) -> Option<String> {

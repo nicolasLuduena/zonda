@@ -655,7 +655,7 @@ impl ShellState {
             external_mcp_endpoint_input: TextEdit::default(),
             external_mcp_args_input: TextEdit::default(),
             external_mcp_secret_key_input: TextEdit::default(),
-            external_mcp_secret_value_input: TextEdit::default(),
+            external_mcp_secret_value_input: TextEdit::default().secure(),
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -1013,6 +1013,8 @@ impl ShellState {
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
                 self.restore_in_flight = false;
+                self.external_mcp.set_busy(false);
+                self.external_mcp_secret_value_input = TextEdit::default().secure();
                 self.force_sync_copy_doc_draft_from_input();
             }
             BridgeEvent::ProjectsUpdated {
@@ -1730,18 +1732,34 @@ impl ShellState {
                 self.external_mcp.set_error(None);
                 self.external_mcp.set_servers(servers);
             }
-            BridgeEvent::ExternalMcpServerUpserted { server: _, servers } => {
+            BridgeEvent::ExternalMcpServerUpserted { server, servers } => {
                 self.external_mcp.set_error(None);
                 self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", server.name);
+                let notice = self.catalog.lookup_args("external-mcp-notice-saved", &args);
+                self.external_mcp.set_notice(Some(notice));
                 self.clear_external_mcp_form_inputs();
             }
-            BridgeEvent::ExternalMcpServerToggled { server: _, servers } => {
+            BridgeEvent::ExternalMcpServerToggled { server, servers } => {
                 self.external_mcp.set_error(None);
                 self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", server.name);
+                let notice = self
+                    .catalog
+                    .lookup_args("external-mcp-notice-toggled", &args);
+                self.external_mcp.set_notice(Some(notice));
             }
-            BridgeEvent::ExternalMcpServerDeleted { deleted: _, servers } => {
+            BridgeEvent::ExternalMcpServerDeleted { deleted, servers } => {
                 self.external_mcp.set_error(None);
                 self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", deleted);
+                let notice = self
+                    .catalog
+                    .lookup_args("external-mcp-notice-removed", &args);
+                self.external_mcp.set_notice(Some(notice));
             }
             BridgeEvent::ActionError { kind, reason } => {
                 if kind == BridgeActionErrorKind::ExportJob {
@@ -3494,13 +3512,21 @@ impl ShellState {
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        build_palette_items_with_snapshots(
+        let mut items = build_palette_items_with_snapshots(
             &self.catalog,
             self.command_registry.as_ref(),
             &self.recent_projects,
             active_dir,
             self.time_travel.snapshots(),
-        )
+        );
+        if !self.palette_input.text.trim().is_empty()
+            && !items
+                .iter()
+                .any(|item| item.action == PaletteAction::OpenExternalMcpSettings)
+        {
+            items.push(crate::palette::external_mcp_palette_item(&self.catalog));
+        }
+        items
     }
 
     fn refresh_palette_items(&mut self) {
@@ -3510,6 +3536,11 @@ impl ShellState {
 
     fn sync_palette_query(&mut self) -> bool {
         if self.palette.is_open() && self.palette_input.text != self.palette.query() {
+            let was_empty = self.palette.query().trim().is_empty();
+            let now_empty = self.palette_input.text.trim().is_empty();
+            if was_empty != now_empty {
+                self.refresh_palette_items();
+            }
             self.palette.set_query(&self.palette_input.text);
             return true;
         }
@@ -3522,6 +3553,9 @@ impl ShellState {
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3797,7 +3831,7 @@ impl ShellState {
 
     pub(crate) fn close_external_mcp_drawer(&mut self) {
         self.external_mcp.close();
-        self.external_mcp_secret_value_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
     }
 
     pub(crate) fn toggle_external_mcp_drawer(&mut self) {
@@ -3808,23 +3842,81 @@ impl ShellState {
         }
     }
 
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.palette.is_open()
+            || self.time_travel.is_open()
+            || self.export_drawer.is_open()
+            || self.external_mcp.is_open()
+    }
+
     fn clear_external_mcp_form_inputs(&mut self) {
         self.external_mcp_name_input = TextEdit::default();
         self.external_mcp_endpoint_input = TextEdit::default();
         self.external_mcp_args_input = TextEdit::default();
         self.external_mcp_secret_key_input = TextEdit::default();
-        self.external_mcp_secret_value_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+        self.external_mcp.set_allow_insecure_loopback(false);
+    }
+
+    pub(crate) fn begin_edit_external_mcp_server(&mut self, entry: &ExternalMcpServerEntry) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.external_mcp
+            .set_allow_insecure_loopback(entry.allow_insecure_loopback);
+        self.external_mcp_name_input = TextEdit::default();
+        self.external_mcp_name_input.text = entry.name.clone();
+        self.external_mcp_endpoint_input = TextEdit::default();
+        self.external_mcp_args_input = TextEdit::default();
+        self.external_mcp_secret_key_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+
+        match &entry.transport {
+            ExternalMcpTransport::Http { url, headers } => {
+                self.external_mcp
+                    .set_transport_kind(ExternalMcpTransportKind::Http);
+                self.external_mcp_endpoint_input.text = url.clone();
+                if let Some(first_key) = headers.keys().next() {
+                    self.external_mcp_secret_key_input.text = first_key.clone();
+                }
+            }
+            ExternalMcpTransport::Stdio { command, args, env } => {
+                self.external_mcp
+                    .set_transport_kind(ExternalMcpTransportKind::Stdio);
+                self.external_mcp_endpoint_input.text = command.clone();
+                self.external_mcp_args_input.text = args.join(" ");
+                if let Some(first_key) = env.keys().next() {
+                    self.external_mcp_secret_key_input.text = first_key.clone();
+                }
+            }
+        }
     }
 
     pub(crate) fn trigger_upsert_external_mcp_server(&mut self) {
-        if !self.is_daemon_connected() {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
             return;
         }
         let name = self.external_mcp_name_input.text.trim().to_string();
         let endpoint = self.external_mcp_endpoint_input.text.trim().to_string();
         let secret_key = self.external_mcp_secret_key_input.text.trim().to_string();
+        if !self.external_mcp_secret_value_input.text.is_empty() && secret_key.is_empty() {
+            self.external_mcp.set_notice(None);
+            self.external_mcp.set_error(Some(
+                self.catalog.lookup("external-mcp-err-secret-key-required"),
+            ));
+            return;
+        }
         let secret_value = std::mem::take(&mut self.external_mcp_secret_value_input.text);
-        self.external_mcp_secret_value_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+
+        let existing_enabled = self
+            .external_mcp
+            .servers()
+            .iter()
+            .find(|s| s.name == name)
+            .is_none_or(|s| s.enabled);
 
         let transport = match self.external_mcp.transport_kind() {
             ExternalMcpTransportKind::Http => {
@@ -3858,11 +3950,12 @@ impl ShellState {
 
         let server = ExternalMcpServerEntry {
             name,
-            enabled: true,
+            enabled: existing_enabled,
             transport,
             allow_insecure_loopback: self.external_mcp.allow_insecure_loopback(),
         };
         self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
         self.external_mcp.set_busy(true);
         let cmd = BridgeCommand::UpsertExternalMcpServer { server };
         if self.headless {
@@ -3877,10 +3970,11 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_toggle_external_mcp_server(&mut self, name: String, enabled: bool) {
-        if !self.is_daemon_connected() {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
             return;
         }
         self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
         self.external_mcp.set_busy(true);
         let cmd = BridgeCommand::ToggleExternalMcpServer { name, enabled };
         if self.headless {
@@ -3895,10 +3989,11 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_delete_external_mcp_server(&mut self, name: String) {
-        if !self.is_daemon_connected() {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
             return;
         }
         self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
         self.external_mcp.set_busy(true);
         let cmd = BridgeCommand::DeleteExternalMcpServer { name };
         if self.headless {
@@ -4255,9 +4350,7 @@ impl ShellState {
     }
 
     pub(crate) fn handle_global_copy_doc_save_shortcut(&mut self, ev: &KeyEvent) -> bool {
-        if !self.palette.is_open()
-            && !self.time_travel.is_open()
-            && !self.export_drawer.is_open()
+        if !self.has_blocking_modal()
             && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
             && is_copy_doc_save_shortcut(ev)
         {
@@ -4283,7 +4376,12 @@ impl ShellState {
             self.toggle_export_drawer();
             return true;
         }
-        if is_copy_doc_save_shortcut(ev) {
+        if is_external_mcp_shortcut(ev) {
+            tx.instant();
+            self.toggle_external_mcp_drawer();
+            return true;
+        }
+        if !self.has_blocking_modal() && is_copy_doc_save_shortcut(ev) {
             tx.instant();
             self.trigger_save_copy_doc();
             return true;
@@ -4484,9 +4582,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
@@ -4494,9 +4590,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.transcript_close_find();
         return true;
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
         && !ev.mods.shift
@@ -4557,8 +4651,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
-    if !s.palette.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -4576,9 +4669,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && !s.chat_composer_ui.has_open_popover()
         && (s.active_static_canvas.is_some() || s.video_playback.is_some())
     {
@@ -4619,9 +4710,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd

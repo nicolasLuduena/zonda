@@ -2442,11 +2442,78 @@ struct ExternalMcpQuery {
     config_dir: Option<String>,
 }
 
+fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), DaemonError> {
+    if cfg_dir.join(PROJECT_FILE_NAME).exists()
+        || cfg_dir
+            .parent()
+            .is_some_and(|parent| parent.join(PROJECT_FILE_NAME).exists())
+    {
+        return Err(DaemonError::Acp(AcpError::InvalidExternalMcp {
+            field: "config_dir",
+            reason: "External MCP configuration cannot be stored inside a Project directory"
+                .to_string(),
+        }));
+    }
+    if let Ok(canonical) = fs::canonicalize(cfg_dir)
+        && (canonical.join(PROJECT_FILE_NAME).exists()
+            || canonical
+                .parent()
+                .is_some_and(|parent| parent.join(PROJECT_FILE_NAME).exists()))
+    {
+        return Err(DaemonError::Acp(AcpError::InvalidExternalMcp {
+            field: "config_dir",
+            reason: "External MCP configuration cannot be stored inside a Project directory"
+                .to_string(),
+        }));
+    }
+    Ok(())
+}
+
+fn resolve_external_mcp_config_dir(
+    state: &AppState,
+    req_override: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    let cfg_dir = state.resolve_effective_config_dir(req_override)?;
+    ensure_external_mcp_config_dir_not_project(&cfg_dir)?;
+    Ok(cfg_dir)
+}
+
+async fn mutate_external_mcp_registry<T, F>(
+    state: &AppState,
+    config_dir: Option<&str>,
+    op_label: &'static str,
+    mutate: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut ExternalMcpRegistry) -> Result<T, AcpError> + Send + 'static,
+{
+    let cfg_dir = resolve_external_mcp_config_dir(state, config_dir)?;
+    let out = {
+        let _lock = state.external_mcp_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<T, AcpError> {
+            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+            let result = mutate(&mut registry)?;
+            let _ = registry.save(&cfg_dir)?;
+            Ok(result)
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("external MCP {op_label} task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Acp(err)))?
+    };
+    state.chats.invalidate_idle_sessions().await;
+    Ok(out)
+}
+
 async fn handle_list_external_mcp(
     State(state): State<AppState>,
     Query(query): Query<ExternalMcpQuery>,
 ) -> Result<Json<ExternalMcpListResponse>, ApiError> {
-    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let cfg_dir = resolve_external_mcp_config_dir(&state, query.config_dir.as_deref())?;
     let _lock = state.external_mcp_lock.lock().await;
     let servers = tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
         let registry = ExternalMcpRegistry::load(&cfg_dir)?;
@@ -2468,28 +2535,19 @@ async fn handle_upsert_external_mcp(
 ) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
     let req: ExternalMcpUpsertRequest = read_bounded_body_json(body).await?;
     req.server.validate().map_err(DaemonError::Acp)?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
     let server_to_upsert = req.server;
 
-    let (server, servers) = {
-        let _lock = state.external_mcp_lock.lock().await;
-        tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
-            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+    let (server, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "upsert",
+        move |registry| {
             let redacted = server_to_upsert.redacted();
             registry.upsert(server_to_upsert)?;
-            let _ = registry.save(&cfg_dir)?;
             Ok((redacted, registry.redacted_servers()))
-        })
-        .await
-        .map_err(|err| {
-            ApiError(DaemonError::Transport {
-                reason: format!("external MCP upsert task failed: {err}"),
-            })
-        })?
-        .map_err(|err| ApiError(DaemonError::Acp(err)))?
-    };
-
-    state.chats.invalidate_idle_sessions().await;
+        },
+    )
+    .await?;
     Ok(Json(ExternalMcpServerResponse { server, servers }))
 }
 
@@ -2498,28 +2556,19 @@ async fn handle_toggle_external_mcp(
     body: Body,
 ) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
     let req: ExternalMcpToggleRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
     let name = req.name;
     let enabled = req.enabled;
 
-    let (server, servers) = {
-        let _lock = state.external_mcp_lock.lock().await;
-        tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
-            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+    let (server, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "toggle",
+        move |registry| {
             let updated = registry.set_enabled(&name, enabled)?.redacted();
-            let _ = registry.save(&cfg_dir)?;
             Ok((updated, registry.redacted_servers()))
-        })
-        .await
-        .map_err(|err| {
-            ApiError(DaemonError::Transport {
-                reason: format!("external MCP toggle task failed: {err}"),
-            })
-        })?
-        .map_err(|err| ApiError(DaemonError::Acp(err)))?
-    };
-
-    state.chats.invalidate_idle_sessions().await;
+        },
+    )
+    .await?;
     Ok(Json(ExternalMcpServerResponse { server, servers }))
 }
 
@@ -2528,27 +2577,18 @@ async fn handle_delete_external_mcp(
     body: Body,
 ) -> Result<Json<ExternalMcpDeleteResponse>, ApiError> {
     let req: ExternalMcpDeleteRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
     let name = req.name;
 
-    let (deleted, servers) = {
-        let _lock = state.external_mcp_lock.lock().await;
-        tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
-            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+    let (deleted, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "delete",
+        move |registry| {
             let removed = registry.remove(&name)?;
-            let _ = registry.save(&cfg_dir)?;
             Ok((removed.name, registry.redacted_servers()))
-        })
-        .await
-        .map_err(|err| {
-            ApiError(DaemonError::Transport {
-                reason: format!("external MCP delete task failed: {err}"),
-            })
-        })?
-        .map_err(|err| ApiError(DaemonError::Acp(err)))?
-    };
-
-    state.chats.invalidate_idle_sessions().await;
+        },
+    )
+    .await?;
     Ok(Json(ExternalMcpDeleteResponse { deleted, servers }))
 }
 
@@ -3109,5 +3149,32 @@ mod tests {
 
         drop(g2);
         assert!(!active.lock().expect("lock").contains_key(&proj));
+    }
+
+    #[test]
+    fn external_mcp_config_dir_rejects_project_directories() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let proj_dir = tmp.path().join("my-project");
+        let (canonical_proj, _project) =
+            init_project_in_dir(&proj_dir, "Boundary Check", "2026-12-20T00:00:00Z")
+                .expect("init project");
+        let nested_zonda = canonical_proj.join(".zonda");
+        fs::create_dir_all(&nested_zonda).expect("mkdir .zonda");
+
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&canonical_proj).is_err(),
+            "Project root directory must be rejected as External MCP config_dir"
+        );
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&nested_zonda).is_err(),
+            "Directory directly inside a Project folder must be rejected as External MCP config_dir"
+        );
+
+        let user_cfg = tmp.path().join("user-config");
+        fs::create_dir_all(&user_cfg).expect("mkdir user-config");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&user_cfg).is_ok(),
+            "Standalone user config directory must be accepted"
+        );
     }
 }
