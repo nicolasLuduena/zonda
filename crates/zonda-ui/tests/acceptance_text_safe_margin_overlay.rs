@@ -293,8 +293,10 @@ fn text_safe_margin_overlay_scales_accurately_across_zoom_pan_and_viewport_resiz
     let (_, project) = seed_text_overlay_project(&tmp.path().join("proj"));
     let page = first_page(&project);
 
-    assert!(TEXT_SAFE_MARGIN_FONT_RATIO > 0.0 && TEXT_SAFE_MARGIN_FONT_RATIO < 1.0);
-    assert!(MIN_TEXT_SAFE_MARGIN_CANVAS_PX > 0.0);
+    const {
+        assert!(TEXT_SAFE_MARGIN_FONT_RATIO > 0.0 && TEXT_SAFE_MARGIN_FONT_RATIO < 1.0);
+        assert!(MIN_TEXT_SAFE_MARGIN_CANVAS_PX > 0.0);
+    }
     assert_eq!(
         text_safe_margin_frame_key("layer-headline-ok"),
         format!("{TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX}layer-headline-ok")

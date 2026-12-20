@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zonda_acp::{
     AgentProfileKind, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
-    MCP_TOOL_RENDER_FRAME, TurnStatus, find_mock_acp_binary,
+    MCP_TOOL_RENDER_FRAME, McpServerConfig, McpTransport, TurnStatus, find_mock_acp_binary,
 };
 use zonda_doc::{
     Clip, ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, INTERNALS_DIR_NAME,
@@ -957,15 +957,18 @@ async fn adversarial_mcp_inspect_layout_diagnostics_enforces_security_cross_proj
         .await
         .expect("echo mcp servers");
     let scope_thread = wait_for_turns(&client, &project_a, "scope-thread", 1).await;
-    let servers: Value =
+    let servers: Vec<McpServerConfig> =
         serde_json::from_str(&scope_thread.turns[0].assistant_text).expect("parse mcp servers");
-    let auth_header = servers[0]["headers"]["Authorization"]
-        .as_str()
+    let session_token = servers
+        .iter()
+        .find_map(|cfg| match &cfg.transport {
+            McpTransport::Http { headers, .. } => headers
+                .get("Authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(ToOwned::to_owned),
+            McpTransport::Stdio { .. } => None,
+        })
         .expect("session Authorization header");
-    let session_token = auth_header
-        .strip_prefix("Bearer ")
-        .expect("Bearer prefix")
-        .to_string();
 
     // Session-scoped token works for Project A (even without explicit project_dir)...
     let (ok_status, ok_resp) = post_mcp_json(

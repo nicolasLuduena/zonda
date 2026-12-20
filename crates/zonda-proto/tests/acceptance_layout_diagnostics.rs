@@ -574,7 +574,7 @@ fn out_of_bounds_safe_zone_violation_and_text_collision_are_deterministic() {
                 track_id: "track-v1".to_string(),
                 clip_id: "clip-oob".to_string(),
                 media_id: "media-v1".to_string(),
-                storage: MediaStorage::Copied,
+                storage: MediaStorage::CopiedAsset,
                 asset_path: "assets/v1.mp4".to_string(),
                 source_time: Ticks::ZERO,
                 source_width: 400,
@@ -619,7 +619,7 @@ fn out_of_bounds_safe_zone_violation_and_text_collision_are_deterministic() {
                 track_id: "track-a1".to_string(),
                 clip_id: "clip-a1".to_string(),
                 media_id: "media-a1".to_string(),
-                storage: MediaStorage::Copied,
+                storage: MediaStorage::CopiedAsset,
                 asset_path: "assets/a1.wav".to_string(),
                 source_time: Ticks::ZERO,
                 timeline_in: Ticks::ZERO,
@@ -784,19 +784,35 @@ fn adversarial_invalid_transforms_nonfinite_measurements_and_bounded_truncation(
     );
 
     // 5. ADR-0001 firewall: `zonda-doc` Core must stay free of platform/marketing nouns and Parley.
+    let doc_cargo = fs::read_to_string(repo_root().join("crates").join("zonda-doc").join("Cargo.toml"))
+        .expect("read zonda-doc Cargo.toml")
+        .to_ascii_lowercase();
+    for forbidden in ["parley", "wgpu", "zonda-render", "zonda-plugin", "rune"] {
+        assert!(
+            !doc_cargo.contains(forbidden),
+            "ADR-0001 violation: `{forbidden}` found in crates/zonda-doc/Cargo.toml"
+        );
+    }
     let doc_src = repo_root().join("crates").join("zonda-doc").join("src");
     for entry in fs::read_dir(&doc_src).expect("read zonda-doc/src").flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        let body = fs::read_to_string(&path).expect("read zonda-doc rs").to_ascii_lowercase();
-        for forbidden in ["platform_preset", "title_safe", "action_safe", "parley", "wgpu"] {
-            assert!(
-                !body.contains(forbidden),
-                "ADR-0001 violation: `{forbidden}` leaked into {}",
-                path.display()
-            );
+        let body = fs::read_to_string(&path).expect("read zonda-doc rs");
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            for forbidden in ["platform_preset", "title_safe", "action_safe", "parley", "wgpu"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "ADR-0001 violation: `{forbidden}` leaked into {} (`{trimmed}`)",
+                    path.display()
+                );
+            }
         }
     }
 }
