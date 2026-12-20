@@ -31,7 +31,7 @@ use zonda_acp::{
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, MediaStorage, init_project_in_dir, load_project_dir, save_project_dir,
-    sha256_file,
+    sha256_bytes, sha256_file,
 };
 use zonda_media::{ImportOptions, smart_media_import};
 use zonda_plugin::{
@@ -942,8 +942,8 @@ async fn e2e_subprocess_and_http_async_media_jobs_stream_progress_cancel_import_
                 fixture_png.to_string_lossy().into_owned(),
                 "--out".to_string(),
                 "{output_path}".to_string(),
-                "--require-env".to_string(),
-                format!("PROVIDER_KEY={TEST_SECRET_VALUE}"),
+                "--require-env-sha256".to_string(),
+                format!("PROVIDER_KEY={}", sha256_bytes(TEST_SECRET_VALUE.as_bytes())),
                 "--progress".to_string(),
                 "--sleep-ms".to_string(),
                 "60".to_string(),
