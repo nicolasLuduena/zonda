@@ -1010,7 +1010,7 @@ fn adversarial_shape_validation_rejects_invalid_geometry_fills_strokes_variables
         .expect_err("unknown field in Shape layer JSON must be rejected");
     assert!(matches!(err, DocError::MalformedJson { .. }));
 
-    // 8. Verify ADR-0001 firewall: zonda-doc contains zero rune imports.
+    // 8. Verify layer firewall: zonda-doc contains zero rune imports.
     let doc_cargo = fs::read_to_string(repo_root().join("crates/zonda-doc/Cargo.toml"))
         .expect("read zonda-doc Cargo.toml");
     assert!(!doc_cargo.contains("rune"));
