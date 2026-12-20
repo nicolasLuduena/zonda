@@ -357,6 +357,22 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             deliverable_id: _,
             old_deliverable: _,
             new_deliverable: _,
+        }
+        | DiffOp::TimedShapeAdded {
+            composition_id: _,
+            index: _,
+            shape_layer: _,
+        }
+        | DiffOp::TimedShapeUpdated {
+            composition_id: _,
+            shape_id: _,
+            old_shape: _,
+            new_shape: _,
+        }
+        | DiffOp::TimedShapeRemoved {
+            composition_id: _,
+            index: _,
+            shape_layer: _,
         } => true,
         DiffOp::CompositionRemoved { composition_id: _ }
         | DiffOp::DeliverableRemoved { deliverable_id: _ }
@@ -929,6 +945,35 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             deliverable_id: deliverable_id.clone(),
             old_deliverable: new_deliverable.clone(),
             new_deliverable: old_deliverable.clone(),
+        }),
+        DiffOp::TimedShapeAdded {
+            composition_id,
+            index,
+            shape_layer,
+        } => Some(DiffOp::TimedShapeRemoved {
+            composition_id: composition_id.clone(),
+            index: *index,
+            shape_layer: shape_layer.clone(),
+        }),
+        DiffOp::TimedShapeUpdated {
+            composition_id,
+            shape_id,
+            old_shape,
+            new_shape,
+        } => Some(DiffOp::TimedShapeUpdated {
+            composition_id: composition_id.clone(),
+            shape_id: shape_id.clone(),
+            old_shape: new_shape.clone(),
+            new_shape: old_shape.clone(),
+        }),
+        DiffOp::TimedShapeRemoved {
+            composition_id,
+            index,
+            shape_layer,
+        } => Some(DiffOp::TimedShapeAdded {
+            composition_id: composition_id.clone(),
+            index: *index,
+            shape_layer: shape_layer.clone(),
         }),
     }
 }

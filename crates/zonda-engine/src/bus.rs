@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
     AudioClip, AudioTrack, Composition, CompositionKind, DEFAULT_MAX_JSON_DEPTH, DocError, Layer,
-    MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS, MAX_COPY_DOCS_PER_DELIVERABLE,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page,
-    Project, Timeline, TranscriptDocument, sha256_bytes, validate_copy_doc_content,
+    LayerKind, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS,
+    MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
+    MAX_TIMED_SHAPES_PER_COMPOSITION, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project,
+    ShapeGeometry, Timeline, TranscriptDocument, sha256_bytes, validate_copy_doc_content,
     validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
-    Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions, Transaction,
-    TranscriptDocDelta,
+    Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions,
+    ShapeStrokeUpdate, Transaction, TranscriptDocDelta, VariableBindingUpdate,
 };
 use zonda_time::Ticks;
 
@@ -2840,7 +2841,9 @@ fn apply_command(
                 .iter()
                 .any(|binding| binding.composition_id == composition_id);
             let has_audio_tracks = project.audio_tracks.contains_key(&composition_id);
-            let before = (has_pruned_bindings || has_audio_tracks).then(|| project.clone());
+            let has_timed_shapes = project.timed_shapes.contains_key(&composition_id);
+            let before =
+                (has_pruned_bindings || has_audio_tracks || has_timed_shapes).then(|| project.clone());
             let Some(composition) = project.compositions.remove(&composition_id) else {
                 return Err(EngineError::NotFound {
                     kind: "composition",
@@ -2848,6 +2851,7 @@ fn apply_command(
                 });
             };
             let _ = project.audio_tracks.remove(&composition_id);
+            let _ = project.timed_shapes.remove(&composition_id);
             project
                 .variable_bindings
                 .retain(|binding| binding.composition_id != composition_id);
@@ -2880,7 +2884,13 @@ fn apply_command(
                 .variable_bindings
                 .iter()
                 .any(|binding| binding.variable_id == variable_id);
-            let before = has_pruned_bindings.then(|| project.clone());
+            let has_pruned_timed_shapes = project.timed_shapes.values().any(|shapes| {
+                shapes.iter().any(|s| {
+                    s.fill_variable.as_ref() == Some(&variable_id)
+                        || s.stroke_variable.as_ref() == Some(&variable_id)
+                })
+            });
+            let before = (has_pruned_bindings || has_pruned_timed_shapes).then(|| project.clone());
             let Some(variable) = project.variables.remove(&variable_id) else {
                 return Err(EngineError::NotFound {
                     kind: "variable",
@@ -2890,6 +2900,16 @@ fn apply_command(
             project
                 .variable_bindings
                 .retain(|binding| binding.variable_id != variable_id);
+            for shapes in project.timed_shapes.values_mut() {
+                for s in shapes {
+                    if s.fill_variable.as_ref() == Some(&variable_id) {
+                        s.fill_variable = None;
+                    }
+                    if s.stroke_variable.as_ref() == Some(&variable_id) {
+                        s.stroke_variable = None;
+                    }
+                }
+            }
             let inverse = if let Some(before) = before {
                 let after = project.clone();
                 DiffOp::DocumentReplaced {
@@ -2906,6 +2926,372 @@ fn apply_command(
                     variable_id: variable_id.clone(),
                 },
                 inverse,
+            ))
+        }
+        Command::AddShapeLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            name,
+            visible,
+            locked,
+            opacity,
+            transform,
+            shape,
+            index,
+        } => {
+            let layer = Layer {
+                id: layer_id.clone(),
+                name,
+                visible,
+                locked,
+                opacity,
+                transform,
+                content: LayerKind::Shape(shape),
+            };
+            layer.validate(&project.media)?;
+            let page = find_page_mut(project, &composition_id, &page_id)?;
+            if page.layers.iter().any(|existing| existing.id == layer.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "layer",
+                    id: layer.id,
+                });
+            }
+            let insert_at = match index {
+                Some(i) if i <= page.layers.len() => i,
+                Some(i) => {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index: i,
+                        len: page.layers.len(),
+                    });
+                }
+                None => page.layers.len(),
+            };
+            page.layers.insert(insert_at, layer.clone());
+            Ok((
+                DiffOp::LayerAdded {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    index: insert_at,
+                    layer,
+                },
+                DiffOp::LayerRemoved {
+                    composition_id,
+                    page_id,
+                    index: insert_at,
+                    layer_id,
+                },
+            ))
+        }
+        Command::UpdateShapeLayer {
+            composition_id,
+            page_id,
+            layer_id,
+            geometry,
+            fill,
+            stroke,
+            corner_radius,
+        } => {
+            let old_layer = {
+                let page = find_page(project, &composition_id, &page_id)?;
+                page.layers
+                    .iter()
+                    .find(|layer| layer.id == layer_id)
+                    .cloned()
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "layer",
+                        id: layer_id.clone(),
+                    })?
+            };
+            if old_layer.locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: layer_id.clone(),
+                });
+            }
+            let mut new_layer = old_layer.clone();
+            let LayerKind::Shape(ref mut shape) = new_layer.content else {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "command.layer_id",
+                    reason: "update_shape_layer requires a Shape layer target",
+                }));
+            };
+            if let Some(geom) = geometry {
+                shape.geometry = geom;
+            }
+            if let Some(next_fill) = fill {
+                shape.fill = next_fill;
+            }
+            if let Some(stroke_upd) = stroke {
+                match stroke_upd {
+                    ShapeStrokeUpdate::Set { stroke: next_s } => shape.stroke = Some(next_s),
+                    ShapeStrokeUpdate::Clear => shape.stroke = None,
+                }
+            }
+            if let Some(radius) = corner_radius {
+                match &mut shape.geometry {
+                    ShapeGeometry::Rect { corner_radius: r, .. } => *r = radius,
+                    ShapeGeometry::Ellipse { .. } | ShapeGeometry::Line { .. } => {
+                        return Err(EngineError::Doc(DocError::InvalidField {
+                            field: "command.corner_radius",
+                            reason: "corner_radius applies only to rect shapes",
+                        }));
+                    }
+                }
+            }
+            new_layer.validate(&project.media)?;
+            {
+                let page = find_page_mut(project, &composition_id, &page_id)?;
+                let layer = find_layer_mut(page, &layer_id)?;
+                *layer = new_layer.clone();
+            }
+            Ok((
+                DiffOp::LayerUpdated {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    layer_id: layer_id.clone(),
+                    old_layer: old_layer.clone(),
+                    new_layer: new_layer.clone(),
+                },
+                DiffOp::LayerUpdated {
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    old_layer: new_layer,
+                    new_layer: old_layer,
+                },
+            ))
+        }
+        Command::AddTimedShape {
+            composition_id,
+            shape_layer,
+            index,
+        } => {
+            let duration = timeline_duration(project, &composition_id)?;
+            let _ = shape_layer.validate(duration, &project.variables)?;
+            let existing = project.timed_shapes(&composition_id);
+            if existing.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "timed_shapes",
+                    reason: "composition exceeds maximum allowed timed shape layers",
+                }));
+            }
+            if existing.iter().any(|s| s.id == shape_layer.id) {
+                return Err(EngineError::DuplicateId {
+                    kind: "timed_shape",
+                    id: shape_layer.id,
+                });
+            }
+            let insert_at = match index {
+                Some(i) if i <= existing.len() => i,
+                Some(i) => {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index: i,
+                        len: existing.len(),
+                    });
+                }
+                None => existing.len(),
+            };
+            project
+                .timed_shapes
+                .entry(composition_id.clone())
+                .or_default()
+                .insert(insert_at, shape_layer.clone());
+            Ok((
+                DiffOp::TimedShapeAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_at,
+                    shape_layer: shape_layer.clone(),
+                },
+                DiffOp::TimedShapeRemoved {
+                    composition_id,
+                    index: insert_at,
+                    shape_layer,
+                },
+            ))
+        }
+        Command::UpdateTimedShape {
+            composition_id,
+            shape_id,
+            name,
+            timeline_in,
+            duration,
+            visible,
+            opacity,
+            transform,
+            geometry,
+            fill,
+            stroke,
+            corner_radius,
+            fill_variable,
+            stroke_variable,
+        } => {
+            let tl_duration = timeline_duration(project, &composition_id)?;
+            let old_shape = project
+                .timed_shapes(&composition_id)
+                .iter()
+                .find(|s| s.id == shape_id)
+                .cloned()
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "timed_shape",
+                    id: shape_id.clone(),
+                })?;
+            if old_shape.locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: shape_id.clone(),
+                });
+            }
+            let mut new_shape = old_shape.clone();
+            if let Some(n) = name {
+                new_shape.name = n;
+            }
+            if let Some(t_in) = timeline_in {
+                new_shape.timeline_in = t_in;
+            }
+            if let Some(dur) = duration {
+                new_shape.duration = dur;
+            }
+            if let Some(vis) = visible {
+                new_shape.visible = vis;
+            }
+            if let Some(op) = opacity {
+                new_shape.opacity = op;
+            }
+            if let Some(tr) = transform {
+                new_shape.transform = tr;
+            }
+            if let Some(geom) = geometry {
+                new_shape.shape.geometry = geom;
+            }
+            if let Some(next_fill) = fill {
+                new_shape.shape.fill = next_fill;
+            }
+            if let Some(stroke_upd) = stroke {
+                match stroke_upd {
+                    ShapeStrokeUpdate::Set { stroke: next_s } => {
+                        new_shape.shape.stroke = Some(next_s)
+                    }
+                    ShapeStrokeUpdate::Clear => new_shape.shape.stroke = None,
+                }
+            }
+            if let Some(radius) = corner_radius {
+                match &mut new_shape.shape.geometry {
+                    ShapeGeometry::Rect { corner_radius: r, .. } => *r = radius,
+                    ShapeGeometry::Ellipse { .. } | ShapeGeometry::Line { .. } => {
+                        return Err(EngineError::Doc(DocError::InvalidField {
+                            field: "command.corner_radius",
+                            reason: "corner_radius applies only to rect shapes",
+                        }));
+                    }
+                }
+            }
+            if let Some(fv) = fill_variable {
+                match fv {
+                    VariableBindingUpdate::Set { variable_id } => {
+                        new_shape.fill_variable = Some(variable_id);
+                    }
+                    VariableBindingUpdate::Clear => {
+                        new_shape.fill_variable = None;
+                    }
+                }
+            }
+            if let Some(sv) = stroke_variable {
+                match sv {
+                    VariableBindingUpdate::Set { variable_id } => {
+                        new_shape.stroke_variable = Some(variable_id);
+                    }
+                    VariableBindingUpdate::Clear => {
+                        new_shape.stroke_variable = None;
+                    }
+                }
+            }
+            let _ = new_shape.validate(tl_duration, &project.variables)?;
+            let shapes = project.timed_shapes.get_mut(&composition_id).ok_or_else(|| {
+                EngineError::NotFound {
+                    kind: "timed_shape",
+                    id: shape_id.clone(),
+                }
+            })?;
+            let target = shapes
+                .iter_mut()
+                .find(|s| s.id == shape_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "timed_shape",
+                    id: shape_id.clone(),
+                })?;
+            *target = new_shape.clone();
+            Ok((
+                DiffOp::TimedShapeUpdated {
+                    composition_id: composition_id.clone(),
+                    shape_id: shape_id.clone(),
+                    old_shape: old_shape.clone(),
+                    new_shape: new_shape.clone(),
+                },
+                DiffOp::TimedShapeUpdated {
+                    composition_id,
+                    shape_id,
+                    old_shape: new_shape,
+                    new_shape: old_shape,
+                },
+            ))
+        }
+        Command::RemoveTimedShape {
+            composition_id,
+            shape_id,
+        } => {
+            let _ = timeline_duration(project, &composition_id)?;
+            let (index, is_locked) = {
+                let shapes = project.timed_shapes(&composition_id);
+                let index = shapes
+                    .iter()
+                    .position(|s| s.id == shape_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "timed_shape",
+                        id: shape_id.clone(),
+                    })?;
+                let locked = shapes
+                    .get(index)
+                    .map(|s| s.locked)
+                    .ok_or_else(|| EngineError::NotFound {
+                        kind: "timed_shape",
+                        id: shape_id.clone(),
+                    })?;
+                (index, locked)
+            };
+            if is_locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: shape_id.clone(),
+                });
+            }
+            let (removed, became_empty) = {
+                let shapes = project.timed_shapes.get_mut(&composition_id).ok_or_else(|| {
+                    EngineError::NotFound {
+                        kind: "timed_shape",
+                        id: shape_id.clone(),
+                    }
+                })?;
+                if index >= shapes.len() {
+                    return Err(EngineError::IndexOutOfBounds {
+                        index,
+                        len: shapes.len(),
+                    });
+                }
+                let removed = shapes.remove(index);
+                (removed, shapes.is_empty())
+            };
+            if became_empty {
+                let _ = project.timed_shapes.remove(&composition_id);
+            }
+            Ok((
+                DiffOp::TimedShapeRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    shape_layer: removed.clone(),
+                },
+                DiffOp::TimedShapeAdded {
+                    composition_id,
+                    index,
+                    shape_layer: removed,
+                },
             ))
         }
     }
@@ -2948,6 +3334,7 @@ fn apply_diff_op(
                 });
             }
             let _ = project.audio_tracks.remove(composition_id);
+            let _ = project.timed_shapes.remove(composition_id);
             project
                 .variable_bindings
                 .retain(|binding| binding.composition_id != *composition_id);
@@ -3492,6 +3879,16 @@ fn apply_diff_op(
             project
                 .variable_bindings
                 .retain(|binding| binding.variable_id != *variable_id);
+            for shapes in project.timed_shapes.values_mut() {
+                for s in shapes {
+                    if s.fill_variable.as_ref() == Some(variable_id) {
+                        s.fill_variable = None;
+                    }
+                    if s.stroke_variable.as_ref() == Some(variable_id) {
+                        s.stroke_variable = None;
+                    }
+                }
+            }
             Ok(())
         }
         DiffOp::VariableUpdated {
@@ -4367,6 +4764,100 @@ fn apply_diff_op(
             *deliverable = new_deliverable.clone();
             Ok(())
         }
+        DiffOp::TimedShapeAdded {
+            composition_id,
+            index,
+            shape_layer,
+        } => {
+            let duration = timeline_duration(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: timed composition not found",
+                }
+            })?;
+            let _ = shape_layer.validate(duration, &project.variables)?;
+            let existing = project.timed_shapes(composition_id);
+            if existing.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: exceeds maximum timed shapes",
+                });
+            }
+            if existing.iter().any(|s| s.id == shape_layer.id) {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: shape id already exists",
+                });
+            }
+            if *index > existing.len() {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: insertion index out of bounds",
+                });
+            }
+            project
+                .timed_shapes
+                .entry(composition_id.clone())
+                .or_default()
+                .insert(*index, shape_layer.clone());
+            Ok(())
+        }
+        DiffOp::TimedShapeUpdated {
+            composition_id,
+            shape_id,
+            old_shape,
+            new_shape,
+        } => {
+            let duration = timeline_duration(project, composition_id).map_err(|_| {
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: timed composition not found",
+                }
+            })?;
+            let _ = new_shape.validate(duration, &project.variables)?;
+            let shapes = project.timed_shapes.get_mut(composition_id).ok_or(
+                EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: timed shapes not found",
+                },
+            )?;
+            let target = shapes
+                .iter_mut()
+                .find(|s| s.id == *shape_id)
+                .ok_or(EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: timed shape not found",
+                })?;
+            if target != old_shape {
+                return Err(EngineError::CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: current shape state diverged",
+                });
+            }
+            *target = new_shape.clone();
+            Ok(())
+        }
+        DiffOp::TimedShapeRemoved {
+            composition_id,
+            index,
+            shape_layer,
+        } => {
+            let became_empty = {
+                let shapes = project.timed_shapes.get_mut(composition_id).ok_or(
+                    EngineError::CorruptHistory {
+                        reason: "cannot replay TimedShapeRemoved: timed shapes not found",
+                    },
+                )?;
+                let Some(existing) = shapes.get(*index) else {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay TimedShapeRemoved: index out of bounds",
+                    });
+                };
+                if existing != shape_layer {
+                    return Err(EngineError::CorruptHistory {
+                        reason: "cannot replay TimedShapeRemoved: shape at index diverged",
+                    });
+                }
+                let _ = shapes.remove(*index);
+                shapes.is_empty()
+            };
+            if became_empty {
+                let _ = project.timed_shapes.remove(composition_id);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -4382,6 +4873,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         variable_bindings: a_variable_bindings,
         compositions: a_compositions,
         audio_tracks: a_audio_tracks,
+        timed_shapes: a_timed_shapes,
         deliverables: a_deliverables,
         ext: a_ext,
     } = a;
@@ -4396,6 +4888,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         variable_bindings: b_variable_bindings,
         compositions: b_compositions,
         audio_tracks: b_audio_tracks,
+        timed_shapes: b_timed_shapes,
         deliverables: b_deliverables,
         ext: b_ext,
     } = b;
@@ -4409,6 +4902,7 @@ fn projects_match_ignoring_updated_at(a: &Project, b: &Project) -> bool {
         && a_variable_bindings == b_variable_bindings
         && a_compositions == b_compositions
         && a_audio_tracks == b_audio_tracks
+        && a_timed_shapes == b_timed_shapes
         && a_deliverables == b_deliverables
         && a_ext == b_ext
 }

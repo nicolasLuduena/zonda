@@ -456,6 +456,7 @@ fn frame_has_non_video_visual_layers(frame: &EvaluatedFrame) -> bool {
             EvaluatedLayer::Image(_)
                 | EvaluatedLayer::Text(_)
                 | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Shape(_)
                 | EvaluatedLayer::Filtered(_)
                 | EvaluatedLayer::Transition(_)
         )

@@ -266,6 +266,228 @@ fn text_style_schema() -> Value {
     })
 }
 
+fn shape_geometry_schema() -> Value {
+    let rect = json!({
+        "type": "object",
+        "description": "Centered rectangle with optional corner_radius in [0, 0.5 * min(width, height)].",
+        "properties": {
+            "primitive": {"const": "rect"},
+            "width": {"type": "number", "exclusiveMinimum": 0.0},
+            "height": {"type": "number", "exclusiveMinimum": 0.0},
+            "corner_radius": {"type": "number", "minimum": 0.0},
+        },
+        "required": ["primitive", "width", "height"],
+        "additionalProperties": false,
+    });
+    let ellipse = json!({
+        "type": "object",
+        "description": "Centered ellipse with positive width and height.",
+        "properties": {
+            "primitive": {"const": "ellipse"},
+            "width": {"type": "number", "exclusiveMinimum": 0.0},
+            "height": {"type": "number", "exclusiveMinimum": 0.0},
+        },
+        "required": ["primitive", "width", "height"],
+        "additionalProperties": false,
+    });
+    let line = json!({
+        "type": "object",
+        "description": "Centered line segment spanning (-x2/2, -y2/2) to (+x2/2, +y2/2).",
+        "properties": {
+            "primitive": {"const": "line"},
+            "x2": {"type": "number"},
+            "y2": {"type": "number"},
+        },
+        "required": ["primitive", "x2", "y2"],
+        "additionalProperties": false,
+    });
+    json!({
+        "description": "Geometric ShapeGeometry primitive (rect, ellipse, or line).",
+        "oneOf": [rect, ellipse, line],
+    })
+}
+
+fn gradient_stop_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Color stop inside a linear gradient with offset in [0.0, 1.0].",
+        "properties": {
+            "offset": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "color": color_schema(),
+        },
+        "required": ["offset", "color"],
+        "additionalProperties": false,
+    })
+}
+
+fn shape_fill_schema() -> Value {
+    let none = json!({
+        "type": "object",
+        "description": "Transparent interior (no fill).",
+        "properties": {
+            "kind": {"const": "none"},
+        },
+        "required": ["kind"],
+        "additionalProperties": false,
+    });
+    let solid = json!({
+        "type": "object",
+        "description": "Solid straight sRGB RGBA fill.",
+        "properties": {
+            "kind": {"const": "solid"},
+            "r": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "g": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "b": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "a": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        },
+        "required": ["kind", "r", "g", "b", "a"],
+        "additionalProperties": false,
+    });
+    let linear_gradient = json!({
+        "type": "object",
+        "description": "Linear gradient fill with angle_deg (0 deg = left->right, 90 deg = top->bottom) and 2..=16 sorted stops.",
+        "properties": {
+            "kind": {"const": "linear_gradient"},
+            "angle_deg": {"type": "number"},
+            "stops": {
+                "type": "array",
+                "items": gradient_stop_schema(),
+                "minItems": 2,
+                "maxItems": 16,
+            },
+        },
+        "required": ["kind", "angle_deg", "stops"],
+        "additionalProperties": false,
+    });
+    json!({
+        "description": "ShapeFill specification (none, solid, or linear_gradient).",
+        "oneOf": [none, solid, linear_gradient],
+    })
+}
+
+fn shape_stroke_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Shape outline stroke with ColorRgba and strictly positive width.",
+        "properties": {
+            "color": color_schema(),
+            "width": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1024.0},
+        },
+        "required": ["color", "width"],
+        "additionalProperties": false,
+    })
+}
+
+fn shape_stroke_update_schema() -> Value {
+    let set = json!({
+        "type": "object",
+        "description": "Set or replace the shape stroke.",
+        "properties": {
+            "action": {"const": "set"},
+            "stroke": shape_stroke_schema(),
+        },
+        "required": ["action", "stroke"],
+        "additionalProperties": false,
+    });
+    let clear = json!({
+        "type": "object",
+        "description": "Remove the shape stroke.",
+        "properties": {
+            "action": {"const": "clear"},
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    });
+    json!({
+        "description": "Explicit stroke update action (set or clear).",
+        "oneOf": [set, clear],
+    })
+}
+
+fn variable_binding_update_schema() -> Value {
+    let set = json!({
+        "type": "object",
+        "description": "Bind a Color Variable identifier.",
+        "properties": {
+            "action": {"const": "set"},
+            "variable_id": id_schema("Target Color Variable identifier."),
+        },
+        "required": ["action", "variable_id"],
+        "additionalProperties": false,
+    });
+    let clear = json!({
+        "type": "object",
+        "description": "Clear the Variable binding.",
+        "properties": {
+            "action": {"const": "clear"},
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    });
+    json!({
+        "description": "Explicit Variable binding update action (set or clear).",
+        "oneOf": [set, clear],
+    })
+}
+
+fn shape_layer_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Flat geometric ShapeLayer payload (geometry, fill, optional stroke).",
+        "properties": {
+            "geometry": shape_geometry_schema(),
+            "fill": shape_fill_schema(),
+            "stroke": shape_stroke_schema(),
+        },
+        "required": ["geometry", "fill"],
+        "additionalProperties": false,
+    })
+}
+
+fn timed_shape_layer_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Timed geometric Shape overlay placed on a timed Composition Timeline.",
+        "properties": {
+            "id": id_schema("Timed shape identifier."),
+            "name": label_schema("Human-readable timed shape name."),
+            "timeline_in": ticks_schema(),
+            "duration": ticks_schema(),
+            "visible": bool_schema("Whether the timed shape is visible."),
+            "locked": bool_schema("Whether the timed shape is locked."),
+            "opacity": opacity_schema(),
+            "transform": transform_schema(),
+            "shape": shape_layer_schema(),
+            "fill_variable": id_schema("Optional Color Variable bound to shape fill."),
+            "stroke_variable": id_schema("Optional Color Variable bound to shape stroke."),
+        },
+        "required": ["id", "name", "timeline_in", "duration", "visible", "opacity", "transform", "shape"],
+        "additionalProperties": false,
+    })
+}
+
+fn shape_example() -> Value {
+    json!({
+        "geometry": {"primitive": "rect", "width": 240.0, "height": 120.0, "corner_radius": 16.0},
+        "fill": {"kind": "solid", "r": 0.905, "g": 0.643, "b": 0.231, "a": 1.0},
+        "stroke": {"color": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}, "width": 2.0},
+    })
+}
+
+fn timed_shape_example() -> Value {
+    json!({
+        "id": "tshape-card",
+        "name": "Lower Third Card",
+        "timeline_in": 0,
+        "duration": 705_600_000i64,
+        "visible": true,
+        "locked": false,
+        "opacity": 1.0,
+        "transform": transform_example(),
+        "shape": shape_example(),
+    })
+}
+
 fn layer_kind_schema() -> Value {
     let image = json!({
         "type": "object",
@@ -289,9 +511,21 @@ fn layer_kind_schema() -> Value {
         "required": ["kind", "text", "language", "style"],
         "additionalProperties": false,
     });
+    let shape = json!({
+        "type": "object",
+        "description": "Flat geometric Shape layer (rect, ellipse, or line) with fill and optional stroke.",
+        "properties": {
+            "kind": {"const": "shape"},
+            "geometry": shape_geometry_schema(),
+            "fill": shape_fill_schema(),
+            "stroke": shape_stroke_schema(),
+        },
+        "required": ["kind", "geometry", "fill"],
+        "additionalProperties": false,
+    });
     json!({
-        "description": "Tagged LayerKind payload (image or text).",
-        "oneOf": [image, text],
+        "description": "Tagged LayerKind payload (image, text, or shape).",
+        "oneOf": [image, text, shape],
     })
 }
 
@@ -1110,7 +1344,15 @@ fn all_command_specs() -> Vec<VariantSpec> {
                     "property",
                     json!({
                         "type": "string",
-                        "enum": ["text_color", "text_font_family", "text_font_size", "text_content", "opacity"],
+                        "enum": [
+                            "text_color",
+                            "text_font_family",
+                            "text_font_size",
+                            "text_content",
+                            "opacity",
+                            "shape_fill_color",
+                            "shape_stroke_color",
+                        ],
                     }),
                     json!("text_color"),
                 )
@@ -1492,6 +1734,77 @@ fn all_command_specs() -> Vec<VariantSpec> {
                 id_schema("Target Variable identifier."),
                 json!("color.primary"),
             ),
+        ),
+        spec(
+            "add_shape_layer",
+            "AddShapeLayer",
+            "layer",
+            "Creates and inserts a new geometric Shape Layer onto a static Page.",
+            Fields::new()
+                .req("composition_id", id_schema("Target static Composition identifier."), json!("comp-static"))
+                .req("page_id", id_schema("Target Page identifier."), json!("page-1"))
+                .req("layer_id", id_schema("Unique Layer identifier."), json!("shape-card"))
+                .req("name", label_schema("Human-readable Layer name."), json!("Hero Card"))
+                .opt("visible", bool_schema("Whether the Shape Layer is visible (defaults to true)."), json!(true))
+                .opt("locked", bool_schema("Whether the Shape Layer is locked (defaults to false)."), json!(false))
+                .opt("opacity", opacity_schema(), json!(1.0))
+                .req("transform", transform_schema(), transform_example())
+                .req("shape", shape_layer_schema(), shape_example())
+                .opt("index", integer_schema("Optional 0-based painter insertion index."), json!(0)),
+        ),
+        spec(
+            "update_shape_layer",
+            "UpdateShapeLayer",
+            "layer",
+            "Updates geometry, fill, stroke, and/or corner_radius of an unlocked Shape Layer.",
+            Fields::new()
+                .req("composition_id", id_schema("Target static Composition identifier."), json!("comp-static"))
+                .req("page_id", id_schema("Target Page identifier."), json!("page-1"))
+                .req("layer_id", id_schema("Target Shape Layer identifier."), json!("shape-card"))
+                .opt("geometry", shape_geometry_schema(), json!({"primitive": "rect", "width": 200.0, "height": 100.0, "corner_radius": 12.0}))
+                .opt("fill", shape_fill_schema(), json!({"kind": "solid", "r": 0.2, "g": 0.5, "b": 0.9, "a": 1.0}))
+                .opt("stroke", shape_stroke_update_schema(), json!({"action": "clear"}))
+                .opt("corner_radius", json!({"type": "number", "minimum": 0.0}), json!(16.0)),
+        ),
+        spec(
+            "add_timed_shape",
+            "AddTimedShape",
+            "timeline",
+            "Adds a validated TimedShapeLayer overlay to a timed Composition.",
+            Fields::new()
+                .req("composition_id", id_schema("Target timed Composition identifier."), json!("comp-timed"))
+                .req("shape_layer", timed_shape_layer_schema(), timed_shape_example())
+                .opt("index", integer_schema("Optional 0-based overlay insertion index."), json!(0)),
+        ),
+        spec(
+            "update_timed_shape",
+            "UpdateTimedShape",
+            "timeline",
+            "Updates mutable timing, transform, styling, or Variable bindings of an unlocked TimedShapeLayer.",
+            Fields::new()
+                .req("composition_id", id_schema("Target timed Composition identifier."), json!("comp-timed"))
+                .req("shape_id", id_schema("Target TimedShapeLayer identifier."), json!("tshape-card"))
+                .opt("name", label_schema("Optional new timed shape name."), json!("Updated Card"))
+                .opt("timeline_in", ticks_schema(), json!(0))
+                .opt("duration", ticks_schema(), json!(705_600_000i64))
+                .opt("visible", bool_schema("Whether the timed shape is visible."), json!(true))
+                .opt("opacity", opacity_schema(), json!(0.9))
+                .opt("transform", transform_schema(), transform_example())
+                .opt("geometry", shape_geometry_schema(), json!({"primitive": "rect", "width": 200.0, "height": 80.0, "corner_radius": 12.0}))
+                .opt("fill", shape_fill_schema(), json!({"kind": "solid", "r": 0.2, "g": 0.5, "b": 0.9, "a": 1.0}))
+                .opt("stroke", shape_stroke_update_schema(), json!({"action": "clear"}))
+                .opt("corner_radius", json!({"type": "number", "minimum": 0.0}), json!(16.0))
+                .opt("fill_variable", variable_binding_update_schema(), json!({"action": "clear"}))
+                .opt("stroke_variable", variable_binding_update_schema(), json!({"action": "clear"})),
+        ),
+        spec(
+            "remove_timed_shape",
+            "RemoveTimedShape",
+            "timeline",
+            "Removes an unlocked TimedShapeLayer from a timed Composition.",
+            Fields::new()
+                .req("composition_id", id_schema("Target timed Composition identifier."), json!("comp-timed"))
+                .req("shape_id", id_schema("Target TimedShapeLayer identifier."), json!("tshape-card")),
         ),
     ]
 }

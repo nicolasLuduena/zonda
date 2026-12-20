@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, AudioTrack, Clip, ColorRgba, Composition, CopyDoc, Deliverable, DocError, Layer,
     LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES,
-    MAX_TRANSCRIPT_WORDS, Page, Project, SmartMedia, Timeline, Track, TranscriptAsset,
-    TranscriptWord, Transform2D, Variable, VariableId, VariableValue, validate_copy_doc_content,
-    validate_copy_doc_path, validate_copy_doc_rel_path, validate_identifier, validate_label,
+    MAX_TRANSCRIPT_WORDS, Page, Project, SmartMedia, TimedShapeLayer, Timeline, Track,
+    TranscriptAsset, TranscriptWord, Transform2D, Variable, VariableId, VariableValue,
+    validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
+    validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -654,6 +655,22 @@ pub enum DiffOp {
         old_deliverable: Deliverable,
         new_deliverable: Deliverable,
     },
+    TimedShapeAdded {
+        composition_id: String,
+        index: usize,
+        shape_layer: TimedShapeLayer,
+    },
+    TimedShapeUpdated {
+        composition_id: String,
+        shape_id: String,
+        old_shape: TimedShapeLayer,
+        new_shape: TimedShapeLayer,
+    },
+    TimedShapeRemoved {
+        composition_id: String,
+        index: usize,
+        shape_layer: TimedShapeLayer,
+    },
 }
 
 impl DiffOp {
@@ -928,7 +945,9 @@ impl DiffOp {
                     | LayerProperty::TextFontFamily
                     | LayerProperty::TextFontSize
                     | LayerProperty::TextContent
-                    | LayerProperty::Opacity => {}
+                    | LayerProperty::Opacity
+                    | LayerProperty::ShapeFillColor
+                    | LayerProperty::ShapeStrokeColor => {}
                 }
                 if let Some(var_id) = old_variable_id {
                     var_id.validate("diff.old_variable_id")?;
@@ -1564,6 +1583,44 @@ impl DiffOp {
                         reason: "old_deliverable.id and new_deliverable.id must match deliverable_id",
                     });
                 }
+                Ok(())
+            }
+            Self::TimedShapeAdded {
+                composition_id,
+                index,
+                shape_layer,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                let _ = shape_layer.validate_structure()?;
+                Ok(())
+            }
+            Self::TimedShapeUpdated {
+                composition_id,
+                shape_id,
+                old_shape,
+                new_shape,
+            } => {
+                validate_identifier(composition_id, "diff.composition_id")?;
+                validate_identifier(shape_id, "diff.shape_id")?;
+                let _ = old_shape.validate_structure()?;
+                let _ = new_shape.validate_structure()?;
+                if old_shape.id != *shape_id || new_shape.id != *shape_id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.shape_id",
+                        reason: "old_shape.id and new_shape.id must match shape_id",
+                    });
+                }
+                Ok(())
+            }
+            Self::TimedShapeRemoved {
+                composition_id,
+                index,
+                shape_layer,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "diff.composition_id")?;
+                let _ = shape_layer.validate_structure()?;
                 Ok(())
             }
         }

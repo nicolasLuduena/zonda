@@ -19,6 +19,7 @@ use crate::paths::{
     validate_no_traversal, validate_project_name, verify_existing_child_within_root,
 };
 use crate::shader::{SHADER_EFFECTS_EXT_NAMESPACE, read_shader_effects_ext};
+use crate::shape::{MAX_TIMED_SHAPES_PER_COMPOSITION, TimedShapeLayer};
 use crate::transcript::TranscriptAsset;
 use crate::variables::{
     LayerProperty, LayerVariableBinding, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Variable, VariableId,
@@ -60,6 +61,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub audio_tracks: BTreeMap<String, Vec<AudioTrack>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timed_shapes: BTreeMap<String, Vec<TimedShapeLayer>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deliverables: BTreeMap<String, Deliverable>,
     #[serde(default)]
     pub ext: BTreeMap<String, serde_json::Value>,
@@ -81,6 +84,7 @@ impl Project {
             variable_bindings: Vec::new(),
             compositions: BTreeMap::new(),
             audio_tracks: BTreeMap::new(),
+            timed_shapes: BTreeMap::new(),
             deliverables: BTreeMap::new(),
             ext: BTreeMap::new(),
         };
@@ -163,6 +167,62 @@ impl Project {
         }
 
         self.audio_tracks.entry(comp_id).or_default().push(track);
+        Ok(())
+    }
+
+    /// Returns the ordered [`TimedShapeLayer`] slice attached to `composition_id` (empty if none).
+    pub fn timed_shapes(&self, composition_id: &str) -> &[TimedShapeLayer] {
+        self.timed_shapes
+            .get(composition_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Validates and appends a [`TimedShapeLayer`] to a timed [`Composition`] without mutating the
+    /// project on error.
+    pub fn add_timed_shape(
+        &mut self,
+        composition_id: impl Into<String>,
+        shape: TimedShapeLayer,
+    ) -> Result<(), DocError> {
+        let comp_id = composition_id.into();
+        let Some(comp) = self.compositions.get(&comp_id) else {
+            return Err(DocError::MissingReference {
+                kind: "composition",
+                id: comp_id,
+            });
+        };
+        let timeline = match &comp.body {
+            CompositionKind::Timed { timeline } => timeline,
+            CompositionKind::Static { pages: _ } => {
+                return Err(DocError::InvalidField {
+                    field: "timed_shapes",
+                    reason: "timed shapes require a timed composition",
+                });
+            }
+        };
+
+        let _ = shape.validate(timeline.duration, &self.variables)?;
+
+        let existing = self
+            .timed_shapes
+            .get(&comp_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if existing.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+            return Err(DocError::InvalidField {
+                field: "timed_shapes",
+                reason: "composition exceeds maximum allowed timed shape layers",
+            });
+        }
+        if existing.iter().any(|s| s.id == shape.id) {
+            return Err(DocError::InvalidField {
+                field: "timed_shapes",
+                reason: "duplicate timed shape id within composition",
+            });
+        }
+
+        self.timed_shapes.entry(comp_id).or_default().push(shape);
         Ok(())
     }
 
@@ -254,6 +314,7 @@ impl Project {
             variable_bindings,
             compositions,
             audio_tracks,
+            timed_shapes,
             deliverables,
             ext,
         } = self;
@@ -383,6 +444,40 @@ impl Project {
                             reason: "duplicate clip id across tracks in composition",
                         });
                     }
+                }
+            }
+        }
+
+        for (comp_id, shapes) in timed_shapes {
+            let Some(comp) = compositions.get(comp_id) else {
+                return Err(DocError::MissingReference {
+                    kind: "composition",
+                    id: comp_id.clone(),
+                });
+            };
+            let timeline = match &comp.body {
+                CompositionKind::Timed { timeline } => timeline,
+                CompositionKind::Static { pages: _ } => {
+                    return Err(DocError::InvalidField {
+                        field: "timed_shapes",
+                        reason: "timed shapes require a timed composition",
+                    });
+                }
+            };
+            if shapes.len() > MAX_TIMED_SHAPES_PER_COMPOSITION {
+                return Err(DocError::InvalidField {
+                    field: "timed_shapes",
+                    reason: "composition exceeds maximum allowed timed shape layers",
+                });
+            }
+            let mut seen_shape_ids = BTreeSet::new();
+            for shape in shapes {
+                let _ = shape.validate(timeline.duration, variables)?;
+                if !seen_shape_ids.insert(shape.id.as_str()) {
+                    return Err(DocError::InvalidField {
+                        field: "timed_shapes",
+                        reason: "duplicate timed shape id within composition",
+                    });
                 }
             }
         }

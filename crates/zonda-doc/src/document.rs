@@ -6,6 +6,7 @@ use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, Ticks, TimeError, TimeRa
 use crate::copy_doc::{CopyDoc, MAX_COPY_DOCS_PER_DELIVERABLE};
 use crate::error::DocError;
 use crate::media::{validate_path_reference, validate_relative_asset_path};
+use crate::shape::ShapeLayer;
 use crate::transcript::TranscriptAsset;
 
 /// Maximum canvas or image pixel dimension accepted by `zonda-doc`.
@@ -530,6 +531,7 @@ pub enum LayerKind {
         /// Typography styling (family, size, weight, color, alignment, wrapping).
         style: TextStyle,
     },
+    Shape(ShapeLayer),
 }
 
 /// A visual element inside a [`Page`].
@@ -592,6 +594,9 @@ impl Layer {
                 validate_bcp47_language_tag(language)?;
                 style.validate()?;
             }
+            LayerKind::Shape(shape) => {
+                shape.validate()?;
+            }
         }
         Ok(())
     }
@@ -617,7 +622,8 @@ impl Layer {
                 text: _,
                 language: _,
                 style: _,
-            } => {}
+            }
+            | LayerKind::Shape(_) => {}
         }
         Ok(())
     }

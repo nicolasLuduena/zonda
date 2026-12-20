@@ -12,8 +12,8 @@ use rune::{
 };
 use rune_update::machine::View as UpdaterView;
 use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
-use zonda_doc::{EvaluatedScene, Page, TextStyle as DocTextStyle, Transform2D};
-use zonda_proto::TranscriptCutMode;
+use zonda_doc::{EvaluatedScene, Page, ShapeFill, TextStyle as DocTextStyle, Transform2D};
+use zonda_proto::{ShapeStrokeUpdate, TranscriptCutMode};
 use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
@@ -60,12 +60,15 @@ use crate::export::{
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::inspector_view::{
     build_inspector_clip_opacity_tx, build_inspector_layer_opacity_tx,
-    build_inspector_text_font_size_tx, build_inspector_transform_tx, view_inspector_pane,
+    build_inspector_shape_corner_radius_tx, build_inspector_shape_fill_tx,
+    build_inspector_shape_stroke_tx, build_inspector_text_font_size_tx,
+    build_inspector_transform_tx, view_inspector_pane,
 };
 use crate::layers::{
-    LayerReorderDirection, LayerTreeActionError, LayersPanelState,
-    build_reorder_layer_transaction, build_toggle_layer_lock_transaction,
-    build_toggle_layer_visibility_transaction, localize_layer_tree_action_error,
+    LayerReorderDirection, LayerTreeActionError, LayersPanelState, QuickShapePreset,
+    build_insert_shape_layer_transaction, build_reorder_layer_transaction,
+    build_toggle_layer_lock_transaction, build_toggle_layer_visibility_transaction,
+    localize_layer_tree_action_error,
 };
 use crate::layers_view::view_layers_sidebar_panel;
 use crate::layout::{
@@ -2825,6 +2828,75 @@ impl ShellState {
         }
     }
 
+    pub(crate) fn trigger_inspector_shape_fill(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        fill: ShapeFill,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-shape-fill");
+        if let Some(tx) =
+            build_inspector_shape_fill_tx(&comp_id, &page_id, &layer_id, fill, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_inspector_shape_stroke(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        stroke: ShapeStrokeUpdate,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-shape-stroke");
+        if let Some(tx) =
+            build_inspector_shape_stroke_tx(&comp_id, &page_id, &layer_id, stroke, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_inspector_shape_corner_radius(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        corner_radius: f32,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-shape-corner-radius");
+        if let Some(tx) = build_inspector_shape_corner_radius_tx(
+            &comp_id,
+            &page_id,
+            &layer_id,
+            corner_radius,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_insert_shape_layer(&mut self, preset: QuickShapePreset) {
+        let Some((project, active, page)) = self.active_static_page() else {
+            return;
+        };
+        let comp_id = active.composition_id.clone();
+        let page_id = page.id.clone();
+        let layer_name = self.catalog.lookup(preset.title_key());
+        let tx_label = self.catalog.lookup("layers-tx-insert-shape");
+        match build_insert_shape_layer_transaction(
+            project, &comp_id, &page_id, preset, layer_name, tx_label,
+        ) {
+            Ok(tx) => {
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(err) => {
+                self.error_banner = Some(localize_layer_tree_action_error(&self.catalog, &err));
+            }
+        }
+    }
+
     fn set_static_viewport_rect(&mut self, rect: [f32; 4]) -> bool {
         if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let changed = self
@@ -4164,6 +4236,9 @@ impl ShellState {
                 if self.active_mirror.is_some() {
                     self.toggle_safe_zones();
                 }
+            }
+            PaletteAction::InsertShape { preset } => {
+                self.trigger_insert_shape_layer(preset);
             }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();

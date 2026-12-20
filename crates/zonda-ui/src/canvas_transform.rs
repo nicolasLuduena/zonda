@@ -651,6 +651,29 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             }
             Some([media.width as f32, media.height as f32])
         }
+        LayerKind::Shape(shape) => match &shape.geometry {
+            zonda_doc::ShapeGeometry::Rect { width, height, .. }
+            | zonda_doc::ShapeGeometry::Ellipse { width, height } => {
+                if width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0 {
+                    Some([*width, *height])
+                } else {
+                    None
+                }
+            }
+            zonda_doc::ShapeGeometry::Line { x2, y2 } => {
+                if !x2.is_finite() || !y2.is_finite() || (*x2 == 0.0 && *y2 == 0.0) {
+                    return None;
+                }
+                let pad = shape
+                    .stroke
+                    .as_ref()
+                    .map(|s| s.width)
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .unwrap_or(8.0)
+                    .max(8.0);
+                Some([x2.abs().max(pad), y2.abs().max(pad)])
+            }
+        },
         LayerKind::Text {
             text,
             language,
@@ -912,6 +935,9 @@ pub fn apply_preview_transform_to_scene(
             EvaluatedLayer::Text(txt) if txt.layer_id == layer_id => {
                 txt.transform = transform;
             }
+            EvaluatedLayer::Shape(shape) if shape.layer_id == layer_id => {
+                shape.transform = transform;
+            }
             EvaluatedLayer::Filtered(filtered) => match &mut filtered.source {
                 EvaluatedVisualSource::Image(img) if img.layer_id == layer_id => {
                     img.transform = transform;
@@ -919,13 +945,18 @@ pub fn apply_preview_transform_to_scene(
                 EvaluatedVisualSource::Text(txt) if txt.layer_id == layer_id => {
                     txt.transform = transform;
                 }
+                EvaluatedVisualSource::Shape(shape) if shape.layer_id == layer_id => {
+                    shape.transform = transform;
+                }
                 EvaluatedVisualSource::Image(_)
                 | EvaluatedVisualSource::Text(_)
+                | EvaluatedVisualSource::Shape(_)
                 | EvaluatedVisualSource::Video(_)
                 | EvaluatedVisualSource::Caption(_) => {}
             },
             EvaluatedLayer::Image(_)
             | EvaluatedLayer::Text(_)
+            | EvaluatedLayer::Shape(_)
             | EvaluatedLayer::Video(_)
             | EvaluatedLayer::Audio(_)
             | EvaluatedLayer::Caption(_)

@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use thiserror::Error;
-use zonda_doc::{Composition, CompositionKind, Layer, LayerKind, Page, Project, TrackKind};
+use zonda_doc::{
+    ColorRgba, Composition, CompositionKind, Layer, LayerKind, Page, Project, ShapeFill,
+    ShapeGeometry, ShapeLayer, ShapeStroke, TrackKind, Transform2D,
+};
 use zonda_proto::{Command, Transaction};
 
 use crate::i18n::{FluentArgs, I18nCatalog};
@@ -11,14 +14,16 @@ use crate::i18n::{FluentArgs, I18nCatalog};
 pub enum LayerNodeKind {
     Image,
     Text,
+    Shape,
 }
 
 impl LayerNodeKind {
-    /// Returns the Fluent `.ftl` key for this Layer kind's compact badge (`Image` / `Text`).
+    /// Returns the Fluent `.ftl` key for this Layer kind's compact badge (`Image` / `Text` / `Shape`).
     pub const fn badge_key(self) -> &'static str {
         match self {
             Self::Image => "layers-kind-image",
             Self::Text => "layers-kind-text",
+            Self::Shape => "layers-kind-shape",
         }
     }
 
@@ -27,6 +32,36 @@ impl LayerNodeKind {
         match self {
             Self::Image => "layers-kind-image-label",
             Self::Text => "layers-kind-text-label",
+            Self::Shape => "layers-kind-shape-label",
+        }
+    }
+}
+
+/// Quick-insert primitive presets for authoring flat geometric Shape layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickShapePreset {
+    Rect,
+    RoundedRect,
+    Ellipse,
+    Line,
+}
+
+impl QuickShapePreset {
+    pub const fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Rect => "shape-rect",
+            Self::RoundedRect => "shape-rounded",
+            Self::Ellipse => "shape-ellipse",
+            Self::Line => "shape-line",
+        }
+    }
+
+    pub const fn title_key(self) -> &'static str {
+        match self {
+            Self::Rect => "cmd-shape-insert-rect-title",
+            Self::RoundedRect => "cmd-shape-insert-rounded-rect-title",
+            Self::Ellipse => "cmd-shape-insert-ellipse-title",
+            Self::Line => "cmd-shape-insert-line-title",
         }
     }
 }
@@ -319,6 +354,7 @@ pub fn build_active_composition_layer_tree(
                             language: _,
                             style: _,
                         } => LayerNodeKind::Text,
+                        LayerKind::Shape(_) => LayerNodeKind::Shape,
                     };
                     let can_move_up = !layer.locked && doc_index.saturating_add(1) < layer_len;
                     let can_move_down = !layer.locked && doc_index > 0;
@@ -535,6 +571,125 @@ pub fn build_reorder_layer_to_index_transaction(
             page_id: page_id.to_string(),
             layer_id: layer_id.to_string(),
             to_index,
+        },
+    )
+    .map_err(|err| LayerTreeActionError::Protocol {
+        reason: err.to_string(),
+    })
+}
+
+/// Builds an atomic, undoable [`Transaction`] inserting a centered quick-preset Shape [`Layer`]
+/// onto a static [`Page`].
+pub fn build_insert_shape_layer_transaction(
+    project: &Project,
+    composition_id: &str,
+    page_id: &str,
+    preset: QuickShapePreset,
+    layer_name: String,
+    tx_label: String,
+) -> Result<Transaction, LayerTreeActionError> {
+    let comp = project.compositions.get(composition_id).ok_or_else(|| {
+        LayerTreeActionError::CompositionNotFound {
+            id: composition_id.to_string(),
+        }
+    })?;
+    let pages = match &comp.body {
+        CompositionKind::Static { pages } => pages,
+        CompositionKind::Timed { timeline: _ } => {
+            return Err(LayerTreeActionError::CompositionNotStatic {
+                id: composition_id.to_string(),
+            });
+        }
+    };
+    let page = pages
+        .iter()
+        .find(|p| p.id == page_id)
+        .ok_or_else(|| LayerTreeActionError::PageNotFound {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+        })?;
+
+    let prefix = preset.id_prefix();
+    let mut seq: usize = 1;
+    let layer_id = loop {
+        let candidate = format!("{prefix}-{seq}");
+        if !page.layers.iter().any(|l| l.id == candidate) {
+            break candidate;
+        }
+        seq = seq.saturating_add(1);
+    };
+
+    let pw = (page.width as f32).max(16.0);
+    let ph = (page.height as f32).max(16.0);
+    let rect_w = (pw * 0.42).clamp(32.0, pw.min(360.0)).round();
+    let rect_h = (ph * 0.30).clamp(24.0, ph.min(240.0)).round();
+    let circle_d = (pw.min(ph) * 0.30).clamp(24.0, pw.min(ph).min(200.0)).round();
+    let line_len = (pw * 0.48).clamp(32.0, pw.min(420.0)).round();
+
+    let shape = match preset {
+        QuickShapePreset::Rect => ShapeLayer {
+            geometry: ShapeGeometry::Rect {
+                width: rect_w,
+                height: rect_h,
+                corner_radius: 0.0,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(231, 164, 59, 255)),
+            stroke: None,
+        },
+        QuickShapePreset::RoundedRect => ShapeLayer {
+            geometry: ShapeGeometry::Rect {
+                width: rect_w,
+                height: rect_h,
+                corner_radius: (rect_w.min(rect_h) * 0.18).min(24.0).round(),
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(59, 130, 246, 255)),
+            stroke: Some(ShapeStroke {
+                color: ColorRgba::from_u8(245, 245, 250, 255),
+                width: 2.0,
+            }),
+        },
+        QuickShapePreset::Ellipse => ShapeLayer {
+            geometry: ShapeGeometry::Ellipse {
+                width: circle_d,
+                height: circle_d,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(140, 184, 197, 255)),
+            stroke: None,
+        },
+        QuickShapePreset::Line => ShapeLayer {
+            geometry: ShapeGeometry::Line {
+                x2: line_len,
+                y2: 0.0,
+            },
+            fill: ShapeFill::None,
+            stroke: Some(ShapeStroke {
+                color: ColorRgba::from_u8(250, 220, 90, 255),
+                width: 4.0,
+            }),
+        },
+    };
+
+    let transform = Transform2D {
+        x: (pw * 0.5).round(),
+        y: (ph * 0.5).round(),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+    };
+
+    Transaction::single(
+        tx_label,
+        Command::AddShapeLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id,
+            name: layer_name,
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform,
+            shape,
+            index: None,
         },
     )
     .map_err(|err| LayerTreeActionError::Protocol {

@@ -21,7 +21,7 @@ pub use bounds::{
 };
 pub use command::{
     Command, MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, RippleDeleteTarget,
-    Transaction, TranscriptCutMode, TranscriptCutSpan,
+    ShapeStrokeUpdate, Transaction, TranscriptCutMode, TranscriptCutSpan, VariableBindingUpdate,
 };
 pub use diff::{
     AudioTrackClipsDelta, AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp,

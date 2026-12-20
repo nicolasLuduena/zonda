@@ -5,7 +5,8 @@ use zonda_doc::{
     AudioClip, AudioTrack, Clip, ColorRgba, Composition, CompositionKind, CopyDoc, Deliverable,
     DocError, ExportFormat, Layer, LayerKind, LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK,
     MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS, MAX_CANVAS_DIMENSION, MAX_COPY_DOCS_PER_DELIVERABLE,
-    MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES, MAX_TEXT_LAYER_BYTES, Page, Project, SmartMedia,
+    MAX_COPY_DOCS_PER_PROJECT, MAX_SHAPE_DIMENSION, MAX_STATIC_PAGES, MAX_TEXT_LAYER_BYTES, Page,
+    Project, ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, SmartMedia, TimedShapeLayer,
     Timeline, Track, TranscriptAsset, TranscriptDocument, Transform2D, Variable, VariableId,
     VariableValue, validate_bcp47_language_tag, validate_copy_doc_content, validate_copy_doc_path,
     validate_ext_map, validate_ext_namespace as doc_validate_ext_namespace, validate_identifier,
@@ -137,6 +138,54 @@ impl RippleDeleteTarget {
             }
         }
     }
+}
+
+/// Explicit stroke mutation payload for [`Command::UpdateShapeLayer`] and [`Command::UpdateTimedShape`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShapeStrokeUpdate {
+    Set { stroke: ShapeStroke },
+    Clear,
+}
+
+impl ShapeStrokeUpdate {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            Self::Set { stroke } => {
+                stroke.validate()?;
+                Ok(())
+            }
+            Self::Clear => Ok(()),
+        }
+    }
+}
+
+/// Explicit Variable binding mutation payload for [`Command::UpdateTimedShape`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VariableBindingUpdate {
+    Set { variable_id: VariableId },
+    Clear,
+}
+
+impl VariableBindingUpdate {
+    pub fn validate(&self, field: &'static str) -> Result<(), ProtoError> {
+        match self {
+            Self::Set { variable_id } => {
+                variable_id.validate(field)?;
+                Ok(())
+            }
+            Self::Clear => Ok(()),
+        }
+    }
+}
+
+const fn default_visible_true() -> bool {
+    true
+}
+
+const fn default_opacity_one() -> f32 {
+    1.0
 }
 
 /// A single typed, validated intent describing one atomic edit operation against a Zonda document.
@@ -558,6 +607,83 @@ pub enum Command {
 
     /// Deletes a [`Variable`] and prunes any Layer bindings referencing it.
     DeleteVariable { variable_id: VariableId },
+
+    /// Creates and inserts a new geometric Shape [`Layer`] onto a static [`Page`].
+    AddShapeLayer {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        name: String,
+        #[serde(default = "default_visible_true")]
+        visible: bool,
+        #[serde(default)]
+        locked: bool,
+        #[serde(default = "default_opacity_one")]
+        opacity: f32,
+        transform: Transform2D,
+        shape: ShapeLayer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+
+    /// Updates mutable geometric and styling properties of an unlocked Shape [`Layer`].
+    UpdateShapeLayer {
+        composition_id: String,
+        page_id: String,
+        layer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<ShapeGeometry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<ShapeFill>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke: Option<ShapeStrokeUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner_radius: Option<f32>,
+    },
+
+    /// Adds a validated [`TimedShapeLayer`] overlay to a timed [`Composition`].
+    AddTimedShape {
+        composition_id: String,
+        shape_layer: TimedShapeLayer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+
+    /// Updates mutable properties of an unlocked [`TimedShapeLayer`] on a timed [`Composition`].
+    UpdateTimedShape {
+        composition_id: String,
+        shape_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeline_in: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Ticks>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transform: Option<Transform2D>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<ShapeGeometry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill: Option<ShapeFill>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke: Option<ShapeStrokeUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner_radius: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_variable: Option<VariableBindingUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke_variable: Option<VariableBindingUpdate>,
+    },
+
+    /// Removes an unlocked [`TimedShapeLayer`] from a timed [`Composition`].
+    RemoveTimedShape {
+        composition_id: String,
+        shape_id: String,
+    },
 }
 
 impl Command {
@@ -760,7 +886,9 @@ impl Command {
                     | LayerProperty::TextFontFamily
                     | LayerProperty::TextFontSize
                     | LayerProperty::TextContent
-                    | LayerProperty::Opacity => {}
+                    | LayerProperty::Opacity
+                    | LayerProperty::ShapeFillColor
+                    | LayerProperty::ShapeStrokeColor => {}
                 }
                 if let Some(var_id) = variable_id {
                     var_id.validate("command.variable_id")?;
@@ -1222,6 +1350,126 @@ impl Command {
             }
             Self::DeleteVariable { variable_id } => {
                 variable_id.validate("command.variable_id")?;
+                Ok(())
+            }
+            Self::AddShapeLayer {
+                composition_id,
+                page_id,
+                layer_id,
+                name,
+                visible,
+                locked,
+                opacity,
+                transform,
+                shape,
+                index,
+            } => {
+                let _ = (visible, locked, index);
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                validate_label(name, "command.name")?;
+                validate_opacity_proto(*opacity, "command.opacity")?;
+                transform.validate()?;
+                shape.validate()?;
+                Ok(())
+            }
+            Self::UpdateShapeLayer {
+                composition_id,
+                page_id,
+                layer_id,
+                geometry,
+                fill,
+                stroke,
+                corner_radius,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(page_id, "command.page_id")?;
+                validate_identifier(layer_id, "command.layer_id")?;
+                if let Some(geom) = geometry {
+                    geom.validate()?;
+                }
+                if let Some(fill) = fill {
+                    fill.validate()?;
+                }
+                if let Some(stroke_upd) = stroke {
+                    stroke_upd.validate()?;
+                }
+                if let Some(r) = corner_radius {
+                    validate_corner_radius_proto(*r, "command.corner_radius")?;
+                }
+                Ok(())
+            }
+            Self::AddTimedShape {
+                composition_id,
+                shape_layer,
+                index,
+            } => {
+                let _ = index;
+                validate_identifier(composition_id, "command.composition_id")?;
+                let _ = shape_layer.validate_structure()?;
+                Ok(())
+            }
+            Self::UpdateTimedShape {
+                composition_id,
+                shape_id,
+                name,
+                timeline_in,
+                duration,
+                visible,
+                opacity,
+                transform,
+                geometry,
+                fill,
+                stroke,
+                corner_radius,
+                fill_variable,
+                stroke_variable,
+            } => {
+                let _ = visible;
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(shape_id, "command.shape_id")?;
+                if let Some(name) = name {
+                    validate_label(name, "command.name")?;
+                }
+                if let Some(t_in) = timeline_in {
+                    validate_non_negative_ticks(*t_in, "command.timeline_in")?;
+                }
+                if let Some(dur) = duration {
+                    validate_positive_ticks(*dur, "command.duration")?;
+                }
+                if let Some(op) = opacity {
+                    validate_opacity_proto(*op, "command.opacity")?;
+                }
+                if let Some(tr) = transform {
+                    tr.validate()?;
+                }
+                if let Some(geom) = geometry {
+                    geom.validate()?;
+                }
+                if let Some(fill) = fill {
+                    fill.validate()?;
+                }
+                if let Some(stroke_upd) = stroke {
+                    stroke_upd.validate()?;
+                }
+                if let Some(r) = corner_radius {
+                    validate_corner_radius_proto(*r, "command.corner_radius")?;
+                }
+                if let Some(fv) = fill_variable {
+                    fv.validate("command.fill_variable")?;
+                }
+                if let Some(sv) = stroke_variable {
+                    sv.validate("command.stroke_variable")?;
+                }
+                Ok(())
+            }
+            Self::RemoveTimedShape {
+                composition_id,
+                shape_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(shape_id, "command.shape_id")?;
                 Ok(())
             }
         }
@@ -1727,6 +1975,19 @@ pub(crate) fn validate_layer_content_static(content: &LayerKind) -> Result<(), P
             validate_bcp47_language_tag(language)?;
             style.validate()?;
         }
+        LayerKind::Shape(shape) => {
+            shape.validate()?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_corner_radius_proto(radius: f32, field: &'static str) -> Result<(), ProtoError> {
+    if !radius.is_finite() || radius < 0.0 || radius > 0.5 * MAX_SHAPE_DIMENSION {
+        return Err(ProtoError::InvalidField {
+            field,
+            reason: "corner_radius must be finite, non-negative, and within bounds",
+        });
     }
     Ok(())
 }
