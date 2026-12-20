@@ -6,7 +6,7 @@
 //!   isolate marks, and zero hardcoded language enums or UI display strings.
 //! - Secret-bearing field masking on UI view models, `Debug` output, and secret input display.
 //! - Command Palette integration (`PaletteAction::OpenExternalMcpSettings`) in `en` and `es`.
-//! - ADR-0001 strict layer firewall (`zonda-ui` never imports `zonda-acp`, `zondad`, or `zonda-engine`).
+//! - Strict layer-firewall invariant (`zonda-ui` never imports `zonda-acp`, `zondad`, or `zonda-engine`).
 //! - `DaemonConnection` CRUD against live `zondad` with client-side traversal rejection.
 //! - Headless `zonda-ui` end-to-end (`--tree`, `--script`, `warnings == []`): open External MCP
 //!   Servers drawer via Command Palette (`Mod+Shift+P`) and `--open-external-mcp`, verify EN & ES
@@ -436,14 +436,14 @@ fn external_mcp_i18n_catalog_covers_en_es_generic_bcp47_and_masks_secrets() {
         "ES query `servidores` must match OpenExternalMcpSettings"
     );
 
-    // ADR-0001 firewall: zonda-ui must never depend on or import zonda-acp, zondad, or zonda-engine.
+    // Layer-firewall invariant: zonda-ui must never depend on or import zonda-acp, zondad, or zonda-engine.
     let ui_root = repo_root().join("crates").join("zonda-ui");
     let cargo_toml =
         fs::read_to_string(ui_root.join("Cargo.toml")).expect("read zonda-ui Cargo.toml");
     for forbidden in ["zonda-acp", "zondad", "zonda-engine"] {
         assert!(
             !cargo_toml.contains(forbidden),
-            "ADR-0001 violation: zonda-ui/Cargo.toml must not depend on `{forbidden}`"
+            "layer-firewall violation: zonda-ui/Cargo.toml must not depend on `{forbidden}`"
         );
     }
 }

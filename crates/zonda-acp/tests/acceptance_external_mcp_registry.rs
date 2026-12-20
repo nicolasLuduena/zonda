@@ -765,7 +765,7 @@ fn validate_mcp_server_config_allows_https_remote_and_rejects_shell_interpreters
         );
     }
 
-    // ADR-0001 check: this test file lives in zonda-acp and never touches Project/zondad internals.
+    // Layer-firewall invariant: zonda-acp must not depend on zondad or rune and never touches Project/zondad internals.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(!cargo_toml.contains("zondad"));
