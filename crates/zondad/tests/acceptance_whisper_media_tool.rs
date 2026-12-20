@@ -102,6 +102,7 @@ fn mock_whisper_manifest(id: &str, extra_args: &[&str], timeout_ms: u64, max_out
         max_output_bytes,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     }
 }
 
