@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, LayoutDiagnostic, Transaction};
 
 use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
@@ -98,9 +98,11 @@ pub const MCP_TOOL_OPEN_PROJECT: &str = "open_project";
 pub const MCP_TOOL_SWITCH_PROJECT: &str = "switch_project";
 /// Canonical MCP tool name for non-destructively trashing an idle registered Zonda Project.
 pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
+/// Canonical MCP tool name for render-free layout and text-overflow diagnostics inspection.
+pub const MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS: &str = "inspect_layout_diagnostics";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 36] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 37] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -137,6 +139,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 36] = [
     MCP_TOOL_OPEN_PROJECT,
     MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_DELETE_PROJECT,
+    MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -179,8 +182,9 @@ pub struct RenderFrameRequest {
 }
 
 /// Structured result returned by [`AgentHost::render_frame`] with canonical `.zonda/cache/qa/`
-/// path metadata and optional inline base64 PNG payload for MCP image responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// path metadata, optional inline base64 PNG payload for MCP image responses, and automatic
+/// structured layout diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderFrameResult {
     pub project_dir: String,
@@ -200,6 +204,32 @@ pub struct RenderFrameResult {
     /// Standard RFC 4648 base64-encoded PNG bytes for MCP `image` content blocks when within bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub png_base64: Option<String>,
+    /// Deterministic layout diagnostics computed automatically for the rendered Deliverable target.
+    #[serde(default)]
+    pub diagnostics: Vec<LayoutDiagnostic>,
+}
+
+/// Request payload for render-free [`AgentHost::inspect_layout_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectLayoutDiagnosticsRequest {
+    pub deliverable_id: String,
+    pub target: RenderFrameTarget,
+}
+
+/// Structured result returned by render-free [`AgentHost::inspect_layout_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectLayoutDiagnosticsResult {
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub composition_id: String,
+    pub target: RenderFrameTarget,
+    pub width: u32,
+    pub height: u32,
+    pub diagnostics: Vec<LayoutDiagnostic>,
+    pub truncated: bool,
+    pub total_count: usize,
 }
 
 /// Request payload for [`AgentHost::describe_commands`] (optional command name/category filter).
@@ -709,9 +739,19 @@ pub trait AgentHost: Send + Sync {
     fn delete_project<'a>(&'a self, _request: DeleteProjectHostRequest) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Computes deterministic, render-free layout diagnostics for a Deliverable Page or exact
+    /// timed `zonda-time` tick without invoking GPU rendering.
+    fn inspect_layout_diagnostics<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: InspectLayoutDiagnosticsRequest,
+    ) -> HostFuture<'a, InspectLayoutDiagnosticsResult> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 36 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 37 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1375,6 +1415,58 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["project_dir", "confirm_title"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS.to_string(),
+            description: "Fast, render-free layout and text-overflow diagnostics check for a static Deliverable Page (`page_index`) or timed Deliverable frame (`ticks`). Returns deterministic `text_overflow`, `out_of_bounds`, `safe_zone_violation`, and `text_shape_collision` findings identical to `render_frame` without invoking GPU rendering.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
+                    "deliverable_id": {
+                        "type": "string",
+                        "description": "Deliverable identifier to inspect."
+                    },
+                    "target": {
+                        "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "page" },
+                                    "page_index": { "type": "integer", "minimum": 0 }
+                                },
+                                "required": ["page_index"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "tick" },
+                                    "ticks": { "type": "integer", "minimum": 0 }
+                                },
+                                "required": ["ticks"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "page_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
+                    },
+                    "ticks": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
+                    }
+                },
+                "required": ["deliverable_id"],
                 "additionalProperties": false
             }),
         },

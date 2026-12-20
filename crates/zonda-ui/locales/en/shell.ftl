@@ -738,3 +738,10 @@ inspector-tx-text-font-size = Update text font size
 inspector-tx-clip-opacity = Update clip opacity
 viewport-zoom-reset = Reset
 viewport-zoom-reset-tooltip = Reset canvas zoom and pan to fit (Mod+0)
+
+# Dynamic scaling text safe-margin & overflow warning overlays (B2 / #143)
+canvas-text-safe-margin-label = Text safe margin
+canvas-text-overflow-warning-label = Text overflow warning
+canvas-text-overflow-badge = Overflow +{ $dx }×{ $dy } px
+inspector-text-overflow-badge = Text overflow
+inspector-text-overflow-detail = Exceeds box or safe margin by +{ $dx } × +{ $dy } px

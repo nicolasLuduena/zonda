@@ -12,6 +12,7 @@ mod bounds;
 mod command;
 mod diff;
 mod error;
+mod layout_diagnostics;
 mod schema;
 mod transcript_delta;
 
@@ -29,6 +30,12 @@ pub use diff::{
     TrackClipsTransition,
 };
 pub use error::ProtoError;
+pub use layout_diagnostics::{
+    CanvasEdge, DEFAULT_COLLISION_OVERLAP_RATIO, DEFAULT_TEXT_SAFE_MARGIN_RATIO, LayoutDiagnostic,
+    LayoutDiagnosticReport, LayoutDiagnosticsConfig, MAX_LAYOUT_DIAGNOSTICS, NormalizedZoneRect,
+    SafeZoneBounds, SafeZoneKind, evaluate_frame_layout_diagnostics,
+    evaluate_scene_layout_diagnostics,
+};
 pub use schema::command_json_schema;
 pub use transcript_delta::{
     TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,

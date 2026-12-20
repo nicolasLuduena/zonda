@@ -1,8 +1,11 @@
 use zonda_doc::{
-    EvaluatedLayer, EvaluatedScene, EvaluatedVisualSource, Layer, LayerKind, Page, Project,
-    Transform2D,
+    ColorRgba, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer, EvaluatedVisualSource, Layer,
+    LayerKind, Page, Project, Transform2D,
 };
-use zonda_proto::{Command, Transaction};
+use zonda_proto::{
+    Command, LayoutDiagnostic, LayoutDiagnosticsConfig, ProtoError, Transaction,
+    evaluate_scene_layout_diagnostics,
+};
 
 use crate::viewport::{
     MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, fit_canvas_rect_in_slot_with_zoom_and_pan,
@@ -23,6 +26,47 @@ pub const SELECTION_HANDLE_SIZE: f32 = 10.0;
 /// Stable Rune element keys for the active Layer selection overlay.
 pub const SELECTION_BOUNDS_KEY: &str = "canvas-selection-bounds";
 pub const SELECTION_READOUT_KEY: &str = "canvas-selection-readout";
+
+/// Stable Rune element key prefix for dynamic scaling text safe-margin frames.
+pub const TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX: &str = "canvas-text-safe-margin-";
+/// Stable Rune element key prefix for text-overflow warning badges on the canvas.
+pub const TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX: &str = "canvas-text-overflow-badge-";
+/// Proportional safe-margin pad around a Text layer as a fraction of its font size.
+pub const TEXT_SAFE_MARGIN_FONT_RATIO: f32 = 0.25;
+/// Minimum safe-margin frame pad in canvas pixels on either axis.
+pub const MIN_TEXT_SAFE_MARGIN_CANVAS_PX: f32 = 6.0;
+
+/// Returns the deterministic Rune element key for a Text layer's safe-margin indicator frame.
+pub fn text_safe_margin_frame_key(layer_id: &str) -> String {
+    format!("{TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX}{layer_id}")
+}
+
+/// Returns the deterministic Rune element key for a Text layer's canvas overflow warning badge.
+pub fn text_overflow_badge_key(layer_id: &str) -> String {
+    format!("{TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX}{layer_id}")
+}
+
+/// Visual status of a Text layer's dynamic scaling safe-margin frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSafeMarginStatus {
+    Normal,
+    OverflowWarning,
+}
+
+/// Slot-local and canvas-space geometry for a Text layer's proportional safe-margin frame and
+/// overflow warning state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSafeMarginOverlay {
+    pub layer_id: String,
+    pub layer_name: String,
+    pub text_bounds_canvas: [f32; 4],
+    pub safe_margin_canvas: [f32; 4],
+    pub frame_slot_local: [f32; 4],
+    pub rotation_deg: f32,
+    pub status: TextSafeMarginStatus,
+    pub overflow_x_px: f32,
+    pub overflow_y_px: f32,
+}
 
 /// Corner scale handle of a selected [`Layer`] bounding box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -639,6 +683,166 @@ pub fn compute_selected_layer_overlay(
             (ScaleHandle::BottomRight, p_br),
         ],
     })
+}
+
+/// Evaluates deterministic Parley-backed text overflow deltas `(overflow_x_px, overflow_y_px)`
+/// for a single visible Text [`Layer`] on `page`, matching the daemon's layout diagnostics engine.
+pub(crate) fn evaluate_single_text_layer_overflow(
+    page: &Page,
+    layer: &Layer,
+    effective_transform: Transform2D,
+) -> Option<(f32, f32)> {
+    if !layer.visible || !layer.opacity.is_finite() || layer.opacity <= 0.0 {
+        return None;
+    }
+    if effective_transform.validate().is_err()
+        || effective_transform.scale_x.abs() <= 0.0
+        || effective_transform.scale_y.abs() <= 0.0
+    {
+        return None;
+    }
+    let LayerKind::Text {
+        text,
+        language,
+        style,
+    } = &layer.content
+    else {
+        return None;
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+
+    let scene = EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "ui-preview".to_string(),
+        page_id: page.id.clone(),
+        canvas_width: page.width,
+        canvas_height: page.height,
+        output_width: page.width,
+        output_height: page.height,
+        background: ColorRgba::from_u8(0, 0, 0, 255),
+        layers: vec![EvaluatedLayer::Text(EvaluatedTextLayer {
+            layer_id: layer.id.clone(),
+            text: text.clone(),
+            language: language.clone(),
+            style: style.clone(),
+            transform: effective_transform,
+            opacity: layer.opacity,
+        })],
+    };
+
+    let config = LayoutDiagnosticsConfig::default();
+    let report = evaluate_scene_layout_diagnostics(&scene, &config, |t, lang, st| {
+        zonda_render::measure_text_layout_bounds(t, lang, st).map_err(|_| {
+            ProtoError::InvalidField {
+                field: "text.measured_size",
+                reason: "Parley text layout measurement failed",
+            }
+        })
+    })
+    .ok()?;
+
+    report.diagnostics.into_iter().find_map(|diag| match diag {
+        LayoutDiagnostic::TextOverflow {
+            layer_id,
+            overflow_x_px,
+            overflow_y_px,
+        } if layer_id == layer.id => Some((overflow_x_px, overflow_y_px)),
+        LayoutDiagnostic::TextOverflow { .. }
+        | LayoutDiagnostic::OutOfBounds { .. }
+        | LayoutDiagnostic::SafeZoneViolation { .. }
+        | LayoutDiagnostic::TextShapeCollision { .. } => None,
+    })
+}
+
+/// Computes dynamic scaling text safe-margin indicator overlays in slot-local logical points for
+/// every visible Text [`Layer`] on `page` that is either currently selected or actively
+/// overflowing its text box / safe text margin.
+pub fn compute_text_safe_margin_overlays(
+    project: &Project,
+    page: &Page,
+    selected_layer_id: Option<&str>,
+    transform_override: Option<(&str, Transform2D)>,
+    viewport: &CanvasViewportTransform,
+) -> Vec<TextSafeMarginOverlay> {
+    let mut overlays = Vec::new();
+    for layer in &page.layers {
+        if !layer.visible || !layer.opacity.is_finite() || layer.opacity <= 0.0 {
+            continue;
+        }
+        let LayerKind::Text { style, .. } = &layer.content else {
+            continue;
+        };
+        let effective_transform = transform_override
+            .and_then(|(id, tr)| (id == layer.id).then_some(tr))
+            .unwrap_or(layer.transform);
+        if effective_transform.validate().is_err()
+            || effective_transform.scale_x.abs() <= 0.0
+            || effective_transform.scale_y.abs() <= 0.0
+        {
+            continue;
+        }
+
+        let overflow = evaluate_single_text_layer_overflow(page, layer, effective_transform);
+        let is_selected = selected_layer_id == Some(layer.id.as_str());
+        if !is_selected && overflow.is_none() {
+            continue;
+        }
+
+        let Some([nat_w, nat_h]) = layer_natural_size(project, layer) else {
+            continue;
+        };
+        let half_w = 0.5 * f64::from(nat_w) * f64::from(effective_transform.scale_x.abs());
+        let half_h = 0.5 * f64::from(nat_h) * f64::from(effective_transform.scale_y.abs());
+        let cx = f64::from(effective_transform.x);
+        let cy = f64::from(effective_transform.y);
+        let text_bounds_canvas = [
+            (cx - half_w) as f32,
+            (cy - half_h) as f32,
+            (2.0 * half_w) as f32,
+            (2.0 * half_h) as f32,
+        ];
+        if !text_bounds_canvas.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+
+        let pad_x = (style.font_size
+            * TEXT_SAFE_MARGIN_FONT_RATIO
+            * effective_transform.scale_x.abs())
+        .max(MIN_TEXT_SAFE_MARGIN_CANVAS_PX);
+        let pad_y = (style.font_size
+            * TEXT_SAFE_MARGIN_FONT_RATIO
+            * effective_transform.scale_y.abs())
+        .max(MIN_TEXT_SAFE_MARGIN_CANVAS_PX);
+        let safe_margin_canvas = [
+            text_bounds_canvas[0] - pad_x,
+            text_bounds_canvas[1] - pad_y,
+            text_bounds_canvas[2] + 2.0 * pad_x,
+            text_bounds_canvas[3] + 2.0 * pad_y,
+        ];
+        let Some(frame_slot_local) = viewport.canvas_rect_to_slot_local(safe_margin_canvas) else {
+            continue;
+        };
+
+        let (status, overflow_x_px, overflow_y_px) = match overflow {
+            Some((dx, dy)) => (TextSafeMarginStatus::OverflowWarning, dx, dy),
+            None => (TextSafeMarginStatus::Normal, 0.0, 0.0),
+        };
+
+        overlays.push(TextSafeMarginOverlay {
+            layer_id: layer.id.clone(),
+            layer_name: layer.name.clone(),
+            text_bounds_canvas,
+            safe_margin_canvas,
+            frame_slot_local,
+            rotation_deg: effective_transform.rotation_deg,
+            status,
+            overflow_x_px,
+            overflow_y_px,
+        });
+    }
+    overlays
 }
 
 /// Resolves the unscaled natural width and height (in Composition pixels) of a [`Layer`].

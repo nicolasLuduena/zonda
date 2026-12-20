@@ -738,3 +738,10 @@ inspector-tx-text-font-size = Actualizar tamaño de fuente
 inspector-tx-clip-opacity = Actualizar opacidad de clip
 viewport-zoom-reset = Ajustar
 viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajustar (Mod+0)
+
+# Marcos de margen seguro de texto y avisos de desbordamiento (B2 / #143)
+canvas-text-safe-margin-label = Margen seguro de texto
+canvas-text-overflow-warning-label = Aviso de desbordamiento de texto
+canvas-text-overflow-badge = Desborde +{ $dx }×{ $dy } px
+inspector-text-overflow-badge = Desbordamiento de texto
+inspector-text-overflow-detail = Supera el cuadro o margen seguro por +{ $dx } × +{ $dy } px

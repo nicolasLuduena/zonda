@@ -24,8 +24,10 @@ use crate::brand_presets::{
 use crate::canvas_transform::{
     CanvasManipulationState, CanvasViewportTransform, DEFAULT_HANDLE_HIT_RADIUS, DragCommitOutcome,
     DragMode, SELECTION_BOUNDS_KEY, SELECTION_HANDLE_SIZE, SELECTION_READOUT_KEY, ScaleHandle,
-    ViewportEffectSiteMetrics, apply_preview_transform_to_scene, compute_layer_bounds,
-    compute_selected_layer_overlay, hit_test_scale_handle, layer_natural_size,
+    TextSafeMarginStatus, ViewportEffectSiteMetrics, apply_preview_transform_to_scene,
+    compute_layer_bounds, compute_selected_layer_overlay, compute_text_safe_margin_overlays,
+    hit_test_scale_handle, layer_natural_size, text_overflow_badge_key,
+    text_safe_margin_frame_key,
 };
 use crate::chat::{
     BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatAttachmentBlockKind,
@@ -4374,6 +4376,21 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let mod_held = ev.mods.cmd || ev.mods.ctrl || ev.mods.logo;
         if mod_held && !ev.mods.alt {
             match &ev.key {
+                Key::Command('=' | '+') => {
+                    tx.instant();
+                    s.zoom_canvas_by(1.25);
+                    return true;
+                }
+                Key::Command('-' | '_') => {
+                    tx.instant();
+                    s.zoom_canvas_by(0.8);
+                    return true;
+                }
+                Key::Command('0') => {
+                    tx.instant();
+                    s.reset_canvas_viewport();
+                    return true;
+                }
                 Key::Text(k) if k == "=" || k == "+" => {
                     tx.instant();
                     s.zoom_canvas_by(1.25);
@@ -6445,8 +6462,14 @@ fn view_static_gpu_viewport(
             .min_w(0.0)
             .min_h(116.0)
             .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
+                let has_visible_text_layer = s.active_static_page().is_some_and(|(_, _, page)| {
+                    page.layers.iter().any(|layer| {
+                        layer.visible && matches!(layer.content, zonda_doc::LayerKind::Text { .. })
+                    })
+                });
                 if s.set_static_viewport_rect(rect)
-                    && s.canvas_manipulation.selected_layer_id().is_some()
+                    && (s.canvas_manipulation.selected_layer_id().is_some()
+                        || has_visible_text_layer)
                 {
                     tx.instant();
                 } else {
@@ -6458,6 +6481,70 @@ fn view_static_gpu_viewport(
                 tx.instant();
             }),
     );
+
+    if let Some((proj, _, page)) = s.active_static_page()
+        && let Some(vp) = s.static_viewport_transform()
+    {
+        let selected_id = s.canvas_manipulation.selected_layer_id();
+        let override_pair = selected_id.and_then(|id| {
+            s.effective_selected_layer_transform(id)
+                .map(|tr| (id, tr))
+        });
+        let text_overlays =
+            compute_text_safe_margin_overlays(proj, page, selected_id, override_pair, &vp);
+        for text_ov in text_overlays {
+            let [fx, fy, fw, fh] = text_ov.frame_slot_local;
+            let is_warning = text_ov.status == TextSafeMarginStatus::OverflowWarning;
+            let frame_label = if is_warning {
+                s.catalog.lookup("canvas-text-overflow-warning-label")
+            } else {
+                s.catalog.lookup("canvas-text-safe-margin-label")
+            };
+            let border_color = if is_warning {
+                t.status_error
+            } else {
+                t.status_ok
+            };
+            viewport_layer = viewport_layer.child(
+                el().key(text_safe_margin_frame_key(&text_ov.layer_id))
+                    .label(frame_label)
+                    .absolute(fx, fy)
+                    .size(fw.max(2.0), fh.max(2.0))
+                    .border(if is_warning { 2.0 } else { 1.0 }, border_color)
+                    .rotate(text_ov.rotation_deg.to_radians())
+                    .motion(Spring::NONE),
+            );
+
+            if is_warning {
+                let mut badge_args = FluentArgs::new();
+                badge_args.set("dx", text_ov.overflow_x_px.ceil() as i64);
+                badge_args.set("dy", text_ov.overflow_y_px.ceil() as i64);
+                let badge_text = s
+                    .catalog
+                    .lookup_args("canvas-text-overflow-badge", &badge_args);
+                let slot_w = vp.slot_rect[2].max(100.0);
+                let slot_h = vp.slot_rect[3].max(80.0);
+                let max_badge_w = (slot_w - 24.0).clamp(80.0, 220.0);
+                let badge_x = fx.clamp(6.0, (slot_w - max_badge_w - 6.0).max(6.0));
+                let badge_y = (fy - 22.0).clamp(28.0, (slot_h - 24.0).max(28.0));
+                viewport_layer = viewport_layer.child(
+                    el().key(text_overflow_badge_key(&text_ov.layer_id))
+                        .absolute(badge_x, badge_y)
+                        .px(6.0)
+                        .py(2.0)
+                        .fill(t.status_error_soft)
+                        .border(1.0, t.status_error)
+                        .child(
+                            text(badge_text)
+                                .max_w(max_badge_w)
+                                .truncate()
+                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
+                                .color(t.text_primary),
+                        ),
+                );
+            }
+        }
+    }
 
     if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
         && let Some((proj, _, page)) = s.active_static_page()
