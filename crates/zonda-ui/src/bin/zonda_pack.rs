@@ -24,7 +24,10 @@ use rune_update::packaging::manifest::{
     generate_keypair, sha256_reader,
 };
 use rune_update::tar_zst::{MAX_WINDOW_LOG, PackOptions, pack_dir};
-use zonda_ui::updater::{APP_ARTIFACT, APP_SLUG};
+#[path = "../updater_identity.rs"]
+mod updater_identity;
+
+use updater_identity::{APP_ARTIFACT, APP_SLUG, parse_ed25519_public_keys};
 
 const HELP: &str = "\
 Usage: zonda-pack <command> [options]
@@ -431,7 +434,7 @@ fn parse_patch_spec(spec: &str) -> Result<RawPatch, String> {
 }
 
 fn decode_seed(raw: &str) -> Result<[u8; 32], String> {
-    let keys = zonda_ui::updater::parse_ed25519_public_keys(raw.trim())?;
+    let keys = parse_ed25519_public_keys(raw.trim())?;
     let Some(first) = keys.first().copied() else {
         return Err("signing seed was empty".to_owned());
     };

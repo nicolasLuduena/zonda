@@ -36,7 +36,7 @@ fn main() {
             std::process::exit(1);
         }
         println!("cargo:rerun-if-changed={}", manifest.display());
-        for bin in ["zonda-ui", "zonda-setup"] {
+        for bin in ["zonda-ui", "zonda-setup", "zonda-pack"] {
             println!("cargo::rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
             println!("cargo::rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
             println!(
