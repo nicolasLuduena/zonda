@@ -445,6 +445,7 @@ fn run_windows_uninstall(quiet: bool) -> i32 {
          Remove-Item -LiteralPath '{root_str}' -Recurse -Force -ErrorAction SilentlyContinue"
     );
     use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let _ = Command::new("powershell.exe")
