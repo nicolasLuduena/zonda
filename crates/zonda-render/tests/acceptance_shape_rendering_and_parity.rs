@@ -324,7 +324,10 @@ fn analytic_sdf_shapes_render_with_aa_gradients_strokes_transforms_and_parity() 
         "point away from line must show background, got {off_line:?}"
     );
 
-    // 3. Cross-format live-viewport parity (Rgba16Float isolated + Bgra8UnormSrgb vs Bgra8Unorm).
+    // 3. Cross-format live-viewport parity:
+    //    - sRGB-blended path: isolated Rgba16Float (srgb_blend=true) vs canonical Bgra8Unorm (srgb_blend=true).
+    //    - Linear-blended path: Bgra8UnormSrgb (srgb_blend=false) vs Rgba16Float (srgb_blend=false),
+    //      plus exact sRGB transfer-function parity on opaque interior pixels against canonical.
     let canonical = gpu
         .render_scene_offscreen(
             &mut renderer,
@@ -351,6 +354,15 @@ fn analytic_sdf_shapes_render_with_aa_gradients_strokes_transforms_and_parity() 
         )
         .expect("render isolated Rgba16Float");
 
+    let live_f16_linear = gpu
+        .render_scene_offscreen(
+            &mut renderer,
+            &project_dir,
+            &scene,
+            &ViewportDrawParams::full_target(320, 240, wgpu::TextureFormat::Rgba16Float, false),
+        )
+        .expect("render linear Rgba16Float");
+
     let live_srgb = gpu
         .render_scene_offscreen(
             &mut renderer,
@@ -366,11 +378,29 @@ fn analytic_sdf_shapes_render_with_aa_gradients_strokes_transforms_and_parity() 
         "Shape parity failed between Bgra8Unorm and isolated Rgba16Float: {f16_metrics:?}"
     );
 
-    let srgb_metrics = compare_rgba_images(&canonical, &live_srgb).expect("compare srgb");
+    let linear_metrics =
+        compare_rgba_images(&live_f16_linear, &live_srgb).expect("compare linear f16 vs srgb");
     assert!(
-        srgb_metrics.max_channel_delta <= 2 || srgb_metrics.psnr_db >= 45.0,
-        "Shape parity failed between Bgra8Unorm and Bgra8UnormSrgb: {srgb_metrics:?}"
+        linear_metrics.max_channel_delta <= 2 || linear_metrics.psnr_db >= 45.0,
+        "Shape linear-blend parity failed between Rgba16Float and Bgra8UnormSrgb: {linear_metrics:?}"
     );
+
+    for (x, y, label) in [
+        (90, 70, "opaque rounded rect center"),
+        (195, 70, "opaque gradient left"),
+        (285, 70, "opaque gradient right"),
+    ] {
+        let can_px = pixel_at(&canonical, x, y);
+        let srgb_px = pixel_at(&live_srgb, x, y);
+        let max_d = (0..4)
+            .map(|c| can_px[c].abs_diff(srgb_px[c]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_d <= 2,
+            "opaque interior {label} must match between Bgra8Unorm and Bgra8UnormSrgb within 2/255: canonical={can_px:?}, srgb={srgb_px:?}"
+        );
+    }
 
     // 4. PDF offscreen export succeeds with Shape scene.
     let pdf_report = gpu
