@@ -107,6 +107,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_mcp_create_brand_kit.rs`
 - `crates/zondad/tests/acceptance_mcp_project_lifecycle.rs`
 - `crates/zonda-ui/tests/acceptance_mcp_switch_project_ui.rs`
+- `crates/zonda-proto/tests/acceptance_layout_diagnostics.rs`
+- `crates/zonda-plugin/tests/acceptance_design_cheat_sheet_skill.rs`
+- `crates/zondad/tests/acceptance_layout_diagnostics_mcp.rs`
+- `crates/zonda-ui/tests/acceptance_text_safe_margin_overlay.rs`
 
 ## Threat model and adversarial checks
 

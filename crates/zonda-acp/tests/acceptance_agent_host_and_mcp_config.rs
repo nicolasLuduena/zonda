@@ -8,7 +8,8 @@ use tempfile::TempDir;
 use zonda_acp::{
     AcpError, AcpSession, AgentHost, AgentProfile, AgentProfileKind, HostFuture,
     MCP_TOOL_CREATE_PROJECT, MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DISPATCH_TRANSACTION,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
+    MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_LIST_PROJECTS, MCP_TOOL_OPEN_PROJECT,
     MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME, MCP_TOOL_RUN_MEDIA_TOOL,
     MCP_TOOL_SWITCH_PROJECT, McpServerConfig, McpTransport, RenderFrameRequest, RenderFrameResult,
@@ -135,6 +136,7 @@ impl AgentHost for StubHost {
                 png_bytes: 8,
                 sha256: "0".repeat(64),
                 png_base64: None,
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -205,7 +207,7 @@ async fn agent_host_trait_is_object_safe_and_exposes_all_seven_capabilities() {
 
 #[test]
 fn zonda_mcp_tool_descriptors_and_loopback_config_enforce_security_contracts() {
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 36);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 37);
     assert_eq!(
         &ZONDA_MCP_TOOL_NAMES[..8],
         &[
@@ -228,6 +230,7 @@ fn zonda_mcp_tool_descriptors_and_loopback_config_enforce_security_contracts() {
             MCP_TOOL_OPEN_PROJECT,
             MCP_TOOL_SWITCH_PROJECT,
             MCP_TOOL_DELETE_PROJECT,
+            MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
         ]
     );
 

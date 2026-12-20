@@ -21,6 +21,7 @@ use zonda_acp::{
     ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
     CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
     EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
+    InspectLayoutDiagnosticsRequest, InspectLayoutDiagnosticsResult,
     InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
     MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
     MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
@@ -28,13 +29,15 @@ use zonda_acp::{
     MCP_TOOL_DESCRIBE_COMMANDS,
     MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
     MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
+    MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
     MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
-    RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderedSessionContext,
+    RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderFrameTarget,
+    RenderedSessionContext,
     RestoreSnapshotHostRequest, SessionContextInput, SwitchProjectHostRequest,
     TranscribeMediaHostRequest, TurnSnapshotContext, ZONDA_MCP_TOOL_NAMES,
     zonda_mcp_tool_descriptors,
@@ -174,6 +177,28 @@ impl AgentHost for FullStubHost {
                 png_bytes: 8,
                 sha256: "0".repeat(64),
                 png_base64: None,
+                diagnostics: Vec::new(),
+            })
+        })
+    }
+
+    fn inspect_layout_diagnostics<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InspectLayoutDiagnosticsRequest,
+    ) -> HostFuture<'a, InspectLayoutDiagnosticsResult> {
+        let dir = project_dir.to_string_lossy().into_owned();
+        Box::pin(async move {
+            Ok(InspectLayoutDiagnosticsResult {
+                project_dir: dir,
+                deliverable_id: request.deliverable_id,
+                composition_id: "comp-stub".to_string(),
+                target: request.target,
+                width: 64,
+                height: 64,
+                diagnostics: Vec::new(),
+                truncated: false,
+                total_count: 0,
             })
         })
     }
@@ -612,6 +637,7 @@ impl AgentHost for MinimalHost {
                 png_bytes: 8,
                 sha256: "0".repeat(64),
                 png_base64: None,
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -658,6 +684,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_OPEN_PROJECT,
             MCP_TOOL_SWITCH_PROJECT,
             MCP_TOOL_DELETE_PROJECT,
+            MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
         ]
     );
 
@@ -690,14 +717,15 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "open_project",
         "switch_project",
         "delete_project",
+        "inspect_layout_diagnostics",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 36);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 37);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 36);
+    assert_eq!(descriptors.len(), 37);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -752,6 +780,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("open_project", &["project_dir"]),
         ("switch_project", &["project_dir"]),
         ("delete_project", &["project_dir", "confirm_title"]),
+        ("inspect_layout_diagnostics", &["deliverable_id"]),
     ];
 
     for desc in &descriptors {
@@ -980,6 +1009,10 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("open_project", &["project_dir"]),
         ("switch_project", &["project_dir"]),
         ("delete_project", &["project_dir", "confirm_title"]),
+        (
+            "inspect_layout_diagnostics",
+            &["deliverable_id", "target", "page_index", "ticks"],
+        ),
     ];
     for (name, expected_props) in expected_properties {
         let props = by_name(name).input_schema["properties"]
@@ -1304,6 +1337,12 @@ fn host_request_structs_are_strict_typed_and_default_optional_fields() {
         .is_err(),
         "project_dir is required"
     );
+
+    assert_serde_strict(InspectLayoutDiagnosticsRequest {
+        deliverable_id: "deliv-main".to_string(),
+        target: RenderFrameTarget::Page { page_index: 0 },
+    });
+    assert!(serde_json::from_value::<InspectLayoutDiagnosticsRequest>(json!({})).is_err());
 }
 
 #[tokio::test]
@@ -1643,6 +1682,19 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert_eq!(value["method"], "delete_project");
     assert_eq!(value["request"]["confirm_title"], "Launch Spot");
 
+    let diag_res = host
+        .inspect_layout_diagnostics(
+            dir,
+            InspectLayoutDiagnosticsRequest {
+                deliverable_id: "deliv-main".to_string(),
+                target: RenderFrameTarget::Page { page_index: 0 },
+            },
+        )
+        .await
+        .expect("inspect_layout_diagnostics");
+    assert_eq!(diag_res.deliverable_id, "deliv-main");
+    assert!(diag_res.diagnostics.is_empty());
+
     // Existing minimal implementations remain source-compatible and new methods fail closed.
     let minimal: Arc<dyn AgentHost> = Arc::new(MinimalHost);
     let err = minimal
@@ -1717,6 +1769,21 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
             "unexpected default lifecycle error: {err:?}"
         );
     }
+
+    let diag_err = minimal
+        .inspect_layout_diagnostics(
+            dir,
+            InspectLayoutDiagnosticsRequest {
+                deliverable_id: "deliv-main".to_string(),
+                target: RenderFrameTarget::Page { page_index: 0 },
+            },
+        )
+        .await
+        .expect_err("default inspect_layout_diagnostics must fail closed");
+    assert!(
+        matches!(diag_err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
+        "unexpected default inspect_layout_diagnostics error: {diag_err:?}"
+    );
 }
 
 fn workspace_input(workspace_context: Option<ActiveWorkspaceContext>) -> SessionContextInput {
