@@ -66,9 +66,9 @@ use crate::inspector_view::{
 };
 use crate::layers::{
     LayerReorderDirection, LayerTreeActionError, LayersPanelState, QuickShapePreset,
-    build_insert_shape_layer_transaction, build_reorder_layer_transaction,
-    build_toggle_layer_lock_transaction, build_toggle_layer_visibility_transaction,
-    localize_layer_tree_action_error,
+    build_insert_shape_layer_transaction, build_insert_timed_shape_transaction,
+    build_reorder_layer_transaction, build_toggle_layer_lock_transaction,
+    build_toggle_layer_visibility_transaction, localize_layer_tree_action_error,
 };
 use crate::layers_view::view_layers_sidebar_panel;
 use crate::layout::{
@@ -2878,15 +2878,38 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_insert_shape_layer(&mut self, preset: QuickShapePreset) {
-        let Some((project, active, page)) = self.active_static_page() else {
-            return;
-        };
-        let comp_id = active.composition_id.clone();
-        let page_id = page.id.clone();
         let layer_name = self.catalog.lookup(preset.title_key());
         let tx_label = self.catalog.lookup("layers-tx-insert-shape");
-        match build_insert_shape_layer_transaction(
-            project, &comp_id, &page_id, preset, layer_name, tx_label,
+        if let Some((project, active, page)) = self.active_static_page() {
+            let comp_id = active.composition_id.clone();
+            let page_id = page.id.clone();
+            match build_insert_shape_layer_transaction(
+                project, &comp_id, &page_id, preset, layer_name, tx_label,
+            ) {
+                Ok(tx) => {
+                    self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                }
+                Err(err) => {
+                    self.error_banner =
+                        Some(localize_layer_tree_action_error(&self.catalog, &err));
+                }
+            }
+            return;
+        }
+        let Some(comp_id) = self.active_composition_id() else {
+            return;
+        };
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let playhead = self.video_hud_cache.playhead.unwrap_or(Ticks::ZERO);
+        match build_insert_timed_shape_transaction(
+            mirror.project(),
+            &comp_id,
+            preset,
+            playhead,
+            layer_name,
+            tx_label,
         ) {
             Ok(tx) => {
                 self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });

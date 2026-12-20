@@ -652,7 +652,11 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             Some([media.width as f32, media.height as f32])
         }
         LayerKind::Shape(shape) => match &shape.geometry {
-            zonda_doc::ShapeGeometry::Rect { width, height, .. }
+            zonda_doc::ShapeGeometry::Rect {
+                width,
+                height,
+                corner_radius: _,
+            }
             | zonda_doc::ShapeGeometry::Ellipse { width, height } => {
                 if width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0 {
                     Some([*width, *height])
@@ -852,6 +856,34 @@ pub fn hit_test_layer_at_canvas_point(
         // Inverse rotate by -rotation_deg into layer-local space
         let lx = dx * cos_t + dy * sin_t;
         let ly = -dx * sin_t + dy * cos_t;
+
+        if let LayerKind::Shape(shape) = &layer.content
+            && let zonda_doc::ShapeGeometry::Line { x2, y2 } = &shape.geometry
+        {
+            let ax = -0.5 * f64::from(*x2) * f64::from(scale_x);
+            let ay = -0.5 * f64::from(*y2) * f64::from(scale_y);
+            let bx = 0.5 * f64::from(*x2) * f64::from(scale_x);
+            let by = 0.5 * f64::from(*y2) * f64::from(scale_y);
+            let pax = lx - ax;
+            let pay = ly - ay;
+            let bax = bx - ax;
+            let bay = by - ay;
+            let denom = (bax * bax + bay * bay).max(1e-6);
+            let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+            let dist = (pax - bax * h).hypot(pay - bay * h);
+            let stroke_w = shape
+                .stroke
+                .as_ref()
+                .map(|s| f64::from(s.width))
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(8.0);
+            let scale_max = f64::from(scale_x.abs()).max(f64::from(scale_y.abs())).max(1.0);
+            let hit_radius = 0.5 * (stroke_w * scale_max).max(8.0);
+            if dist <= hit_radius {
+                return Some(layer.id.clone());
+            }
+            continue;
+        }
 
         if lx.abs() <= half_w && ly.abs() <= half_h {
             return Some(layer.id.clone());
@@ -1250,6 +1282,59 @@ mod tests {
         assert!(
             wide_w > narrow_w * 2.0,
             "Parley metrics must measure wide glyphs ({wide_w}) significantly wider than narrow glyphs ({narrow_w}) at equal char count"
+        );
+    }
+
+    #[test]
+    fn diagonal_line_shape_hit_tests_along_segment_and_misses_empty_bbox_corners() {
+        use zonda_doc::{ColorRgba, ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke};
+
+        let project = Project::new("LineHit", "2026-12-20T18:00:00Z").expect("project");
+        let page = Page {
+            id: "page-1".to_string(),
+            name: "Page 1".to_string(),
+            width: 300,
+            height: 300,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![Layer {
+                id: "diag-line".to_string(),
+                name: "Diagonal".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 150.0,
+                    y: 150.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Shape(ShapeLayer {
+                    geometry: ShapeGeometry::Line {
+                        x2: 100.0,
+                        y2: 100.0,
+                    },
+                    fill: ShapeFill::None,
+                    stroke: Some(ShapeStroke {
+                        color: ColorRgba::from_u8(255, 220, 80, 255),
+                        width: 4.0,
+                    }),
+                }),
+            }],
+        };
+
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [150.0, 150.0]).as_deref(),
+            Some("diag-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [180.0, 180.0]).as_deref(),
+            Some("diag-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [190.0, 110.0]),
+            None,
+            "empty corner of diagonal line bounding box must not register a hit"
         );
     }
 }

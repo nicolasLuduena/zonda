@@ -63,7 +63,7 @@ impl ShapeGeometry {
                 let max_radius = 0.5 * width.min(height);
                 if !corner_radius.is_finite()
                     || corner_radius < 0.0
-                    || corner_radius > max_radius + 1e-5
+                    || corner_radius > max_radius
                 {
                     return Err(DocError::InvalidField {
                         field: "shape.geometry.corner_radius",

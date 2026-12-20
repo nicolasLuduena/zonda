@@ -3,9 +3,10 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 use zonda_doc::{
     ColorRgba, Composition, CompositionKind, Layer, LayerKind, Page, Project, ShapeFill,
-    ShapeGeometry, ShapeLayer, ShapeStroke, TrackKind, Transform2D,
+    ShapeGeometry, ShapeLayer, ShapeStroke, TimedShapeLayer, TrackKind, Transform2D,
 };
 use zonda_proto::{Command, Transaction};
+use zonda_time::{TICKS_PER_SECOND, Ticks};
 
 use crate::i18n::{FluentArgs, I18nCatalog};
 
@@ -578,6 +579,102 @@ pub fn build_reorder_layer_to_index_transaction(
     })
 }
 
+fn build_quick_shape_for_canvas(
+    preset: QuickShapePreset,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> (ShapeLayer, Transform2D) {
+    let pw = (canvas_width as f32).max(1.0);
+    let ph = (canvas_height as f32).max(1.0);
+
+    let max_rect_w = pw.min(360.0);
+    let rect_w = (pw * 0.42)
+        .clamp(32.0_f32.min(max_rect_w), max_rect_w)
+        .max(1.0)
+        .round()
+        .min(pw);
+    let max_rect_h = ph.min(240.0);
+    let rect_h = (ph * 0.30)
+        .clamp(24.0_f32.min(max_rect_h), max_rect_h)
+        .max(1.0)
+        .round()
+        .min(ph);
+
+    let min_dim = pw.min(ph);
+    let max_circle_d = min_dim.min(200.0);
+    let circle_d = (min_dim * 0.30)
+        .clamp(24.0_f32.min(max_circle_d), max_circle_d)
+        .max(1.0)
+        .round()
+        .min(min_dim);
+
+    let max_line_len = pw.min(420.0);
+    let line_len = (pw * 0.48)
+        .clamp(32.0_f32.min(max_line_len), max_line_len)
+        .max(1.0)
+        .round()
+        .min(pw);
+
+    let max_corner = 0.5 * rect_w.min(rect_h);
+    let corner_radius = (rect_w.min(rect_h) * 0.18)
+        .min(24.0)
+        .floor()
+        .clamp(0.0, max_corner);
+
+    let shape = match preset {
+        QuickShapePreset::Rect => ShapeLayer {
+            geometry: ShapeGeometry::Rect {
+                width: rect_w,
+                height: rect_h,
+                corner_radius: 0.0,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(231, 164, 59, 255)),
+            stroke: None,
+        },
+        QuickShapePreset::RoundedRect => ShapeLayer {
+            geometry: ShapeGeometry::Rect {
+                width: rect_w,
+                height: rect_h,
+                corner_radius,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(59, 130, 246, 255)),
+            stroke: Some(ShapeStroke {
+                color: ColorRgba::from_u8(245, 245, 250, 255),
+                width: 2.0,
+            }),
+        },
+        QuickShapePreset::Ellipse => ShapeLayer {
+            geometry: ShapeGeometry::Ellipse {
+                width: circle_d,
+                height: circle_d,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(140, 184, 197, 255)),
+            stroke: None,
+        },
+        QuickShapePreset::Line => ShapeLayer {
+            geometry: ShapeGeometry::Line {
+                x2: line_len,
+                y2: 0.0,
+            },
+            fill: ShapeFill::None,
+            stroke: Some(ShapeStroke {
+                color: ColorRgba::from_u8(250, 220, 90, 255),
+                width: 4.0,
+            }),
+        },
+    };
+
+    let transform = Transform2D {
+        x: (pw * 0.5).round(),
+        y: (ph * 0.5).round(),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+    };
+
+    (shape, transform)
+}
+
 /// Builds an atomic, undoable [`Transaction`] inserting a centered quick-preset Shape [`Layer`]
 /// onto a static [`Page`].
 pub fn build_insert_shape_layer_transaction(
@@ -619,63 +716,7 @@ pub fn build_insert_shape_layer_transaction(
         seq = seq.saturating_add(1);
     };
 
-    let pw = (page.width as f32).max(16.0);
-    let ph = (page.height as f32).max(16.0);
-    let rect_w = (pw * 0.42).clamp(32.0, pw.min(360.0)).round();
-    let rect_h = (ph * 0.30).clamp(24.0, ph.min(240.0)).round();
-    let circle_d = (pw.min(ph) * 0.30).clamp(24.0, pw.min(ph).min(200.0)).round();
-    let line_len = (pw * 0.48).clamp(32.0, pw.min(420.0)).round();
-
-    let shape = match preset {
-        QuickShapePreset::Rect => ShapeLayer {
-            geometry: ShapeGeometry::Rect {
-                width: rect_w,
-                height: rect_h,
-                corner_radius: 0.0,
-            },
-            fill: ShapeFill::Solid(ColorRgba::from_u8(231, 164, 59, 255)),
-            stroke: None,
-        },
-        QuickShapePreset::RoundedRect => ShapeLayer {
-            geometry: ShapeGeometry::Rect {
-                width: rect_w,
-                height: rect_h,
-                corner_radius: (rect_w.min(rect_h) * 0.18).min(24.0).round(),
-            },
-            fill: ShapeFill::Solid(ColorRgba::from_u8(59, 130, 246, 255)),
-            stroke: Some(ShapeStroke {
-                color: ColorRgba::from_u8(245, 245, 250, 255),
-                width: 2.0,
-            }),
-        },
-        QuickShapePreset::Ellipse => ShapeLayer {
-            geometry: ShapeGeometry::Ellipse {
-                width: circle_d,
-                height: circle_d,
-            },
-            fill: ShapeFill::Solid(ColorRgba::from_u8(140, 184, 197, 255)),
-            stroke: None,
-        },
-        QuickShapePreset::Line => ShapeLayer {
-            geometry: ShapeGeometry::Line {
-                x2: line_len,
-                y2: 0.0,
-            },
-            fill: ShapeFill::None,
-            stroke: Some(ShapeStroke {
-                color: ColorRgba::from_u8(250, 220, 90, 255),
-                width: 4.0,
-            }),
-        },
-    };
-
-    let transform = Transform2D {
-        x: (pw * 0.5).round(),
-        y: (ph * 0.5).round(),
-        scale_x: 1.0,
-        scale_y: 1.0,
-        rotation_deg: 0.0,
-    };
+    let (shape, transform) = build_quick_shape_for_canvas(preset, page.width, page.height);
 
     Transaction::single(
         tx_label,
@@ -689,6 +730,86 @@ pub fn build_insert_shape_layer_transaction(
             opacity: 1.0,
             transform,
             shape,
+            index: None,
+        },
+    )
+    .map_err(|err| LayerTreeActionError::Protocol {
+        reason: err.to_string(),
+    })
+}
+
+/// Builds an atomic, undoable [`Transaction`] inserting a centered quick-preset [`TimedShapeLayer`]
+/// onto a timed [`Composition`] at `playhead`.
+pub fn build_insert_timed_shape_transaction(
+    project: &Project,
+    composition_id: &str,
+    preset: QuickShapePreset,
+    playhead: Ticks,
+    layer_name: String,
+    tx_label: String,
+) -> Result<Transaction, LayerTreeActionError> {
+    let comp = project.compositions.get(composition_id).ok_or_else(|| {
+        LayerTreeActionError::CompositionNotFound {
+            id: composition_id.to_string(),
+        }
+    })?;
+    let timeline = match &comp.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { pages: _ } => {
+            return Err(LayerTreeActionError::Protocol {
+                reason: format!("composition `{composition_id}` is not a timed composition"),
+            });
+        }
+    };
+    if timeline.duration <= Ticks::ZERO {
+        return Err(LayerTreeActionError::Protocol {
+            reason: "timed composition duration must be strictly positive".to_string(),
+        });
+    }
+
+    let existing = project.timed_shapes(composition_id);
+    let prefix = preset.id_prefix();
+    let mut seq: usize = 1;
+    let shape_id = loop {
+        let candidate = format!("timed-{prefix}-{seq}");
+        if !existing.iter().any(|s| s.id == candidate) {
+            break candidate;
+        }
+        seq = seq.saturating_add(1);
+    };
+
+    let default_span = Ticks::new(3 * TICKS_PER_SECOND);
+    let clamped_playhead = playhead.max(Ticks::ZERO);
+    let (timeline_in, duration) = if clamped_playhead < timeline.duration {
+        let remaining = timeline
+            .duration
+            .checked_sub(clamped_playhead)
+            .unwrap_or(timeline.duration);
+        (clamped_playhead, remaining.min(default_span))
+    } else {
+        (Ticks::ZERO, timeline.duration.min(default_span))
+    };
+
+    let (shape, transform) = build_quick_shape_for_canvas(preset, timeline.width, timeline.height);
+    let shape_layer = TimedShapeLayer {
+        id: shape_id,
+        name: layer_name,
+        timeline_in,
+        duration,
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform,
+        shape,
+        fill_variable: None,
+        stroke_variable: None,
+    };
+
+    Transaction::single(
+        tx_label,
+        Command::AddTimedShape {
+            composition_id: composition_id.to_string(),
+            shape_layer,
             index: None,
         },
     )
@@ -930,5 +1051,88 @@ mod tests {
         };
         assert!(!pages[0].layers[0].can_move_up);
         assert!(!pages[0].layers[0].can_move_down);
+    }
+
+    #[test]
+    fn quick_insert_shape_handles_small_pages_without_panicking_and_supports_timed_compositions() {
+        use zonda_doc::Timeline;
+        use zonda_time::FrameRate;
+
+        for (w, h) in [(1u32, 1u32), (16, 16), (20, 12)] {
+            let mut project = Project::new("Small", "2026-12-20T18:00:00Z").expect("new project");
+            project.compositions.insert(
+                "comp-small".to_string(),
+                Composition {
+                    id: "comp-small".to_string(),
+                    name: "Small".to_string(),
+                    body: CompositionKind::Static {
+                        pages: vec![Page {
+                            id: "page-1".to_string(),
+                            name: "Tiny".to_string(),
+                            width: w,
+                            height: h,
+                            background: ColorRgba::from_u8(0, 0, 0, 255),
+                            layers: Vec::new(),
+                        }],
+                    },
+                },
+            );
+            for preset in [
+                QuickShapePreset::Rect,
+                QuickShapePreset::RoundedRect,
+                QuickShapePreset::Ellipse,
+                QuickShapePreset::Line,
+            ] {
+                let tx = build_insert_shape_layer_transaction(
+                    &project,
+                    "comp-small",
+                    "page-1",
+                    preset,
+                    format!("{preset:?}"),
+                    "Insert".to_string(),
+                )
+                .unwrap_or_else(|e| panic!("failed for {w}x{h} {preset:?}: {e}"));
+                assert_eq!(tx.commands.len(), 1);
+            }
+        }
+
+        let mut timed_project =
+            Project::new("Timed", "2026-12-20T18:00:00Z").expect("timed project");
+        timed_project.compositions.insert(
+            "comp-timed".to_string(),
+            Composition {
+                id: "comp-timed".to_string(),
+                name: "Timed".to_string(),
+                body: CompositionKind::Timed {
+                    timeline: Timeline {
+                        width: 640,
+                        height: 360,
+                        frame_rate: FrameRate::new(30, 1).expect("fps"),
+                        duration: Ticks::new(5 * TICKS_PER_SECOND),
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        tracks: Vec::new(),
+                    },
+                },
+            },
+        );
+        let timed_tx = build_insert_timed_shape_transaction(
+            &timed_project,
+            "comp-timed",
+            QuickShapePreset::RoundedRect,
+            Ticks::new(TICKS_PER_SECOND),
+            "Card".to_string(),
+            "Insert timed shape".to_string(),
+        )
+        .expect("timed shape insert tx");
+        assert!(matches!(
+            timed_tx.commands.as_slice(),
+            [Command::AddTimedShape {
+                composition_id,
+                shape_layer,
+                ..
+            }] if composition_id == "comp-timed"
+                && shape_layer.timeline_in == Ticks::new(TICKS_PER_SECOND)
+                && shape_layer.duration == Ticks::new(3 * TICKS_PER_SECOND)
+        ));
     }
 }

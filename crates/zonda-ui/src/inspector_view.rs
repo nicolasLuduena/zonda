@@ -1,7 +1,7 @@
 use rune::{El, Spring, Tx, col, el, row, text};
 use zonda_doc::{
-    ColorRgba, CompositionKind, GradientStop, Layer, LayerKind, Page, Project, ShapeFill,
-    ShapeGeometry, ShapeLayer, ShapeStroke, TextStyle, Transform2D,
+    ColorRgba, CompositionKind, GradientStop, Layer, LayerKind, LayerProperty, Page, Project,
+    ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, TextStyle, Transform2D, VariableValue,
 };
 use zonda_proto::{Command, ShapeStrokeUpdate, Transaction};
 
@@ -344,7 +344,7 @@ fn view_layer_inspector(
     let (kind_label, kind_color) = match &layer.content {
         LayerKind::Image { .. } => (s.catalog.lookup("layers-kind-image"), t.status_ok),
         LayerKind::Text { .. } => (s.catalog.lookup("layers-kind-text"), t.accent_blush),
-        LayerKind::Shape(_) => (s.catalog.lookup("layers-kind-shape"), t.accent_amber),
+        LayerKind::Shape(_) => (s.catalog.lookup("layers-kind-shape"), t.text_secondary),
     };
 
     let cid_vis = comp_id.to_string();
@@ -772,12 +772,41 @@ fn view_layer_inspector(
         }
         LayerKind::Shape(shape) => {
             panel = panel.child(view_shape_inspector_group(
-                s, comp_id, page, layer, shape, editable,
+                s, proj, comp_id, page, layer, shape, editable,
             ));
         }
     }
 
     panel
+}
+
+fn shape_swatch_palette() -> [(&'static str, ColorRgba); 5] {
+    [
+        ("amber", ColorRgba::from_u8(231, 164, 59, 255)),
+        ("coral", ColorRgba::from_u8(216, 100, 120, 255)),
+        ("teal", ColorRgba::from_u8(140, 184, 197, 255)),
+        ("cobalt", ColorRgba::from_u8(59, 130, 246, 255)),
+        ("ink", ColorRgba::from_u8(245, 245, 250, 255)),
+    ]
+}
+
+fn format_stroke_width_px(width: f32) -> String {
+    if !width.is_finite() {
+        return "1 px".to_string();
+    }
+    if width < 1.0 || (width - width.round()).abs() > 0.05 {
+        format!("{width:.1} px")
+    } else {
+        format!("{width:.0} px")
+    }
+}
+
+fn decrement_stroke_width_px(width: f32) -> f32 {
+    if width > STEP_STROKE_WIDTH_PX {
+        (width - STEP_STROKE_WIDTH_PX).max(0.5)
+    } else {
+        (width * 0.5).max(0.25).min(width)
+    }
 }
 
 fn next_shape_fill_cycle(current: &ShapeFill) -> ShapeFill {
@@ -796,12 +825,39 @@ fn next_shape_fill_cycle(current: &ShapeFill) -> ShapeFill {
                 },
             ],
         },
-        ShapeFill::LinearGradient { .. } => ShapeFill::None,
+        ShapeFill::LinearGradient {
+            angle_deg: _,
+            stops: _,
+        } => ShapeFill::None,
     }
+}
+
+fn resolve_shape_bound_variable(
+    proj: &Project,
+    comp_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Option<(String, Option<ColorRgba>)> {
+    let binding = proj.variable_bindings.iter().find(|b| {
+        b.composition_id == comp_id
+            && b.page_id == page_id
+            && b.layer_id == layer_id
+            && b.property == property
+    })?;
+    let color = proj
+        .variables
+        .get(&binding.variable_id)
+        .and_then(|v| match &v.value {
+            VariableValue::Color(c) => Some(*c),
+            VariableValue::String(_) | VariableValue::Scalar(_) | VariableValue::Font(_) => None,
+        });
+    Some((binding.variable_id.as_str().to_string(), color))
 }
 
 fn view_shape_inspector_group(
     s: &ShellState,
+    proj: &Project,
     comp_id: &str,
     page: &Page,
     layer: &Layer,
@@ -811,7 +867,11 @@ fn view_shape_inspector_group(
     let t = s.theme;
 
     let (geom_name, geom_dims) = match &shape.geometry {
-        ShapeGeometry::Rect { width, height, .. } => (
+        ShapeGeometry::Rect {
+            width,
+            height,
+            corner_radius: _,
+        } => (
             s.catalog.lookup("inspector-shape-geom-rect"),
             format!("{width:.0} × {height:.0} px"),
         ),
@@ -846,21 +906,31 @@ fn view_shape_inspector_group(
             t,
         ));
 
-    // Fill readout + quick mode cycle (for closed shapes: Rect / Ellipse).
-    let is_line = matches!(shape.geometry, ShapeGeometry::Line { .. });
+    // Fill readout + mode button + curated color swatches & gradient angle stepper (closed shapes).
+    let is_line = matches!(shape.geometry, ShapeGeometry::Line { x2: _, y2: _ });
     if !is_line {
-        let (fill_mode_label, fill_swatch_a, fill_swatch_b) = match &shape.fill {
-            ShapeFill::None => (s.catalog.lookup("inspector-shape-fill-none"), None, None),
+        let (fill_mode_label, fill_hex, fill_swatch_a, fill_swatch_b) = match &shape.fill {
+            ShapeFill::None => (
+                s.catalog.lookup("inspector-shape-fill-none"),
+                None,
+                None,
+                None,
+            ),
             ShapeFill::Solid(c) => (
-                format_hex_rgba(*c),
+                s.catalog.lookup("inspector-shape-fill-solid"),
+                Some(format_hex_rgba(*c)),
                 Some(doc_color_to_rune(*c)),
                 None,
             ),
-            ShapeFill::LinearGradient { stops, .. } => {
+            ShapeFill::LinearGradient {
+                angle_deg: _,
+                stops,
+            } => {
                 let first = stops.first().map(|st| doc_color_to_rune(st.color));
                 let last = stops.last().map(|st| doc_color_to_rune(st.color));
                 (
                     s.catalog.lookup("inspector-shape-fill-gradient"),
+                    None,
                     first,
                     last,
                 )
@@ -884,6 +954,15 @@ fn view_shape_inspector_group(
                     .a11y_hidden(),
             );
         }
+        if let Some(hex) = fill_hex {
+            fill_value_row = fill_value_row.child(
+                text(hex)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .color(t.text_primary),
+            );
+        }
         let next_fill = next_shape_fill_cycle(&shape.fill);
         let (cf, pf, lf) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         fill_value_row = fill_value_row.child(inspector_small_btn(
@@ -893,7 +972,12 @@ fn view_shape_inspector_group(
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
-                s.trigger_inspector_shape_fill(cf.clone(), pf.clone(), lf.clone(), next_fill.clone());
+                s.trigger_inspector_shape_fill(
+                    cf.clone(),
+                    pf.clone(),
+                    lf.clone(),
+                    next_fill.clone(),
+                );
             },
         ));
 
@@ -914,9 +998,137 @@ fn view_shape_inspector_group(
                 )
                 .child(fill_value_row),
         );
+
+        if let Some((var_id, resolved_col)) = resolve_shape_bound_variable(
+            proj,
+            comp_id,
+            &page.id,
+            &layer.id,
+            LayerProperty::ShapeFillColor,
+        ) {
+            let mut var_right = row().min_w(0.0).items_center().gap(6.0);
+            if let Some(col_rgba) = resolved_col {
+                var_right = var_right.child(
+                    el().size(10.0, 10.0)
+                        .fill(doc_color_to_rune(col_rgba))
+                        .border(1.0, t.border_strong)
+                        .a11y_hidden(),
+                );
+            }
+            var_right = var_right.child(
+                text(var_id)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                    .color(t.text_secondary),
+            );
+            shape_group = shape_group.child(
+                row()
+                    .key("inspector-shape-fill-var-row")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(s.catalog.lookup("inspector-shape-var-bound-label"))
+                            .min_w(0.0)
+                            .truncate()
+                            .font(DirectionCTheme::sans(10.5, 400.0))
+                            .color(t.text_muted),
+                    )
+                    .child(var_right),
+            );
+        }
+
+        // Quick studio fill color swatches (updates Solid color or Gradient start stop).
+        let mut fill_swatches = row()
+            .key("inspector-shape-fill-swatches")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_end()
+            .gap(6.0);
+        for (swatch_name, swatch_color) in shape_swatch_palette() {
+            let target_fill = match &shape.fill {
+                ShapeFill::LinearGradient { angle_deg, stops } => {
+                    let mut next_stops = stops.clone();
+                    if let Some(first) = next_stops.first_mut() {
+                        first.color = swatch_color;
+                    }
+                    ShapeFill::LinearGradient {
+                        angle_deg: *angle_deg,
+                        stops: next_stops,
+                    }
+                }
+                ShapeFill::None | ShapeFill::Solid(_) => ShapeFill::Solid(swatch_color),
+            };
+            let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            let mut swatch_el = el()
+                .key(format!("inspector-shape-fill-swatch-{swatch_name}"))
+                .role("button")
+                .label(format_hex_rgba(swatch_color))
+                .focusable(editable)
+                .size(16.0, 16.0)
+                .fill(doc_color_to_rune(swatch_color))
+                .border(1.0, t.border_strong);
+            if editable {
+                swatch_el = swatch_el.on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_shape_fill(
+                        cs.clone(),
+                        ps.clone(),
+                        ls.clone(),
+                        target_fill.clone(),
+                    );
+                });
+            }
+            fill_swatches = fill_swatches.child(swatch_el);
+        }
+        shape_group = shape_group.child(fill_swatches);
+
+        if let ShapeFill::LinearGradient { angle_deg, stops } = &shape.fill {
+            let dec_angle = (*angle_deg - 45.0).rem_euclid(360.0);
+            let inc_angle = (*angle_deg + 45.0).rem_euclid(360.0);
+            let dec_fill = ShapeFill::LinearGradient {
+                angle_deg: dec_angle,
+                stops: stops.clone(),
+            };
+            let inc_fill = ShapeFill::LinearGradient {
+                angle_deg: inc_angle,
+                stops: stops.clone(),
+            };
+            let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            shape_group = shape_group.child(stepper_row(
+                "inspector-shape-gradient-angle",
+                s.catalog.lookup("inspector-shape-gradient-angle-label"),
+                format!("{angle_deg:.0}°"),
+                editable,
+                t,
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_shape_fill(
+                        c1.clone(),
+                        p1.clone(),
+                        l1.clone(),
+                        dec_fill.clone(),
+                    );
+                },
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_shape_fill(
+                        c2.clone(),
+                        p2.clone(),
+                        l2.clone(),
+                        inc_fill.clone(),
+                    );
+                },
+            ));
+        }
     }
 
-    // Stroke readout + toggle + width stepper.
+    // Stroke readout + toggle + color swatches + width stepper.
     let (stroke_btn_label, next_stroke_toggle, stroke_swatch) = match &shape.stroke {
         Some(st) => (
             s.catalog.lookup("inspector-shape-stroke-clear"),
@@ -996,13 +1208,93 @@ fn view_shape_inspector_group(
             .child(stroke_right),
     );
 
+    if let Some((var_id, resolved_col)) = resolve_shape_bound_variable(
+        proj,
+        comp_id,
+        &page.id,
+        &layer.id,
+        LayerProperty::ShapeStrokeColor,
+    ) {
+        let mut var_right = row().min_w(0.0).items_center().gap(6.0);
+        if let Some(col_rgba) = resolved_col {
+            var_right = var_right.child(
+                el().size(10.0, 10.0)
+                    .fill(doc_color_to_rune(col_rgba))
+                    .border(1.0, t.border_strong)
+                    .a11y_hidden(),
+            );
+        }
+        var_right = var_right.child(
+            text(var_id)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(10.0, 500.0))
+                .color(t.text_secondary),
+        );
+        shape_group = shape_group.child(
+            row()
+                .key("inspector-shape-stroke-var-row")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(s.catalog.lookup("inspector-shape-var-bound-label"))
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(10.5, 400.0))
+                        .color(t.text_muted),
+                )
+                .child(var_right),
+        );
+    }
+
     if let Some(st) = &shape.stroke {
+        let mut stroke_swatches = row()
+            .key("inspector-shape-stroke-swatches")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_end()
+            .gap(6.0);
+        for (swatch_name, swatch_color) in shape_swatch_palette() {
+            let next_stroke = ShapeStrokeUpdate::Set {
+                stroke: ShapeStroke {
+                    color: swatch_color,
+                    width: st.width,
+                },
+            };
+            let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            let mut swatch_el = el()
+                .key(format!("inspector-shape-stroke-swatch-{swatch_name}"))
+                .role("button")
+                .label(format_hex_rgba(swatch_color))
+                .focusable(editable)
+                .size(16.0, 16.0)
+                .fill(doc_color_to_rune(swatch_color))
+                .border(1.0, t.border_strong);
+            if editable {
+                swatch_el = swatch_el.on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_shape_stroke(
+                        cs.clone(),
+                        ps.clone(),
+                        ls.clone(),
+                        next_stroke.clone(),
+                    );
+                });
+            }
+            stroke_swatches = stroke_swatches.child(swatch_el);
+        }
+        shape_group = shape_group.child(stroke_swatches);
+
         let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let dec_stroke = ShapeStrokeUpdate::Set {
             stroke: ShapeStroke {
                 color: st.color,
-                width: (st.width - STEP_STROKE_WIDTH_PX).max(1.0),
+                width: decrement_stroke_width_px(st.width),
             },
         };
         let inc_stroke = ShapeStrokeUpdate::Set {
@@ -1014,7 +1306,7 @@ fn view_shape_inspector_group(
         shape_group = shape_group.child(stepper_row(
             "inspector-shape-stroke-width",
             s.catalog.lookup("inspector-shape-stroke-width-label"),
-            format!("{:.0} px", st.width),
+            format_stroke_width_px(st.width),
             editable,
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
@@ -1595,5 +1887,15 @@ mod tests {
             Some(Command::UpdateClip { opacity, .. }) => assert_eq!(*opacity, Some(0.0)),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn subpixel_stroke_width_formats_accurately_and_decrements_monotonically() {
+        assert_eq!(format_stroke_width_px(0.5), "0.5 px");
+        assert_eq!(format_stroke_width_px(2.5), "2.5 px");
+        assert_eq!(format_stroke_width_px(3.0), "3 px");
+        let dec = decrement_stroke_width_px(0.5);
+        assert!(dec > 0.0 && dec <= 0.5, "decrement must never increase sub-pixel width: {dec}");
+        assert!((decrement_stroke_width_px(3.0) - 2.0).abs() < 1e-6);
     }
 }

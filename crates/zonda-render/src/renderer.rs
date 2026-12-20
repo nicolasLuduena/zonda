@@ -3966,9 +3966,14 @@ fn create_shape_uniform_buffer(
 fn shape_tight_bbox_size(shape_layer: &EvaluatedShapeLayer) -> (f32, f32) {
     let stroke_pad = shape_layer.shape.stroke.as_ref().map_or(0.0, |s| s.width);
     let aa_pad = 6.0;
-    match shape_layer.shape.geometry {
-        ShapeGeometry::Rect { width, height, .. } | ShapeGeometry::Ellipse { width, height } => {
-            (width + stroke_pad + aa_pad, height + stroke_pad + aa_pad)
+    match &shape_layer.shape.geometry {
+        ShapeGeometry::Rect {
+            width,
+            height,
+            corner_radius: _,
+        }
+        | ShapeGeometry::Ellipse { width, height } => {
+            (*width + stroke_pad + aa_pad, *height + stroke_pad + aa_pad)
         }
         ShapeGeometry::Line { x2, y2 } => {
             (x2.abs() + stroke_pad + aa_pad, y2.abs() + stroke_pad + aa_pad)

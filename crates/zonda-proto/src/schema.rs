@@ -1806,5 +1806,15 @@ fn all_command_specs() -> Vec<VariantSpec> {
                 .req("composition_id", id_schema("Target timed Composition identifier."), json!("comp-timed"))
                 .req("shape_id", id_schema("Target TimedShapeLayer identifier."), json!("tshape-card")),
         ),
+        spec(
+            "set_timed_shape_lock",
+            "SetTimedShapeLock",
+            "timeline",
+            "Locks or unlocks a TimedShapeLayer inside a timed Composition.",
+            Fields::new()
+                .req("composition_id", id_schema("Target timed Composition identifier."), json!("comp-timed"))
+                .req("shape_id", id_schema("Target TimedShapeLayer identifier."), json!("tshape-card"))
+                .req("locked", bool_schema("Whether the timed shape is locked against edits."), json!(false)),
+        ),
     ]
 }

@@ -684,6 +684,13 @@ pub enum Command {
         composition_id: String,
         shape_id: String,
     },
+
+    /// Toggles the lock state of a [`TimedShapeLayer`] inside a timed [`Composition`].
+    SetTimedShapeLock {
+        composition_id: String,
+        shape_id: String,
+        locked: bool,
+    },
 }
 
 impl Command {
@@ -1467,6 +1474,15 @@ impl Command {
             Self::RemoveTimedShape {
                 composition_id,
                 shape_id,
+            } => {
+                validate_identifier(composition_id, "command.composition_id")?;
+                validate_identifier(shape_id, "command.shape_id")?;
+                Ok(())
+            }
+            Self::SetTimedShapeLock {
+                composition_id,
+                shape_id,
+                locked: _,
             } => {
                 validate_identifier(composition_id, "command.composition_id")?;
                 validate_identifier(shape_id, "command.shape_id")?;

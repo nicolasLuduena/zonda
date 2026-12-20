@@ -5,14 +5,14 @@ use zonda_doc::{
     LayerKind, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS,
     MAX_COPY_DOCS_PER_DELIVERABLE, MAX_COPY_DOCS_PER_PROJECT, MAX_STATIC_PAGES,
     MAX_TIMED_SHAPES_PER_COMPOSITION, MAX_VARIABLE_BINDINGS, MAX_VARIABLES, Page, Project,
-    ShapeGeometry, Timeline, TranscriptDocument, sha256_bytes, validate_copy_doc_content,
-    validate_copy_doc_path, validate_ext_map, validate_label,
+    ShapeFill, ShapeGeometry, ShapeLayer, Timeline, TranscriptDocument, sha256_bytes,
+    validate_copy_doc_content, validate_copy_doc_path, validate_ext_map, validate_label,
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions,
-    ShapeStrokeUpdate, Transaction, TranscriptDocDelta, VariableBindingUpdate,
+    RippleDeleteTarget, ShapeStrokeUpdate, Transaction, TranscriptDocDelta, VariableBindingUpdate,
 };
-use zonda_time::Ticks;
+use zonda_time::{Ticks, TimeRange};
 
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
@@ -239,14 +239,16 @@ impl CommandBus {
         let mut inverse_ops = Vec::with_capacity(commands.len());
 
         for cmd in commands {
-            let (fwd, inv) = apply_command(
+            let pairs = apply_command_ops(
                 &mut candidate,
                 &mut candidate_copy_docs,
                 &mut candidate_transcript_docs,
                 cmd,
             )?;
-            forward_ops.push(fwd);
-            inverse_ops.push(inv);
+            for (fwd, inv) in pairs {
+                forward_ops.push(fwd);
+                inverse_ops.push(inv);
+            }
         }
         inverse_ops.reverse();
 
@@ -713,6 +715,224 @@ fn validate_audio_track_dynamic(
             clip.source_in,
             clip.playback_rate,
         )?;
+    }
+    Ok(())
+}
+
+fn apply_command_ops(
+    project: &mut Project,
+    copy_docs: &mut BTreeMap<String, String>,
+    transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
+    cmd: Command,
+) -> Result<Vec<(DiffOp, DiffOp)>, EngineError> {
+    match cmd {
+        Command::RippleDelete {
+            composition_id,
+            target,
+        } => {
+            let whole_timeline_range = match &target {
+                RippleDeleteTarget::Range {
+                    track_id: None,
+                    range,
+                } => Some(*range),
+                RippleDeleteTarget::Range {
+                    track_id: Some(_),
+                    range: _,
+                }
+                | RippleDeleteTarget::Clip {
+                    track_id: _,
+                    clip_id: _,
+                } => None,
+            };
+            let comp_for_shapes = composition_id.clone();
+            let primary = apply_ripple_delete(project, composition_id, target)?;
+            let mut pairs = vec![primary];
+            if let Some(range) = whole_timeline_range {
+                let shape_pairs = apply_ripple_timed_shapes(project, &comp_for_shapes, &[range])?;
+                pairs.extend(shape_pairs);
+            }
+            Ok(pairs)
+        }
+        Command::TranscriptCut {
+            composition_id,
+            transcript_id,
+            mode,
+            spans,
+            timeline_offset,
+        } => {
+            let comp_for_shapes = composition_id.clone();
+            let (fwd, inv) = apply_transcript_cut(
+                project,
+                transcript_docs,
+                composition_id,
+                transcript_id,
+                mode,
+                spans,
+                timeline_offset,
+            )?;
+            let removed_ranges = match &fwd {
+                DiffOp::TranscriptCutApplied { removed_ranges, .. } => removed_ranges.clone(),
+                _ => Vec::new(),
+            };
+            let mut pairs = apply_ripple_timed_shapes(project, &comp_for_shapes, &removed_ranges)?;
+            pairs.push((fwd, inv));
+            Ok(pairs)
+        }
+        other => {
+            let pair = apply_command(project, copy_docs, transcript_docs, other)?;
+            Ok(vec![pair])
+        }
+    }
+}
+
+fn apply_ripple_timed_shapes(
+    project: &mut Project,
+    composition_id: &str,
+    removed_ranges: &[TimeRange],
+) -> Result<Vec<(DiffOp, DiffOp)>, EngineError> {
+    if removed_ranges.is_empty() || project.timed_shapes(composition_id).is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let existing = project.timed_shapes(composition_id).to_vec();
+    let mut updates: Vec<(usize, zonda_doc::TimedShapeLayer, zonda_doc::TimedShapeLayer)> =
+        Vec::new();
+    let mut removals: Vec<(usize, zonda_doc::TimedShapeLayer)> = Vec::new();
+
+    for (idx, shape) in existing.iter().enumerate() {
+        let shape_start = shape.timeline_in;
+        let shape_end = shape_start
+            .checked_add(shape.duration)
+            .map_err(DocError::Time)?;
+        let mut before_ticks = Ticks::ZERO;
+        let mut overlap_ticks = Ticks::ZERO;
+        for range in removed_ranges {
+            if range.start < shape_start {
+                let before_end = range.end.min(shape_start);
+                let delta = before_end
+                    .checked_sub(range.start)
+                    .map_err(DocError::Time)?;
+                before_ticks = before_ticks.checked_add(delta).map_err(DocError::Time)?;
+            }
+            let ov_start = range.start.max(shape_start);
+            let ov_end = range.end.min(shape_end);
+            if ov_end > ov_start {
+                let ov = ov_end.checked_sub(ov_start).map_err(DocError::Time)?;
+                overlap_ticks = overlap_ticks.checked_add(ov).map_err(DocError::Time)?;
+            }
+        }
+        let new_start = shape_start
+            .checked_sub(before_ticks)
+            .map_err(DocError::Time)?;
+        let new_dur = shape
+            .duration
+            .checked_sub(overlap_ticks)
+            .map_err(DocError::Time)?;
+        if new_dur <= Ticks::ZERO {
+            removals.push((idx, shape.clone()));
+        } else if new_start != shape.timeline_in || new_dur != shape.duration {
+            let mut updated = shape.clone();
+            updated.timeline_in = new_start;
+            updated.duration = new_dur;
+            updates.push((idx, shape.clone(), updated));
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(updates.len().saturating_add(removals.len()));
+    let became_empty = {
+        let Some(shapes) = project.timed_shapes.get_mut(composition_id) else {
+            return Ok(Vec::new());
+        };
+        for (idx, old_shape, new_shape) in updates {
+            let Some(slot) = shapes.get_mut(idx) else {
+                return Err(EngineError::IndexOutOfBounds {
+                    index: idx,
+                    len: shapes.len(),
+                });
+            };
+            *slot = new_shape.clone();
+            let shape_id = old_shape.id.clone();
+            pairs.push((
+                DiffOp::TimedShapeUpdated {
+                    composition_id: composition_id.to_string(),
+                    shape_id: shape_id.clone(),
+                    old_shape: old_shape.clone(),
+                    new_shape: new_shape.clone(),
+                },
+                DiffOp::TimedShapeUpdated {
+                    composition_id: composition_id.to_string(),
+                    shape_id,
+                    old_shape: new_shape,
+                    new_shape: old_shape,
+                },
+            ));
+        }
+        for (idx, removed_shape) in removals.into_iter().rev() {
+            if idx >= shapes.len() {
+                return Err(EngineError::IndexOutOfBounds {
+                    index: idx,
+                    len: shapes.len(),
+                });
+            }
+            let _ = shapes.remove(idx);
+            pairs.push((
+                DiffOp::TimedShapeRemoved {
+                    composition_id: composition_id.to_string(),
+                    index: idx,
+                    shape_layer: removed_shape.clone(),
+                },
+                DiffOp::TimedShapeAdded {
+                    composition_id: composition_id.to_string(),
+                    index: idx,
+                    shape_layer: removed_shape,
+                },
+            ));
+        }
+        shapes.is_empty()
+    };
+    if became_empty {
+        let _ = project.timed_shapes.remove(composition_id);
+    }
+    Ok(pairs)
+}
+
+fn apply_shape_patch(
+    shape: &mut ShapeLayer,
+    geometry: Option<ShapeGeometry>,
+    fill: Option<ShapeFill>,
+    stroke: Option<ShapeStrokeUpdate>,
+    corner_radius: Option<f32>,
+) -> Result<(), EngineError> {
+    if let Some(geom) = geometry {
+        shape.geometry = geom;
+    }
+    if let Some(next_fill) = fill {
+        shape.fill = next_fill;
+    }
+    if let Some(stroke_upd) = stroke {
+        match stroke_upd {
+            ShapeStrokeUpdate::Set { stroke: next_s } => shape.stroke = Some(next_s),
+            ShapeStrokeUpdate::Clear => shape.stroke = None,
+        }
+    }
+    if let Some(radius) = corner_radius {
+        match &mut shape.geometry {
+            ShapeGeometry::Rect {
+                width: _,
+                height: _,
+                corner_radius: r,
+            } => *r = radius,
+            ShapeGeometry::Ellipse {
+                width: _,
+                height: _,
+            }
+            | ShapeGeometry::Line { x2: _, y2: _ } => {
+                return Err(EngineError::Doc(DocError::InvalidField {
+                    field: "command.corner_radius",
+                    reason: "corner_radius applies only to rect shapes",
+                }));
+            }
+        }
     }
     Ok(())
 }
@@ -3015,29 +3235,7 @@ fn apply_command(
                     reason: "update_shape_layer requires a Shape layer target",
                 }));
             };
-            if let Some(geom) = geometry {
-                shape.geometry = geom;
-            }
-            if let Some(next_fill) = fill {
-                shape.fill = next_fill;
-            }
-            if let Some(stroke_upd) = stroke {
-                match stroke_upd {
-                    ShapeStrokeUpdate::Set { stroke: next_s } => shape.stroke = Some(next_s),
-                    ShapeStrokeUpdate::Clear => shape.stroke = None,
-                }
-            }
-            if let Some(radius) = corner_radius {
-                match &mut shape.geometry {
-                    ShapeGeometry::Rect { corner_radius: r, .. } => *r = radius,
-                    ShapeGeometry::Ellipse { .. } | ShapeGeometry::Line { .. } => {
-                        return Err(EngineError::Doc(DocError::InvalidField {
-                            field: "command.corner_radius",
-                            reason: "corner_radius applies only to rect shapes",
-                        }));
-                    }
-                }
-            }
+            apply_shape_patch(shape, geometry, fill, stroke, corner_radius)?;
             new_layer.validate(&project.media)?;
             {
                 let page = find_page_mut(project, &composition_id, &page_id)?;
@@ -3159,31 +3357,7 @@ fn apply_command(
             if let Some(tr) = transform {
                 new_shape.transform = tr;
             }
-            if let Some(geom) = geometry {
-                new_shape.shape.geometry = geom;
-            }
-            if let Some(next_fill) = fill {
-                new_shape.shape.fill = next_fill;
-            }
-            if let Some(stroke_upd) = stroke {
-                match stroke_upd {
-                    ShapeStrokeUpdate::Set { stroke: next_s } => {
-                        new_shape.shape.stroke = Some(next_s)
-                    }
-                    ShapeStrokeUpdate::Clear => new_shape.shape.stroke = None,
-                }
-            }
-            if let Some(radius) = corner_radius {
-                match &mut new_shape.shape.geometry {
-                    ShapeGeometry::Rect { corner_radius: r, .. } => *r = radius,
-                    ShapeGeometry::Ellipse { .. } | ShapeGeometry::Line { .. } => {
-                        return Err(EngineError::Doc(DocError::InvalidField {
-                            field: "command.corner_radius",
-                            reason: "corner_radius applies only to rect shapes",
-                        }));
-                    }
-                }
-            }
+            apply_shape_patch(&mut new_shape.shape, geometry, fill, stroke, corner_radius)?;
             if let Some(fv) = fill_variable {
                 match fv {
                     VariableBindingUpdate::Set { variable_id } => {
@@ -3291,6 +3465,53 @@ fn apply_command(
                     composition_id,
                     index,
                     shape_layer: removed,
+                },
+            ))
+        }
+        Command::SetTimedShapeLock {
+            composition_id,
+            shape_id,
+            locked,
+        } => {
+            let _ = timeline_duration(project, &composition_id)?;
+            let old_shape = project
+                .timed_shapes(&composition_id)
+                .iter()
+                .find(|s| s.id == shape_id)
+                .cloned()
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "timed_shape",
+                    id: shape_id.clone(),
+                })?;
+            let mut new_shape = old_shape.clone();
+            new_shape.locked = locked;
+            let shapes = project
+                .timed_shapes
+                .get_mut(&composition_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "timed_shape",
+                    id: shape_id.clone(),
+                })?;
+            let target = shapes
+                .iter_mut()
+                .find(|s| s.id == shape_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    kind: "timed_shape",
+                    id: shape_id.clone(),
+                })?;
+            *target = new_shape.clone();
+            Ok((
+                DiffOp::TimedShapeUpdated {
+                    composition_id: composition_id.clone(),
+                    shape_id: shape_id.clone(),
+                    old_shape: old_shape.clone(),
+                    new_shape: new_shape.clone(),
+                },
+                DiffOp::TimedShapeUpdated {
+                    composition_id,
+                    shape_id,
+                    old_shape: new_shape,
+                    new_shape: old_shape,
                 },
             ))
         }
@@ -4994,4 +5215,326 @@ fn reconcile_transcript_docs_after_replace(
         }
     }
     dropped
+}
+
+#[cfg(test)]
+mod shape_review_tests {
+    use super::*;
+    use zonda_doc::{
+        Clip, ColorRgba, MediaKind, MediaStorage, ShapeFill, ShapeLayer, SmartMedia,
+        TRANSCRIPT_SCHEMA_VERSION, TimedShapeLayer, Track, TrackKind, TranscriptAsset,
+        TranscriptWord, Transform2D, sha256_bytes,
+    };
+    use zonda_proto::{TranscriptCutMode, TranscriptCutSpan};
+    use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND};
+
+    fn make_timed_project_with_shapes() -> (Project, TranscriptDocument) {
+        let mut project = Project::new("Shape Sync", "2026-12-20T18:00:00Z").expect("project");
+        let clip_dur = Ticks::new(4 * TICKS_PER_SECOND);
+        let words = vec![
+            TranscriptWord {
+                index: 0,
+                text: "one".to_string(),
+                start: Ticks::new(0),
+                end: Ticks::new(TICKS_PER_SECOND),
+                confidence_bps: Some(9900),
+            },
+            TranscriptWord {
+                index: 1,
+                text: "two".to_string(),
+                start: Ticks::new(TICKS_PER_SECOND),
+                end: Ticks::new(2 * TICKS_PER_SECOND),
+                confidence_bps: Some(9900),
+            },
+            TranscriptWord {
+                index: 2,
+                text: "three".to_string(),
+                start: Ticks::new(2 * TICKS_PER_SECOND),
+                end: Ticks::new(3 * TICKS_PER_SECOND),
+                confidence_bps: Some(9900),
+            },
+            TranscriptWord {
+                index: 3,
+                text: "four".to_string(),
+                start: Ticks::new(3 * TICKS_PER_SECOND),
+                end: Ticks::new(4 * TICKS_PER_SECOND),
+                confidence_bps: Some(9900),
+            },
+        ];
+        let transcript_doc = TranscriptDocument {
+            schema_version: TRANSCRIPT_SCHEMA_VERSION,
+            id: "tr-1".to_string(),
+            source_media_id: Some("vid-1".to_string()),
+            language: "en".to_string(),
+            words,
+        };
+        let transcript_json = transcript_doc.to_json_pretty().expect("serialize tr");
+        project.transcripts.insert(
+            "tr-1".to_string(),
+            TranscriptAsset {
+                id: "tr-1".to_string(),
+                source_media_id: Some("vid-1".to_string()),
+                language: "en".to_string(),
+                asset_path: "assets/transcripts/tr-1.json".to_string(),
+                sha256: sha256_bytes(transcript_json.as_bytes()),
+                size_bytes: transcript_json.len() as u64,
+                word_count: 4,
+                duration: clip_dur,
+            },
+        );
+        project.media.insert(
+            "vid-1".to_string(),
+            SmartMedia {
+                id: "vid-1".to_string(),
+                kind: MediaKind::Video,
+                storage: MediaStorage::CopiedAsset,
+                asset_path: "assets/vid.mp4".to_string(),
+                sha256: "a".repeat(64),
+                size_bytes: 1024,
+                width: 640,
+                height: 360,
+                duration: Some(clip_dur),
+            },
+        );
+        project.compositions.insert(
+            "comp-t".to_string(),
+            Composition {
+                id: "comp-t".to_string(),
+                name: "Timed".to_string(),
+                body: CompositionKind::Timed {
+                    timeline: Timeline {
+                        width: 640,
+                        height: 360,
+                        frame_rate: FrameRate::new(30, 1).expect("fps"),
+                        duration: clip_dur,
+                        background: ColorRgba::from_u8(16, 16, 20, 255),
+                        tracks: vec![Track {
+                            id: "track-v1".to_string(),
+                            name: "Main Video".to_string(),
+                            kind: TrackKind::Video,
+                            visible: true,
+                            clips: vec![Clip {
+                                id: "clip-1".to_string(),
+                                name: "Clip 1".to_string(),
+                                media_id: "vid-1".to_string(),
+                                timeline_in: Ticks::ZERO,
+                                duration: clip_dur,
+                                source_in: Ticks::ZERO,
+                                playback_rate: Rational::ONE,
+                                opacity: 1.0,
+                                transform: Transform2D::identity(),
+                            }],
+                        }],
+                    },
+                },
+            },
+        );
+
+        let sample_shape = ShapeLayer {
+            geometry: ShapeGeometry::Rect {
+                width: 120.0,
+                height: 60.0,
+                corner_radius: 8.0,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(230, 160, 60, 255)),
+            stroke: None,
+        };
+        // Shape 0: consumed by [1s, 2s)
+        project
+            .add_timed_shape(
+                "comp-t",
+                TimedShapeLayer {
+                    id: "ts-consumed".to_string(),
+                    name: "Consumed".to_string(),
+                    timeline_in: Ticks::new(TICKS_PER_SECOND),
+                    duration: Ticks::new(TICKS_PER_SECOND),
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: Transform2D::identity(),
+                    shape: sample_shape.clone(),
+                    fill_variable: None,
+                    stroke_variable: None,
+                },
+            )
+            .expect("add consumed");
+        // Shape 1: overlaps [1s, 2s) spanning [0.5s, 2.5s) -> trims to [0.5s, 1.5s) (duration 1s)
+        project
+            .add_timed_shape(
+                "comp-t",
+                TimedShapeLayer {
+                    id: "ts-overlap".to_string(),
+                    name: "Overlap".to_string(),
+                    timeline_in: Ticks::new(TICKS_PER_SECOND / 2),
+                    duration: Ticks::new(2 * TICKS_PER_SECOND),
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: Transform2D::identity(),
+                    shape: sample_shape.clone(),
+                    fill_variable: None,
+                    stroke_variable: None,
+                },
+            )
+            .expect("add overlap");
+        // Shape 2: after [1s, 2s) spanning [3s, 4s) -> shifts to [2s, 3s)
+        project
+            .add_timed_shape(
+                "comp-t",
+                TimedShapeLayer {
+                    id: "ts-after".to_string(),
+                    name: "After".to_string(),
+                    timeline_in: Ticks::new(3 * TICKS_PER_SECOND),
+                    duration: Ticks::new(TICKS_PER_SECOND),
+                    visible: true,
+                    locked: true,
+                    opacity: 1.0,
+                    transform: Transform2D::identity(),
+                    shape: sample_shape,
+                    fill_variable: None,
+                    stroke_variable: None,
+                },
+            )
+            .expect("add after");
+        (project, transcript_doc)
+    }
+
+    #[test]
+    fn set_timed_shape_lock_unlocks_and_undoes_cleanly() {
+        let (project, _) = make_timed_project_with_shapes();
+        let mut bus = CommandBus::new(project).expect("bus");
+
+        let fail_tx = Transaction::single(
+            "Remove locked",
+            Command::RemoveTimedShape {
+                composition_id: "comp-t".to_string(),
+                shape_id: "ts-after".to_string(),
+            },
+        )
+        .expect("tx");
+        assert!(bus.commit(fail_tx, "2026-12-20T18:01:00Z").is_err());
+
+        let unlock_tx = Transaction::single(
+            "Unlock timed shape",
+            Command::SetTimedShapeLock {
+                composition_id: "comp-t".to_string(),
+                shape_id: "ts-after".to_string(),
+                locked: false,
+            },
+        )
+        .expect("unlock tx");
+        bus.commit(unlock_tx, "2026-12-20T18:02:00Z")
+            .expect("commit unlock");
+        assert!(
+            !bus.project()
+                .timed_shapes("comp-t")
+                .iter()
+                .find(|s| s.id == "ts-after")
+                .expect("ts-after")
+                .locked
+        );
+
+        let remove_tx = Transaction::single(
+            "Remove unlocked",
+            Command::RemoveTimedShape {
+                composition_id: "comp-t".to_string(),
+                shape_id: "ts-after".to_string(),
+            },
+        )
+        .expect("remove tx");
+        bus.commit(remove_tx, "2026-12-20T18:03:00Z")
+            .expect("commit remove");
+        assert_eq!(bus.project().timed_shapes("comp-t").len(), 2);
+
+        bus.undo().expect("undo remove");
+        bus.undo().expect("undo unlock");
+        assert!(
+            bus.project()
+                .timed_shapes("comp-t")
+                .iter()
+                .find(|s| s.id == "ts-after")
+                .expect("ts-after")
+                .locked
+        );
+    }
+
+    #[test]
+    fn transcript_cut_and_whole_timeline_ripple_delete_sync_timed_shapes_and_undo() {
+        let (project, tr_doc) = make_timed_project_with_shapes();
+        let initial_shapes = project.timed_shapes("comp-t").to_vec();
+        let mut tr_map = BTreeMap::new();
+        tr_map.insert(tr_doc.id.clone(), tr_doc);
+        let mut bus =
+            CommandBus::new_with_assets(project, BTreeMap::new(), tr_map).expect("bus");
+
+        let cut_tx = Transaction::single(
+            "Cut word 1",
+            Command::TranscriptCut {
+                composition_id: "comp-t".to_string(),
+                transcript_id: "tr-1".to_string(),
+                mode: TranscriptCutMode::DeleteSpans,
+                spans: vec![TranscriptCutSpan::Words {
+                    start_index: 1,
+                    end_index: 1,
+                }],
+                timeline_offset: Some(Ticks::ZERO),
+            },
+        )
+        .expect("cut tx");
+        bus.commit(cut_tx, "2026-12-20T18:01:00Z")
+            .expect("commit transcript cut");
+
+        let shapes_after = bus.project().timed_shapes("comp-t");
+        assert_eq!(shapes_after.len(), 2);
+        assert_eq!(shapes_after[0].id, "ts-overlap");
+        assert_eq!(shapes_after[0].timeline_in, Ticks::new(TICKS_PER_SECOND / 2));
+        assert_eq!(shapes_after[0].duration, Ticks::new(TICKS_PER_SECOND));
+        assert_eq!(shapes_after[1].id, "ts-after");
+        assert_eq!(shapes_after[1].timeline_in, Ticks::new(2 * TICKS_PER_SECOND));
+        assert_eq!(shapes_after[1].duration, Ticks::new(TICKS_PER_SECOND));
+
+        bus.undo().expect("undo transcript cut");
+        assert_eq!(
+            bus.project().timed_shapes("comp-t"),
+            initial_shapes.as_slice()
+        );
+
+        bus.redo().expect("redo transcript cut");
+        assert_eq!(bus.project().timed_shapes("comp-t").len(), 2);
+
+        let (project2, _) = make_timed_project_with_shapes();
+        let mut bus2 = CommandBus::new(project2).expect("bus2");
+        let ripple_tx = Transaction::single(
+            "Ripple delete [1s, 2s)",
+            Command::RippleDelete {
+                composition_id: "comp-t".to_string(),
+                target: RippleDeleteTarget::Range {
+                    track_id: None,
+                    range: TimeRange::new(
+                        Ticks::new(TICKS_PER_SECOND),
+                        Ticks::new(2 * TICKS_PER_SECOND),
+                    )
+                    .expect("range"),
+                },
+            },
+        )
+        .expect("ripple tx");
+        bus2.commit(ripple_tx, "2026-12-20T18:04:00Z")
+            .expect("commit ripple");
+        let after_ripple = bus2.project().timed_shapes("comp-t");
+        assert_eq!(after_ripple.len(), 2);
+        assert_eq!(after_ripple[0].id, "ts-overlap");
+        assert_eq!(after_ripple[0].duration, Ticks::new(TICKS_PER_SECOND));
+        assert_eq!(after_ripple[1].id, "ts-after");
+        assert_eq!(
+            after_ripple[1].timeline_in,
+            Ticks::new(2 * TICKS_PER_SECOND)
+        );
+
+        bus2.undo().expect("undo ripple");
+        assert_eq!(
+            bus2.project().timed_shapes("comp-t"),
+            initial_shapes.as_slice()
+        );
+    }
 }

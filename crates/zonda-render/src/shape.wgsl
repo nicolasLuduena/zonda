@@ -154,7 +154,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px_scale_x = length(vec2<f32>(dpdx(in.local_pos.x), dpdy(in.local_pos.x)));
     let px_scale_y = length(vec2<f32>(dpdx(in.local_pos.y), dpdy(in.local_pos.y)));
     let fallback_aa = 0.5 * (px_scale_x + px_scale_y);
-    let aa = max(max(grad_d, fallback_aa), 1e-4);
+    let aa = max(select(grad_d, fallback_aa, grad_d < 1e-4), 1e-4);
 
     // Fill evaluation (closed shapes only: Rect and Ellipse).
     var fill_rgb = vec3<f32>(0.0, 0.0, 0.0);
