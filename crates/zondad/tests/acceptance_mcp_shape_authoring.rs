@@ -219,75 +219,77 @@ async fn mcp_agent_discovers_authors_inspects_and_undoes_shape_layers_e2e() {
         MCP_TOOL_DISPATCH_TRANSACTION,
         json!({
             "project_dir": project_str,
-            "label": "Create rounded card, ellipse, line, and color token",
-            "commands": [
-                {
-                    "type": "define_variable",
-                    "variable": {
-                        "id": "color.card_accent",
-                        "name": "Card Accent",
-                        "value": {
-                            "type": "color",
-                            "value": { "r": 0.905, "g": 0.643, "b": 0.231, "a": 1.0 }
+            "transaction": {
+                "label": "Create rounded card, ellipse, line, and color token",
+                "commands": [
+                    {
+                        "type": "define_variable",
+                        "variable": {
+                            "id": "color.card_accent",
+                            "name": "Card Accent",
+                            "value": {
+                                "type": "color",
+                                "value": { "r": 0.905, "g": 0.643, "b": 0.231, "a": 1.0 }
+                            }
+                        }
+                    },
+                    {
+                        "type": "add_shape_layer",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-card",
+                        "name": "Hero Card",
+                        "visible": true,
+                        "locked": false,
+                        "opacity": 1.0,
+                        "transform": { "x": 120.0, "y": 90.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
+                        "shape": {
+                            "geometry": { "primitive": "rect", "width": 160.0, "height": 90.0, "corner_radius": 14.0 },
+                            "fill": { "kind": "solid", "r": 0.1, "g": 0.1, "b": 0.1, "a": 1.0 },
+                            "stroke": { "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 }, "width": 3.0 }
+                        }
+                    },
+                    {
+                        "type": "bind_layer_variable",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-card",
+                        "property": "shape_fill_color",
+                        "variable_id": "color.card_accent"
+                    },
+                    {
+                        "type": "add_shape_layer",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-dot",
+                        "name": "Corner Dot",
+                        "visible": true,
+                        "locked": false,
+                        "opacity": 0.95,
+                        "transform": { "x": 185.0, "y": 50.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
+                        "shape": {
+                            "geometry": { "primitive": "ellipse", "width": 32.0, "height": 32.0 },
+                            "fill": { "kind": "solid", "r": 0.55, "g": 0.72, "b": 0.77, "a": 1.0 }
+                        }
+                    },
+                    {
+                        "type": "add_shape_layer",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-rule",
+                        "name": "Divider",
+                        "visible": true,
+                        "locked": false,
+                        "opacity": 1.0,
+                        "transform": { "x": 120.0, "y": 152.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
+                        "shape": {
+                            "geometry": { "primitive": "line", "x2": 140.0, "y2": 0.0 },
+                            "fill": { "kind": "none" },
+                            "stroke": { "color": { "r": 0.95, "g": 0.95, "b": 0.98, "a": 1.0 }, "width": 3.0 }
                         }
                     }
-                },
-                {
-                    "type": "add_shape_layer",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-card",
-                    "name": "Hero Card",
-                    "visible": true,
-                    "locked": false,
-                    "opacity": 1.0,
-                    "transform": { "x": 120.0, "y": 90.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
-                    "shape": {
-                        "geometry": { "primitive": "rect", "width": 160.0, "height": 90.0, "corner_radius": 14.0 },
-                        "fill": { "kind": "solid", "r": 0.1, "g": 0.1, "b": 0.1, "a": 1.0 },
-                        "stroke": { "color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 }, "width": 3.0 }
-                    }
-                },
-                {
-                    "type": "bind_layer_variable",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-card",
-                    "property": "shape_fill_color",
-                    "variable_id": "color.card_accent"
-                },
-                {
-                    "type": "add_shape_layer",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-dot",
-                    "name": "Corner Dot",
-                    "visible": true,
-                    "locked": false,
-                    "opacity": 0.95,
-                    "transform": { "x": 185.0, "y": 50.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
-                    "shape": {
-                        "geometry": { "primitive": "ellipse", "width": 32.0, "height": 32.0 },
-                        "fill": { "kind": "solid", "r": 0.55, "g": 0.72, "b": 0.77, "a": 1.0 }
-                    }
-                },
-                {
-                    "type": "add_shape_layer",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-rule",
-                    "name": "Divider",
-                    "visible": true,
-                    "locked": false,
-                    "opacity": 1.0,
-                    "transform": { "x": 120.0, "y": 152.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
-                    "shape": {
-                        "geometry": { "primitive": "line", "x2": 140.0, "y2": 0.0 },
-                        "fill": { "kind": "none" },
-                        "stroke": { "color": { "r": 0.95, "g": 0.95, "b": 0.98, "a": 1.0 }, "width": 3.0 }
-                    }
-                }
-            ]
+                ]
+            }
         }),
     );
     assert_eq!(create_sc["revision"], 1);
@@ -343,35 +345,37 @@ async fn mcp_agent_discovers_authors_inspects_and_undoes_shape_layers_e2e() {
         MCP_TOOL_DISPATCH_TRANSACTION,
         json!({
             "project_dir": project_str,
-            "label": "Restyle card with gradient and larger radius",
-            "commands": [
-                {
-                    "type": "bind_layer_variable",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-card",
-                    "property": "shape_fill_color"
-                },
-                {
-                    "type": "update_shape_layer",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-card",
-                    "fill": {
-                        "kind": "linear_gradient",
-                        "angle_deg": 45.0,
-                        "stops": [
-                            { "offset": 0.0, "color": { "r": 0.12, "g": 0.45, "b": 0.92, "a": 1.0 } },
-                            { "offset": 1.0, "color": { "r": 0.85, "g": 0.25, "b": 0.65, "a": 1.0 } }
-                        ]
+            "transaction": {
+                "label": "Restyle card with gradient and larger radius",
+                "commands": [
+                    {
+                        "type": "bind_layer_variable",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-card",
+                        "property": "shape_fill_color"
                     },
-                    "stroke": {
-                        "action": "set",
-                        "stroke": { "color": { "r": 0.95, "g": 0.82, "b": 0.25, "a": 1.0 }, "width": 5.0 }
-                    },
-                    "corner_radius": 28.0
-                }
-            ]
+                    {
+                        "type": "update_shape_layer",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-card",
+                        "fill": {
+                            "kind": "linear_gradient",
+                            "angle_deg": 45.0,
+                            "stops": [
+                                { "offset": 0.0, "color": { "r": 0.12, "g": 0.45, "b": 0.92, "a": 1.0 } },
+                                { "offset": 1.0, "color": { "r": 0.85, "g": 0.25, "b": 0.65, "a": 1.0 } }
+                            ]
+                        },
+                        "stroke": {
+                            "action": "set",
+                            "stroke": { "color": { "r": 0.95, "g": 0.82, "b": 0.25, "a": 1.0 }, "width": 5.0 }
+                        },
+                        "corner_radius": 28.0
+                    }
+                ]
+            }
         }),
     );
     assert_eq!(update_sc["revision"], 2);
@@ -519,28 +523,30 @@ async fn adversarial_mcp_shape_security_and_atomic_rejection() {
         MCP_TOOL_DISPATCH_TRANSACTION,
         json!({
             "project_dir": project_str,
-            "label": "Invalid negative width shape",
-            "commands": [
-                {
-                    "type": "set_project_title",
-                    "title": "Should Not Persist"
-                },
-                {
-                    "type": "add_shape_layer",
-                    "composition_id": "comp-shapes",
-                    "page_id": "page-1",
-                    "layer_id": "shape-bad",
-                    "name": "Bad Rect",
-                    "visible": true,
-                    "locked": false,
-                    "opacity": 1.0,
-                    "transform": { "x": 100.0, "y": 100.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
-                    "shape": {
-                        "geometry": { "primitive": "rect", "width": -50.0, "height": 40.0, "corner_radius": 0.0 },
-                        "fill": { "kind": "none" }
+            "transaction": {
+                "label": "Invalid negative width shape",
+                "commands": [
+                    {
+                        "type": "set_project_title",
+                        "title": "Should Not Persist"
+                    },
+                    {
+                        "type": "add_shape_layer",
+                        "composition_id": "comp-shapes",
+                        "page_id": "page-1",
+                        "layer_id": "shape-bad",
+                        "name": "Bad Rect",
+                        "visible": true,
+                        "locked": false,
+                        "opacity": 1.0,
+                        "transform": { "x": 100.0, "y": 100.0, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0 },
+                        "shape": {
+                            "geometry": { "primitive": "rect", "width": -50.0, "height": 40.0, "corner_radius": 0.0 },
+                            "fill": { "kind": "none" }
+                        }
                     }
-                }
-            ]
+                ]
+            }
         }),
         "negative-width AddShapeLayer",
     );
