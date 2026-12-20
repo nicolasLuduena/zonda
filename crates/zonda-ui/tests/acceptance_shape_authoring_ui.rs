@@ -349,10 +349,10 @@ fn layers_tree_and_canvas_manipulation_support_shape_layers() {
     assert!((preview.y - 130.0).abs() < 1e-3);
 
     // Verify apply_preview_transform_to_scene updates EvaluatedLayer::Shape live.
-    let mut scene = eval_static_composition_pages(&project, "comp-shapes")
+    let base_scene = eval_static_composition_pages(&project, "comp-shapes")
         .expect("eval pages")
         .remove(0);
-    apply_preview_transform_to_scene(&mut scene, "layer-card", preview);
+    let scene = apply_preview_transform_to_scene(&base_scene, "layer-card", preview);
     match &scene.layers[0] {
         EvaluatedLayer::Shape(s) => {
             assert_eq!(s.layer_id, "layer-card");
