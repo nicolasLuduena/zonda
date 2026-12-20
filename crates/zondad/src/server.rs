@@ -17,7 +17,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
-use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
+use zonda_acp::{
+    AcpError, ActiveWorkspaceContext, ExternalMcpRegistry, RenderedSessionContext,
+    SessionContextLimits,
+};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, ParseLimits,
     SmartMedia, inspect_missing_media, load_project_dir, load_project_dir_with_limits,
@@ -59,6 +62,8 @@ use crate::protocol::{
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    ExternalMcpDeleteRequest, ExternalMcpDeleteResponse, ExternalMcpListResponse,
+    ExternalMcpServerResponse, ExternalMcpToggleRequest, ExternalMcpUpsertRequest,
     HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
     MediaStatusResponse, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
@@ -270,6 +275,7 @@ pub(crate) struct AppState {
     project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
+    external_mcp_lock: Arc<Mutex<()>>,
     pub(crate) registry_lock: Arc<Mutex<()>>,
     pub(crate) security: SecurityState,
     active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
@@ -713,6 +719,9 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                 }
 
                 let mut chat_manager = ChatManager::with_mcp_security(security.clone());
+                if let Ok(startup_cfg) = resolve_config_dir(thread_cfg_dir.clone()) {
+                    chat_manager = chat_manager.with_config_dir(startup_cfg);
+                }
                 if let Ok(agents_dir) = resolve_agents_dir(thread_cfg_dir.clone()) {
                     chat_manager = chat_manager.with_agents_dir(agents_dir);
                 }
@@ -732,6 +741,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
+                    external_mcp_lock: Arc::new(Mutex::new(())),
                     registry_lock: Arc::new(Mutex::new(())),
                     security: security.clone(),
                     active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -824,6 +834,10 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/agent-status", post(handle_chat_agent_status))
                     .route("/v1/chats/agent-install", post(handle_chat_agent_install))
                     .route("/v1/chats/permission", post(handle_chat_permission))
+                    .route("/v1/external-mcp", get(handle_list_external_mcp))
+                    .route("/v1/external-mcp/upsert", post(handle_upsert_external_mcp))
+                    .route("/v1/external-mcp/toggle", post(handle_toggle_external_mcp))
+                    .route("/v1/external-mcp/delete", post(handle_delete_external_mcp))
                     .route("/v1/exports/start", post(handle_export_start))
                     .route("/v1/exports/list", post(handle_export_list))
                     .route("/v1/exports/get", post(handle_export_get))
@@ -2422,6 +2436,122 @@ async fn handle_chat_permission(
     Ok(Json(resp))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalMcpQuery {
+    config_dir: Option<String>,
+}
+
+async fn handle_list_external_mcp(
+    State(state): State<AppState>,
+    Query(query): Query<ExternalMcpQuery>,
+) -> Result<Json<ExternalMcpListResponse>, ApiError> {
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let _lock = state.external_mcp_lock.lock().await;
+    let servers = tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
+        let registry = ExternalMcpRegistry::load(&cfg_dir)?;
+        Ok(registry.redacted_servers())
+    })
+    .await
+    .map_err(|err| {
+        ApiError(DaemonError::Transport {
+            reason: format!("external MCP list task failed: {err}"),
+        })
+    })?
+    .map_err(|err| ApiError(DaemonError::Acp(err)))?;
+    Ok(Json(ExternalMcpListResponse { servers }))
+}
+
+async fn handle_upsert_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
+    let req: ExternalMcpUpsertRequest = read_bounded_body_json(body).await?;
+    req.server.validate().map_err(DaemonError::Acp)?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let server_to_upsert = req.server;
+
+    let (server, servers) = {
+        let _lock = state.external_mcp_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
+            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+            let redacted = server_to_upsert.redacted();
+            registry.upsert(server_to_upsert)?;
+            let _ = registry.save(&cfg_dir)?;
+            Ok((redacted, registry.redacted_servers()))
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("external MCP upsert task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Acp(err)))?
+    };
+
+    state.chats.invalidate_idle_sessions().await;
+    Ok(Json(ExternalMcpServerResponse { server, servers }))
+}
+
+async fn handle_toggle_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
+    let req: ExternalMcpToggleRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let name = req.name;
+    let enabled = req.enabled;
+
+    let (server, servers) = {
+        let _lock = state.external_mcp_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
+            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+            let updated = registry.set_enabled(&name, enabled)?.redacted();
+            let _ = registry.save(&cfg_dir)?;
+            Ok((updated, registry.redacted_servers()))
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("external MCP toggle task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Acp(err)))?
+    };
+
+    state.chats.invalidate_idle_sessions().await;
+    Ok(Json(ExternalMcpServerResponse { server, servers }))
+}
+
+async fn handle_delete_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpDeleteResponse>, ApiError> {
+    let req: ExternalMcpDeleteRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let name = req.name;
+
+    let (deleted, servers) = {
+        let _lock = state.external_mcp_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
+            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+            let removed = registry.remove(&name)?;
+            let _ = registry.save(&cfg_dir)?;
+            Ok((removed.name, registry.redacted_servers()))
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("external MCP delete task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Acp(err)))?
+    };
+
+    state.chats.invalidate_idle_sessions().await;
+    Ok(Json(ExternalMcpDeleteResponse { deleted, servers }))
+}
+
 async fn handle_export_start(
     State(state): State<AppState>,
     body: Body,
@@ -2768,7 +2898,8 @@ impl IntoResponse for ApiError {
             | DaemonError::Acp(
                 AcpError::ThreadNotFound { .. }
                 | AcpError::HostNotFound { .. }
-                | AcpError::UnknownPermissionRequest { .. },
+                | AcpError::UnknownPermissionRequest { .. }
+                | AcpError::ExternalMcpNotFound { .. },
             ) => {
                 StatusCode::NOT_FOUND
             }
@@ -2815,6 +2946,9 @@ impl IntoResponse for ApiError {
             | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
+                | AcpError::InvalidExternalMcp { .. }
+                | AcpError::TooManyExternalMcpServers { .. }
+                | AcpError::MissingExternalMcpSecret { .. }
                 | AcpError::InvalidContext { .. }
                 | AcpError::InvalidThreadId { .. }
                 | AcpError::PathTraversal { .. }

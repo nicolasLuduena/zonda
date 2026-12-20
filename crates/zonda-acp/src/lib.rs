@@ -13,6 +13,7 @@ pub mod bounds;
 pub mod client;
 pub mod context;
 pub mod error;
+pub mod external_mcp;
 pub mod host;
 pub mod managed;
 pub mod permission;
@@ -45,6 +46,12 @@ pub use context::{
     SessionContextInput, SessionContextLimits, validate_bcp47_locale,
 };
 pub use error::AcpError;
+pub use external_mcp::{
+    DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES, DEFAULT_MAX_EXTERNAL_MCP_JSON_DEPTH,
+    DEFAULT_MAX_EXTERNAL_MCP_SERVERS, EXTERNAL_MCP_FILE_NAME, EXTERNAL_MCP_SCHEMA_VERSION,
+    ExternalMcpLimits, ExternalMcpRegistry, ExternalMcpServer, REDACTED_VALUE,
+    RedactedExternalMcpServer, SecretRefKind, load_optional_user_secret_store,
+};
 pub use host::{
     AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,

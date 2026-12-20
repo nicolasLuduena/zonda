@@ -738,3 +738,24 @@ inspector-tx-text-font-size = Actualizar tamaño de fuente
 inspector-tx-clip-opacity = Actualizar opacidad de clip
 viewport-zoom-reset = Ajustar
 viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajustar (Mod+0)
+
+# A1 Configuración de Servidores MCP externos
+cmd-category-settings = Configuración
+cmd-settings-external-mcp-title = Servidores MCP externos
+external-mcp-drawer-title = Servidores MCP externos
+external-mcp-empty = Todavía no hay Servidores MCP externos configurados. Agrega un servidor HTTPS o stdio arriba para reenviarlo en las sesiones ACP.
+external-mcp-add-heading = Agregar Servidor MCP externo
+external-mcp-name-label = Nombre del servidor
+external-mcp-transport-http = HTTP
+external-mcp-transport-stdio = Stdio
+external-mcp-url-label = URL del servidor (https://…)
+external-mcp-command-label = Comando ejecutable
+external-mcp-args-label = Argumentos (separados por espacio)
+external-mcp-secret-key-label = Nombre de cabecera / variable de entorno
+external-mcp-secret-value-label = Valor o referencia secreta (p. ej. ${ "{" }env:CLAVE{ "}" })
+external-mcp-add-btn = Agregar servidor
+external-mcp-toggle-enabled = Habilitado
+external-mcp-toggle-disabled = Deshabilitado
+external-mcp-remove-btn = Eliminar
+external-mcp-close-btn = Cerrar
+external-mcp-action-failed = Error al actualizar MCP externo: { $reason }

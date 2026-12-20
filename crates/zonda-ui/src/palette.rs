@@ -5,6 +5,7 @@ use crate::daemon::{
     CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject, TimeTravelSnapshot,
     TimeTravelSnapshotKind,
 };
+use crate::external_mcp::PALETTE_CMD_EXTERNAL_MCP_ID;
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
 use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
@@ -28,6 +29,7 @@ pub enum PaletteAction {
     ApplyPlatformPreset { preset_id: String },
     ReloadPlugins,
     ToggleSafeZones,
+    OpenExternalMcpSettings,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -455,6 +457,36 @@ pub fn build_palette_items_with_snapshots(
         });
     }
 
+    // 5. User-scoped External MCP Servers settings drawer (also available anytime via Mod+,;
+    // omitted from the empty-workspace connected palette just like ToggleSafeZones so the
+    // empty-workspace palette stays focused and matches frozen U2b goldens).
+    let include_external_mcp = match registry {
+        Some(reg) => active_project_dir.is_some() || reg.active_project.is_some(),
+        None => true,
+    };
+    if include_external_mcp {
+        items.push(PaletteItem {
+            id: PALETTE_CMD_EXTERNAL_MCP_ID.to_string(),
+            title: catalog.lookup("cmd-settings-external-mcp-title"),
+            category: catalog.lookup("cmd-category-settings"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+,")),
+            keywords: vec![
+                "mcp".to_string(),
+                "external".to_string(),
+                "server".to_string(),
+                "servers".to_string(),
+                "settings".to_string(),
+                "servidores".to_string(),
+                "externos".to_string(),
+                "configuracion".to_string(),
+                "configuración".to_string(),
+            ],
+            enabled: true,
+            action: PaletteAction::OpenExternalMcpSettings,
+        });
+    }
+
     items
 }
 
@@ -840,14 +872,20 @@ mod tests {
         let mut state = PaletteState::new();
         state.open(initial_items);
 
-        // Initially `project.create` is disabled (offline), so `locale.switch:en` sorts at index 0.
+        // Initially `project.create` is disabled (offline), so `settings.external_mcp` sorts at
+        // index 0 and `locale.switch:en` at index 1. Select `locale.switch:en` explicitly.
+        assert_eq!(
+            state.selected_item().map(|i| i.id.as_str()),
+            Some(PALETTE_CMD_EXTERNAL_MCP_ID)
+        );
+        state.move_down();
         assert_eq!(
             state.selected_item().map(|i| i.id.as_str()),
             Some("locale.switch:en")
         );
 
         // When daemon commands arrive enabling `project.create`, it sorts ahead of `locale.switch:en`,
-        // but selection must follow `locale.switch:en` by ID rather than silently switching to create.
+        // shifting its index down, but selection must follow `locale.switch:en` by ID.
         let mut refreshed = build_palette_items(&catalog, None, &[], None);
         if let Some(create) = refreshed.iter_mut().find(|i| i.id == "project.create") {
             create.enabled = true;

@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use zonda_acp::ExternalMcpServer;
 use zonda_doc::{validate_bcp47_language_tag, validate_json_depth, validate_no_traversal};
 use zonda_plugin::{SkillStateScope, validate_skill_id};
 use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
@@ -33,6 +34,8 @@ use crate::protocol::{
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    ExternalMcpDeleteRequest, ExternalMcpDeleteResponse, ExternalMcpListResponse,
+    ExternalMcpServerResponse, ExternalMcpToggleRequest, ExternalMcpUpsertRequest,
     HealthResponse, ImportMediaRequest, ImportMediaResponse,
     InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
     ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
@@ -640,6 +643,89 @@ impl DaemonClient {
         req: &ChatStartRequest,
     ) -> Result<ChatThreadResponse, DaemonError> {
         self.request_json(Method::POST, "/v1/chats/start", req)
+            .await
+    }
+
+    /// Lists configured External MCP Servers (all sensitive header/env values redacted).
+    pub async fn list_external_mcp_servers(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpListResponse, DaemonError> {
+        let path = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/external-mcp?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/external-mcp".to_string(),
+        };
+        self.request_no_body(Method::GET, &path).await
+    }
+
+    /// Registers or updates an External MCP Server in user-scoped `~/.config/zonda/external-mcp.json`.
+    pub async fn upsert_external_mcp_server(
+        &self,
+        server: ExternalMcpServer,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let req = ExternalMcpUpsertRequest {
+            server,
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/upsert", &req)
+            .await
+    }
+
+    /// Enables or disables a configured External MCP Server by name.
+    pub async fn toggle_external_mcp_server(
+        &self,
+        name: &str,
+        enabled: bool,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let req = ExternalMcpToggleRequest {
+            name: name.to_string(),
+            enabled,
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/toggle", &req)
+            .await
+    }
+
+    /// Deletes a configured External MCP Server by name.
+    pub async fn delete_external_mcp_server(
+        &self,
+        name: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpDeleteResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let req = ExternalMcpDeleteRequest {
+            name: name.to_string(),
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/delete", &req)
             .await
     }
 

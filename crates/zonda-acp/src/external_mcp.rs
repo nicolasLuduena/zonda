@@ -1,0 +1,1230 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::bounds::{validate_json_depth, validate_no_traversal};
+use crate::error::AcpError;
+use crate::host::{ZONDA_MCP_SERVER_NAME, validate_mcp_server_config};
+use crate::profile::{McpServerConfig, McpTransport};
+
+/// User-scoped External MCP Server registry filename under `~/.config/zonda/`.
+pub const EXTERNAL_MCP_FILE_NAME: &str = "external-mcp.json";
+/// Current JSON schema version for [`ExternalMcpRegistry`].
+pub const EXTERNAL_MCP_SCHEMA_VERSION: u32 = 1;
+/// Default maximum byte size permitted when reading `external-mcp.json` (256 KiB).
+pub const DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES: usize = 256 * 1024;
+/// Default maximum JSON nesting depth permitted when reading `external-mcp.json`.
+pub const DEFAULT_MAX_EXTERNAL_MCP_JSON_DEPTH: usize = 16;
+/// Default maximum number of External MCP Servers permitted in a user registry.
+pub const DEFAULT_MAX_EXTERNAL_MCP_SERVERS: usize = 64;
+/// Canonical redaction placeholder used in redacted API views and `Debug` output.
+pub const REDACTED_VALUE: &str = "[REDACTED]";
+
+const MAX_EXTERNAL_MCP_NAME_BYTES: usize = 128;
+const MAX_EXTERNAL_MCP_HEADERS: usize = 64;
+const MAX_EXTERNAL_MCP_ARGS: usize = 128;
+const MAX_EXTERNAL_MCP_ENV_VARS: usize = 128;
+const MAX_SECRET_REF_KEY_BYTES: usize = 128;
+const MAX_USER_SECRET_STORE_BYTES: usize = 256 * 1024;
+const USER_SECRET_STORE_FILE_NAME: &str = "secrets.json";
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+/// Kind of symbolic secret reference accepted inside External MCP Server header and env values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretRefKind {
+    /// OS environment variable (`${env:VAR_NAME}`).
+    Env,
+    /// User-scoped local secret store entry (`${secret:KEY_NAME}`).
+    Secret,
+}
+
+impl fmt::Display for SecretRefKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env => f.write_str("env"),
+            Self::Secret => f.write_str("secret"),
+        }
+    }
+}
+
+/// Bounded parsing and capacity limits for [`ExternalMcpRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalMcpLimits {
+    pub max_bytes: usize,
+    pub max_depth: usize,
+    pub max_servers: usize,
+}
+
+impl Default for ExternalMcpLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES,
+            max_depth: DEFAULT_MAX_EXTERNAL_MCP_JSON_DEPTH,
+            max_servers: DEFAULT_MAX_EXTERNAL_MCP_SERVERS,
+        }
+    }
+}
+
+/// User-scoped third-party MCP server entry persisted under `~/.config/zonda/external-mcp.json`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpServer {
+    pub name: String,
+    #[serde(default = "default_enabled_true")]
+    pub enabled: bool,
+    pub transport: McpTransport,
+    /// Explicit opt-in allowing `http://` loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`)
+    /// for local development or hermetic CI tests. Defaults to `false` (`https://` required).
+    #[serde(default)]
+    pub allow_insecure_loopback: bool,
+}
+
+impl fmt::Debug for ExternalMcpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = self.redacted();
+        f.debug_struct("ExternalMcpServer")
+            .field("name", &redacted.name)
+            .field("enabled", &redacted.enabled)
+            .field("transport", &redacted.transport)
+            .field("allow_insecure_loopback", &redacted.allow_insecure_loopback)
+            .finish()
+    }
+}
+
+/// Redacted view of an [`ExternalMcpServer`] safe to return from daemon APIs and UI state.
+///
+/// Every `Http.headers` value and `Stdio.env` value is replaced with [`REDACTED_VALUE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactedExternalMcpServer {
+    pub name: String,
+    pub enabled: bool,
+    pub transport: McpTransport,
+    #[serde(default)]
+    pub allow_insecure_loopback: bool,
+}
+
+impl ExternalMcpServer {
+    /// Validates server name, transport security rules (HTTPS default, no shell interpreters,
+    /// no traversal/NUL/CRLF injection), and symbolic secret reference syntax.
+    pub fn validate(&self) -> Result<(), AcpError> {
+        let Self {
+            name,
+            enabled: _,
+            transport,
+            allow_insecure_loopback,
+        } = self;
+
+        validate_external_mcp_name(name)?;
+
+        match transport {
+            McpTransport::Http { url, headers } => {
+                validate_external_http_url(url, *allow_insecure_loopback)?;
+                if headers.len() > MAX_EXTERNAL_MCP_HEADERS {
+                    return Err(AcpError::InvalidExternalMcp {
+                        field: "headers",
+                        reason: format!(
+                            "too many HTTP headers ({} > max {MAX_EXTERNAL_MCP_HEADERS})",
+                            headers.len()
+                        ),
+                    });
+                }
+                for (k, v) in headers {
+                    if k.trim().is_empty()
+                        || k.chars()
+                            .any(|c| c.is_control() || c.is_ascii_whitespace() || c == ':')
+                    {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "headers",
+                            reason: "HTTP header name is invalid".to_string(),
+                        });
+                    }
+                    if v.chars().any(char::is_control) {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "headers",
+                            reason: "HTTP header value cannot contain control characters"
+                                .to_string(),
+                        });
+                    }
+                    validate_secret_references(v, "headers")?;
+                }
+            }
+            McpTransport::Stdio { command, args, env } => {
+                if command.trim().is_empty()
+                    || command.contains('\0')
+                    || command.chars().any(char::is_control)
+                {
+                    return Err(AcpError::InvalidExternalMcp {
+                        field: "command",
+                        reason: "stdio command cannot be empty or contain control/NUL characters"
+                            .to_string(),
+                    });
+                }
+                validate_stdio_command_no_traversal(command)?;
+                if is_shell_interpreter(command) {
+                    return Err(AcpError::InvalidExternalMcp {
+                        field: "command",
+                        reason: "shell interpreters are forbidden for External MCP stdio commands"
+                            .to_string(),
+                    });
+                }
+                if args.len() > MAX_EXTERNAL_MCP_ARGS {
+                    return Err(AcpError::InvalidExternalMcp {
+                        field: "args",
+                        reason: format!(
+                            "too many stdio args ({} > max {MAX_EXTERNAL_MCP_ARGS})",
+                            args.len()
+                        ),
+                    });
+                }
+                for arg in args {
+                    if arg.contains('\0') {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "args",
+                            reason: "stdio args cannot contain NUL bytes".to_string(),
+                        });
+                    }
+                }
+                if env.len() > MAX_EXTERNAL_MCP_ENV_VARS {
+                    return Err(AcpError::InvalidExternalMcp {
+                        field: "env",
+                        reason: format!(
+                            "too many stdio env entries ({} > max {MAX_EXTERNAL_MCP_ENV_VARS})",
+                            env.len()
+                        ),
+                    });
+                }
+                for (k, v) in env {
+                    if k.is_empty()
+                        || k.contains('=')
+                        || k.contains('\0')
+                        || k.chars().any(char::is_control)
+                    {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "env",
+                            reason: "stdio env key is invalid".to_string(),
+                        });
+                    }
+                    if v.contains('\0') {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "env",
+                            reason: "stdio env value cannot contain NUL bytes".to_string(),
+                        });
+                    }
+                    validate_secret_references(v, "env")?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns a redacted copy with every header and environment variable value replaced by
+    /// [`REDACTED_VALUE`].
+    pub fn redacted(&self) -> RedactedExternalMcpServer {
+        let transport = match &self.transport {
+            McpTransport::Http { url, headers } => McpTransport::Http {
+                url: url.clone(),
+                headers: headers
+                    .keys()
+                    .map(|k| (k.clone(), REDACTED_VALUE.to_string()))
+                    .collect(),
+            },
+            McpTransport::Stdio { command, args, env } => McpTransport::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: env
+                    .keys()
+                    .map(|k| (k.clone(), REDACTED_VALUE.to_string()))
+                    .collect(),
+            },
+        };
+        RedactedExternalMcpServer {
+            name: self.name.clone(),
+            enabled: self.enabled,
+            transport,
+            allow_insecure_loopback: self.allow_insecure_loopback,
+        }
+    }
+
+    /// Resolves `${env:VAR}` and `${secret:KEY}` references strictly in memory and returns an
+    /// ACP wire [`McpServerConfig`] validated for `session/new`.
+    pub fn resolve_to_mcp_config<F>(&self, lookup: F) -> Result<McpServerConfig, AcpError>
+    where
+        F: FnMut(SecretRefKind, &str) -> Option<String>,
+    {
+        let (cfg, _secrets) = self.resolve_to_mcp_config_with_secrets(lookup)?;
+        Ok(cfg)
+    }
+
+    /// Resolves `${env:VAR}` and `${secret:KEY}` references strictly in memory, returning both
+    /// the validated [`McpServerConfig`] and the non-empty secret/sensitive values that must be
+    /// scrubbed from persisted chat logs and diagnostics.
+    pub fn resolve_to_mcp_config_with_secrets<F>(
+        &self,
+        mut lookup: F,
+    ) -> Result<(McpServerConfig, Vec<String>), AcpError>
+    where
+        F: FnMut(SecretRefKind, &str) -> Option<String>,
+    {
+        self.validate()?;
+
+        let mut sensitive_values = Vec::new();
+        let resolved_transport = match &self.transport {
+            McpTransport::Http { url, headers } => {
+                let mut resolved_headers = BTreeMap::new();
+                for (k, raw_v) in headers {
+                    let resolved = resolve_secret_references(
+                        &self.name,
+                        raw_v,
+                        "headers",
+                        &mut lookup,
+                        &mut sensitive_values,
+                    )?;
+                    if resolved.chars().any(char::is_control) {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "headers",
+                            reason: "resolved HTTP header value cannot contain control characters"
+                                .to_string(),
+                        });
+                    }
+                    if !resolved.is_empty() {
+                        sensitive_values.push(resolved.clone());
+                    }
+                    resolved_headers.insert(k.clone(), resolved);
+                }
+                McpTransport::Http {
+                    url: url.clone(),
+                    headers: resolved_headers,
+                }
+            }
+            McpTransport::Stdio { command, args, env } => {
+                let mut resolved_env = BTreeMap::new();
+                for (k, raw_v) in env {
+                    let resolved = resolve_secret_references(
+                        &self.name,
+                        raw_v,
+                        "env",
+                        &mut lookup,
+                        &mut sensitive_values,
+                    )?;
+                    if resolved.contains('\0') {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "env",
+                            reason: "resolved stdio env value cannot contain NUL bytes".to_string(),
+                        });
+                    }
+                    if !resolved.is_empty() {
+                        sensitive_values.push(resolved.clone());
+                    }
+                    resolved_env.insert(k.clone(), resolved);
+                }
+                McpTransport::Stdio {
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: resolved_env,
+                }
+            }
+        };
+
+        let cfg = McpServerConfig {
+            name: self.name.clone(),
+            transport: resolved_transport,
+        };
+        validate_mcp_server_config(&cfg)?;
+        Ok((cfg, sensitive_values))
+    }
+}
+
+/// User-scoped registry of External MCP Servers persisted atomically with `0600` permissions
+/// under `~/.config/zonda/external-mcp.json`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpRegistry {
+    pub schema_version: u32,
+    pub servers: Vec<ExternalMcpServer>,
+}
+
+impl fmt::Debug for ExternalMcpRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalMcpRegistry")
+            .field("schema_version", &self.schema_version)
+            .field("servers", &self.redacted_servers())
+            .finish()
+    }
+}
+
+impl ExternalMcpRegistry {
+    /// Creates an empty External MCP Server registry at [`EXTERNAL_MCP_SCHEMA_VERSION`].
+    pub fn empty() -> Self {
+        Self {
+            schema_version: EXTERNAL_MCP_SCHEMA_VERSION,
+            servers: Vec::new(),
+        }
+    }
+
+    /// Validates schema version, default capacity bounds, case-insensitive name uniqueness, and
+    /// every registered server.
+    pub fn validate(&self) -> Result<(), AcpError> {
+        self.validate_with_limits(ExternalMcpLimits::default())
+    }
+
+    /// Validates schema version, explicit `limits`, case-insensitive name uniqueness, and every
+    /// registered server.
+    pub fn validate_with_limits(&self, limits: ExternalMcpLimits) -> Result<(), AcpError> {
+        let Self {
+            schema_version,
+            servers,
+        } = self;
+
+        if *schema_version != EXTERNAL_MCP_SCHEMA_VERSION {
+            return Err(AcpError::UnsupportedSchemaVersion {
+                found: *schema_version,
+                expected: EXTERNAL_MCP_SCHEMA_VERSION,
+            });
+        }
+        if servers.len() > limits.max_servers {
+            return Err(AcpError::TooManyExternalMcpServers {
+                actual: servers.len(),
+                max: limits.max_servers,
+            });
+        }
+
+        let mut seen_names = BTreeSet::new();
+        for server in servers {
+            server.validate()?;
+            let lower = server.name.to_ascii_lowercase();
+            if !seen_names.insert(lower) {
+                return Err(AcpError::InvalidExternalMcp {
+                    field: "servers",
+                    reason: format!("duplicate External MCP Server name `{}`", server.name),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Loads `<config_dir>/external-mcp.json` using default bounds. Returns an empty registry when
+    /// `config_dir` or `external-mcp.json` does not yet exist.
+    pub fn load(config_dir: &Path) -> Result<Self, AcpError> {
+        Self::load_with_limits(config_dir, ExternalMcpLimits::default())
+    }
+
+    /// Loads `<config_dir>/external-mcp.json` enforcing `limits`, traversal checks, and symlink
+    /// escape rejection.
+    pub fn load_with_limits(
+        config_dir: &Path,
+        limits: ExternalMcpLimits,
+    ) -> Result<Self, AcpError> {
+        validate_no_traversal(config_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(config_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(AcpError::PathTraversal {
+                path: config_dir.to_path_buf(),
+            });
+        }
+
+        if !config_dir.exists() {
+            return Ok(Self::empty());
+        }
+
+        let canonical_cfg = fs::canonicalize(config_dir).map_err(|source| AcpError::Io {
+            path: config_dir.to_path_buf(),
+            source,
+        })?;
+        if !canonical_cfg.is_dir() {
+            return Err(AcpError::NotADirectory {
+                path: canonical_cfg,
+            });
+        }
+
+        let candidate = canonical_cfg.join(EXTERNAL_MCP_FILE_NAME);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::empty()),
+            Err(source) => {
+                return Err(AcpError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(AcpError::PathTraversal { path: candidate });
+        }
+        let canonical_file = fs::canonicalize(&candidate).map_err(|source| AcpError::Io {
+            path: candidate.clone(),
+            source,
+        })?;
+        if !canonical_file.starts_with(&canonical_cfg) {
+            return Err(AcpError::PathTraversal { path: candidate });
+        }
+        if !canonical_file.is_file() {
+            return Err(AcpError::NotAFile {
+                path: canonical_file,
+            });
+        }
+
+        let bytes = read_bounded_bytes(&canonical_file, limits.max_bytes)?;
+        validate_json_depth(&bytes, limits.max_depth)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|source| AcpError::InvalidUtf8 { source })?;
+        let registry: Self =
+            serde_json::from_str(text).map_err(|source| AcpError::MalformedJson { source })?;
+        registry.validate_with_limits(limits)?;
+        Ok(registry)
+    }
+
+    /// Atomically persists the registry to `<config_dir>/external-mcp.json` with `0600`
+    /// permissions on Unix (creating missing `config_dir` with `0700` permissions on Unix).
+    pub fn save(&self, config_dir: &Path) -> Result<PathBuf, AcpError> {
+        validate_no_traversal(config_dir)?;
+        self.validate()?;
+
+        if let Ok(meta) = fs::symlink_metadata(config_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(AcpError::PathTraversal {
+                path: config_dir.to_path_buf(),
+            });
+        }
+
+        let created_dir = !config_dir.exists();
+        if created_dir {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(config_dir).map_err(|source| AcpError::Io {
+                    path: config_dir.to_path_buf(),
+                    source,
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(config_dir).map_err(|source| AcpError::Io {
+                    path: config_dir.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+
+        let canonical_cfg = fs::canonicalize(config_dir).map_err(|source| AcpError::Io {
+            path: config_dir.to_path_buf(),
+            source,
+        })?;
+        if !canonical_cfg.is_dir() {
+            return Err(AcpError::NotADirectory {
+                path: canonical_cfg,
+            });
+        }
+
+        #[cfg(unix)]
+        if created_dir {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&canonical_cfg, fs::Permissions::from_mode(0o700)).map_err(
+                |source| AcpError::Io {
+                    path: canonical_cfg.clone(),
+                    source,
+                },
+            )?;
+        }
+
+        let final_path = canonical_cfg.join(EXTERNAL_MCP_FILE_NAME);
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                return Err(AcpError::PathTraversal { path: final_path });
+            }
+            if !meta.file_type().is_file() {
+                return Err(AcpError::NotAFile { path: final_path });
+            }
+        }
+
+        let mut rendered = serde_json::to_string_pretty(self)
+            .map_err(|source| AcpError::MalformedJson { source })?;
+        rendered.push('\n');
+        if rendered.len() > DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES {
+            return Err(AcpError::FileTooLarge {
+                actual: rendered.len() as u64,
+                max: DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES,
+            });
+        }
+
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|err| AcpError::RandomFailure {
+            reason: err.to_string(),
+        })?;
+        let tmp_name = format!(
+            ".{EXTERNAL_MCP_FILE_NAME}.{}.{}.tmp",
+            std::process::id(),
+            encode_hex_lower(&nonce)
+        );
+        let tmp_path = canonical_cfg.join(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut tmp_file = opts.open(&tmp_path).map_err(|source| AcpError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| AcpError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+        }
+
+        let write_res = tmp_file
+            .write_all(rendered.as_bytes())
+            .and_then(|()| tmp_file.sync_all());
+        drop(tmp_file);
+        if let Err(source) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AcpError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+
+        if let Err(source) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AcpError::Io {
+                path: final_path,
+                source,
+            });
+        }
+
+        Ok(final_path)
+    }
+
+    /// Looks up a configured External MCP Server by name (case-insensitive).
+    pub fn get(&self, name: &str) -> Option<&ExternalMcpServer> {
+        self.servers
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Validates and inserts or updates an External MCP Server (matching existing entries
+    /// case-insensitively on `name`).
+    pub fn upsert(&mut self, server: ExternalMcpServer) -> Result<(), AcpError> {
+        server.validate()?;
+        if let Some(existing) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(&server.name))
+        {
+            *existing = server;
+            return Ok(());
+        }
+        if self.servers.len() >= DEFAULT_MAX_EXTERNAL_MCP_SERVERS {
+            return Err(AcpError::TooManyExternalMcpServers {
+                actual: self.servers.len().saturating_add(1),
+                max: DEFAULT_MAX_EXTERNAL_MCP_SERVERS,
+            });
+        }
+        self.servers.push(server);
+        Ok(())
+    }
+
+    /// Toggles `enabled` on an existing External MCP Server (case-insensitive name match).
+    pub fn set_enabled(
+        &mut self,
+        name: &str,
+        enabled: bool,
+    ) -> Result<&ExternalMcpServer, AcpError> {
+        let Some(existing) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(AcpError::ExternalMcpNotFound {
+                name: name.to_string(),
+            });
+        };
+        existing.enabled = enabled;
+        Ok(existing)
+    }
+
+    /// Removes an existing External MCP Server by name (case-insensitive match).
+    pub fn remove(&mut self, name: &str) -> Result<ExternalMcpServer, AcpError> {
+        let Some(pos) = self
+            .servers
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(AcpError::ExternalMcpNotFound {
+                name: name.to_string(),
+            });
+        };
+        Ok(self.servers.remove(pos))
+    }
+
+    /// Returns redacted copies of all configured servers safe for daemon APIs and UI display.
+    pub fn redacted_servers(&self) -> Vec<RedactedExternalMcpServer> {
+        self.servers
+            .iter()
+            .map(ExternalMcpServer::redacted)
+            .collect()
+    }
+
+    /// Resolves all enabled servers into validated wire [`McpServerConfig`] entries for ACP
+    /// `session/new`, skipping disabled servers.
+    pub fn resolve_enabled_servers<F>(&self, lookup: F) -> Result<Vec<McpServerConfig>, AcpError>
+    where
+        F: FnMut(SecretRefKind, &str) -> Option<String>,
+    {
+        let (configs, _secrets) = self.resolve_enabled_servers_with_secrets(lookup)?;
+        Ok(configs)
+    }
+
+    /// Resolves all enabled servers into validated wire [`McpServerConfig`] entries alongside
+    /// every sensitive/resolved string value that must be scrubbed from persisted chat logs.
+    pub fn resolve_enabled_servers_with_secrets<F>(
+        &self,
+        mut lookup: F,
+    ) -> Result<(Vec<McpServerConfig>, Vec<String>), AcpError>
+    where
+        F: FnMut(SecretRefKind, &str) -> Option<String>,
+    {
+        self.validate()?;
+        let mut configs = Vec::new();
+        let mut sensitive_values = Vec::new();
+        for server in self.servers.iter().filter(|s| s.enabled) {
+            let (cfg, secrets) = server.resolve_to_mcp_config_with_secrets(&mut lookup)?;
+            configs.push(cfg);
+            sensitive_values.extend(secrets);
+        }
+        Ok((configs, sensitive_values))
+    }
+}
+
+/// Reads an optional user-scoped secret store map (`<config_dir>/secrets.json`) when present,
+/// enforcing traversal, symlink, size, and depth bounds (and `0600` mode check on Unix).
+///
+/// Missing files return an empty map so `${env:...}` works without a secret store file.
+pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, String> {
+    if validate_no_traversal(config_dir).is_err() {
+        return BTreeMap::new();
+    }
+    let Ok(canonical_cfg) = fs::canonicalize(config_dir) else {
+        return BTreeMap::new();
+    };
+    if !canonical_cfg.is_dir() {
+        return BTreeMap::new();
+    }
+    let path = canonical_cfg.join(USER_SECRET_STORE_FILE_NAME);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return BTreeMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return BTreeMap::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return BTreeMap::new();
+        }
+    }
+    let Ok(bytes) = read_bounded_bytes(&path, MAX_USER_SECRET_STORE_BYTES) else {
+        return BTreeMap::new();
+    };
+    if validate_json_depth(&bytes, 8).is_err() {
+        return BTreeMap::new();
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return BTreeMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    let map_obj = val
+        .get("secrets")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| val.as_object());
+    if let Some(obj) = map_obj {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `command` refers to a known shell interpreter (across POSIX and Windows
+/// paths/extensions) that must never be launched as an MCP stdio server.
+pub(crate) fn is_shell_interpreter(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+
+    if basename == "command.com" {
+        return true;
+    }
+
+    let stem = basename
+        .strip_suffix(".exe")
+        .or_else(|| basename.strip_suffix(".cmd"))
+        .or_else(|| basename.strip_suffix(".bat"))
+        .or_else(|| basename.strip_suffix(".com"))
+        .unwrap_or(basename.as_str());
+
+    matches!(
+        stem,
+        "sh" | "bash"
+            | "dash"
+            | "ash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "mksh"
+            | "rbash"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "wsl"
+            | "nu"
+            | "nushell"
+            | "elvish"
+            | "xonsh"
+            | "ion"
+    )
+}
+
+/// Validates an HTTPS URL (non-empty host, optional valid port `1..=65535`, no userinfo/control).
+pub(crate) fn validate_https_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
+        return Err("MCP HTTP URL cannot be empty or contain whitespace/control characters");
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("MCP HTTP URL must use `https://` scheme");
+    };
+    let (authority, path) = split_authority_and_path(rest)?;
+    if authority.is_empty() || authority.contains('@') || path.is_empty() {
+        return Err("MCP HTTPS URL authority is malformed or contains userinfo");
+    }
+
+    validate_host_port(authority)
+}
+
+/// Validates a loopback `http://` URL (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`).
+pub(crate) fn validate_loopback_http_url_str(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
+        return Err("MCP HTTP URL cannot be empty or contain whitespace/control characters");
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err("MCP HTTP URL must use loopback `http://` scheme (ADR-0002)");
+    };
+
+    let (authority, path) = split_authority_and_path(rest)?;
+    if authority.contains('@') || path.is_empty() {
+        return Err("MCP HTTP URL authority must not contain userinfo");
+    }
+
+    let is_loopback = if let Some(after_v6) = authority.strip_prefix("[::1]:") {
+        parse_nonzero_port(after_v6)
+    } else if let Some(after_v4) = authority.strip_prefix("127.0.0.1:") {
+        parse_nonzero_port(after_v4)
+    } else if let Some((host, port_str)) = authority.split_once(':') {
+        host.eq_ignore_ascii_case("localhost") && parse_nonzero_port(port_str)
+    } else {
+        false
+    };
+
+    if !is_loopback {
+        return Err(
+            "MCP HTTP URL must target loopback (127.0.0.1, localhost, or [::1]) with explicit port",
+        );
+    }
+    Ok(())
+}
+
+fn validate_external_http_url(url: &str, allow_insecure_loopback: bool) -> Result<(), AcpError> {
+    if url.starts_with("https://") {
+        validate_https_url(url).map_err(|reason| AcpError::InvalidExternalMcp {
+            field: "url",
+            reason: reason.to_string(),
+        })
+    } else if url.starts_with("http://") {
+        if !allow_insecure_loopback {
+            return Err(AcpError::InvalidExternalMcp {
+                field: "url",
+                reason: "External MCP HTTP endpoints require `https://` unless `allow_insecure_loopback` is enabled for a loopback address".to_string(),
+            });
+        }
+        validate_loopback_http_url_str(url).map_err(|reason| AcpError::InvalidExternalMcp {
+            field: "url",
+            reason: reason.to_string(),
+        })
+    } else {
+        Err(AcpError::InvalidExternalMcp {
+            field: "url",
+            reason: "External MCP HTTP URL must use `https://` scheme".to_string(),
+        })
+    }
+}
+
+fn split_authority_and_path(rest: &str) -> Result<(&str, &str), &'static str> {
+    match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let auth = rest.get(..idx).ok_or("malformed MCP URL authority")?;
+            let tail = rest.get(idx..).ok_or("malformed MCP URL path")?;
+            Ok((auth, tail))
+        }
+        None => Ok((rest, "/")),
+    }
+}
+
+fn validate_host_port(authority: &str) -> Result<(), &'static str> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err("unclosed IPv6 literal in MCP URL");
+        };
+        let host = after_open
+            .get(..close_idx)
+            .ok_or("malformed IPv6 host in MCP URL")?;
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err("invalid IPv6 host in MCP URL");
+        }
+        let remainder = after_open
+            .get(close_idx + 1..)
+            .ok_or("malformed IPv6 port suffix in MCP URL")?;
+        if remainder.is_empty() {
+            return Ok(());
+        }
+        let Some(port_str) = remainder.strip_prefix(':') else {
+            return Err("invalid port delimiter after IPv6 host in MCP URL");
+        };
+        if !parse_nonzero_port(port_str) {
+            return Err("invalid port in MCP URL");
+        }
+        return Ok(());
+    }
+
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err("invalid host in MCP HTTPS URL");
+    }
+    if let Some(port_str) = port_opt
+        && !parse_nonzero_port(port_str)
+    {
+        return Err("invalid port in MCP HTTPS URL");
+    }
+    Ok(())
+}
+
+fn parse_nonzero_port(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn validate_external_mcp_name(name: &str) -> Result<(), AcpError> {
+    if name.trim().is_empty() {
+        return Err(AcpError::InvalidExternalMcp {
+            field: "name",
+            reason: "server name cannot be empty".to_string(),
+        });
+    }
+    if name != name.trim() {
+        return Err(AcpError::InvalidExternalMcp {
+            field: "name",
+            reason: "server name cannot have leading or trailing whitespace".to_string(),
+        });
+    }
+    if name.len() > MAX_EXTERNAL_MCP_NAME_BYTES {
+        return Err(AcpError::InvalidExternalMcp {
+            field: "name",
+            reason: format!("server name exceeds maximum length ({MAX_EXTERNAL_MCP_NAME_BYTES})"),
+        });
+    }
+    if name.eq_ignore_ascii_case(ZONDA_MCP_SERVER_NAME) {
+        return Err(AcpError::InvalidExternalMcp {
+            field: "name",
+            reason: format!("server name `{ZONDA_MCP_SERVER_NAME}` is reserved"),
+        });
+    }
+    if name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\0')
+    {
+        return Err(AcpError::InvalidExternalMcp {
+            field: "name",
+            reason: "server name contains forbidden whitespace, control, or path characters"
+                .to_string(),
+        });
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || name.starts_with('.')
+        || name.ends_with('.')
+    {
+        return Err(AcpError::InvalidExternalMcp {
+            field: "name",
+            reason: "server name must use ASCII letters, digits, '-', '_', or '.'".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_stdio_command_no_traversal(command: &str) -> Result<(), AcpError> {
+    validate_no_traversal(Path::new(command))?;
+    if command
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+    {
+        return Err(AcpError::PathTraversal {
+            path: PathBuf::from(command),
+        });
+    }
+    Ok(())
+}
+
+fn validate_secret_references(input: &str, field: &'static str) -> Result<(), AcpError> {
+    let mut cursor = 0usize;
+    while let Some(rel_start) = input.get(cursor..).and_then(|s| s.find("${")) {
+        let start = cursor.saturating_add(rel_start);
+        let body_start = start.saturating_add(2);
+        let Some(after_open) = input.get(body_start..) else {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: "unclosed secret reference".to_string(),
+            });
+        };
+        let Some(rel_end) = after_open.find('}') else {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: "unclosed secret reference".to_string(),
+            });
+        };
+        let Some(body) = after_open.get(..rel_end) else {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: "malformed secret reference".to_string(),
+            });
+        };
+        let _ = parse_secret_ref_body(body, field)?;
+        cursor = body_start.saturating_add(rel_end).saturating_add(1);
+    }
+    Ok(())
+}
+
+fn resolve_secret_references<F>(
+    server_name: &str,
+    input: &str,
+    field: &'static str,
+    lookup: &mut F,
+    sensitive_values: &mut Vec<String>,
+) -> Result<String, AcpError>
+where
+    F: FnMut(SecretRefKind, &str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = input.get(cursor..).and_then(|s| s.find("${")) {
+        let start = cursor.saturating_add(rel_start);
+        if let Some(prefix) = input.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        let body_start = start.saturating_add(2);
+        let Some(after_open) = input.get(body_start..) else {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: "unclosed secret reference".to_string(),
+            });
+        };
+        let Some(rel_end) = after_open.find('}') else {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: "unclosed secret reference".to_string(),
+            });
+        };
+        let Some(body) = after_open.get(..rel_end) else {
+            return Err(AcpError::InvalidExternalMcp {
+                field,
+                reason: "malformed secret reference".to_string(),
+            });
+        };
+        let (kind, key) = parse_secret_ref_body(body, field)?;
+        let Some(resolved) = lookup(kind, key) else {
+            return Err(AcpError::MissingExternalMcpSecret {
+                server_name: server_name.to_string(),
+                kind,
+                key: key.to_string(),
+            });
+        };
+        if resolved.is_empty() {
+            return Err(AcpError::MissingExternalMcpSecret {
+                server_name: server_name.to_string(),
+                kind,
+                key: key.to_string(),
+            });
+        }
+        sensitive_values.push(resolved.clone());
+        out.push_str(&resolved);
+        cursor = body_start.saturating_add(rel_end).saturating_add(1);
+    }
+    if let Some(tail) = input.get(cursor..) {
+        out.push_str(tail);
+    }
+    Ok(out)
+}
+
+fn parse_secret_ref_body<'a>(
+    body: &'a str,
+    field: &'static str,
+) -> Result<(SecretRefKind, &'a str), AcpError> {
+    if body.contains("${") || body.contains('{') || body.contains('}') {
+        return Err(AcpError::InvalidExternalMcp {
+            field,
+            reason: "nested secret references are not allowed".to_string(),
+        });
+    }
+    let Some((scheme, key)) = body.split_once(':') else {
+        return Err(AcpError::InvalidExternalMcp {
+            field,
+            reason: "secret reference must use `${env:NAME}` or `${secret:KEY}` syntax".to_string(),
+        });
+    };
+    if key.is_empty() || key.len() > MAX_SECRET_REF_KEY_BYTES {
+        return Err(AcpError::InvalidExternalMcp {
+            field,
+            reason: "secret reference key must be non-empty and within length limits".to_string(),
+        });
+    }
+
+    match scheme {
+        "env" => {
+            let mut bytes = key.bytes();
+            let valid_first = bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+            let valid_rest = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid_first || !valid_rest {
+                return Err(AcpError::InvalidExternalMcp {
+                    field,
+                    reason: "env secret reference must be a valid environment variable identifier"
+                        .to_string(),
+                });
+            }
+            Ok((SecretRefKind::Env, key))
+        }
+        "secret" => {
+            if key.contains("..")
+                || key.contains('/')
+                || key.contains('\\')
+                || key.starts_with('.')
+                || key.ends_with('.')
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Err(AcpError::InvalidExternalMcp {
+                    field,
+                    reason: "secret store key contains invalid characters or traversal".to_string(),
+                });
+            }
+            Ok((SecretRefKind::Secret, key))
+        }
+        _ => Err(AcpError::InvalidExternalMcp {
+            field,
+            reason: "unsupported secret reference scheme; expected `env` or `secret`".to_string(),
+        }),
+    }
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AcpError> {
+    let meta = fs::metadata(path).map_err(|source| AcpError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > max_bytes as u64 {
+        return Err(AcpError::FileTooLarge {
+            actual: meta.len(),
+            max: max_bytes,
+        });
+    }
+
+    let file = fs::File::open(path).map_err(|source| AcpError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    limited.read_to_end(&mut buf).map_err(|source| AcpError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if buf.len() > max_bytes {
+        return Err(AcpError::FileTooLarge {
+            actual: buf.len() as u64,
+            max: max_bytes,
+        });
+    }
+    Ok(buf)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(c1));
+            out.push(char::from(c2));
+        }
+    }
+    out
+}

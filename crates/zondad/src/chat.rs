@@ -11,13 +11,14 @@ use zonda_acp::{
     AGENT_INSTALL_TIMEOUT, AcpError, AcpSession, AgentEvent, AgentInstallError, AgentProfile,
     AgentProfileKind, AttachmentSourceKind, ChatAttachmentRecord, ChatStore, ChatThread,
     ChatThreadPreferences, ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES,
-    FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, PermissionDecision, PermissionOptionKind,
-    PermissionRequest, PromptContentBlock, RenderedSessionContext, SessionConfigCategory,
+    ExternalMcpRegistry, FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, McpServerConfig,
+    PermissionDecision, PermissionOptionKind, PermissionRequest, PromptContentBlock,
+    REDACTED_VALUE, RenderedSessionContext, SecretRefKind, SessionConfigCategory,
     SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnItem,
-    TurnSnapshotContext, TurnStatus,
-    build_zonda_mcp_server_config, encode_attachment_from_path, encode_text_attachment,
-    estimate_file_attachment_wire_bytes, estimate_text_attachment_wire_bytes, generate_thread_id,
-    install_managed_agent, managed_agent_package, path_to_file_uri, validate_thread_id,
+    TurnSnapshotContext, TurnStatus, build_zonda_mcp_server_config, encode_attachment_from_path,
+    encode_text_attachment, estimate_file_attachment_wire_bytes,
+    estimate_text_attachment_wire_bytes, generate_thread_id, install_managed_agent,
+    load_optional_user_secret_store, managed_agent_package, path_to_file_uri, validate_thread_id,
 };
 use zonda_doc::{
     Project, load_project_dir, read_copy_docs, resolve_copy_doc_path, resolve_smart_media_path,
@@ -83,6 +84,7 @@ struct ActiveThreadRuntime {
     turn_start_lock: Mutex<()>,
     profile: Mutex<Option<AgentProfile>>,
     acp: Mutex<Option<Arc<AcpSession>>>,
+    last_external_mcp_configs: Mutex<Option<Vec<McpServerConfig>>>,
     in_flight: Mutex<Option<InFlightTurn>>,
     turn_mutation: Mutex<Option<TurnMutationState>>,
     store_lock: Mutex<()>,
@@ -94,6 +96,7 @@ impl ActiveThreadRuntime {
             turn_start_lock: Mutex::new(()),
             profile: Mutex::new(profile),
             acp: Mutex::new(None),
+            last_external_mcp_configs: Mutex::new(None),
             in_flight: Mutex::new(None),
             turn_mutation: Mutex::new(None),
             store_lock: Mutex::new(()),
@@ -108,6 +111,8 @@ impl ActiveThreadRuntime {
 pub struct ChatManager {
     threads: Mutex<BTreeMap<(PathBuf, String), Arc<ActiveThreadRuntime>>>,
     mcp_security: Option<SecurityState>,
+    /// User-scoped config directory (`~/.config/zonda/`) holding `external-mcp.json`.
+    config_dir: Option<PathBuf>,
     /// Where Zonda installs agents; `None` means it neither installs nor looks for its own.
     agents_dir: Option<PathBuf>,
     /// Overrides the `npm` found on `PATH` when installing an agent.
@@ -125,6 +130,42 @@ impl ChatManager {
         Self {
             mcp_security: Some(security),
             ..Self::default()
+        }
+    }
+
+    /// Sets the user-scoped config directory used to load External MCP Servers for ACP `session/new`.
+    pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
+        self.config_dir = Some(config_dir);
+        self
+    }
+
+    /// Shuts down cached idle ACP sessions (without interrupting active turns) so updated
+    /// External MCP Server configurations apply cleanly on the next prompt.
+    pub async fn invalidate_idle_sessions(&self) {
+        let entries: Vec<((PathBuf, String), Arc<ActiveThreadRuntime>)> = {
+            let map = self.threads.lock().await;
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        for ((canonical_project, thread_id), runtime) in entries {
+            if has_active_turn(&runtime).await {
+                continue;
+            }
+            let cached = {
+                let mut guard = runtime.acp.lock().await;
+                guard.take()
+            };
+            {
+                let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
+                *cfg_guard = None;
+            }
+            if let Some(session) = cached {
+                if let Some(sec) = &self.mcp_security {
+                    sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
+                }
+                let _ = session.shutdown().await;
+            }
         }
     }
 
@@ -508,6 +549,14 @@ impl ChatManager {
             return Err(DaemonError::Acp(AcpError::TurnInProgress));
         }
 
+        let (external_mcp_configs, _external_mcp_secrets) =
+            resolve_external_mcp_for_session(self.config_dir.as_deref())?;
+        let external_mcp_changed = {
+            let guard = runtime.last_external_mcp_configs.lock().await;
+            guard.as_ref() != Some(&external_mcp_configs)
+        };
+        let force_respawn = force_respawn || (external_mcp_changed && !has_active_turn(&runtime).await);
+
         // Replays saved preferences when this call has to spawn (or respawn) the live session.
         let outcome: Result<(Arc<AcpSession>, SessionConfigState, ChatThreadPreferences), DaemonError> =
             async {
@@ -517,6 +566,7 @@ impl ChatManager {
                     canonical_project,
                     &req.thread_id,
                     self.mcp_security.as_ref(),
+                    &external_mcp_configs,
                     None,
                     &thread.preferences,
                     force_respawn,
@@ -530,6 +580,7 @@ impl ChatManager {
                         canonical_project,
                         &req.thread_id,
                         self.mcp_security.as_ref(),
+                        &external_mcp_configs,
                         None,
                         &thread.preferences,
                         true,
@@ -554,6 +605,7 @@ impl ChatManager {
                                 canonical_project,
                                 &req.thread_id,
                                 self.mcp_security.as_ref(),
+                                &external_mcp_configs,
                                 None,
                                 &thread.preferences,
                                 true,
@@ -749,6 +801,15 @@ impl ChatManager {
             store.load_thread(&req.thread_id)?
         };
 
+        // Resolve user-scoped External MCP Servers strictly in memory BEFORE saving the Running
+        // turn so missing secrets fail cleanly without mutating the thread or crashing zondad.
+        let (external_mcp_configs, external_mcp_secrets) =
+            resolve_external_mcp_for_session(self.config_dir.as_deref())?;
+        let external_mcp_changed = {
+            let guard = runtime.last_external_mcp_configs.lock().await;
+            guard.as_ref() != Some(&external_mcp_configs)
+        };
+
         // Resolve effective ACP profile and determine whether a fresh subprocess is needed.
         let (effective_profile, force_respawn, previous_profile) = {
             let profile_guard = runtime.profile.lock().await;
@@ -772,7 +833,7 @@ impl ChatManager {
                     resolve_profile(thread.profile, None, None, self.agents_dir.as_deref())?;
                 (resolved, false)
             };
-            (resolved, changed, previous)
+            (resolved, changed || external_mcp_changed, previous)
         };
 
         // Build and persist the Running turn BEFORE starting the ACP subprocess or writing
@@ -843,6 +904,7 @@ impl ChatManager {
                 canonical_project,
                 &req.thread_id,
                 self.mcp_security.as_ref(),
+                &external_mcp_configs,
                 session_context.as_ref(),
                 &thread.preferences,
                 force_respawn,
@@ -863,6 +925,7 @@ impl ChatManager {
                         canonical_project,
                         &req.thread_id,
                         self.mcp_security.as_ref(),
+                        &external_mcp_configs,
                         session_context.as_ref(),
                         &thread.preferences,
                         true,
@@ -935,6 +998,7 @@ impl ChatManager {
                     turn_handle,
                     ws_tx,
                     mcp_security_bg,
+                    external_mcp_secrets,
                     post_turn_snapshot,
                 )
                 .await;
@@ -1202,6 +1266,7 @@ async fn ensure_live_session(
     canonical_project: &Path,
     thread_id: &str,
     mcp_security: Option<&SecurityState>,
+    external_mcp_configs: &[McpServerConfig],
     initial_context: Option<&RenderedSessionContext>,
     preferences: &ChatThreadPreferences,
     force_respawn: bool,
@@ -1218,7 +1283,7 @@ async fn ensure_live_session(
         let _ = old.shutdown().await;
     }
 
-    let mcp_servers = match mcp_security {
+    let mut mcp_servers = match mcp_security {
         Some(sec) => {
             let session_token =
                 sec.issue_mcp_session_token(canonical_project.to_path_buf(), thread_id.to_string())?;
@@ -1232,6 +1297,7 @@ async fn ensure_live_session(
         }
         None => Vec::new(),
     };
+    mcp_servers.extend(external_mcp_configs.iter().cloned());
 
     let spawned =
         match AcpSession::spawn_with_context(profile, canonical_project, mcp_servers, initial_context)
@@ -1251,9 +1317,85 @@ async fn ensure_live_session(
     {
         sec.revoke_mcp_session_tokens(canonical_project, thread_id);
     }
+    {
+        let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
+        *cfg_guard = Some(external_mcp_configs.to_vec());
+    }
     let mut guard = runtime.acp.lock().await;
     *guard = Some(Arc::clone(&spawned));
     Ok(spawned)
+}
+
+fn resolve_external_mcp_for_session(
+    config_dir: Option<&Path>,
+) -> Result<(Vec<McpServerConfig>, Vec<String>), DaemonError> {
+    let Some(cfg_dir) = config_dir else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let registry = ExternalMcpRegistry::load(cfg_dir)?;
+    if registry.servers.iter().all(|s| !s.enabled) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let user_secrets = load_optional_user_secret_store(cfg_dir);
+    let (configs, mut sensitive_values) =
+        registry.resolve_enabled_servers_with_secrets(|kind, key| match kind {
+            SecretRefKind::Env => std::env::var(key).ok().filter(|v| !v.is_empty()),
+            SecretRefKind::Secret => user_secrets.get(key).cloned().filter(|v| !v.is_empty()),
+        })?;
+    sensitive_values.retain(|s| !s.is_empty());
+    sensitive_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sensitive_values.dedup();
+    Ok((configs, sensitive_values))
+}
+
+fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
+    if secrets.is_empty() || text.is_empty() {
+        return;
+    }
+    for secret in secrets {
+        if !secret.is_empty() && text.contains(secret.as_str()) {
+            *text = text.replace(secret.as_str(), REDACTED_VALUE);
+        }
+    }
+}
+
+fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
+    match value {
+        serde_json::Value::String(s) => scrub_string_secrets(s, secrets),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_json_value_secrets(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_json_value_secrets(v, secrets);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    scrub_string_secrets(&mut turn.assistant_text, secrets);
+    if let Some(thought) = turn.thought_text.as_mut() {
+        scrub_string_secrets(thought, secrets);
+    }
+    if let Some(err) = turn.error.as_mut() {
+        scrub_string_secrets(err, secrets);
+    }
+    for step in &mut turn.steps {
+        scrub_string_secrets(&mut step.title, secrets);
+        if let Some(raw_in) = step.raw_input.as_mut() {
+            scrub_json_value_secrets(raw_in, secrets);
+        }
+        if let Some(raw_out) = step.raw_output.as_mut() {
+            scrub_json_value_secrets(raw_out, secrets);
+        }
+    }
 }
 
 /// Replays persisted thread preferences onto a freshly spawned ACP session in the exact order
@@ -1650,6 +1792,7 @@ async fn drive_turn_stream(
     mut handle: zonda_acp::PromptTurnHandle,
     ws_tx: broadcast::Sender<WsServerMessage>,
     mcp_security: Option<SecurityState>,
+    external_mcp_secrets: Vec<String>,
     post_turn_snapshot: Option<PostTurnSnapshotCallback>,
 ) {
     let mut sequence: u64 = 0;
@@ -1970,6 +2113,7 @@ async fn drive_turn_stream(
         match store.load_thread(&thread_id) {
             Ok(mut persisted) => {
                 let mut turn_to_save = turn;
+                scrub_turn_secrets(&mut turn_to_save, &external_mcp_secrets);
                 upsert_turn(&mut persisted, turn_to_save.clone());
                 persisted.updated_at = now_rfc3339();
 
