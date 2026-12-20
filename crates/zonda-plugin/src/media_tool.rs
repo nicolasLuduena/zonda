@@ -58,7 +58,7 @@ const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
     "pwsh.exe",
 ];
 
-/// Capability classification of a declarative Media Tool plugin (ADR-0003 / ADR-0005).
+/// Capability classification of a declarative Media Tool plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaToolKind {
@@ -89,8 +89,8 @@ fn default_manifest_max_output_bytes() -> usize {
     DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
 }
 
-/// Declarative Media Tool plugin manifest supporting local external processes (ADR-0003) and
-/// declarative HTTPS/async-poll BYOK backends (ADR-0005).
+/// Declarative Media Tool plugin manifest supporting local external processes and
+/// declarative HTTPS/async-poll BYOK backends.
 ///
 /// Legacy Whisper manifests without a `backend` field remain 100% backward-compatible and resolve
 /// to [`MediaToolBackend::Subprocess`] via [`Self::effective_backend`].
@@ -120,7 +120,7 @@ pub struct MediaToolManifest {
     pub output_format: MediaToolOutputFormat,
     #[serde(default)]
     pub default_model_path: Option<String>,
-    /// Generalized declarative backend (`Subprocess` or `HttpAsync`, ADR-0005). Omitted for
+    /// Generalized declarative backend (`Subprocess` or `HttpAsync`). Omitted for
     /// backward-compatible legacy Whisper manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<MediaToolBackend>,
@@ -291,9 +291,13 @@ impl MediaToolManifest {
     /// `{output_prefix}` (e.g., `whisper-cli -of {output_prefix}` writing `<prefix>.json`)
     /// or `{output_path}` rather than stdout.
     pub fn uses_output_file(&self) -> bool {
-        self.args_template
-            .iter()
-            .any(|arg| arg.contains("{output_prefix}") || arg.contains("{output_path}"))
+        match self.effective_backend() {
+            MediaToolBackend::Subprocess(cfg) => cfg
+                .args_template
+                .iter()
+                .any(|arg| arg.contains("{output_prefix}") || arg.contains("{output_path}")),
+            MediaToolBackend::HttpAsync(_) => false,
+        }
     }
 
     /// Renders direct OS argv values from [`Self::args_template`] with zero shell interpolation.
@@ -351,8 +355,18 @@ impl MediaToolManifest {
             s
         });
 
-        let mut rendered = Vec::with_capacity(self.args_template.len());
-        for template in &self.args_template {
+        let effective_args: Vec<String> = match self.effective_backend() {
+            MediaToolBackend::Subprocess(cfg) => cfg.args_template,
+            MediaToolBackend::HttpAsync(_) => {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend",
+                    reason: "HttpAsync Media Tools cannot render subprocess argv",
+                });
+            }
+        };
+
+        let mut rendered = Vec::with_capacity(effective_args.len());
+        for template in &effective_args {
             if template == "{audio_path}" {
                 rendered.push(audio_path.as_os_str().to_os_string());
                 continue;

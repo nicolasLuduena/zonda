@@ -3,12 +3,14 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
@@ -19,26 +21,27 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{Notify, Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use zonda_doc::{
     DocError, INTERNALS_DIR_NAME, MediaStorage, SmartMedia, resolve_smart_media_path,
     validate_identifier, validate_json_depth, validate_no_traversal,
-    verify_existing_child_within_root,
 };
 use zonda_media::{ImportOptions, smart_media_import};
 use zonda_plugin::{
     HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
     MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
-    MediaToolBackendKind, MediaToolKind, MediaToolManifest, SubprocessBackendConfig,
-    is_forbidden_endpoint_ip, read_media_provenance_ext, validate_http_endpoint_url,
+    MediaToolBackendKind, MediaToolKind, MediaToolManifest, ParsedHttpEndpointUrl,
+    SubprocessBackendConfig, is_forbidden_endpoint_ip, is_sensitive_key_name,
+    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_endpoint_url,
 };
 use zonda_proto::{Command as ProtoCommand, Transaction};
 
 use crate::error::DaemonError;
+use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
     MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
     WsServerMessage,
@@ -54,15 +57,15 @@ const MAX_TRACKED_PROJECTS: usize = 64;
 const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
 const MAX_ACTIVE_MEDIA_JOBS: usize = 8;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_JSON_RESPONSE_DEPTH: usize = 64;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
-const MAX_TLS_HTTP_HEADERS_BYTES: usize = 64 * 1024;
 
 static TEMP_ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Typed identifier for a tracked asynchronous Media Job managed by `zondad` (ADR-0005).
+/// Typed identifier for a tracked asynchronous Media Job managed by `zondad`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MediaJobId(pub String);
@@ -91,7 +94,7 @@ impl fmt::Display for MediaJobId {
     }
 }
 
-/// Lifecycle state of a tracked asynchronous Media Job (ADR-0005).
+/// Lifecycle state of a tracked asynchronous Media Job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaJobState {
@@ -134,8 +137,7 @@ pub struct MediaJobRecord {
 
 struct TrackedMediaJobEntry {
     record: MediaJobRecord,
-    cancel_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancel_tx: watch::Sender<bool>,
     task_handle: Option<JoinHandle<()>>,
 }
 
@@ -198,7 +200,7 @@ impl MediaJobStore {
 
 /// Manages asynchronous, tracked Media Tool jobs (`Subprocess` and `HttpAsync`) for `zondad`,
 /// streaming progress and terminal events over WebSocket and committing imported Smart Media
-/// plus sanitized provenance atomically through `zonda-engine` (ADR-0005).
+/// plus sanitized provenance atomically through `zonda-engine`.
 pub struct MediaJobManager {
     store: Arc<StdMutex<MediaJobStore>>,
     worker_permits: Arc<Semaphore>,
@@ -257,8 +259,7 @@ impl MediaJobManager {
             updated_at: now,
         };
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let params = req.params.clone();
 
         let store_bg = Arc::clone(&self.store);
@@ -267,8 +268,6 @@ impl MediaJobManager {
         let ws_tx_initial = state.ws_tx.clone();
         let dir_bg = canonical_dir.clone();
         let job_id_bg = job_id;
-        let cancel_flag_bg = Arc::clone(&cancel_flag);
-        let cancel_notify_bg = Arc::clone(&cancel_notify);
 
         {
             let mut store = lock_store(&self.store);
@@ -288,8 +287,7 @@ impl MediaJobManager {
                     canonical_dir: dir_bg,
                     cfg_dir,
                     job_id: job_id_bg,
-                    cancel_flag: cancel_flag_bg,
-                    cancel_notify: cancel_notify_bg,
+                    cancel_rx,
                 };
                 run_media_job_worker(ctx, tool, params, input_media_path).await;
             });
@@ -298,8 +296,7 @@ impl MediaJobManager {
                 canonical_dir,
                 TrackedMediaJobEntry {
                     record: record.clone(),
-                    cancel_flag,
-                    cancel_notify,
+                    cancel_tx,
                     task_handle: Some(handle),
                 },
             );
@@ -367,8 +364,7 @@ impl MediaJobManager {
             if entry.record.state.is_terminal() {
                 (false, entry.record.clone())
             } else {
-                entry.cancel_flag.store(true, Ordering::Release);
-                entry.cancel_notify.notify_waiters();
+                let _ = entry.cancel_tx.send(true);
                 if matches!(entry.record.state, MediaJobState::Queued) {
                     if let Some(handle) = entry.task_handle.take() {
                         handle.abort();
@@ -400,6 +396,17 @@ impl MediaJobManager {
             .is_some_and(|entries| entries.iter().any(|e| !e.record.state.is_terminal()))
     }
 
+    /// Removes terminal tracked media job records for a project that has been moved to trash.
+    pub fn clear_terminal_jobs_for_project(&self, canonical_dir: &Path) {
+        let mut store = lock_store(&self.store);
+        if let Some(entries) = store.by_project.get_mut(canonical_dir) {
+            entries.retain(|e| !e.record.state.is_terminal());
+            if entries.is_empty() {
+                let _ = store.by_project.remove(canonical_dir);
+            }
+        }
+    }
+
     /// Cancels all active Media Jobs during graceful daemon shutdown.
     pub fn cancel_all(&self) {
         let mut store = lock_store(&self.store);
@@ -408,8 +415,7 @@ impl MediaJobManager {
             if entry.record.state.is_terminal() {
                 continue;
             }
-            entry.cancel_flag.store(true, Ordering::Release);
-            entry.cancel_notify.notify_waiters();
+            let _ = entry.cancel_tx.send(true);
             if matches!(entry.record.state, MediaJobState::Queued) {
                 if let Some(handle) = entry.task_handle.take() {
                     handle.abort();
@@ -429,13 +435,16 @@ struct MediaJobRunContext {
     canonical_dir: PathBuf,
     cfg_dir: PathBuf,
     job_id: MediaJobId,
-    cancel_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancel_rx: watch::Receiver<bool>,
 }
 
 impl MediaJobRunContext {
     fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::Acquire)
+        *self.cancel_rx.borrow()
+    }
+
+    fn cancel_watcher(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
     }
 
     fn set_running(&self, progress: f32) {
@@ -642,7 +651,7 @@ async fn execute_subprocess_job(
     let mut stdout_pipe = child.stdout.take().ok_or_else(|| DaemonError::Transport {
         reason: format!("media tool `{tool_id}` stdout pipe unavailable"),
     })?;
-    let stderr_pipe = child.stderr.take().ok_or_else(|| DaemonError::Transport {
+    let mut stderr_pipe = child.stderr.take().ok_or_else(|| DaemonError::Transport {
         reason: format!("media tool `{tool_id}` stderr pipe unavailable"),
     })?;
 
@@ -653,47 +662,73 @@ async fn execute_subprocess_job(
     let job_id_progress = ctx.job_id.clone();
 
     let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr_pipe);
-        let mut line = String::new();
-        let mut captured = String::new();
+        let mut chunk = [0u8; 4096];
+        let mut line_buf = Vec::new();
+        let mut line_truncated = false;
+        let mut captured = Vec::new();
+
+        let process_line = |raw_line: &[u8], captured: &mut Vec<u8>| {
+            let line_str = String::from_utf8_lossy(raw_line);
+            let trimmed = line_str.trim();
+            if let Some(rest) = trimmed.strip_prefix("ZONDA_PROGRESS:")
+                && let Ok(val) = rest.trim().parse::<f32>()
+                && val.is_finite()
+            {
+                let clamped = val.clamp(0.0, 1.0);
+                let mut store = lock_store(&store_progress);
+                if let Some(entry) = store.find_mut(&dir_progress, job_id_progress.as_str())
+                    && !entry.record.state.is_terminal()
+                {
+                    let should_update = match entry.record.state {
+                        MediaJobState::Running { progress: prev } => clamped >= prev,
+                        MediaJobState::Queued => true,
+                        _ => false,
+                    };
+                    if should_update {
+                        entry.record.state = MediaJobState::Running { progress: clamped };
+                        entry.record.updated_at = now_rfc3339();
+                        emit_media_job_ws(&ws_tx_progress, &ws_seq_progress, &entry.record);
+                    }
+                }
+            } else if captured.len() < MAX_STDERR_CAPTURE_BYTES {
+                let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                if remaining > 0
+                    && let Some(slice) = raw_line.get(..raw_line.len().min(remaining))
+                {
+                    captured.extend_from_slice(slice);
+                }
+                if captured.len() < MAX_STDERR_CAPTURE_BYTES {
+                    captured.push(b'\n');
+                }
+            }
+        };
+
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
+            match stderr_pipe.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("ZONDA_PROGRESS:")
-                        && let Ok(val) = rest.trim().parse::<f32>()
-                        && val.is_finite()
-                    {
-                        let clamped = val.clamp(0.0, 1.0);
-                        let mut store = lock_store(&store_progress);
-                        if let Some(entry) = store.find_mut(&dir_progress, job_id_progress.as_str())
-                            && !entry.record.state.is_terminal()
-                        {
-                            let should_update = match entry.record.state {
-                                MediaJobState::Running { progress: prev } => clamped >= prev,
-                                MediaJobState::Queued => true,
-                                _ => false,
-                            };
-                            if should_update {
-                                entry.record.state = MediaJobState::Running { progress: clamped };
-                                entry.record.updated_at = now_rfc3339();
-                                emit_media_job_ws(&ws_tx_progress, &ws_seq_progress, &entry.record);
+                Ok(n) => {
+                    let bytes = chunk.get(..n).unwrap_or(&[]);
+                    for &b in bytes {
+                        if b == b'\n' {
+                            process_line(&line_buf, &mut captured);
+                            line_buf.clear();
+                            line_truncated = false;
+                        } else if !line_truncated {
+                            if line_buf.len() < MAX_STDERR_LINE_BYTES {
+                                line_buf.push(b);
+                            } else {
+                                line_truncated = true;
                             }
-                        }
-                    } else if captured.len() < MAX_STDERR_CAPTURE_BYTES {
-                        let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
-                        let take_len = line.len().min(remaining);
-                        if let Some(slice) = line.get(..take_len) {
-                            captured.push_str(slice);
                         }
                     }
                 }
                 Err(_) => break,
             }
         }
-        captured.trim().to_string()
+        if !line_buf.is_empty() {
+            process_line(&line_buf, &mut captured);
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
     });
 
     let max_output_bytes = cfg.max_output_bytes;
@@ -732,10 +767,11 @@ async fn execute_subprocess_job(
 
     let timeout_sleep = tokio::time::sleep(Duration::from_millis(cfg.timeout_ms));
     tokio::pin!(timeout_sleep);
+    let mut cancel_rx = ctx.cancel_watcher();
 
     let wait_outcome = tokio::select! {
         biased;
-        () = ctx.cancel_notify.notified() => {
+        () = wait_for_cancel(&mut cancel_rx) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             stderr_task.abort();
@@ -851,8 +887,7 @@ async fn execute_http_async_job(
         remaining_until(deadline)?,
         cfg.max_response_bytes,
         http_policy,
-        &ctx.cancel_flag,
-        &ctx.cancel_notify,
+        ctx.cancel_watcher(),
     )
     .await?
     {
@@ -863,19 +898,22 @@ async fn execute_http_async_job(
     let submit_json = parse_bounded_json(&submit_bytes)?;
 
     let final_json = if let Some(poll_spec) = &cfg.poll {
-        let job_id_path = cfg.submit.job_id_path.as_deref().ok_or(
-            DaemonError::InvalidMediaToolRequest {
-                reason: "HttpAsync poll spec requires submit.job_id_path",
-            },
-        )?;
-        let remote_job_id = extract_json_string(&submit_json, job_id_path).ok_or(
-            DaemonError::InvalidMediaToolRequest {
-                reason: "submit response missing string job_id at submit.job_id_path",
-            },
-        )?;
-        validate_remote_job_id(&remote_job_id)?;
-
-        let poll_url = poll_spec.url_template.replace("{job_id}", &remote_job_id);
+        let poll_url = if poll_spec.url_template.contains("{job_id}") {
+            let job_id_path = cfg.submit.job_id_path.as_deref().ok_or(
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "HttpAsync poll spec requires submit.job_id_path when poll.url_template contains {job_id}",
+                },
+            )?;
+            let remote_job_id = extract_json_string(&submit_json, job_id_path).ok_or(
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "submit response missing string job_id at submit.job_id_path",
+                },
+            )?;
+            validate_remote_job_id(&remote_job_id)?;
+            poll_spec.url_template.replace("{job_id}", &remote_job_id)
+        } else {
+            poll_spec.url_template.clone()
+        };
         validate_http_endpoint_url(&poll_url, http_policy)?;
         let poll_headers = resolve_headers(&poll_spec.headers, secret_store, redactions)?;
 
@@ -892,8 +930,7 @@ async fn execute_http_async_job(
                 remaining_until(deadline)?,
                 cfg.max_response_bytes,
                 http_policy,
-                &ctx.cancel_flag,
-                &ctx.cancel_notify,
+                ctx.cancel_watcher(),
             )
             .await?
             {
@@ -941,9 +978,10 @@ async fn execute_http_async_job(
             }
 
             let sleep_dur = Duration::from_millis(poll_spec.interval_ms).min(remaining_until(deadline)?);
+            let mut cancel_rx = ctx.cancel_watcher();
             tokio::select! {
                 biased;
-                () = ctx.cancel_notify.notified() => {
+                () = wait_for_cancel(&mut cancel_rx) => {
                     return Ok(ExecutionOutcome::Cancelled);
                 }
                 () = tokio::time::sleep(sleep_dur) => {}
@@ -973,8 +1011,7 @@ async fn execute_http_async_job(
             remaining_until(deadline)?,
             cfg.max_download_bytes,
             http_policy,
-            &ctx.cancel_flag,
-            &ctx.cancel_notify,
+            ctx.cancel_watcher(),
         )
         .await?
         {
@@ -1070,49 +1107,52 @@ async fn import_and_commit_generated_artifact(
         MediaStorage::PathReference => None,
     };
 
-    let mut provenance = read_media_provenance_ext(session.engine.project())
-        .ok()
-        .flatten()
-        .unwrap_or(MediaProvenanceExt {
-            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
-            entries: BTreeMap::new(),
-        });
+    let build_tx = || -> Result<Transaction, DaemonError> {
+        let mut provenance = read_media_provenance_ext(session.engine.project())?
+            .unwrap_or(MediaProvenanceExt {
+                schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+                entries: BTreeMap::new(),
+            });
 
-    let sanitized_params = sanitize_provenance_params(params, redactions);
-    let entry = MediaProvenanceEntry {
-        asset_id: imported.id.clone(),
-        relative_path: imported.asset_path.clone(),
-        tool_id: tool.id.clone(),
-        tool_kind: tool.kind,
-        backend_kind,
-        created_at: now_rfc3339(),
-        sanitized_params,
-        asset_sha256: imported.sha256.clone(),
+        let sanitized_params = sanitize_provenance_params(params, redactions);
+        let entry = MediaProvenanceEntry {
+            asset_id: imported.id.clone(),
+            relative_path: imported.asset_path.clone(),
+            tool_id: tool.id.clone(),
+            tool_kind: tool.kind,
+            backend_kind,
+            created_at: now_rfc3339(),
+            sanitized_params,
+            asset_sha256: imported.sha256.clone(),
+        };
+        entry.validate()?;
+        provenance.entries.insert(imported.id.clone(), entry);
+        provenance.validate()?;
+        let prov_value = serde_json::to_value(&provenance)
+            .map_err(|source| DaemonError::MalformedJson { source })?;
+
+        Transaction::new(
+            format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
+            vec![
+                ProtoCommand::AddSmartMedia {
+                    media: imported.clone(),
+                },
+                ProtoCommand::SetProjectExt {
+                    namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+                    value: Some(prov_value),
+                },
+            ],
+        )
+        .map_err(DaemonError::Proto)
     };
-    entry.validate()?;
-    provenance.entries.insert(imported.id.clone(), entry);
-    provenance.validate()?;
-    let prov_value =
-        serde_json::to_value(&provenance).map_err(|source| DaemonError::MalformedJson { source })?;
 
-    let tx = match Transaction::new(
-        format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
-        vec![
-            ProtoCommand::AddSmartMedia {
-                media: imported.clone(),
-            },
-            ProtoCommand::SetProjectExt {
-                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                value: Some(prov_value),
-            },
-        ],
-    ) {
+    let tx = match build_tx() {
         Ok(tx) => tx,
         Err(err) => {
             if let Some(created) = newly_created_asset.as_deref() {
                 rollback_imported_asset_file(&canonical_dir, created);
             }
-            return Err(DaemonError::Proto(err));
+            return Err(err);
         }
     };
 
@@ -1164,7 +1204,7 @@ fn sanitize_provenance_params(
 ) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for (k, v) in params {
-        if is_sensitive_param_key(k) {
+        if is_sensitive_key_name(k) {
             continue;
         }
         out.insert(k.clone(), sanitize_json_value(v, redactions, 0));
@@ -1194,29 +1234,13 @@ fn sanitize_json_value(value: &Value, redactions: &[String], depth: usize) -> Va
         Value::Object(map) => {
             let mut next = serde_json::Map::new();
             for (k, v) in map {
-                if !is_sensitive_param_key(k) {
+                if !is_sensitive_key_name(k) {
                     next.insert(k.clone(), sanitize_json_value(v, redactions, depth + 1));
                 }
             }
             Value::Object(next)
         }
     }
-}
-
-fn is_sensitive_param_key(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("auth")
-        || lower.contains("credential")
-        || lower.contains("cookie")
-        || lower.ends_with("_key")
-        || lower.ends_with("-key")
 }
 
 fn render_general_subprocess_argv(
@@ -1231,8 +1255,15 @@ fn render_general_subprocess_argv(
     }
 
     let output_prefix = output_path.with_extension("");
+    let empty_store = UserSecretStore::new();
+    let mut env_lookup = |name: &str| env::var(name).ok();
     let mut rendered = Vec::with_capacity(template.len());
     for entry in template {
+        if entry.contains("${secret:") {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "${secret:...} references are forbidden in subprocess args_template; pass secrets via backend.env",
+            });
+        }
         if entry == "{output_path}" {
             rendered.push(output_path.as_os_str().to_os_string());
             continue;
@@ -1252,7 +1283,9 @@ fn render_general_subprocess_argv(
         let mut arg = OsString::new();
         let mut rest = entry.as_str();
         while let Some(open_idx) = rest.find('{') {
-            if let Some(prefix) = rest.get(..open_idx) {
+            let is_dollar_ref = open_idx > 0 && rest.as_bytes().get(open_idx - 1) == Some(&b'$');
+            let prefix_end = if is_dollar_ref { open_idx - 1 } else { open_idx };
+            if let Some(prefix) = rest.get(..prefix_end) {
                 arg.push(prefix);
             }
             let after_open = rest.get(open_idx + 1..).unwrap_or("");
@@ -1262,24 +1295,36 @@ fn render_general_subprocess_argv(
                 });
             };
             let key = after_open.get(..close_rel).unwrap_or("");
-            match key {
-                "output_path" => arg.push(output_path.as_os_str()),
-                "output_prefix" => arg.push(output_prefix.as_os_str()),
-                "input_path" | "media_path" => {
-                    let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
-                        reason: "tool args_template requires {input_path} but no media_id was provided",
-                    })?;
-                    arg.push(inp.as_os_str());
+            if is_dollar_ref {
+                let raw_ref = format!("${{{key}}}");
+                let (resolved, _) =
+                    empty_store.resolve_template_tracking(&raw_ref, &mut env_lookup)?;
+                if resolved.contains('\0') {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "resolved env reference cannot contain NUL bytes",
+                    });
                 }
-                other => {
-                    if let Some(val) = params.get(other) {
-                        let formatted = json_scalar_to_string(val)?;
-                        if formatted.contains('\0') {
-                            return Err(DaemonError::InvalidMediaToolRequest {
-                                reason: "parameter value cannot contain NUL bytes",
-                            });
+                arg.push(resolved);
+            } else {
+                match key {
+                    "output_path" => arg.push(output_path.as_os_str()),
+                    "output_prefix" => arg.push(output_prefix.as_os_str()),
+                    "input_path" | "media_path" => {
+                        let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                            reason: "tool args_template requires {input_path} but no media_id was provided",
+                        })?;
+                        arg.push(inp.as_os_str());
+                    }
+                    other => {
+                        if let Some(val) = params.get(other) {
+                            let formatted = json_scalar_to_string(val)?;
+                            if formatted.contains('\0') {
+                                return Err(DaemonError::InvalidMediaToolRequest {
+                                    reason: "parameter value cannot contain NUL bytes",
+                                });
+                            }
+                            arg.push(formatted);
                         }
-                        arg.push(formatted);
                     }
                 }
             }
@@ -1348,14 +1393,9 @@ fn render_body_template_inner(
     match template {
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(template.clone()),
         Value::String(s) => {
-            let mut env_lookup = |name: &str| env::var(name).ok();
-            let (after_secrets, secrets) =
-                secret_store.resolve_template_tracking(s, &mut env_lookup)?;
-            redactions.extend(secrets);
-
-            if let Some(param_name) = after_secrets
-                .strip_prefix('{')
-                .and_then(|r| r.strip_suffix('}'))
+            // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
+            if !s.starts_with("${")
+                && let Some(param_name) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
                 && !param_name.contains('{')
                 && !param_name.contains('}')
                 && let Some(val) = params.get(param_name)
@@ -1363,23 +1403,39 @@ fn render_body_template_inner(
                 return Ok(val.clone());
             }
 
-            let mut out = String::with_capacity(after_secrets.len());
-            let mut rest = after_secrets.as_str();
+            // Single left-to-right pass resolves `${secret:...}` / `${env:...}` and `{param}`
+            // without ever re-scanning resolved secret or parameter values.
+            let mut env_lookup = |name: &str| env::var(name).ok();
+            let mut out = String::with_capacity(s.len());
+            let mut rest = s.as_str();
             while let Some(open) = rest.find('{') {
-                if let Some(prefix) = rest.get(..open) {
+                let is_dollar_ref = open > 0 && rest.as_bytes().get(open - 1) == Some(&b'$');
+                let prefix_end = if is_dollar_ref { open - 1 } else { open };
+                if let Some(prefix) = rest.get(..prefix_end) {
                     out.push_str(prefix);
                 }
                 let after = rest.get(open + 1..).unwrap_or("");
-                if let Some(close) = after.find('}') {
-                    let key = after.get(..close).unwrap_or("");
-                    if let Some(val) = params.get(key) {
-                        out.push_str(&json_scalar_to_string(val)?);
+                let Some(close) = after.find('}') else {
+                    if is_dollar_ref {
+                        return Err(DaemonError::InvalidSecretRequest {
+                            reason: "unclosed `${...}` reference in template",
+                        });
                     }
-                    rest = after.get(close + 1..).unwrap_or("");
-                } else {
                     out.push('{');
                     rest = after;
+                    continue;
+                };
+                let key = after.get(..close).unwrap_or("");
+                if is_dollar_ref {
+                    let raw_ref = format!("${{{key}}}");
+                    let (resolved, secrets) =
+                        secret_store.resolve_template_tracking(&raw_ref, &mut env_lookup)?;
+                    redactions.extend(secrets);
+                    out.push_str(&resolved);
+                } else if let Some(val) = params.get(key) {
+                    out.push_str(&json_scalar_to_string(val)?);
                 }
+                rest = after.get(close + 1..).unwrap_or("");
             }
             out.push_str(rest);
             Ok(Value::String(out))
@@ -1415,82 +1471,26 @@ enum HttpTransferOutcome {
     Cancelled,
 }
 
-struct ParsedEndpointUrl {
-    is_https: bool,
-    host: String,
-    port: u16,
-    host_header: String,
-    path_and_query: String,
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
 }
 
-fn parse_endpoint_url(url: &str, policy: HttpEndpointPolicy) -> Result<ParsedEndpointUrl, DaemonError> {
-    validate_http_endpoint_url(url, policy)?;
-    let (scheme, after_scheme) = url.split_once("://").ok_or(DaemonError::InvalidMediaToolRequest {
-        reason: "URL missing scheme",
-    })?;
-    let is_https = scheme.eq_ignore_ascii_case("https");
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = after_scheme.get(..authority_end).unwrap_or("");
-    let raw_tail = after_scheme.get(authority_end..).unwrap_or("");
-    let tail_no_frag = raw_tail.split('#').next().unwrap_or("");
-    let path_and_query = if tail_no_frag.is_empty() {
-        "/".to_string()
-    } else if tail_no_frag.starts_with('?') {
-        format!("/{tail_no_frag}")
-    } else {
-        tail_no_frag.to_string()
-    };
+struct AbortOnDrop(JoinHandle<()>);
 
-    let (host, explicit_port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .ok_or(DaemonError::InvalidMediaToolRequest {
-                reason: "malformed IPv6 URL host",
-            })?;
-        let h = after_open.get(..close).unwrap_or("");
-        let rest = after_open.get(close + 1..).unwrap_or("");
-        let p = rest
-            .strip_prefix(':')
-            .map(|s| s.parse::<u16>())
-            .transpose()
-            .map_err(|_| DaemonError::InvalidMediaToolRequest {
-                reason: "invalid URL port",
-            })?;
-        (h.to_string(), p)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str
-            .parse::<u16>()
-            .map_err(|_| DaemonError::InvalidMediaToolRequest {
-                reason: "invalid URL port",
-            })?;
-        (h.to_string(), Some(p))
-    } else {
-        (authority.to_string(), None)
-    };
-
-    let default_port = if is_https { 443 } else { 80 };
-    let port = explicit_port.unwrap_or(default_port);
-    let host_header = if host.contains(':') {
-        if port == default_port {
-            format!("[{host}]")
-        } else {
-            format!("[{host}]:{port}")
-        }
-    } else if port == default_port {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
-
-    Ok(ParsedEndpointUrl {
-        is_https,
-        host,
-        port,
-        host_header,
-        path_and_query,
-    })
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn resolve_validated_socket_addr(
@@ -1530,43 +1530,63 @@ async fn send_bounded_http_request(
     timeout: Duration,
     max_response_bytes: usize,
     policy: HttpEndpointPolicy,
-    cancel_flag: &AtomicBool,
-    cancel_notify: &Notify,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Result<HttpTransferOutcome, DaemonError> {
-    if cancel_flag.load(Ordering::Acquire) {
+    send_bounded_http_request_with_tls(
+        url,
+        method,
+        headers,
+        body,
+        timeout,
+        max_response_bytes,
+        policy,
+        cancel_rx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bounded_http_request_with_tls(
+    url: &str,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    max_response_bytes: usize,
+    policy: HttpEndpointPolicy,
+    mut cancel_rx: watch::Receiver<bool>,
+    custom_tls_config: Option<Arc<rustls::ClientConfig>>,
+) -> Result<HttpTransferOutcome, DaemonError> {
+    if *cancel_rx.borrow() {
         return Ok(HttpTransferOutcome::Cancelled);
     }
-    let parsed = parse_endpoint_url(url, policy)?;
-    let validated_addr = resolve_validated_socket_addr(&parsed.host, parsed.port, policy).await?;
+    let parsed = parse_validated_http_endpoint_url(url, policy)?;
 
     let transfer_fut = async move {
+        let validated_addr =
+            resolve_validated_socket_addr(&parsed.host, parsed.port, policy).await?;
         if parsed.is_https {
-            send_https_rustls_blocking(
-                validated_addr,
-                parsed,
-                method,
-                headers.to_vec(),
-                body,
-                timeout,
-                max_response_bytes,
-            )
-            .await
+            let tls_cfg = match custom_tls_config {
+                Some(cfg) => cfg,
+                None => shared_tls_client_config()?,
+            };
+            let tls_stream = connect_async_tls(validated_addr, &parsed.host, tls_cfg).await?;
+            send_hyper_on_io(tls_stream, &parsed, method, headers, body, max_response_bytes).await
         } else {
-            send_http_hyper(
-                validated_addr,
-                &parsed,
-                method,
-                headers,
-                body,
-                max_response_bytes,
-            )
-            .await
+            let stream =
+                TcpStream::connect(validated_addr)
+                    .await
+                    .map_err(|err| DaemonError::Transport {
+                        reason: format!("HTTP connect failed: {err}"),
+                    })?;
+            send_hyper_on_io(stream, &parsed, method, headers, body, max_response_bytes).await
         }
     };
 
     tokio::select! {
         biased;
-        () = cancel_notify.notified() => Ok(HttpTransferOutcome::Cancelled),
+        () = wait_for_cancel(&mut cancel_rx) => Ok(HttpTransferOutcome::Cancelled),
         res = tokio::time::timeout(timeout, transfer_fut) => {
             match res {
                 Ok(Ok(bytes)) => Ok(HttpTransferOutcome::Body(bytes)),
@@ -1579,27 +1599,25 @@ async fn send_bounded_http_request(
     }
 }
 
-async fn send_http_hyper(
-    addr: SocketAddr,
-    parsed: &ParsedEndpointUrl,
+async fn send_hyper_on_io<I>(
+    io: I,
+    parsed: &ParsedHttpEndpointUrl,
     method: HttpMethod,
     headers: &[(String, String)],
     body: Option<Vec<u8>>,
     max_response_bytes: usize,
-) -> Result<Vec<u8>, DaemonError> {
-    let stream = TcpStream::connect(addr)
-        .await
-        .map_err(|err| DaemonError::Transport {
-            reason: format!("HTTP connect failed: {err}"),
-        })?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+) -> Result<Vec<u8>, DaemonError>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|err| DaemonError::Transport {
             reason: format!("HTTP handshake failed: {err}"),
         })?;
-    tokio::spawn(async move {
+    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let http_method = match method {
         HttpMethod::Get => Method::GET,
@@ -1620,6 +1638,15 @@ async fn send_http_hyper(
     }
 
     for (name, val) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ) {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "HTTP framing headers (Host, Content-Length, Transfer-Encoding, Connection) cannot be supplied by manifests",
+            });
+        }
         let h_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
             DaemonError::InvalidMediaToolRequest {
                 reason: "invalid HTTP header name",
@@ -1702,188 +1729,240 @@ fn shared_tls_client_config() -> Result<Arc<rustls::ClientConfig>, DaemonError> 
     }
 }
 
-async fn send_https_rustls_blocking(
-    addr: SocketAddr,
-    parsed: ParsedEndpointUrl,
-    method: HttpMethod,
-    headers: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
-    timeout: Duration,
-    max_response_bytes: usize,
-) -> Result<Vec<u8>, DaemonError> {
-    let tls_cfg = shared_tls_client_config()?;
-    tokio::task::spawn_blocking(move || {
-        let tcp = std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|err| {
-            DaemonError::Transport {
-                reason: format!("HTTPS connect failed: {err}"),
-            }
-        })?;
-        let _ = tcp.set_read_timeout(Some(timeout));
-        let _ = tcp.set_write_timeout(Some(timeout));
-
-        let server_name = ServerName::try_from(parsed.host.clone()).map_err(|_| {
-            DaemonError::InvalidMediaToolRequest {
-                reason: "invalid TLS server name",
-            }
-        })?;
-        let conn = rustls::ClientConnection::new(tls_cfg, server_name).map_err(|err| {
-            DaemonError::Transport {
-                reason: format!("TLS client init failed: {err}"),
-            }
-        })?;
-        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
-
-        let method_str = match method {
-            HttpMethod::Get => "GET",
-            HttpMethod::Post => "POST",
-            HttpMethod::Put => "PUT",
-        };
-        let body_bytes = body.unwrap_or_default();
-        let mut wire = format!(
-            "{method_str} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            parsed.path_and_query, parsed.host_header
-        );
-        let has_ct = headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-        if !body_bytes.is_empty() && !has_ct {
-            wire.push_str("Content-Type: application/json\r\n");
-        }
-        if !body_bytes.is_empty() || matches!(method, HttpMethod::Post | HttpMethod::Put) {
-            wire.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
-        }
-        for (k, v) in &headers {
-            wire.push_str(&format!("{k}: {v}\r\n"));
-        }
-        wire.push_str("\r\n");
-
-        tls_stream
-            .write_all(wire.as_bytes())
-            .and_then(|()| tls_stream.write_all(&body_bytes))
-            .and_then(|()| tls_stream.flush())
-            .map_err(|err| DaemonError::Transport {
-                reason: format!("HTTPS write failed: {err}"),
-            })?;
-
-        let total_cap = max_response_bytes.saturating_add(MAX_TLS_HTTP_HEADERS_BYTES);
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = tls_stream.read(&mut chunk).map_err(|err| DaemonError::Transport {
-                reason: format!("HTTPS read failed: {err}"),
-            })?;
-            if n == 0 {
-                break;
-            }
-            if raw.len().saturating_add(n) > total_cap {
-                return Err(DaemonError::PayloadTooLarge {
-                    actual: raw.len().saturating_add(n),
-                    max: max_response_bytes,
-                });
-            }
-            if let Some(slice) = chunk.get(..n) {
-                raw.extend_from_slice(slice);
-            }
-        }
-
-        parse_raw_http1_response(&raw, max_response_bytes)
-    })
-    .await
-    .map_err(|err| DaemonError::Transport {
-        reason: format!("HTTPS blocking task failed: {err}"),
-    })?
+/// Async TLS client stream adapting `tokio::net::TcpStream` + `rustls::ClientConnection` to
+/// `tokio::io::{AsyncRead, AsyncWrite}` so production HTTPS shares `hyper`'s HTTP/1.1 framing,
+/// wall-clock timeout, and immediate task cancellation.
+struct AsyncRustlsClientStream {
+    tcp: TcpStream,
+    conn: rustls::ClientConnection,
+    write_buf: Vec<u8>,
+    write_pos: usize,
 }
 
-fn parse_raw_http1_response(raw: &[u8], max_body_bytes: usize) -> Result<Vec<u8>, DaemonError> {
-    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(DaemonError::Transport {
-            reason: "malformed HTTPS response: missing header terminator".to_string(),
-        });
-    };
-    let head = std::str::from_utf8(raw.get(..header_end).unwrap_or(&[])).map_err(|_| {
+async fn connect_async_tls(
+    addr: SocketAddr,
+    host: &str,
+    tls_cfg: Arc<rustls::ClientConfig>,
+) -> Result<AsyncRustlsClientStream, DaemonError> {
+    let mut tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("HTTPS connect failed: {err}"),
+        })?;
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| DaemonError::InvalidMediaToolRequest {
+            reason: "invalid TLS server name",
+        })?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name).map_err(|err| {
         DaemonError::Transport {
-            reason: "non-UTF-8 HTTPS response headers".to_string(),
+            reason: format!("TLS client init failed: {err}"),
         }
     })?;
-    let body_raw = raw.get(header_end + 4..).unwrap_or(&[]);
 
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| DaemonError::Transport {
-            reason: "malformed HTTPS status line".to_string(),
-        })?;
-
-    let is_chunked = head.lines().skip(1).any(|line| {
-        if let Some((name, val)) = line.split_once(':') {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-        } else {
-            false
+    let mut enc_buf = Vec::new();
+    let mut read_buf = [0u8; 8192];
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            enc_buf.clear();
+            let _ = conn.write_tls(&mut enc_buf).map_err(|err| DaemonError::Transport {
+                reason: format!("TLS handshake write error: {err}"),
+            })?;
+            if !enc_buf.is_empty() {
+                tcp.write_all(&enc_buf)
+                    .await
+                    .map_err(|err| DaemonError::Transport {
+                        reason: format!("TLS handshake TCP write failed: {err}"),
+                    })?;
+            }
         }
-    });
-
-    let body = if is_chunked {
-        decode_http_chunked(body_raw, max_body_bytes)?
-    } else {
-        if body_raw.len() > max_body_bytes {
-            return Err(DaemonError::PayloadTooLarge {
-                actual: body_raw.len(),
-                max: max_body_bytes,
-            });
+        if conn.wants_read() {
+            let n = tcp
+                .read(&mut read_buf)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS handshake TCP read failed: {err}"),
+                })?;
+            if n == 0 {
+                return Err(DaemonError::Transport {
+                    reason: "TLS handshake failed: peer closed connection unexpectedly".to_string(),
+                });
+            }
+            let mut slice = read_buf.get(..n).unwrap_or(&[]);
+            while !slice.is_empty() {
+                let consumed = conn.read_tls(&mut slice).map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS handshake decode error: {err}"),
+                })?;
+                if consumed == 0 {
+                    break;
+                }
+                let _ = conn.process_new_packets().map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS handshake verification failed: {err}"),
+                })?;
+            }
         }
-        body_raw.to_vec()
-    };
-
-    if !(200..300).contains(&status) {
-        let excerpt = String::from_utf8_lossy(body.get(..body.len().min(512)).unwrap_or(&[]))
-            .into_owned();
-        return Err(DaemonError::HttpStatus {
-            status,
-            message: excerpt,
-        });
     }
-    Ok(body)
+    while conn.wants_write() {
+        enc_buf.clear();
+        let _ = conn.write_tls(&mut enc_buf).map_err(|err| DaemonError::Transport {
+            reason: format!("TLS post-handshake write error: {err}"),
+        })?;
+        if !enc_buf.is_empty() {
+            tcp.write_all(&enc_buf)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS post-handshake TCP write failed: {err}"),
+                })?;
+        }
+    }
+
+    Ok(AsyncRustlsClientStream {
+        tcp,
+        conn,
+        write_buf: Vec::new(),
+        write_pos: 0,
+    })
 }
 
-fn decode_http_chunked(mut rest: &[u8], max_bytes: usize) -> Result<Vec<u8>, DaemonError> {
-    let mut out = Vec::new();
-    loop {
-        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Err(DaemonError::Transport {
-                reason: "malformed chunked HTTPS body".to_string(),
-            });
-        };
-        let size_line = std::str::from_utf8(rest.get(..crlf).unwrap_or(&[])).map_err(|_| {
-            DaemonError::Transport {
-                reason: "non-UTF-8 chunk size".to_string(),
+impl AsyncRustlsClientStream {
+    fn poll_drain_tls_writes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            while self.write_pos < self.write_buf.len() {
+                let remaining = self.write_buf.get(self.write_pos..).unwrap_or(&[]);
+                match Pin::new(&mut self.tcp).poll_write(cx, remaining) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS peer closed during write",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.write_pos = self.write_pos.saturating_add(n);
+                    }
+                }
             }
-        })?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| DaemonError::Transport {
-            reason: "invalid chunk size hex".to_string(),
-        })?;
-        rest = rest.get(crlf + 2..).unwrap_or(&[]);
-        if chunk_len == 0 {
-            break;
+            self.write_buf.clear();
+            self.write_pos = 0;
+            if self.conn.wants_write() {
+                self.conn.write_tls(&mut self.write_buf)?;
+            } else {
+                return Poll::Ready(Ok(()));
+            }
         }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return Err(DaemonError::PayloadTooLarge {
-                actual: out.len().saturating_add(chunk_len),
-                max: max_bytes,
-            });
-        }
-        let Some(chunk_data) = rest.get(..chunk_len) else {
-            return Err(DaemonError::Transport {
-                reason: "truncated chunked HTTPS body".to_string(),
-            });
-        };
-        out.extend_from_slice(chunk_data);
-        rest = rest.get(chunk_len + 2..).unwrap_or(&[]);
     }
-    Ok(out)
+}
+
+impl AsyncRead for AsyncRustlsClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        let mut plain = [0u8; 8192];
+        loop {
+            let max_plain = buf.remaining().min(plain.len());
+            let dst = plain.get_mut(..max_plain).unwrap_or(&mut []);
+            match this.conn.reader().read(dst) {
+                Ok(n) => {
+                    if n > 0
+                        && let Some(slice) = plain.get(..n)
+                    {
+                        buf.put_slice(slice);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    // Many HTTPS/1.1 servers close TCP after Content-Length / chunked EOF without
+                    // TLS close_notify. Surface clean EOF to hyper so complete framed bodies
+                    // succeed while truncated bodies fail hyper's framing check.
+                    return Poll::Ready(Ok(()));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+
+            if this.write_pos < this.write_buf.len() || this.conn.wants_write() {
+                match this.poll_drain_tls_writes(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+
+            let mut enc = [0u8; 8192];
+            let mut enc_buf = ReadBuf::new(&mut enc);
+            match Pin::new(&mut this.tcp).poll_read(cx, &mut enc_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    let filled = enc_buf.filled();
+                    if filled.is_empty() {
+                        // TCP EOF reached; hyper validates Content-Length / chunked completeness.
+                        return Poll::Ready(Ok(()));
+                    }
+                    let mut slice = filled;
+                    while !slice.is_empty() {
+                        let consumed = this.conn.read_tls(&mut slice)?;
+                        if consumed == 0 {
+                            break;
+                        }
+                        this.conn
+                            .process_new_packets()
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for AsyncRustlsClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+
+        let written = this.conn.writer().write(buf)?;
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(written)),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.conn.writer().flush()?;
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.conn.send_close_notify();
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
+    }
 }
 
 fn parse_bounded_json(bytes: &[u8]) -> Result<Value, DaemonError> {
@@ -1924,18 +2003,18 @@ fn extract_json_f32(root: &Value, path: &str) -> Option<f32> {
 fn validate_remote_job_id(id: &str) -> Result<(), DaemonError> {
     if id.is_empty()
         || id.len() > 256
-        || id.contains('\0')
-        || id.contains('/')
-        || id.contains('\\')
         || id.contains("..")
-        || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "provider returned unsafe remote job_id",
+            reason: "provider returned unsafe remote job_id (allowed characters: [A-Za-z0-9._-])",
         });
     }
     Ok(())
 }
+
 
 fn remaining_until(deadline: Instant) -> Result<Duration, DaemonError> {
     let now = Instant::now();
@@ -2029,6 +2108,7 @@ fn push_bounded(out: &mut Vec<u8>, byte: u8, max_bytes: usize) -> Result<(), Dae
     Ok(())
 }
 
+
 fn allocate_temp_artifact_path(
     canonical_project_dir: &Path,
     ext: &str,
@@ -2056,35 +2136,6 @@ fn allocate_temp_artifact_path(
     let path = jobs_dir.join(format!("artifact-{pid}-{seq}-{suffix:08x}.{safe_ext}"));
     validate_no_traversal(&path)?;
     Ok(TempArtifactGuard { path })
-}
-
-fn ensure_checked_subdir(canonical_parent: &Path, child_name: &str) -> Result<PathBuf, DaemonError> {
-    match verify_existing_child_within_root(canonical_parent, child_name)? {
-        Some(existing) => {
-            if !existing.is_dir() {
-                return Err(DaemonError::Doc(DocError::NotADirectory { path: existing }));
-            }
-            if !existing.starts_with(canonical_parent) {
-                return Err(DaemonError::Doc(DocError::PathTraversal { path: existing }));
-            }
-            Ok(existing)
-        }
-        None => {
-            let dir = canonical_parent.join(child_name);
-            fs::create_dir(&dir).map_err(|source| DaemonError::Io {
-                path: dir.clone(),
-                source,
-            })?;
-            let canonical = fs::canonicalize(&dir).map_err(|source| DaemonError::Io {
-                path: dir,
-                source,
-            })?;
-            if !canonical.starts_with(canonical_parent) {
-                return Err(DaemonError::Doc(DocError::PathTraversal { path: canonical }));
-            }
-            Ok(canonical)
-        }
-    }
 }
 
 fn verify_bounded_artifact_file(
@@ -2193,4 +2244,363 @@ fn validate_media_job_id(job_id: &str) -> Result<(), DaemonError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    // Test-only ECDSA P-256 CA + end-entity loopback certificate chain (IP:127.0.0.1, DNS:localhost),
+    // valid 2020-01-01..2099-01-01, used solely for hermetic in-process TLS tests.
+    const TEST_CA_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x40, 0x30, 0x81, 0xe6, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x30,
+        0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x16, 0x31, 0x14, 0x30,
+        0x12, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0b, 0x5a, 0x6f, 0x6e, 0x64, 0x61, 0x54, 0x65, 0x73,
+        0x74, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x16, 0x31, 0x14, 0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x0c, 0x0b, 0x5a, 0x6f, 0x6e, 0x64, 0x61, 0x54, 0x65, 0x73, 0x74, 0x43, 0x41, 0x30, 0x59, 0x30,
+        0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+        0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x7e, 0x41, 0xc3, 0x99, 0x05, 0x46, 0x7f, 0x06,
+        0xf2, 0x94, 0x7f, 0x5a, 0x89, 0x54, 0x2f, 0x95, 0xd2, 0xa2, 0x33, 0xe3, 0x5a, 0x9a, 0x36, 0x4d,
+        0xe4, 0xa6, 0xb8, 0xe9, 0xd5, 0x84, 0x85, 0x59, 0x28, 0x84, 0x19, 0x22, 0x3c, 0x09, 0xd2, 0xf2,
+        0xd8, 0x31, 0x8d, 0x39, 0xfd, 0xda, 0xa2, 0xc7, 0x1a, 0xd3, 0x46, 0xfd, 0x75, 0x5b, 0x33, 0x17,
+        0x72, 0x6c, 0xae, 0x55, 0x4f, 0xcc, 0xd5, 0xe6, 0xa3, 0x23, 0x30, 0x21, 0x30, 0x0f, 0x06, 0x03,
+        0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0e, 0x06,
+        0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06, 0x30, 0x0a, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00, 0x30, 0x46, 0x02, 0x21,
+        0x00, 0xb4, 0x21, 0x5a, 0xd0, 0x23, 0xeb, 0xc8, 0xd6, 0x4a, 0x09, 0x52, 0x2b, 0xf2, 0x50, 0x22,
+        0x44, 0x1b, 0xe9, 0x79, 0x0f, 0xfa, 0x43, 0xe6, 0x98, 0xcc, 0x03, 0x64, 0xb0, 0x22, 0x48, 0xa1,
+        0xe8, 0x02, 0x21, 0x00, 0xe0, 0x3d, 0xab, 0xd8, 0xe4, 0x28, 0x11, 0x38, 0x07, 0x80, 0x95, 0x08,
+        0x66, 0x2f, 0xf9, 0xa3, 0xc1, 0x60, 0x7f, 0xc3, 0x12, 0xd9, 0x0a, 0xfb, 0xb6, 0x48, 0x90, 0x52,
+        0x1a, 0x47, 0xce, 0x80,
+    ];
+    const TEST_LOOPBACK_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x6c, 0x30, 0x82, 0x01, 0x12, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x02,
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x16, 0x31, 0x14,
+        0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0b, 0x5a, 0x6f, 0x6e, 0x64, 0x61, 0x54, 0x65,
+        0x73, 0x74, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31, 0x30, 0x31, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04,
+        0x03, 0x0c, 0x09, 0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30, 0x2e, 0x31, 0x30, 0x59, 0x30, 0x13,
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xe5, 0xb7, 0x57, 0x79, 0xd9, 0xf5, 0x1f, 0x82, 0xc5,
+        0x39, 0x7d, 0x29, 0xf3, 0x94, 0x36, 0x01, 0xc7, 0x0d, 0xd6, 0xb6, 0xb5, 0x16, 0x0f, 0xff, 0x50,
+        0x09, 0xa1, 0xc4, 0xb5, 0x25, 0xff, 0xdc, 0x6b, 0x78, 0xe1, 0x18, 0x8d, 0xd5, 0x7c, 0x83, 0x0d,
+        0xff, 0x97, 0xeb, 0x7f, 0x84, 0x87, 0xf5, 0xf1, 0xf3, 0x32, 0x6e, 0xcf, 0x0d, 0x7d, 0x14, 0x43,
+        0xd3, 0x96, 0x53, 0xfb, 0xa7, 0xf6, 0x11, 0xa3, 0x51, 0x30, 0x4f, 0x30, 0x0c, 0x06, 0x03, 0x55,
+        0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25,
+        0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x1a,
+        0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x13, 0x30, 0x11, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01, 0x82,
+        0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x2d, 0x4d, 0xd0,
+        0xae, 0x84, 0x6e, 0xe4, 0x53, 0xcf, 0x4f, 0xb0, 0x44, 0x01, 0xf1, 0x42, 0x97, 0x58, 0xdb, 0x7a,
+        0x12, 0x3f, 0xe5, 0x17, 0x8f, 0x07, 0x91, 0x8d, 0x37, 0x6c, 0x3a, 0xb5, 0xda, 0x02, 0x21, 0x00,
+        0xbc, 0xc1, 0x40, 0x4c, 0xf9, 0xbf, 0x48, 0x74, 0xec, 0xac, 0x73, 0x44, 0xf5, 0xc7, 0xb1, 0x1a,
+        0x04, 0xff, 0x51, 0x6c, 0x85, 0x8a, 0x78, 0x3b, 0xe7, 0x6c, 0x18, 0x9c, 0xba, 0xfe, 0x39, 0xbb,
+    ];
+    const TEST_LOOPBACK_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+        0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+        0x01, 0x01, 0x04, 0x20, 0xe0, 0x15, 0x4c, 0x34, 0xd3, 0xa8, 0xf7, 0xbc, 0xd7, 0xdf, 0x07, 0x14,
+        0x5b, 0x5c, 0xc6, 0x77, 0x42, 0xbb, 0x0f, 0x0c, 0xcf, 0x18, 0x4d, 0x17, 0x3c, 0x7a, 0x96, 0xee,
+        0x14, 0xd1, 0x87, 0xf3, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xe5, 0xb7, 0x57, 0x79, 0xd9, 0xf5,
+        0x1f, 0x82, 0xc5, 0x39, 0x7d, 0x29, 0xf3, 0x94, 0x36, 0x01, 0xc7, 0x0d, 0xd6, 0xb6, 0xb5, 0x16,
+        0x0f, 0xff, 0x50, 0x09, 0xa1, 0xc4, 0xb5, 0x25, 0xff, 0xdc, 0x6b, 0x78, 0xe1, 0x18, 0x8d, 0xd5,
+        0x7c, 0x83, 0x0d, 0xff, 0x97, 0xeb, 0x7f, 0x84, 0x87, 0xf5, 0xf1, 0xf3, 0x32, 0x6e, 0xcf, 0x0d,
+        0x7d, 0x14, 0x43, 0xd3, 0x96, 0x53, 0xfb, 0xa7, 0xf6, 0x11,
+    ];
+
+    fn test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let ca_cert = CertificateDer::from(TEST_CA_CERT_DER.to_vec());
+        let leaf_cert = CertificateDer::from(TEST_LOOPBACK_CERT_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_LOOPBACK_KEY_DER.to_vec()));
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert], key)
+            .expect("server cert");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert).expect("add test CA root cert");
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("client protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (Arc::new(server_cfg), Arc::new(client_cfg))
+    }
+
+    async fn spawn_raw_tls_server(
+        server_cfg: Arc<rustls::ServerConfig>,
+        raw_response: Vec<u8>,
+        send_close_notify: bool,
+        drip_delay: Option<Duration>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut conn = rustls::ServerConnection::new(server_cfg).expect("server conn");
+            let mut enc = Vec::new();
+            let mut buf = [0u8; 4096];
+            while conn.is_handshaking() {
+                if conn.wants_read() {
+                    let Ok(n) = tcp.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let mut slice = &buf[..n];
+                    while !slice.is_empty() {
+                        if conn.read_tls(&mut slice).is_err() || conn.process_new_packets().is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                while conn.wants_write() {
+                    enc.clear();
+                    if conn.write_tls(&mut enc).is_err() || tcp.write_all(&enc).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            // Read request headers until \r\n\r\n.
+            let mut req_buf = Vec::new();
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut plain = [0u8; 1024];
+                match conn.reader().read(&mut plain) {
+                    Ok(n) if n > 0 => req_buf.extend_from_slice(&plain[..n]),
+                    _ => {
+                        let Ok(n) = tcp.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        let mut slice = &buf[..n];
+                        while !slice.is_empty() {
+                            if conn.read_tls(&mut slice).is_err()
+                                || conn.process_new_packets().is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(delay) = drip_delay {
+                for b in raw_response {
+                    if conn.writer().write_all(&[b]).is_err() {
+                        return;
+                    }
+                    while conn.wants_write() {
+                        enc.clear();
+                        if conn.write_tls(&mut enc).is_err() || tcp.write_all(&enc).await.is_err() {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            } else {
+                let _ = conn.writer().write_all(&raw_response);
+                if send_close_notify {
+                    conn.send_close_notify();
+                }
+                while conn.wants_write() {
+                    enc.clear();
+                    if conn.write_tls(&mut enc).is_err() || tcp.write_all(&enc).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn https_async_tls_handles_no_close_notify_chunked_truncation_slowloris_and_cancel() {
+        let (server_cfg, client_cfg) = test_tls_configs();
+        let policy = HttpEndpointPolicy::allow_loopback_for_tests();
+
+        // 1. Content-Length response where server drops TCP without TLS close_notify.
+        let body = br#"{"ok":true,"source":"tls-no-close-notify"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes();
+        let addr = spawn_raw_tls_server(Arc::clone(&server_cfg), resp, false, None).await;
+        let (_tx, rx) = watch::channel(false);
+        let outcome = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/submit", addr.port()),
+            HttpMethod::Post,
+            &[],
+            Some(br#"{"prompt":"hi"}"#.to_vec()),
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("HTTPS response without close_notify must succeed");
+        match outcome {
+            HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, body),
+            HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
+        }
+
+        // 2. Chunked Transfer-Encoding response over HTTPS.
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec();
+        let addr2 = spawn_raw_tls_server(Arc::clone(&server_cfg), chunked, true, None).await;
+        let (_tx2, rx2) = watch::channel(false);
+        let outcome2 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/chunked", addr2.port()),
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx2,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("chunked HTTPS response must succeed");
+        match outcome2 {
+            HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, b"hello world"),
+            HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
+        }
+
+        // 3. Truncated Content-Length body must fail instead of returning partial bytes.
+        let truncated =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec();
+        let addr3 = spawn_raw_tls_server(Arc::clone(&server_cfg), truncated, false, None).await;
+        let (_tx3, rx3) = watch::channel(false);
+        let err3 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/trunc", addr3.port()),
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx3,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await;
+        assert!(err3.is_err(), "truncated HTTPS response must fail");
+
+        // 4. Slowloris server dripping 1 byte every 30ms is bounded by wall-clock timeout.
+        let slow = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n01234567890123456789012345678901234567890123456789".to_vec();
+        let addr4 = spawn_raw_tls_server(
+            Arc::clone(&server_cfg),
+            slow,
+            true,
+            Some(Duration::from_millis(30)),
+        )
+        .await;
+        let (_tx4, rx4) = watch::channel(false);
+        let start = Instant::now();
+        let err4 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/slow", addr4.port()),
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_millis(120),
+            4096,
+            policy,
+            rx4,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await;
+        assert!(err4.is_err(), "slowloris HTTPS server must time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wall-clock timeout must abort promptly"
+        );
+
+        // 5. Watch-channel cancellation fired mid-flight aborts HTTPS request immediately.
+        let slow2 = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n01234567890123456789012345678901234567890123456789".to_vec();
+        let addr5 = spawn_raw_tls_server(
+            Arc::clone(&server_cfg),
+            slow2,
+            true,
+            Some(Duration::from_millis(40)),
+        )
+        .await;
+        let (tx5, rx5) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx5.send(true);
+        });
+        let outcome5 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/cancel", addr5.port()),
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(10),
+            4096,
+            policy,
+            rx5,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("cancelled HTTPS request returns Cancelled");
+        assert!(matches!(outcome5, HttpTransferOutcome::Cancelled));
+    }
+
+    #[test]
+    fn render_body_template_single_pass_preserves_braces_in_secrets_and_params() {
+        let mut store = UserSecretStore::new();
+        store
+            .set_secret("BRACE_SECRET", "tok-{prompt}-end")
+            .expect("set brace secret");
+        let mut params = BTreeMap::new();
+        params.insert("prompt".to_string(), json!("hello ${secret:BRACE_SECRET}"));
+        let template = json!({
+            "auth": "${secret:BRACE_SECRET}",
+            "combined": "p={prompt} s=${secret:BRACE_SECRET}"
+        });
+        let mut redactions = Vec::new();
+        let rendered =
+            render_body_template(&template, &params, &store, &mut redactions).expect("render");
+        assert_eq!(rendered["auth"], json!("tok-{prompt}-end"));
+        assert_eq!(
+            rendered["combined"],
+            json!("p=hello ${secret:BRACE_SECRET} s=tok-{prompt}-end")
+        );
+    }
+
+    #[test]
+    fn validate_remote_job_id_rejects_url_injection_characters() {
+        for bad in [
+            "",
+            "..",
+            "a..b",
+            "id?foo=bar",
+            "id#frag",
+            "evil@host",
+            "id%2fescape",
+            "id:8080",
+            "a/b",
+            "a\\b",
+            "has space",
+        ] {
+            assert!(
+                validate_remote_job_id(bad).is_err(),
+                "unsafe job_id must be rejected: {bad:?}"
+            );
+        }
+        assert!(validate_remote_job_id("job_123.abc-456").is_ok());
+    }
 }

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,9 +9,9 @@ use zonda_doc::{
     DocError, ParseLimits, read_bounded_file, validate_json_depth, validate_no_traversal,
     verify_existing_child_within_root,
 };
-use zonda_plugin::validate_secret_key_name;
+use zonda_plugin::{validate_env_var_name, validate_secret_key_name};
 
-use crate::discovery::ensure_runtime_dir_0700;
+use crate::discovery::{encode_hex_lower, ensure_runtime_dir_0700};
 use crate::error::DaemonError;
 use crate::time::now_rfc3339;
 
@@ -63,7 +62,7 @@ struct SecretsFilePayload {
 }
 
 /// User-scoped local BYOK secret store persisted atomically as `0600` under `<config_dir>/secrets.json`
-/// inside a `0700` directory on Unix (ADR-0005).
+/// inside a `0700` directory on Unix.
 ///
 /// Raw secret values are NEVER written into Project folders, NEVER returned unmasked by daemon APIs,
 /// and ALWAYS redacted from [`fmt::Debug`].
@@ -236,6 +235,11 @@ impl UserSecretStore {
         let mut rendered = serde_json::to_string_pretty(&payload)
             .map_err(|source| DaemonError::MalformedJson { source })?;
         rendered.push('\n');
+        if rendered.len() > MAX_SECRETS_FILE_BYTES {
+            return Err(DaemonError::InvalidSecretRequest {
+                reason: "serialized secrets store exceeds maximum allowed size (256 KiB)",
+            });
+        }
 
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).map_err(|err| DaemonError::RandomFailure {
@@ -294,11 +298,6 @@ impl UserSecretStore {
         }
 
         Ok(config_dir.join(SECRETS_FILE_NAME))
-    }
-
-    /// Resolves `${secret:KEY}` and `${env:VAR}` references in-memory using the process environment.
-    pub fn resolve_template(&self, template: &str) -> Result<String, DaemonError> {
-        self.resolve_template_with_env(template, |name| env::var(name).ok())
     }
 
     /// Resolves `${secret:KEY}` and `${env:VAR}` references in-memory using a custom env lookup
@@ -403,49 +402,89 @@ fn validate_secret_value(value: &str) -> Result<(), DaemonError> {
 }
 
 fn validate_env_ref_name(name: &str) -> Result<(), DaemonError> {
-    if name.is_empty() || name.len() > 64 {
-        return Err(DaemonError::InvalidSecretRequest {
-            reason: "env reference name must be 1..=64 ASCII characters",
-        });
-    }
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(DaemonError::InvalidSecretRequest {
-            reason: "env reference name cannot be empty",
-        });
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_')
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(DaemonError::InvalidSecretRequest {
-            reason: "env reference name must match [A-Za-z_][A-Za-z0-9_]*",
-        });
-    }
-    Ok(())
+    validate_env_var_name(name, "secret.env_ref").map_err(|_| DaemonError::InvalidSecretRequest {
+        reason: "env reference name must be 1..=64 ASCII characters matching [A-Za-z_][A-Za-z0-9_]*",
+    })
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        let hi = usize::from(b >> 4);
-        let lo = usize::from(b & 0x0f);
-        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
-            out.push(char::from(c1));
-            out.push(char::from(c2));
-        }
-    }
-    out
-}
-
-/// Redacts any occurrence of `secrets` from `text` so diagnostics and job failure messages never
-/// leak resolved BYOK credentials.
+/// Redacts any occurrence of `secrets` from `text` in a single left-to-right pass (longest secrets
+/// matched first) so prefix secrets cannot leave suffixes exposed and `[REDACTED]` is never
+/// re-scanned.
 pub(crate) fn redact_secrets_in_text(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "[REDACTED]");
+    let mut needles: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if needles.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    needles.dedup();
+
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    while idx < text.len() {
+        let rest = text.get(idx..).unwrap_or("");
+        if let Some(matched) = needles.iter().find(|&&needle| rest.starts_with(needle)) {
+            out.push_str("[REDACTED]");
+            idx = idx.saturating_add(matched.len());
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx = idx.saturating_add(ch.len_utf8());
+        } else {
+            break;
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn save_atomic_rejects_oversized_store_without_bricking_existing_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut store = UserSecretStore::new();
+        store
+            .set_secret("KEEP_KEY", "keep-value-123")
+            .expect("set keep");
+        store.save_atomic(tmp.path()).expect("initial save");
+
+        // Fill past MAX_SECRETS_FILE_BYTES (256 KiB) with valid 16 KiB entries.
+        let chunk = "A".repeat(15 * 1024);
+        for i in 0..20 {
+            store
+                .set_secret(&format!("BIG_KEY_{i}"), &chunk)
+                .expect("set big");
+        }
+        let err = store
+            .save_atomic(tmp.path())
+            .expect_err("oversized store must fail before writing");
+        assert!(matches!(err, DaemonError::InvalidSecretRequest { .. }));
+
+        // Previous secrets.json on disk must remain readable and intact.
+        let reloaded = UserSecretStore::load_from_config_dir(tmp.path()).expect("reload intact");
+        assert_eq!(
+            reloaded.entries.get("KEEP_KEY").map(|e| e.value.as_str()),
+            Some("keep-value-123")
+        );
+        assert!(!reloaded.has_secret("BIG_KEY_0"));
+    }
+
+    #[test]
+    fn redact_secrets_matches_longest_first_without_rescanning_redacted_marker() {
+        let secrets = vec![
+            "sk-abc".to_string(),
+            "sk-abcdef-9999".to_string(),
+            "REDACT".to_string(),
+        ];
+        let text = "error auth=sk-abcdef-9999 and short=sk-abc";
+        let redacted = redact_secrets_in_text(text, &secrets);
+        assert_eq!(redacted, "error auth=[REDACTED] and short=[REDACTED]");
+        assert!(!redacted.contains("def-9999"));
+        assert!(!redacted.contains("sk-abc"));
+    }
 }

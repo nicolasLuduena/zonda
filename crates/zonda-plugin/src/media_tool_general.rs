@@ -39,7 +39,7 @@ pub const DEFAULT_HTTP_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// Hard upper bound on `max_download_bytes` for `HttpAsync` artifact downloads (256 MiB).
 pub const MAX_HTTP_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
-/// Namespaced key under `Project.ext` storing sanitized Media Tool provenance metadata (ADR-0005).
+/// Namespaced key under `Project.ext` storing sanitized Media Tool provenance metadata.
 pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
 
 /// Current schema version for [`MediaProvenanceExt`].
@@ -56,7 +56,7 @@ const MAX_OUTPUT_EXT_BYTES: usize = 16;
 const MAX_JSON_PATH_BYTES: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
 
-/// Coarse execution backend kind for a generalized Media Tool (ADR-0005).
+/// Coarse execution backend kind for a generalized Media Tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaToolBackendKind {
@@ -75,7 +75,7 @@ pub struct HttpEndpointPolicy {
 
 impl HttpEndpointPolicy {
     /// Default production policy: HTTPS-only, blocking loopback, private, link-local, and
-    /// metadata IP ranges (ADR-0005).
+    /// metadata IP ranges.
     pub const fn strict() -> Self {
         Self {
             allow_loopback_http: false,
@@ -103,7 +103,7 @@ impl Default for HttpEndpointPolicy {
     }
 }
 
-/// Declarative execution backend for a Media Tool manifest (ADR-0005).
+/// Declarative execution backend for a Media Tool manifest.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -128,7 +128,7 @@ impl MediaToolBackend {
     }
 }
 
-/// Declarative local external-process Media Tool backend configuration (ADR-0003 / ADR-0005).
+/// Declarative local external-process Media Tool backend configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubprocessBackendConfig {
@@ -232,7 +232,7 @@ pub struct HttpResultSpec {
     pub output_extension: String,
 }
 
-/// Declarative HTTPS / async-poll BYOK Media Tool backend configuration (ADR-0005).
+/// Declarative HTTPS / async-poll BYOK Media Tool backend configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpAsyncBackendConfig {
@@ -264,6 +264,22 @@ impl HttpAsyncBackendConfig {
         }
 
         if let Some(poll_spec) = poll {
+            if let Some((scheme, after_scheme)) = poll_spec.url_template.split_once("://") {
+                let authority_end = after_scheme
+                    .find(['/', '?', '#'])
+                    .unwrap_or(after_scheme.len());
+                let authority = after_scheme.get(..authority_end).unwrap_or("");
+                if scheme.contains('{')
+                    || scheme.contains('}')
+                    || authority.contains('{')
+                    || authority.contains('}')
+                {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.backend.poll.url_template",
+                        reason: "template placeholders such as {job_id} are forbidden in URL scheme or authority",
+                    });
+                }
+            }
             let expanded_url = poll_spec.url_template.replace("{job_id}", "job-placeholder");
             validate_http_endpoint_url(&expanded_url, policy)?;
             if poll_spec.url_template.contains("{job_id}") && submit.job_id_path.is_none() {
@@ -364,7 +380,7 @@ impl HttpAsyncBackendConfig {
     }
 }
 
-/// Sanitized provenance record for a single Smart Media asset produced by a Media Tool (ADR-0005).
+/// Sanitized provenance record for a single Smart Media asset produced by a Media Tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaProvenanceEntry {
@@ -420,7 +436,7 @@ impl MediaProvenanceEntry {
     }
 }
 
-/// Namespaced document stored at `Project.ext["zonda.media_provenance"]` (ADR-0005).
+/// Namespaced document stored at `Project.ext["zonda.media_provenance"]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaProvenanceExt {
@@ -492,11 +508,22 @@ pub fn validate_secret_key_name(name: &str) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Validates an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only and SSRF rules (ADR-0005).
-pub fn validate_http_endpoint_url(
+/// Validated and parsed outbound HTTP/HTTPS endpoint URL components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpEndpointUrl {
+    pub is_https: bool,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub path_and_query: String,
+}
+
+/// Validates and parses an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
+/// raw-credential-free, and SSRF rules.
+pub fn parse_validated_http_endpoint_url(
     url: &str,
     policy: HttpEndpointPolicy,
-) -> Result<(), PluginError> {
+) -> Result<ParsedHttpEndpointUrl, PluginError> {
     if url.is_empty() || url.len() > MAX_URL_BYTES {
         return Err(PluginError::InvalidField {
             field: "http.url",
@@ -515,12 +542,16 @@ pub fn validate_http_endpoint_url(
         reason: "URL must include an explicit scheme (https://)",
     })?;
     let scheme_lower = scheme.to_ascii_lowercase();
-    if scheme_lower != "https" && scheme_lower != "http" {
-        return Err(PluginError::InvalidField {
-            field: "http.url",
-            reason: "only https:// URLs are permitted for HttpAsync endpoints",
-        });
-    }
+    let is_https = match scheme_lower.as_str() {
+        "https" => true,
+        "http" => false,
+        _ => {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "only https:// URLs are permitted for HttpAsync endpoints",
+            });
+        }
+    };
 
     let authority_end = after_scheme
         .find(['/', '?', '#'])
@@ -540,41 +571,101 @@ pub fn validate_http_endpoint_url(
     }
 
     let (host, port_opt) = parse_authority_host_port(authority)?;
-    if let Some(port_str) = port_opt
-        && port_str.parse::<u16>().is_err()
-    {
-        return Err(PluginError::InvalidField {
+    let default_port = if is_https { 443 } else { 80 };
+    let port = match port_opt {
+        Some(port_str) => port_str.parse::<u16>().map_err(|_| PluginError::InvalidField {
             field: "http.url",
             reason: "URL port must be a valid u16",
-        });
+        })?,
+        None => default_port,
+    };
+
+    let rest = after_scheme.get(authority_end..).unwrap_or("");
+    let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
+    if let Some((_, query)) = without_fragment.split_once('?') {
+        validate_url_query_no_raw_credentials(query)?;
     }
 
     let host_lower = host.to_ascii_lowercase();
     let is_loopback_target = is_loopback_host(&host_lower);
 
-    if scheme_lower == "http" {
+    if !is_https {
         if !(policy.allows_loopback_for_tests() && is_loopback_target) {
             return Err(PluginError::InvalidField {
                 field: "http.url",
                 reason: "plain http:// is forbidden (https:// required except under explicit test loopback policy)",
             });
         }
-        return Ok(());
-    }
-
-    // `https://` scheme: check loopback & SSRF host/IP restrictions.
-    if is_loopback_target {
-        if policy.allows_loopback_for_tests() {
-            return Ok(());
+    } else if is_loopback_target {
+        if !policy.allows_loopback_for_tests() {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "loopback targets are blocked by default SSRF policy",
+            });
         }
-        return Err(PluginError::InvalidField {
-            field: "http.url",
-            reason: "loopback targets are blocked by default SSRF policy",
-        });
+    } else {
+        validate_non_ssrf_host(&host_lower)?;
     }
 
-    validate_non_ssrf_host(&host_lower)?;
+    let path_and_query = if without_fragment.is_empty() {
+        "/".to_string()
+    } else if without_fragment.starts_with('?') {
+        format!("/{without_fragment}")
+    } else {
+        without_fragment.to_string()
+    };
+    let host_header = if port == default_port {
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        }
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    Ok(ParsedHttpEndpointUrl {
+        is_https,
+        host: host.to_string(),
+        port,
+        host_header,
+        path_and_query,
+    })
+}
+
+fn validate_url_query_no_raw_credentials(query: &str) -> Result<(), PluginError> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let key_lower = raw_key.to_ascii_lowercase();
+        let is_credential_param = key_lower == "key" || is_sensitive_key_name(&key_lower);
+        if is_credential_param && !raw_val.is_empty() {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "raw credential query parameters are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
+            });
+        }
+        if looks_like_raw_credential_value(raw_val) {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "raw credential tokens are forbidden in endpoint URL query strings",
+            });
+        }
+    }
     Ok(())
+}
+
+/// Validates an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
+/// raw-credential-free, and SSRF rules.
+pub fn validate_http_endpoint_url(
+    url: &str,
+    policy: HttpEndpointPolicy,
+) -> Result<(), PluginError> {
+    parse_validated_http_endpoint_url(url, policy).map(|_| ())
 }
 
 /// Checks whether a resolved IP address is forbidden under `policy` (used both statically and at
@@ -757,7 +848,8 @@ fn validate_json_path(path: &str, field: &'static str) -> Result<(), PluginError
     Ok(())
 }
 
-fn validate_env_var_name(name: &str, field: &'static str) -> Result<(), PluginError> {
+/// Validates an ASCII environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, 1..=64 bytes).
+pub fn validate_env_var_name(name: &str, field: &'static str) -> Result<(), PluginError> {
     if name.is_empty() || name.len() > MAX_SECRET_KEY_BYTES {
         return Err(PluginError::InvalidField {
             field,
@@ -863,7 +955,8 @@ fn looks_like_raw_credential_value(text: &str) -> bool {
     false
 }
 
-fn is_sensitive_key_name(name: &str) -> bool {
+/// Returns `true` when `name` resembles a credential-bearing header, env var, or parameter key.
+pub fn is_sensitive_key_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -943,6 +1036,16 @@ fn validate_http_headers(
             return Err(PluginError::InvalidField {
                 field,
                 reason: "invalid HTTP header name",
+            });
+        }
+        let name_lower = name.to_ascii_lowercase();
+        if matches!(
+            name_lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ) {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "HTTP framing headers (Host, Content-Length, Transfer-Encoding, Connection) are managed by Zonda and cannot be set in manifests",
             });
         }
         if val.len() > MAX_HTTP_HEADER_VALUE_BYTES
@@ -1057,6 +1160,12 @@ fn validate_general_args_template(args_template: &[String]) -> Result<(), Plugin
                 reason: "args_template entry cannot contain NUL bytes",
             });
         }
+        if arg.contains("${secret:") {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "${secret:...} references are forbidden in args_template (argv is process-list visible); pass secrets via backend.env",
+            });
+        }
         let _ = validate_secret_and_env_refs(arg, "media_tool.backend.args_template")?;
         let without_refs = strip_secret_and_env_refs(arg);
         if looks_like_raw_credential_value(&without_refs) {
@@ -1138,4 +1247,119 @@ pub fn find_mock_media_tool_binary() -> Result<PathBuf, PluginError> {
     }
 
     Err(PluginError::MockBinaryNotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_http_cfg(submit_url: &str, poll_url: &str) -> HttpAsyncBackendConfig {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer ${secret:TEST_KEY}".to_string(),
+        );
+        HttpAsyncBackendConfig {
+            submit: HttpSubmitSpec {
+                url: submit_url.to_string(),
+                method: HttpMethod::Post,
+                headers: headers.clone(),
+                body_template: json!({"prompt": "{prompt}"}),
+                job_id_path: Some("id".to_string()),
+            },
+            poll: Some(HttpPollSpec {
+                url_template: poll_url.to_string(),
+                method: HttpMethod::Get,
+                headers,
+                interval_ms: DEFAULT_HTTP_POLL_INTERVAL_MS,
+                max_attempts: 4,
+                status_path: "status".to_string(),
+                progress_path: None,
+                succeeded_values: vec!["ok".to_string()],
+                failed_values: vec!["err".to_string()],
+                error_path: None,
+            }),
+            result: HttpResultSpec {
+                result_url_path: Some("url".to_string()),
+                result_base64_path: None,
+                output_extension: "png".to_string(),
+            },
+            timeout_ms: 30_000,
+            max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_download_bytes: DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+        }
+    }
+
+    #[test]
+    fn rejects_raw_credentials_in_url_query_strings() {
+        for bad_url in [
+            "https://api.example.com/v1/gen?api_key=abc123",
+            "https://api.example.com/v1/gen?key=secretval",
+            "https://api.example.com/v1/gen?token=xyz987",
+            "https://api.example.com/v1/gen?access_token=tok123",
+            "https://api.example.com/v1/gen?secret=mysecret",
+            "https://api.example.com/v1/gen?q=sk-raw1234567890",
+        ] {
+            let res = validate_http_endpoint_url(bad_url, HttpEndpointPolicy::strict());
+            assert!(res.is_err(), "query credential URL must be rejected: {bad_url}");
+        }
+        assert!(
+            validate_http_endpoint_url(
+                "https://api.example.com/v1/gen?format=png&job_id=job-123",
+                HttpEndpointPolicy::strict()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_job_id_placeholder_in_scheme_or_authority() {
+        for bad_poll in [
+            "https://{job_id}.evil.example/status",
+            "https://api.example.com:{job_id}/status",
+            "{job_id}://api.example.com/status",
+        ] {
+            let cfg = sample_http_cfg("https://api.example.com/v1/submit", bad_poll);
+            assert!(
+                cfg.validate(HttpEndpointPolicy::strict()).is_err(),
+                "placeholder in scheme/authority must be rejected: {bad_poll}"
+            );
+        }
+        let good = sample_http_cfg(
+            "https://api.example.com/v1/submit",
+            "https://api.example.com/v1/jobs/{job_id}?format=json",
+        );
+        assert!(good.validate(HttpEndpointPolicy::strict()).is_ok());
+    }
+
+    #[test]
+    fn rejects_forbidden_http_framing_headers() {
+        for forbidden in ["Host", "host", "Content-Length", "Transfer-Encoding", "Connection"] {
+            let mut cfg = sample_http_cfg(
+                "https://api.example.com/v1/submit",
+                "https://api.example.com/v1/jobs/{job_id}",
+            );
+            cfg.submit
+                .headers
+                .insert(forbidden.to_string(), "override".to_string());
+            assert!(
+                cfg.validate(HttpEndpointPolicy::strict()).is_err(),
+                "framing header `{forbidden}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_secret_ref_in_subprocess_args_template() {
+        let cfg = SubprocessBackendConfig {
+            binary: "tool-bin".to_string(),
+            args_template: vec!["--api-key".to_string(), "${secret:MY_KEY}".to_string()],
+            env: BTreeMap::new(),
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            output_extension: Some("png".to_string()),
+        };
+        assert!(cfg.validate().is_err());
+    }
 }

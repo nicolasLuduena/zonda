@@ -644,7 +644,7 @@ impl ShellState {
             export_starts_pending: 0,
             providers_drawer: ProvidersDrawerState::new(),
             providers_key_edit: TextEdit::default(),
-            providers_value_edit: TextEdit::default(),
+            providers_value_edit: TextEdit::default().secure(),
             media_jobs: MediaJobsState::new(),
             next_untitled_index: 1,
             error_banner: None,
@@ -1891,7 +1891,10 @@ impl ShellState {
                     BridgeActionErrorKind::MediaJob => "media-jobs-action-failed",
                 };
                 let msg = self.catalog.lookup_args(key, &args);
-                if kind == BridgeActionErrorKind::Secrets {
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::Secrets | BridgeActionErrorKind::MediaJob
+                ) {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
                 }
@@ -3474,7 +3477,7 @@ impl ShellState {
 
     pub(crate) fn close_providers_drawer(&mut self) {
         self.providers_drawer.close();
-        self.providers_value_edit = TextEdit::default();
+        self.providers_value_edit = TextEdit::default().secure();
     }
 
     pub(crate) fn toggle_providers_drawer(&mut self) {
@@ -3490,7 +3493,7 @@ impl ShellState {
             .set_key_input(self.providers_key_edit.text.clone());
         self.providers_drawer
             .set_value_input(self.providers_value_edit.text.clone());
-        self.providers_value_edit = TextEdit::default();
+        self.providers_value_edit = TextEdit::default().secure();
         match self.providers_drawer.take_pending_secret() {
             Ok((key, value)) => {
                 self.providers_key_edit = TextEdit::default();
@@ -4300,6 +4303,9 @@ impl ShellState {
                 if self.active_mirror.is_some() {
                     self.toggle_safe_zones();
                 }
+            }
+            PaletteAction::OpenProviders => {
+                self.open_providers_drawer();
             }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();

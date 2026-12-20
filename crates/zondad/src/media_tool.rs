@@ -10,9 +10,10 @@ use tokio::process::Command;
 use zonda_doc::{
     DocError, INTERNALS_DIR_NAME, validate_no_traversal, verify_existing_child_within_root,
 };
-use zonda_plugin::MediaToolManifest;
+use zonda_plugin::{MediaToolBackend, MediaToolManifest};
 
 use crate::error::DaemonError;
+use crate::secrets::{UserSecretStore, redact_secrets_in_text};
 
 const CACHE_DIR_NAME: &str = "cache";
 const AUDIO_CACHE_DIR_NAME: &str = "audio";
@@ -157,7 +158,7 @@ pub(crate) fn allocate_temp_audio_wav_path(
     Ok(TempWavGuard { path: full_path })
 }
 
-fn ensure_checked_subdir(canonical_parent: &Path, child_name: &str) -> Result<PathBuf, DaemonError> {
+pub(crate) fn ensure_checked_subdir(canonical_parent: &Path, child_name: &str) -> Result<PathBuf, DaemonError> {
     match verify_existing_child_within_root(canonical_parent, child_name)? {
         Some(existing) => {
             if !existing.is_dir() {
@@ -219,6 +220,25 @@ pub async fn run_media_tool_subprocess(
     language: &str,
     model_path: Option<&Path>,
 ) -> Result<Vec<u8>, DaemonError> {
+    run_media_tool_subprocess_with_secrets(tool, audio_wav_path, language, model_path, None).await
+}
+
+pub(crate) async fn run_media_tool_subprocess_with_secrets(
+    tool: &MediaToolManifest,
+    audio_wav_path: &Path,
+    language: &str,
+    model_path: Option<&Path>,
+    secret_store: Option<&UserSecretStore>,
+) -> Result<Vec<u8>, DaemonError> {
+    let sub_cfg = match tool.effective_backend() {
+        MediaToolBackend::Subprocess(cfg) => cfg,
+        MediaToolBackend::HttpAsync(_) => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "synchronous transcription requires a Subprocess Media Tool; use start_media_job for HttpAsync backends",
+            });
+        }
+    };
+
     let uses_file = tool.uses_output_file();
     let output_allocation = if uses_file {
         Some(allocate_temp_output_prefix(audio_wav_path)?)
@@ -229,20 +249,35 @@ pub async fn run_media_tool_subprocess(
 
     let argv = tool.render_argv_with_output(audio_wav_path, language, model_path, output_prefix_ref)?;
     let tool_id = tool.id.clone();
-    let timeout_ms = tool.timeout_ms;
-    let max_output_bytes = tool.max_output_bytes;
+    let timeout_ms = sub_cfg.timeout_ms;
+    let max_output_bytes = sub_cfg.max_output_bytes;
 
-    let mut child = Command::new(&tool.binary)
-        .args(&argv)
+    let mut resolved_env: Vec<(String, String)> = Vec::with_capacity(sub_cfg.env.len());
+    let mut redactions: Vec<String> = Vec::new();
+    if !sub_cfg.env.is_empty() {
+        let empty_store = UserSecretStore::new();
+        let store = secret_store.unwrap_or(&empty_store);
+        let mut env_lookup = |name: &str| std::env::var(name).ok();
+        for (k, raw_val) in &sub_cfg.env {
+            let (resolved, secrets) = store.resolve_template_tracking(raw_val, &mut env_lookup)?;
+            redactions.extend(secrets);
+            resolved_env.push((k.clone(), resolved));
+        }
+    }
+
+    let mut cmd = Command::new(&sub_cfg.binary);
+    cmd.args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|source| DaemonError::Io {
-            path: PathBuf::from(&tool.binary),
-            source,
-        })?;
+        .kill_on_drop(true);
+    for (k, v) in &resolved_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|source| DaemonError::Io {
+        path: PathBuf::from(&sub_cfg.binary),
+        source,
+    })?;
 
     let mut stdout_pipe = child.stdout.take().ok_or_else(|| DaemonError::Transport {
         reason: format!("media tool `{tool_id}` stdout pipe unavailable"),
@@ -279,7 +314,7 @@ pub async fn run_media_tool_subprocess(
                 .read(&mut chunk)
                 .await
                 .map_err(|source| DaemonError::Io {
-                    path: PathBuf::from(&tool.binary),
+                    path: PathBuf::from(&sub_cfg.binary),
                     source,
                 })?;
             if n == 0 {
@@ -308,7 +343,7 @@ pub async fn run_media_tool_subprocess(
         match stdout_result {
             Ok(stdout_bytes) => {
                 let status = child.wait().await.map_err(|source| DaemonError::Io {
-                    path: PathBuf::from(&tool.binary),
+                    path: PathBuf::from(&sub_cfg.binary),
                     source,
                 })?;
                 Ok((stdout_bytes, status))
@@ -341,10 +376,11 @@ pub async fn run_media_tool_subprocess(
 
     let stderr_text = stderr_task.await.unwrap_or_default();
     if !status.success() {
+        let redacted_stderr = redact_secrets_in_text(&stderr_text, &redactions);
         return Err(DaemonError::MediaToolFailed {
             tool_id,
             exit_code: status.code(),
-            stderr: stderr_text,
+            stderr: redacted_stderr,
         });
     }
 

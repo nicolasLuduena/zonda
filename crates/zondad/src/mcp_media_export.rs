@@ -25,7 +25,8 @@ use zonda_proto::{Command, Transaction};
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
-use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess};
+use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess_with_secrets};
+use crate::secrets::UserSecretStore;
 use crate::protocol::{
     ConsolidateMediaResponse, ExportStartRequest, ImportMediaResponse, MediaStatusResponse,
     RelinkMediaResponse, TranscribeMediaResponse,
@@ -602,6 +603,14 @@ pub(crate) async fn transcribe_media_response(
             });
         }
     }
+    let effective_sub = match resolved_tool.tool.effective_backend() {
+        zonda_plugin::MediaToolBackend::Subprocess(cfg) => cfg,
+        zonda_plugin::MediaToolBackend::HttpAsync(_) => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "synchronous transcription requires a Subprocess Media Tool; use start_media_job for HttpAsync backends",
+            });
+        }
+    };
 
     let transcript_id = match options.transcript_id {
         Some(explicit) => {
@@ -691,11 +700,17 @@ pub(crate) async fn transcribe_media_response(
             .map_err(DaemonError::Media)?;
 
     // Execute external Whisper binary directly via OS argv (no shell), bounded timeout & stdout.
-    let stdout_bytes = run_media_tool_subprocess(
+    let secret_store = if effective_sub.env.is_empty() {
+        None
+    } else {
+        Some(UserSecretStore::load_from_config_dir(&cfg_dir)?)
+    };
+    let stdout_bytes = run_media_tool_subprocess_with_secrets(
         &resolved_tool.tool,
         temp_wav.path(),
         options.language,
         model_path.as_deref(),
+        secret_store.as_ref(),
     )
     .await?;
     drop(temp_wav);
@@ -703,7 +718,7 @@ pub(crate) async fn transcribe_media_response(
     // Parse bounded JSON output into exact `zonda-time` ticks.
     let transcript_doc = parse_whisper_output_bytes(
         &stdout_bytes,
-        resolved_tool.tool.max_output_bytes,
+        effective_sub.max_output_bytes,
         options.language,
         &transcript_id,
         options.media_id,

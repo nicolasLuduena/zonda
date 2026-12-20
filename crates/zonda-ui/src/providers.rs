@@ -161,13 +161,16 @@ impl ProvidersDrawerState {
     }
 
     /// Validates the pending secret name and value, returning `(key, SecretInput)` and clearing
-    /// internal input buffers on success, or returning a Fluent `.ftl` error key on failure.
+    /// internal input buffers on success (and always clearing the secret value buffer on error),
+    /// or returning a Fluent `.ftl` error key on failure.
     pub fn take_pending_secret(&mut self) -> Result<(String, SecretInput), &'static str> {
         let key = self.key_input.trim().to_string();
         if !is_valid_secret_key(&key) {
+            self.value_input.clear();
             return Err("providers-key-invalid-name");
         }
         if self.value_input.trim().is_empty() || self.value_input.contains('\0') {
+            self.value_input.clear();
             return Err("providers-key-empty-value");
         }
         let raw_value = std::mem::take(&mut self.value_input);
@@ -349,6 +352,7 @@ pub(crate) fn view_providers_drawer_with_overlays(
     let value_input = TextInput::new(&s.providers_value_edit)
         .label(key_value_label.clone())
         .placeholder(key_value_label.clone())
+        .secure()
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
         .height(30.0)
         .width(None)
@@ -561,4 +565,62 @@ pub(crate) fn view_providers_drawer_with_overlays(
         .child(drawer_panel);
 
     overlays.push(backdrop);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::{PALETTE_CMD_OPEN_PROVIDERS_ID, PaletteAction, build_palette_items};
+
+    #[test]
+    fn take_pending_secret_clears_value_input_even_on_validation_error() {
+        let mut drawer = ProvidersDrawerState::new();
+        drawer.set_key_input("bad key!".to_string());
+        drawer.set_value_input("raw-secret-must-not-linger".to_string());
+        assert_eq!(
+            drawer.take_pending_secret(),
+            Err("providers-key-invalid-name")
+        );
+        assert!(
+            drawer.masked_value_display().is_empty(),
+            "value_input must be cleared immediately when validation fails"
+        );
+    }
+
+    #[test]
+    fn command_palette_exposes_open_providers_in_en_and_es() {
+        let mut catalog = I18nCatalog::bundled().expect("bundled locales");
+        let en_items = build_palette_items(&catalog, None, &[], None);
+        let en_open = en_items
+            .iter()
+            .find(|i| i.id == PALETTE_CMD_OPEN_PROVIDERS_ID)
+            .expect("OpenProviders item in English palette");
+        assert_eq!(en_open.action, PaletteAction::OpenProviders);
+        assert_eq!(en_open.title, catalog.lookup("providers-open-button"));
+        assert!(!en_open.enabled, "offline palette disables daemon-backed Providers drawer");
+
+        let connected_reg = crate::daemon::CommandRegistryResponse {
+            schema_version: 1,
+            active_project: Some("/tmp/demo".to_string()),
+            commands: Vec::new(),
+            projects: Vec::new(),
+        };
+        let connected_en = build_palette_items(&catalog, Some(&connected_reg), &[], None);
+        let connected_open = connected_en
+            .iter()
+            .find(|i| i.id == PALETTE_CMD_OPEN_PROVIDERS_ID)
+            .expect("OpenProviders item when connected");
+        assert!(connected_open.enabled);
+
+        catalog.set_locale("es").expect("set es locale");
+        let es_items = build_palette_items(&catalog, Some(&connected_reg), &[], None);
+        let es_open = es_items
+            .iter()
+            .find(|i| i.id == PALETTE_CMD_OPEN_PROVIDERS_ID)
+            .expect("OpenProviders item in Spanish palette");
+        assert_eq!(es_open.action, PaletteAction::OpenProviders);
+        assert_eq!(es_open.title, catalog.lookup("providers-open-button"));
+        assert!(es_open.enabled);
+        assert_ne!(es_open.title, en_open.title);
+    }
 }
