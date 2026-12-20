@@ -40,4 +40,5 @@ pub mod timeline_cache;
 pub mod transcript;
 mod transcript_view;
 pub mod updater;
+pub(crate) mod updater_identity;
 pub mod viewport;
