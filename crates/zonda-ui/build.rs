@@ -3,7 +3,7 @@
 //! - Enables `cfg(zonda_embedded_setup_payload)` when `ZONDA_SETUP_PAYLOAD` points at a `.tar.zst`
 //!   bundle archive so `zonda-setup` embeds it as a single self-contained installer executable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(zonda_embedded_setup_payload)");
@@ -16,6 +16,34 @@ fn main() {
         "ZONDA_SETUP_PAYLOAD",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    // Embed the Windows application manifest (Common Controls v6 for TaskDialogIndirect and
+    // requestedExecutionLevel=asInvoker so `Zonda-Setup-*.exe` does not trigger UAC Installer
+    // Detection) into both Windows GUI binaries (`zonda-ui` and `zonda-setup`).
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "windows"
+        && target_env == "msvc"
+        && let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR")
+    {
+        let manifest = PathBuf::from(manifest_dir).join("windows.manifest");
+        if !manifest.is_file() {
+            println!(
+                "cargo:warning=missing Windows application manifest: {}",
+                manifest.display()
+            );
+            std::process::exit(1);
+        }
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        for bin in ["zonda-ui", "zonda-setup"] {
+            println!("cargo::rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
+            println!("cargo::rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
+            println!(
+                "cargo::rustc-link-arg-bin={bin}=/MANIFESTINPUT:{}",
+                manifest.display()
+            );
+        }
     }
 
     if let Ok(raw) = std::env::var("ZONDA_SETUP_PAYLOAD") {
