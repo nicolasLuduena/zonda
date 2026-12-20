@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zonda_proto::{TurnDiffSummary, TurnSnapshotLink};
 
 use crate::attachment::ChatAttachmentRecord;
 use crate::bounds::{
@@ -61,6 +62,10 @@ pub struct ChatTurn {
     pub started_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_link: Option<TurnSnapshotLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<TurnDiffSummary>,
 }
 
 /// Persisted per-thread composer preferences for model, effort, mode, and fallback permissions.

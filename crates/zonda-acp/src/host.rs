@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, SnapshotId, Transaction};
 
 use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
@@ -176,6 +176,8 @@ pub struct RenderFrameRequest {
     pub target: RenderFrameTarget,
     #[serde(default)]
     pub show_safe_zones: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<SnapshotId>,
 }
 
 /// Structured result returned by [`AgentHost::render_frame`] with canonical `.zonda/cache/qa/`
@@ -868,6 +870,10 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                         "type": "boolean",
                         "default": false,
                         "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
+                    },
+                    "snapshot_id": {
+                        "type": "string",
+                        "description": "Optional Time Travel Snapshot ID in `.zonda/history.db` to render read-only without mutating live project state."
                     }
                 },
                 "required": ["deliverable_id"],

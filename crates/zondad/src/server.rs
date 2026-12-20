@@ -17,7 +17,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
-use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
+use zonda_acp::{
+    AcpError, ActiveWorkspaceContext, AgentHost, ChatStore, RenderFrameRequest, RenderFrameResult,
+    RenderedSessionContext, SessionContextLimits, validate_thread_id,
+};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, ParseLimits,
     SmartMedia, inspect_missing_media, load_project_dir, load_project_dir_with_limits,
@@ -34,7 +37,10 @@ use zonda_plugin::{
     GlobalSkillsState, PluginError, PluginRegistry, ProjectSkillsExt, SkillStateScope,
     build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
 };
-use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
+use zonda_proto::{
+    Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction, TurnDiffSummary, TurnSnapshotLink,
+    compute_turn_diff_summary,
+};
 use zonda_render::{OffscreenGpu, RenderError};
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
@@ -48,7 +54,7 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
-use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
+use crate::mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH, handle_mcp};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
@@ -56,13 +62,15 @@ use crate::protocol::{
     ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
     ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
     ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
+    ChatThreadRefRequest, ChatThreadResponse, ChatTurnDiffRequest, ChatTurnDiffResponse,
+    ChatUndoTurnRequest, ConsolidateMediaRequest, ConsolidateMediaResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
     HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
     MediaStatusResponse, PluginReloadRequest,
     PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
+    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, RenderFrameHttpRequest,
+    ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
@@ -616,17 +624,38 @@ impl AppState {
         canonical_dir: &Path,
         thread_id: &str,
         turn_id: &str,
-    ) {
+        pre_turn_snapshot_id: Option<&str>,
+    ) -> Option<(TurnSnapshotLink, TurnDiffSummary)> {
         let raw = canonical_dir.to_string_lossy();
         let Ok((canon, session_lock)) = self.get_or_open_session(&raw).await else {
-            return;
+            return None;
         };
         let mut session = session_lock.lock().await;
         let _ = self.reload_session_and_notify(&canon, &mut session);
         let label = format!("AI turn {thread_id} ({turn_id}): post-turn");
-        let _ = session
+        let post_meta = session
             .engine
-            .create_auto_snapshot(Some(&label), now_rfc3339());
+            .create_auto_snapshot(Some(&label), now_rfc3339())
+            .ok()?;
+
+        let pre_id = pre_turn_snapshot_id?;
+        let loaded_pre = session.engine.load_snapshot(pre_id).ok()?;
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: loaded_pre.metadata.snapshot_id,
+            post_snapshot_id: post_meta.snapshot_id,
+            pre_revision: loaded_pre.metadata.revision,
+            post_revision: post_meta.revision,
+        };
+        if link.validate().is_err() {
+            return None;
+        }
+        let summary = compute_turn_diff_summary(
+            &loaded_pre.project,
+            &loaded_pre.copy_docs,
+            session.engine.project(),
+            session.engine.copy_docs(),
+        );
+        Some((link, summary))
     }
 }
 
@@ -765,6 +794,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         "/v1/projects/snapshots/restore",
                         post(handle_restore_time_travel_snapshot),
                     )
+                    .route("/v1/projects/render-frame", post(handle_render_frame))
                     .route("/v1/projects/tx", post(handle_tx))
                     .route("/v1/projects/transcript/doc", post(handle_get_transcript_doc))
                     .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
@@ -824,6 +854,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/agent-status", post(handle_chat_agent_status))
                     .route("/v1/chats/agent-install", post(handle_chat_agent_install))
                     .route("/v1/chats/permission", post(handle_chat_permission))
+                    .route("/v1/chats/turn-diff", post(handle_chat_turn_diff))
+                    .route("/v1/chats/undo-turn", post(handle_chat_undo_turn))
                     .route("/v1/exports/start", post(handle_export_start))
                     .route("/v1/exports/list", post(handle_export_list))
                     .route("/v1/exports/get", post(handle_export_get))
@@ -2338,13 +2370,19 @@ async fn handle_chat_prompt(
             .await?,
     );
     let hook_state = state.clone();
-    let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
-        let st = hook_state.clone();
-        Box::pin(async move {
-            st.capture_post_turn_snapshot(&proj_dir, &thread_id, &turn_id)
-                .await;
-        })
-    });
+    let post_turn_hook: PostTurnSnapshotCallback =
+        Arc::new(move |proj_dir, thread_id, turn_id, pre_snap_id| {
+            let st = hook_state.clone();
+            Box::pin(async move {
+                st.capture_post_turn_snapshot(
+                    &proj_dir,
+                    &thread_id,
+                    &turn_id,
+                    pre_snap_id.as_deref(),
+                )
+                .await
+            })
+        });
     let resp = state
         .chats
         .send_prompt_with_context_and_snapshot_hook(
@@ -2420,6 +2458,140 @@ async fn handle_chat_permission(
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
     let resp = state.chats.answer_permission(&canonical_dir, &req).await?;
     Ok(Json(resp))
+}
+
+async fn handle_render_frame(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<RenderFrameResult>, ApiError> {
+    let req: RenderFrameHttpRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let host = DaemonAgentHost::new(state);
+    let result = host
+        .render_frame(
+            &canonical_dir,
+            RenderFrameRequest {
+                deliverable_id: req.deliverable_id,
+                target: req.target,
+                show_safe_zones: req.show_safe_zones,
+                snapshot_id: req.snapshot_id,
+            },
+        )
+        .await
+        .map_err(DaemonError::Acp)?;
+    Ok(Json(result))
+}
+
+async fn handle_chat_turn_diff(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatTurnDiffResponse>, ApiError> {
+    let req: ChatTurnDiffRequest = read_bounded_body_json(body).await?;
+    let _ = validate_thread_id(&req.thread_id).map_err(DaemonError::Acp)?;
+    validate_identifier(&req.turn_id, "turn_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let store = ChatStore::new(&canonical_dir).map_err(DaemonError::Acp)?;
+    let thread = store
+        .load_thread(&req.thread_id)
+        .map_err(DaemonError::Acp)?;
+    let Some(turn) = thread.turns.into_iter().find(|t| t.turn_id == req.turn_id) else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostNotFound {
+            reason: format!(
+                "chat turn `{}` not found in thread `{}`",
+                req.turn_id, req.thread_id
+            ),
+        })));
+    };
+
+    let mut diff_summary = turn.diff_summary;
+    if diff_summary.is_none()
+        && let Some(link) = turn.snapshot_link.as_ref()
+        && link.validate().is_ok()
+    {
+        let session = session_lock.lock().await;
+        if let (Ok(before), Ok(after)) = (
+            session.engine.load_snapshot(&link.pre_snapshot_id),
+            session.engine.load_snapshot(&link.post_snapshot_id),
+        ) {
+            diff_summary = Some(compute_turn_diff_summary(
+                &before.project,
+                &before.copy_docs,
+                &after.project,
+                &after.copy_docs,
+            ));
+        }
+    }
+
+    Ok(Json(ChatTurnDiffResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        thread_id: req.thread_id,
+        turn_id: req.turn_id,
+        snapshot_link: turn.snapshot_link,
+        diff_summary,
+    }))
+}
+
+async fn handle_chat_undo_turn(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ChatUndoTurnRequest = read_bounded_body_json(body).await?;
+    let _ = validate_thread_id(&req.thread_id).map_err(DaemonError::Acp)?;
+    validate_identifier(&req.turn_id, "turn_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    if state.chats.has_active_turn_for_project(&canonical_dir).await {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
+    }
+
+    let store = ChatStore::new(&canonical_dir).map_err(DaemonError::Acp)?;
+    let thread = store
+        .load_thread(&req.thread_id)
+        .map_err(DaemonError::Acp)?;
+    let Some(turn) = thread.turns.into_iter().find(|t| t.turn_id == req.turn_id) else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostNotFound {
+            reason: format!(
+                "chat turn `{}` not found in thread `{}`",
+                req.turn_id, req.thread_id
+            ),
+        })));
+    };
+    let Some(link) = turn.snapshot_link else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostRejected {
+            reason: format!(
+                "chat turn `{}` has no pre-turn snapshot link to undo",
+                req.turn_id
+            ),
+        })));
+    };
+    link.validate()?;
+
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    if state.chats.has_active_turn_for_project(&canonical_dir).await {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
+    }
+
+    let diff = session.engine.restore_snapshot(&link.pre_snapshot_id)?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
 }
 
 async fn handle_export_start(
@@ -2590,6 +2762,7 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ChatSessionConfigUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::TurnReceiptUpdated { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. })
                             | (Some(_), WsServerMessage::SwitchProjectRequested { .. })
                             | (Some(_), WsServerMessage::ProjectsListUpdated) => true,

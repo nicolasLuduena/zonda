@@ -88,6 +88,15 @@ pub struct SnapshotMetadata {
     pub payload_sha256: String,
 }
 
+/// Immutable, validated payload read from `.zonda/history.db` without mutating live project state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedSnapshot {
+    pub metadata: SnapshotMetadata,
+    pub project: Project,
+    pub copy_docs: BTreeMap<String, String>,
+    pub transcript_docs: BTreeMap<String, TranscriptDocument>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotBundle {

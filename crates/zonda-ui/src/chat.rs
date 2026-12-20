@@ -15,6 +15,7 @@ use zonda_doc::{
     verify_existing_child_within_root,
 };
 use zonda_media::WakeupCallback;
+use zonda_proto::{TurnDiffSummary, TurnSnapshotLink};
 use zonda_render::decode_png_bytes;
 
 const CACHE_DIR_NAME: &str = "cache";
@@ -739,6 +740,10 @@ pub struct ChatTurn {
     pub started_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_link: Option<TurnSnapshotLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<TurnDiffSummary>,
 }
 
 /// Persisted project-scoped ACP chat thread stored under `<project>/.zonda/chats/<id>.json`.
@@ -2083,6 +2088,8 @@ impl ChatPaneState {
             error: None,
             started_at,
             completed_at: None,
+            snapshot_link: None,
+            diff_summary: None,
         });
         if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {
             summary.turn_count = thread.turns.len();
@@ -2160,6 +2167,35 @@ impl ChatPaneState {
         self.bump_revision();
     }
 
+    /// Attaches a persisted [`TurnSnapshotLink`] and [`TurnDiffSummary`] to an existing turn in
+    /// the active thread (for live Turn Receipt rendering right as a mutating turn finishes).
+    pub fn apply_turn_receipt(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: TurnDiffSummary,
+    ) -> bool {
+        let Some(thread) = self.active_thread.as_mut() else {
+            return false;
+        };
+        if thread.id != thread_id {
+            return false;
+        }
+        let Some(turn) = thread.turns.iter_mut().find(|t| t.turn_id == turn_id) else {
+            return false;
+        };
+        if turn.snapshot_link.as_ref() == Some(&snapshot_link)
+            && turn.diff_summary.as_ref() == Some(&diff_summary)
+        {
+            return false;
+        }
+        turn.snapshot_link = Some(snapshot_link);
+        turn.diff_summary = Some(diff_summary);
+        self.bump_revision();
+        true
+    }
+
     /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
     ///
     /// Returns `true` when state changed; ignores events for other threads or duplicate/stale
@@ -2228,6 +2264,8 @@ impl ChatPaneState {
                     error: None,
                     started_at: String::new(),
                     completed_at: None,
+                    snapshot_link: None,
+                    diff_summary: None,
                 });
                 match thread.turns.last_mut() {
                     Some(t) => t,
@@ -3225,6 +3263,8 @@ mod tests {
                 error: None,
                 started_at: String::new(),
                 completed_at: None,
+                snapshot_link: None,
+                diff_summary: None,
             },
             ChatTurn {
                 turn_id: "t2".to_string(),
@@ -3239,6 +3279,8 @@ mod tests {
                 error: None,
                 started_at: String::new(),
                 completed_at: None,
+                snapshot_link: None,
+                diff_summary: None,
             },
         ];
 

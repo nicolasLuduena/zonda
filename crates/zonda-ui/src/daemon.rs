@@ -30,8 +30,10 @@ use zonda_doc::{
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_proto::{
     CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
-    apply_audio_track_clips_delta, apply_track_clips_delta, apply_transcript_words_delta,
+    TurnDiffSummary, TurnSnapshotLink, apply_audio_track_clips_delta, apply_track_clips_delta,
+    apply_transcript_words_delta,
 };
+use zonda_render::decode_png_bytes;
 use zonda_time::Ticks;
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
@@ -742,6 +744,14 @@ pub enum WsEvent {
     },
     /// Daemon notified that the ProjectRegistry (`projects.json`) changed.
     ProjectsListUpdated,
+    /// Daemon notified that a completed mutating AI turn recorded its Turn Receipt.
+    TurnReceiptUpdated {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: Box<TurnDiffSummary>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -790,6 +800,13 @@ enum WsEventWire {
         project_dir: String,
     },
     ProjectsListUpdated {},
+    TurnReceiptUpdated {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: Box<TurnDiffSummary>,
+    },
 }
 
 impl<'de> Deserialize<'de> for WsEvent {
@@ -873,6 +890,19 @@ impl<'de> Deserialize<'de> for WsEvent {
                 Ok(Self::SwitchProjectRequested { project_dir })
             }
             WsEventWire::ProjectsListUpdated {} => Ok(Self::ProjectsListUpdated),
+            WsEventWire::TurnReceiptUpdated {
+                project_dir,
+                thread_id,
+                turn_id,
+                snapshot_link,
+                diff_summary,
+            } => Ok(Self::TurnReceiptUpdated {
+                project_dir,
+                thread_id,
+                turn_id,
+                snapshot_link,
+                diff_summary,
+            }),
         }
     }
 }
@@ -1097,6 +1127,38 @@ struct SnapshotCreateBody {
 struct SnapshotRestoreBody {
     project_dir: String,
     snapshot_id: String,
+}
+
+/// Target frame selector for snapshot-addressed `POST /v1/projects/render-frame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum SnapshotRenderTarget {
+    Page { page_index: usize },
+    Tick { ticks: i64 },
+}
+
+#[derive(Debug, Serialize)]
+struct RenderFrameHttpBody {
+    project_dir: String,
+    deliverable_id: String,
+    target: SnapshotRenderTarget,
+    show_safe_zones: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RenderFrameHttpResponse {
+    relative_path: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatUndoTurnBody {
+    project_dir: String,
+    thread_id: String,
+    turn_id: String,
 }
 
 /// Authenticated WebSocket stream receiving [`WsEvent`] frames from `zondad`.
@@ -1415,6 +1477,80 @@ impl DaemonConnection {
             snapshot_id: snapshot_id.to_string(),
         };
         self.request_json(Method::POST, "/v1/projects/snapshots/restore", &body)
+            .await
+    }
+
+    /// Renders a Deliverable Page or exact timed tick from an immutable `.zonda/history.db`
+    /// snapshot read-only (`POST /v1/projects/render-frame`), returning `(width, height, rgba)`.
+    pub async fn render_snapshot_frame_rgba(
+        &self,
+        project_dir: &Path,
+        deliverable_id: &str,
+        target: SnapshotRenderTarget,
+        snapshot_id: &str,
+    ) -> Result<(u32, u32, Vec<u8>), DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(err_key) = crate::time_travel::snapshot_id_error_key(snapshot_id) {
+            return Err(DaemonError::MirrorApply {
+                reason: err_key.to_string(),
+            });
+        }
+        let body = RenderFrameHttpBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            deliverable_id: deliverable_id.to_string(),
+            target,
+            show_safe_zones: false,
+            snapshot_id: Some(snapshot_id.to_string()),
+        };
+        let resp: RenderFrameHttpResponse = self
+            .request_json(Method::POST, "/v1/projects/render-frame", &body)
+            .await?;
+        let preview_ref = crate::chat::RenderFramePreviewRef {
+            relative_path: Some(resp.relative_path),
+            output_path: None,
+            deliverable_id: Some(deliverable_id.to_string()),
+            composition_id: None,
+            width: Some(resp.width),
+            height: Some(resp.height),
+            mime_type: Some("image/png".to_string()),
+            sha256: None,
+        };
+        let safe_path = crate::chat::resolve_safe_preview_path(project_dir, &preview_ref)
+            .map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+        let png_bytes = read_bounded_file(
+            &safe_path,
+            ParseLimits {
+                max_bytes: 16 * 1024 * 1024,
+                max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
+            },
+        )?;
+        let decoded = decode_png_bytes(&png_bytes).map_err(|err| DaemonError::MirrorApply {
+            reason: err.to_string(),
+        })?;
+        let (w, h) = (
+            decoded.width.max(resp.width.min(decoded.width)),
+            decoded.height.max(resp.height.min(decoded.height)),
+        );
+        Ok((w, h, decoded.pixels))
+    }
+
+    /// Atomically undoes a mutating chat turn back to its pre-turn snapshot
+    /// (`POST /v1/chats/undo-turn`).
+    pub async fn undo_chat_turn(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<TxResult, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ChatUndoTurnBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/chats/undo-turn", &body)
             .await
     }
 
@@ -2519,7 +2655,8 @@ impl ReadOnlyMirror {
             | WsEvent::ChatSessionConfigUpdated { .. }
             | WsEvent::ExportJobEvent { .. }
             | WsEvent::SwitchProjectRequested { .. }
-            | WsEvent::ProjectsListUpdated => Ok(None),
+            | WsEvent::ProjectsListUpdated
+            | WsEvent::TurnReceiptUpdated { .. } => Ok(None),
             WsEvent::Diff {
                 project_dir,
                 base_revision,
@@ -4529,6 +4666,16 @@ pub enum BridgeCommand {
     RestoreSnapshot {
         snapshot_id: String,
     },
+    RenderSnapshotFrame {
+        snapshot_id: String,
+        deliverable_id: String,
+        target: SnapshotRenderTarget,
+    },
+    UndoChatTurn {
+        thread_id: String,
+        turn_id: String,
+        pre_revision: u64,
+    },
     StartExportJob {
         deliverable_id: String,
         format: ExportFormat,
@@ -4713,6 +4860,33 @@ pub enum BridgeEvent {
         sequence: u64,
         event: ChatAgentEvent,
     },
+    ChatTurnReceiptUpdated {
+        project_dir: PathBuf,
+        thread_id: String,
+        turn_id: String,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: Box<TurnDiffSummary>,
+    },
+    SnapshotFrameRendered {
+        project_dir: PathBuf,
+        snapshot_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    SnapshotFrameRenderFailed {
+        project_dir: PathBuf,
+        snapshot_id: String,
+        reason: String,
+    },
+    ChatTurnUndone {
+        mirror: ReadOnlyMirror,
+        ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
+        thread_id: String,
+        turn_id: String,
+        restored_revision: u64,
+    },
     /// An agent is waiting for the person to allow or deny a tool call.
     ChatPermissionRequested {
         project_dir: PathBuf,
@@ -4790,6 +4964,7 @@ pub enum BridgeActionErrorKind {
     FetchSnapshots,
     CreateSnapshot,
     RestoreSnapshot,
+    UndoChatTurn,
     ExportJob,
     Chat,
     ChatConfig,
@@ -5151,6 +5326,25 @@ impl DaemonBridge {
                                             },
                                         );
                                     }
+                                    Some(Ok(WsEvent::TurnReceiptUpdated {
+                                        project_dir,
+                                        thread_id,
+                                        turn_id,
+                                        snapshot_link,
+                                        diff_summary,
+                                    })) => {
+                                        push_event(
+                                            &inbox_bg,
+                                            &waker_bg,
+                                            BridgeEvent::ChatTurnReceiptUpdated {
+                                                project_dir: PathBuf::from(project_dir),
+                                                thread_id,
+                                                turn_id,
+                                                snapshot_link,
+                                                diff_summary,
+                                            },
+                                        );
+                                    }
                                     Some(Ok(WsEvent::SwitchProjectRequested { project_dir })) => {
                                         recent_local_tx_echoes.clear();
                                         let target_path = PathBuf::from(project_dir);
@@ -5502,7 +5696,8 @@ fn ws_event_touches_media(ev: &WsEvent) -> bool {
         | WsEvent::ChatSessionConfigUpdated { .. }
         | WsEvent::ExportJobEvent { .. }
         | WsEvent::SwitchProjectRequested { .. }
-        | WsEvent::ProjectsListUpdated => false,
+        | WsEvent::ProjectsListUpdated
+        | WsEvent::TurnReceiptUpdated { .. } => false,
     }
 }
 
@@ -6181,6 +6376,115 @@ async fn handle_bridge_command(
                     conn,
                     ws_stream,
                     BridgeActionErrorKind::RestoreSnapshot,
+                    err,
+                ),
+            }
+        }
+        BridgeCommand::RenderSnapshotFrame {
+            snapshot_id,
+            deliverable_id,
+            target,
+        } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::SnapshotFrameRenderFailed {
+                        project_dir: PathBuf::new(),
+                        snapshot_id,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .render_snapshot_frame_rgba(&project_dir, &deliverable_id, target, &snapshot_id)
+                .await
+            {
+                Ok((width, height, rgba)) => (
+                    BridgeEvent::SnapshotFrameRendered {
+                        project_dir,
+                        snapshot_id,
+                        width,
+                        height,
+                        rgba,
+                    },
+                    None,
+                ),
+                Err(err) => (
+                    BridgeEvent::SnapshotFrameRenderFailed {
+                        project_dir,
+                        snapshot_id,
+                        reason: err.to_string(),
+                    },
+                    None,
+                ),
+            }
+        }
+        BridgeCommand::UndoChatTurn {
+            thread_id,
+            turn_id,
+            pre_revision,
+        } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::UndoChatTurn,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.undo_chat_turn(&project_dir, &thread_id, &turn_id).await {
+                Ok(tx) => {
+                    let mut synced_mirror =
+                        match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
+                            Ok(fresh) => fresh,
+                            Err(baseline_err) => {
+                                return bridge_action_error(
+                                    conn,
+                                    ws_stream,
+                                    BridgeActionErrorKind::UndoChatTurn,
+                                    baseline_err,
+                                );
+                            }
+                        };
+                    if diff_touches_media(&tx.diff.ops)
+                        && let Ok(status) = c.media_status(&project_dir).await
+                    {
+                        synced_mirror.set_missing_media(status.missing_media.clone());
+                        if let Some(m) = active_mirror.as_mut() {
+                            m.set_missing_media(status.missing_media);
+                        }
+                    }
+                    record_local_tx_echo(
+                        recent_local_tx_echoes,
+                        (project_dir.clone(), tx.base_revision, tx.revision),
+                    );
+                    let command_registry = c
+                        .list_commands(Some(&project_dir), Some(&paths.config_dir))
+                        .await
+                        .ok();
+                    (
+                        BridgeEvent::ChatTurnUndone {
+                            mirror: synced_mirror,
+                            ws_live: ws_stream.is_some(),
+                            command_registry,
+                            thread_id,
+                            turn_id,
+                            restored_revision: pre_revision,
+                        },
+                        None,
+                    )
+                }
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::UndoChatTurn,
                     err,
                 ),
             }

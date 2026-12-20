@@ -45,7 +45,8 @@ use zonda_plugin::{
     MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, SafeZoneGuides,
     ShaderFilterTarget, read_applied_platform_preset,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_engine::EngineError;
+use zonda_proto::{DocumentDiff, Transaction, validate_snapshot_id};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
     YuvColorSpace, encode_png_bytes, yuv_layer_cache_key,
@@ -940,7 +941,23 @@ impl AgentHost for DaemonAgentHost {
             self.state
                 .reload_session_and_notify(&canonical_dir, &mut session)
                 .map_err(map_daemon_error)?;
-            let project = session.engine.project().clone();
+            let project = if let Some(raw_snap_id) = request.snapshot_id.as_deref() {
+                let valid_id =
+                    validate_snapshot_id(raw_snap_id).map_err(|err| AcpError::HostRejected {
+                        reason: err.to_string(),
+                    })?;
+                let loaded = session.engine.load_snapshot(valid_id).map_err(|err| match err {
+                    EngineError::SnapshotNotFound { snapshot_id } => AcpError::HostNotFound {
+                        reason: format!("snapshot `{snapshot_id}` not found"),
+                    },
+                    other => AcpError::HostRejected {
+                        reason: other.to_string(),
+                    },
+                })?;
+                loaded.project
+            } else {
+                session.engine.project().clone()
+            };
             drop(session);
 
             let Some(deliverable) = project.deliverables.get(&request.deliverable_id) else {
@@ -1862,16 +1879,19 @@ async fn dispatch_mcp_tool_call(
                     "page_index",
                     "ticks",
                     "show_safe_zones",
+                    "snapshot_id",
                 ],
             )?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
             let target = parse_render_frame_target(&args_obj)?;
             let show_safe_zones = optional_bool_arg(&args_obj, "show_safe_zones")?.unwrap_or(false);
+            let snapshot_id = optional_str_arg(&args_obj, "snapshot_id")?.map(ToOwned::to_owned);
             let req = RenderFrameRequest {
                 deliverable_id,
                 target,
                 show_safe_zones,
+                snapshot_id,
             };
             host.render_frame(&project_dir, req)
                 .await

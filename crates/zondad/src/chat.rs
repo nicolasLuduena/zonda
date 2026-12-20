@@ -13,8 +13,8 @@ use zonda_acp::{
     ChatThreadPreferences, ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES,
     FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, PermissionDecision, PermissionOptionKind,
     PermissionRequest, PromptContentBlock, RenderedSessionContext, SessionConfigCategory,
-    SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnItem,
-    TurnSnapshotContext, TurnStatus,
+    SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnDiffSummary, TurnItem,
+    TurnSnapshotContext, TurnSnapshotLink, TurnStatus,
     build_zonda_mcp_server_config, encode_attachment_from_path, encode_text_attachment,
     estimate_file_attachment_wire_bytes, estimate_text_attachment_wire_bytes, generate_thread_id,
     install_managed_agent, managed_agent_package, path_to_file_uri, validate_thread_id,
@@ -41,9 +41,17 @@ const CLOSE_TASK_GRACE: Duration = Duration::from_secs(2);
 const MAX_STEPS_PER_TURN: usize = 512;
 
 /// Async callback invoked by [`ChatManager`] upon completion of a mutating AI turn to capture
-/// the automatic post-turn `.zonda/history.db` Time Travel Snapshot.
+/// the automatic post-turn `.zonda/history.db` Time Travel Snapshot and compute its structured
+/// [`TurnSnapshotLink`] and [`TurnDiffSummary`].
 pub(crate) type PostTurnSnapshotCallback = Arc<
-    dyn Fn(PathBuf, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+    dyn Fn(
+            PathBuf,
+            String,
+            String,
+            Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Option<(TurnSnapshotLink, TurnDiffSummary)>> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Resolved attachment source ready to be capability-gated and encoded into ACP prompt blocks.
@@ -800,6 +808,8 @@ impl ChatManager {
             error: None,
             started_at,
             completed_at: None,
+            snapshot_link: None,
+            diff_summary: None,
         };
 
         let saved_bytes = {
@@ -1084,6 +1094,27 @@ impl ChatManager {
             thread_id: thread_id.to_string(),
             closed: false,
         })
+    }
+
+    /// Returns true if any chat thread for `canonical_project` has an active in-flight turn.
+    pub async fn has_active_turn_for_project(&self, canonical_project: &Path) -> bool {
+        let runtimes: Vec<Arc<ActiveThreadRuntime>> = {
+            let map = self.threads.lock().await;
+            map.iter()
+                .filter(|((proj, _), _)| proj == canonical_project)
+                .map(|(_, runtime)| Arc::clone(runtime))
+                .collect()
+        };
+        for runtime in runtimes {
+            let has_in_flight = {
+                let guard = runtime.in_flight.lock().await;
+                guard.as_ref().is_some_and(|t| !t.task.is_finished())
+            };
+            if has_in_flight {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns true if any chat thread for `canonical_project` has an active in-flight turn or a
@@ -1961,6 +1992,32 @@ async fn drive_turn_stream(
         drop_session = true;
     }
 
+    // If this AI turn performed at least one mutation via Zonda MCP, capture an automatic
+    // post-turn Time Travel Snapshot in `.zonda/history.db` and compute its structured
+    // TurnSnapshotLink + TurnDiffSummary BEFORE persisting the completed turn and broadcasting
+    // the terminal WebSocket event so durable `.zonda/chats/` state includes the Turn Receipt.
+    let mutation_info = {
+        let mut mut_guard = runtime.turn_mutation.lock().await;
+        if mut_guard.as_ref().is_some_and(|m| m.turn_id == turn_id) {
+            mut_guard
+                .take()
+                .filter(|m| m.mutation_count > 0)
+                .map(|m| m.pre_turn_snapshot_id)
+        } else {
+            None
+        }
+    };
+    let mut turn_receipt: Option<(TurnSnapshotLink, TurnDiffSummary)> = None;
+    if let Some(pre_snap_id) = mutation_info
+        && let Some(hook) = post_turn_snapshot
+        && let Some((link, summary)) =
+            hook(canonical_project.clone(), thread_id.clone(), turn_id.clone(), pre_snap_id).await
+    {
+        turn.snapshot_link = Some(link.clone());
+        turn.diff_summary = Some(summary.clone());
+        turn_receipt = Some((link, summary));
+    }
+
     // Persist the completed/cancelled/failed turn atomically BEFORE broadcasting the terminal
     // WebSocket event so subscribers observe durable `.zonda/chats/` state immediately.
     // Never silently drop a save error: fall back to a compact truncated Failed turn so the
@@ -2034,29 +2091,22 @@ async fn drive_turn_stream(
         }
     }
 
-    // If this AI turn performed at least one mutation via Zonda MCP, capture an automatic
-    // post-turn Time Travel Snapshot in `.zonda/history.db` BEFORE clearing in-flight state
-    // and broadcasting the terminal WebSocket event.
-    let had_mutations = {
-        let mut mut_guard = runtime.turn_mutation.lock().await;
-        if mut_guard.as_ref().is_some_and(|m| m.turn_id == turn_id) {
-            mut_guard
-                .take()
-                .is_some_and(|m| m.mutation_count > 0)
-        } else {
-            false
-        }
-    };
-    if had_mutations && let Some(hook) = post_turn_snapshot {
-        hook(canonical_project, thread_id.clone(), turn_id.clone()).await;
-    }
-
     // Clear in-flight state BEFORE sending terminal WS frame so immediate follow-up turns succeed.
     {
         let mut guard = runtime.in_flight.lock().await;
         if guard.as_ref().is_some_and(|t| t.turn_id == turn_id) {
             *guard = None;
         }
+    }
+
+    if let Some((snapshot_link, diff_summary)) = turn_receipt {
+        let _ = ws_tx.send(WsServerMessage::TurnReceiptUpdated {
+            project_dir: project_dir.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            snapshot_link,
+            diff_summary: Box::new(diff_summary),
+        });
     }
 
     if let Some(final_ev) = terminal_event {

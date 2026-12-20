@@ -17,7 +17,7 @@ use crate::history::{
     PersistedHistory, PersistedHistoryRef, estimated_undo_entry_json_bytes, load_history_file,
     save_history_file, verify_history_write_target,
 };
-use crate::snapshots::{SnapshotKind, SnapshotMetadata, SnapshotStore};
+use crate::snapshots::{LoadedSnapshot, SnapshotKind, SnapshotMetadata, SnapshotStore};
 
 /// Disk-backed transactional engine over a local Zonda Project folder.
 ///
@@ -246,6 +246,19 @@ impl ProjectEngine {
     /// Returns metadata for a single Time Travel Snapshot by ID.
     pub fn get_snapshot(&self, snapshot_id: &str) -> Result<SnapshotMetadata, EngineError> {
         SnapshotStore::get_snapshot(&self.project_dir, snapshot_id)
+    }
+
+    /// Loads, verifies, decompresses, and validates a Time Travel Snapshot read-only from
+    /// `.zonda/history.db` without altering `zonda.json`, active revision, or undo/redo stacks.
+    pub fn load_snapshot(&self, snapshot_id: &str) -> Result<LoadedSnapshot, EngineError> {
+        let (metadata, project, copy_docs, transcript_docs) =
+            SnapshotStore::load_snapshot(&self.project_dir, snapshot_id, self.limits)?;
+        Ok(LoadedSnapshot {
+            metadata,
+            project,
+            copy_docs,
+            transcript_docs,
+        })
     }
 
     /// Restores a Time Travel Snapshot as a single atomic, undoable [`Transaction`].

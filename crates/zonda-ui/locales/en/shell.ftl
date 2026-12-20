@@ -738,3 +738,43 @@ inspector-tx-text-font-size = Update text font size
 inspector-tx-clip-opacity = Update clip opacity
 viewport-zoom-reset = Reset
 viewport-zoom-reset-tooltip = Reset canvas zoom and pan to fit (Mod+0)
+
+# B3 Before/After Turn Diff & 1-Click Turn Undo
+turn-receipt-rev = Rev { $from } → { $to }
+turn-receipt-compare = Compare
+turn-receipt-compare-active = Comparing
+turn-receipt-compare-tooltip = Compare before and after in the viewport
+turn-receipt-undo = Undo turn
+turn-receipt-undo-tooltip = Restore the project to the snapshot captured before this turn
+turn-receipt-summary-deliverables = { $count ->
+    [one] 1 deliverable
+   *[other] { $count } deliverables
+}
+turn-receipt-summary-layers = { $count ->
+    [one] 1 layer
+   *[other] { $count } layers
+}
+turn-receipt-summary-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+turn-receipt-summary-variables = { $count ->
+    [one] 1 variable
+   *[other] { $count } variables
+}
+turn-receipt-summary-copy-docs = { $count ->
+    [one] 1 copy doc
+   *[other] { $count } copy docs
+}
+turn-receipt-summary-generic = Project updated
+turn-receipt-undo-success = Undid turn and restored Rev { $rev }
+turn-receipt-undo-failed = Could not undo turn: { $reason }
+turn-receipt-err-no-snapshot = This turn has no pre-turn snapshot to restore.
+viewport-compare-before = Before
+viewport-compare-after = After
+viewport-compare-split = Split
+viewport-compare-toggle-btn = Before / After
+viewport-compare-toggle-tooltip = Cycle Split, Before, and After comparison views (B)
+viewport-compare-exit-btn = Exit compare
+viewport-compare-loading = Rendering pre-turn snapshot…
+viewport-compare-error = Could not render pre-turn snapshot: { $reason }

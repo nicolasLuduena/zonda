@@ -92,3 +92,4 @@ pub use store::{
     CHAT_SCHEMA_VERSION, CHATS_DIR_NAME, ChatStore, ChatThread, ChatThreadPreferences,
     ChatThreadSummary, ChatTurn, ToolCallRecord, generate_thread_id, validate_thread_id,
 };
+pub use zonda_proto::{EntityDiffIds, SnapshotId, TurnDiffSummary, TurnSnapshotLink};

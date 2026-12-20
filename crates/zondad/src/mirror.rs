@@ -165,7 +165,8 @@ impl DocumentMirror {
             | WsServerMessage::ChatSessionConfigUpdated { .. }
             | WsServerMessage::ExportJobEvent { .. }
             | WsServerMessage::SwitchProjectRequested { .. }
-            | WsServerMessage::ProjectsListUpdated => Ok(None),
+            | WsServerMessage::ProjectsListUpdated
+            | WsServerMessage::TurnReceiptUpdated { .. } => Ok(None),
             WsServerMessage::Diff {
                 project_dir,
                 base_revision,

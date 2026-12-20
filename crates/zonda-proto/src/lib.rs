@@ -14,6 +14,7 @@ mod diff;
 mod error;
 mod schema;
 mod transcript_delta;
+mod turn_diff;
 
 pub use bounds::{
     DEFAULT_MAX_COMMANDS_PER_TX, DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH,
@@ -34,4 +35,8 @@ pub use transcript_delta::{
     TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,
     apply_transcript_words_delta, collapse_tick_across_removed_ranges,
     expand_tick_across_removed_ranges,
+};
+pub use turn_diff::{
+    EntityDiffIds, MAX_SNAPSHOT_ID_BYTES, SnapshotId, TurnDiffSummary, TurnSnapshotLink,
+    compute_turn_diff_summary, validate_snapshot_id,
 };
