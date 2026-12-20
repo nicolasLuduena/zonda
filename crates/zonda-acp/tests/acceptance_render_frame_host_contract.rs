@@ -123,6 +123,7 @@ async fn agent_host_render_frame_supports_static_page_and_timed_tick_targets() {
         deliverable_id: "deliv-static".to_string(),
         target: RenderFrameTarget::Page { page_index: 1 },
         show_safe_zones: true,
+        snapshot_id: None,
     };
     let page_res = host
         .render_frame(project_dir, page_req)
@@ -138,6 +139,7 @@ async fn agent_host_render_frame_supports_static_page_and_timed_tick_targets() {
         deliverable_id: "deliv-video".to_string(),
         target: RenderFrameTarget::Tick { ticks: 352_800_000 },
         show_safe_zones: false,
+        snapshot_id: None,
     };
     let tick_res = host
         .render_frame(project_dir, tick_req)

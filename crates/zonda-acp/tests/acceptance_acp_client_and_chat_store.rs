@@ -338,6 +338,8 @@ fn chat_store_persists_atomically_and_rejects_traversal_symlinks_and_oversize() 
         error: None,
         started_at: "2026-12-15T10:00:01Z".to_string(),
         completed_at: Some("2026-12-15T10:00:02Z".to_string()),
+        snapshot_link: None,
+        diff_summary: None,
     });
 
     let saved_path = store.save_thread(&thread).expect("save chat thread");
