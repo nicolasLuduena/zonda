@@ -1,10 +1,15 @@
 name: Setup Zonda CI Environment
 description: >-
   Provisions Rust 1.99.1 (matching rust-toolchain.toml), mold fast linker,
-  lean Cargo CI build flags, Cargo caching, pinned and cached FFmpeg 9.1 SDK,
-  libclang, pkg-config, and Mesa lavapipe software Vulkan ICD.
+  lean Cargo CI build flags, Cargo caching, pinned and cached cargo-nextest,
+  pinned and cached FFmpeg 9.1 SDK, libclang, pkg-config, and Mesa lavapipe
+  software Vulkan ICD with shader caching.
 
 inputs:
+  install-rust:
+    description: Install Rust toolchain, libclang, pkg-config, mold, and Cargo cache (set false for runtime-only nextest shards)
+    required: false
+    default: "true"
   rust-version:
     description: Expected Rust toolchain channel matching rust-toolchain.toml
     required: false
@@ -16,11 +21,23 @@ inputs:
   cache-key:
     description: Shared key suffix for Swatinem/rust-cache isolation across jobs
     required: false
-    default: "check-and-test-v2"
+    default: "check-and-test-v3"
   dev-debuginfo:
     description: CARGO_PROFILE_DEV_DEBUG setting for dev/test profiles (0 cuts DWARF link and cache overhead)
     required: false
     default: "0"
+  nextest-version:
+    description: Pinned cargo-nextest release version
+    required: false
+    default: "0.9.154"
+  nextest-archive:
+    description: Pinned cargo-nextest Linux x86_64 archive filename
+    required: false
+    default: "cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+  nextest-sha256:
+    description: Expected SHA-256 digest of the pinned cargo-nextest archive
+    required: false
+    default: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
   ffmpeg-release-tag:
     description: Pinned FFmpeg-Builds release tag (end-of-month immutable build)
     required: false
@@ -34,7 +51,7 @@ inputs:
     required: false
     default: "85073619134aceab23f39b27e60fc7fed27a59e15b40ad12555b172bf4b595a5"
   run-smoke-checks:
-    description: Run toolchain, FFmpeg 9.x, libclang, mold, and lavapipe smoke checks
+    description: Run toolchain, cargo-nextest, FFmpeg 9.x, libclang, mold, and lavapipe smoke checks
     required: false
     default: "true"
 
@@ -42,6 +59,7 @@ runs:
   using: composite
   steps:
     - name: Verify rust-toolchain.toml matches pinned Rust channel
+      if: inputs.install-rust == 'true'
       shell: bash
       env:
         EXPECTED_RUST_VERSION: ${{ inputs.rust-version }}
@@ -58,32 +76,51 @@ runs:
         fi
 
     - name: Install Rust toolchain
+      if: inputs.install-rust == 'true'
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       with:
         toolchain: ${{ inputs.rust-version }}
         components: ${{ inputs.rust-components }}
 
-    - name: Install libclang, pkg-config, mold, and Mesa lavapipe Vulkan ICD
+    - name: Install Mesa lavapipe Vulkan ICD and build dependencies
       shell: bash
       env:
+        INSTALL_RUST: ${{ inputs.install-rust }}
         DEV_DEBUGINFO: ${{ inputs.dev-debuginfo }}
       run: |
         set -euo pipefail
         sudo apt-get update -o Acquire::Retries=3
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-          pkg-config \
-          libclang-dev \
-          libvulkan1 \
-          mesa-vulkan-drivers \
-          vulkan-tools \
-          mold
+        if [ "$INSTALL_RUST" = "true" ]; then
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            pkg-config \
+            libclang-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            vulkan-tools \
+            mold
 
-        LIBCLANG_FILE="$(find /usr/lib/llvm-* /usr/lib/x86_64-linux-gnu -maxdepth 3 \( -name 'libclang.so' -o -name 'libclang-*.so' \) 2>/dev/null | head -n 1 || true)"
-        if [ -z "$LIBCLANG_FILE" ] || [ ! -e "$LIBCLANG_FILE" ]; then
-          echo "ERROR: libclang shared library not found after installing libclang-dev" >&2
-          exit 1
+          LIBCLANG_FILE="$(find /usr/lib/llvm-* /usr/lib/x86_64-linux-gnu -maxdepth 3 \( -name 'libclang.so' -o -name 'libclang-*.so' \) 2>/dev/null | head -n 1 || true)"
+          if [ -z "$LIBCLANG_FILE" ] || [ ! -e "$LIBCLANG_FILE" ]; then
+            echo "ERROR: libclang shared library not found after installing libclang-dev" >&2
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
+
+          # Configure lean CI Cargo build flags before rust-cache so the cache key
+          # reflects the exact linker and debuginfo settings.
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          if [ -n "$DEV_DEBUGINFO" ]; then
+            echo "CARGO_PROFILE_DEV_DEBUG=${DEV_DEBUGINFO}" >> "$GITHUB_ENV"
+          fi
+          if command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+        else
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            vulkan-tools
         fi
-        echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
 
         LVP_ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' 2>/dev/null | sort | head -n 1 || true)"
         if [ -z "$LVP_ICD" ] || [ ! -f "$LVP_ICD" ]; then
@@ -94,20 +131,55 @@ runs:
         echo "VK_ICD_FILENAMES=${LVP_ICD}" >> "$GITHUB_ENV"
         echo "VK_DRIVER_FILES=${LVP_ICD}" >> "$GITHUB_ENV"
 
-        # Configure lean CI Cargo build flags before rust-cache so the cache key
-        # reflects the exact linker and debuginfo settings.
-        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-        if [ -n "$DEV_DEBUGINFO" ]; then
-          echo "CARGO_PROFILE_DEV_DEBUG=${DEV_DEBUGINFO}" >> "$GITHUB_ENV"
-        fi
-        if command -v mold >/dev/null 2>&1; then
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-        fi
+        MESA_CACHE_DIR="${RUNNER_TEMP}/mesa-shader-cache"
+        mkdir -p "$MESA_CACHE_DIR"
+        echo "MESA_SHADER_CACHE_DIR=${MESA_CACHE_DIR}" >> "$GITHUB_ENV"
 
     - name: Cache Cargo dependencies and build artifacts
+      if: inputs.install-rust == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache-key }}
+
+    - name: Cache Mesa lavapipe shader cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/mesa-shader-cache
+        key: mesa-shader-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/zonda-render/src/**/*.wgsl') }}
+        restore-keys: |
+          mesa-shader-cache-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Cache pinned cargo-nextest
+      id: cache-nextest
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.local/share/zonda-ci/cargo-nextest-${{ inputs.nextest-version }}
+        key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ inputs.nextest-version }}-${{ inputs.nextest-sha256 }}
+
+    - name: Provision pinned cargo-nextest
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.cache-nextest.outputs.cache-hit }}
+        NEXTEST_VERSION: ${{ inputs.nextest-version }}
+        NEXTEST_ARCHIVE: ${{ inputs.nextest-archive }}
+        NEXTEST_SHA256: ${{ inputs.nextest-sha256 }}
+      run: |
+        set -euo pipefail
+        NEXTEST_DIR="${HOME}/.local/share/zonda-ci/cargo-nextest-${NEXTEST_VERSION}"
+
+        if [ "$CACHE_HIT" != "true" ] || [ ! -x "${NEXTEST_DIR}/cargo-nextest" ]; then
+          ARCHIVE_PATH="${RUNNER_TEMP}/${NEXTEST_ARCHIVE}"
+          URL="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${NEXTEST_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$URL" -o "$ARCHIVE_PATH"
+          printf '%s  %s\n' "$NEXTEST_SHA256" "$ARCHIVE_PATH" | sha256sum -c -
+          rm -rf "$NEXTEST_DIR"
+          mkdir -p "$NEXTEST_DIR"
+          tar -xzf "$ARCHIVE_PATH" -C "$NEXTEST_DIR"
+          chmod +x "${NEXTEST_DIR}/cargo-nextest"
+          rm -f "$ARCHIVE_PATH"
+        fi
+
+        echo "${NEXTEST_DIR}" >> "$GITHUB_PATH"
 
     - name: Cache pinned FFmpeg 9.x SDK
       id: cache-ffmpeg
@@ -151,7 +223,7 @@ runs:
         fi
         echo "${FFMPEG_DIR}/bin" >> "$GITHUB_PATH"
 
-    - name: Smoke-check Rust 1.99.1, mold, FFmpeg 9.x, libclang, and lavapipe Vulkan
+    - name: Smoke-check Rust 1.99.1, mold, cargo-nextest, FFmpeg 9.x, libclang, and lavapipe Vulkan
       if: inputs.run-smoke-checks == 'true'
       shell: bash
       env:
@@ -165,6 +237,7 @@ runs:
         echo "$RUSTC_VER" | grep -Fq "rustc ${EXPECTED_RUST_VERSION} "
         cargo clippy --version
         mold --version
+        cargo-nextest nextest --version
 
         echo "=== FFmpeg 9.x SDK (pkg-config) ==="
         AVCODEC_VER="$(pkg-config --modversion libavcodec)"
@@ -189,6 +262,7 @@ runs:
         echo "=== Software Vulkan (lavapipe) ==="
         echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES}"
         echo "VK_DRIVER_FILES=${VK_DRIVER_FILES}"
+        echo "MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR}"
         VULKAN_SUMMARY="$(env -u DISPLAY -u WAYLAND_DISPLAY vulkaninfo --summary)"
         echo "$VULKAN_SUMMARY"
         echo "$VULKAN_SUMMARY" | grep -qiE 'llvmpipe|lavapipe'
