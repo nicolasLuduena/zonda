@@ -3,7 +3,7 @@
 //! Replaces Inno Setup on Windows with a single self-contained executable that:
 //! 1. Resolves and validates a safe per-user install root (`%LOCALAPPDATA%\Programs\Zonda` by default).
 //! 2. Safely unpacks the Zstandard-compressed `.tar.zst` bundle (`Zonda.exe`, `zondad.exe`,
-//!    `zonda.exe`, FFmpeg DLLs) into a sibling staging folder.
+//!    `zonda-cli.exe`, FFmpeg DLLs) into a sibling staging folder.
 //! 3. Stops `zondad` and closes running Zonda processes under the install root.
 //! 4. Atomically swaps the staged bundle into place (rolling back on error).
 //! 5. Writes `install.json` and registers Start Menu/Desktop shortcuts, Apps & features uninstall
