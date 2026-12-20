@@ -14,6 +14,7 @@ mod caption_style;
 mod error;
 mod manifest;
 mod media_tool;
+mod media_tool_general;
 mod registry;
 mod shader_pack;
 mod skill;
@@ -64,6 +65,17 @@ pub use media_tool::{
     MAX_MEDIA_TOOL_OUTPUT_BYTES, MAX_MEDIA_TOOL_TIMEOUT_MS, MEDIA_TOOL_MANIFEST_FILE_NAME,
     MediaToolKind, MediaToolManifest, MediaToolOutputFormat, build_transcript_caption_commands,
     build_transcript_caption_transaction, find_mock_whisper_binary, parse_whisper_output_bytes,
+};
+pub use media_tool_general::{
+    DEFAULT_HTTP_MAX_DOWNLOAD_BYTES, DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
+    DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_POLL_INTERVAL_MS, HttpAsyncBackendConfig,
+    HttpEndpointPolicy, HttpMethod, HttpPollSpec, HttpResultSpec, HttpSubmitSpec,
+    MAX_HTTP_DOWNLOAD_BYTES, MAX_HTTP_POLL_ATTEMPTS, MAX_HTTP_POLL_INTERVAL_MS,
+    MAX_HTTP_RESPONSE_BYTES, MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION,
+    MIN_HTTP_POLL_INTERVAL_MS, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
+    MediaToolBackendKind, SubprocessBackendConfig, find_mock_media_tool_binary,
+    is_forbidden_endpoint_ip, read_media_provenance_ext, validate_http_endpoint_url,
+    validate_secret_key_name,
 };
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,

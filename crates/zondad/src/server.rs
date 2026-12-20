@@ -31,8 +31,9 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    GlobalSkillsState, PluginError, PluginRegistry, ProjectSkillsExt, SkillStateScope,
-    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
+    GlobalSkillsState, HttpEndpointPolicy, PluginError, PluginParseLimits, PluginRegistry,
+    ProjectSkillsExt, SkillStateScope, build_set_project_skill_enabled_transaction,
+    read_project_skills_ext, validate_skill_id,
 };
 use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
@@ -49,6 +50,7 @@ use crate::discovery::{
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
+use crate::media_job::{MediaJobManager, resolve_optional_input_media};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
@@ -57,18 +59,22 @@ use crate::protocol::{
     ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
     ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
-    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
-    MediaStatusResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
+    DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
+    ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
+    ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
+    InstantiateCopyTemplateRequest, MediaJobCancelResponse, MediaJobListResponse,
+    MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest, MediaStatusResponse,
+    PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
+    ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
+    RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
+    SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
     TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
+use crate::secrets::UserSecretStore;
 use crate::security::{
     SecurityState, decode_bounded_json, security_middleware, validate_loopback_bind,
 };
@@ -274,8 +280,11 @@ pub(crate) struct AppState {
     pub(crate) security: SecurityState,
     active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
     pub(crate) brand_kit_write_lock: Arc<Mutex<()>>,
+    pub(crate) secrets_write_lock: Arc<Mutex<()>>,
+    pub(crate) http_policy: HttpEndpointPolicy,
     pub(crate) chats: Arc<ChatManager>,
     pub(crate) exports: Arc<ExportJobManager>,
+    pub(crate) media_jobs: Arc<MediaJobManager>,
     command_registry: Arc<CommandRegistry>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
@@ -401,9 +410,15 @@ impl AppState {
     async fn discover_plugins_blocking(
         cfg_dir: PathBuf,
         project_dir: Option<PathBuf>,
+        http_policy: HttpEndpointPolicy,
     ) -> Result<PluginRegistry, DaemonError> {
         tokio::task::spawn_blocking(move || {
-            PluginRegistry::discover(Some(&cfg_dir), project_dir.as_deref())
+            PluginRegistry::discover_with_policy(
+                Some(&cfg_dir),
+                project_dir.as_deref(),
+                PluginParseLimits::default(),
+                http_policy,
+            )
         })
         .await
         .map_err(|err| DaemonError::Transport {
@@ -479,6 +494,7 @@ impl AppState {
             let discovered = Self::discover_plugins_blocking(
                 cfg_dir.to_path_buf(),
                 project_dir.map(Path::to_path_buf),
+                self.http_policy,
             )
             .await?;
 
@@ -497,8 +513,12 @@ impl AppState {
             return Ok(discovered);
         }
 
-        Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
-            .await
+        Self::discover_plugins_blocking(
+            cfg_dir.to_path_buf(),
+            project_dir.map(Path::to_path_buf),
+            self.http_policy,
+        )
+        .await
     }
 
     /// Recomputes per-project skill overrides from the authoritative open session (or `zonda.json`
@@ -554,9 +574,12 @@ impl AppState {
     ) -> Result<PluginRegistry, DaemonError> {
         self.record_project_plugin_config(project_dir, cfg_dir).await;
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
-        let discovered =
-            Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
-                .await?;
+        let discovered = Self::discover_plugins_blocking(
+            cfg_dir.to_path_buf(),
+            project_dir.map(Path::to_path_buf),
+            self.http_policy,
+        )
+        .await?;
         let mut cache = self.plugins.lock().await;
         cache.generation = cache.generation.saturating_add(1);
         match project_dir {
@@ -630,9 +653,19 @@ impl AppState {
     }
 }
 
-/// Starts a loopback `zondad` instance, failing with [`DaemonError::AlreadyRunning`] if another
-/// instance already holds the per-user lock in `config.runtime_dir`.
+/// Starts a loopback `zondad` instance using the strict default [`HttpEndpointPolicy::strict`],
+/// failing with [`DaemonError::AlreadyRunning`] if another instance already holds the per-user
+/// lock in `config.runtime_dir`.
 pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
+    start_daemon_with_http_policy(config, HttpEndpointPolicy::strict()).await
+}
+
+/// Starts a loopback `zondad` instance with an explicit host [`HttpEndpointPolicy`] (e.g.,
+/// [`HttpEndpointPolicy::allow_loopback_for_tests`] in hermetic CI tests).
+pub async fn start_daemon_with_http_policy(
+    config: DaemonConfig,
+    http_policy: HttpEndpointPolicy,
+) -> Result<RunningDaemon, DaemonError> {
     validate_loopback_bind(config.bind_addr)?;
     let canonical_runtime_dir = ensure_runtime_dir_0700(&config.runtime_dir)?;
     let instance_lock = InstanceLock::try_acquire(&canonical_runtime_dir)?;
@@ -706,7 +739,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                 // Discover built-in + global plugins at daemon startup (manual Reload refreshes later).
                 let mut initial_plugins = BTreeMap::new();
                 if let Ok(startup_cfg) = resolve_config_dir(thread_cfg_dir.clone())
-                    && let Ok(registry) = PluginRegistry::discover(Some(&startup_cfg), None)
+                    && let Ok(registry) = PluginRegistry::discover_with_policy(
+                        Some(&startup_cfg),
+                        None,
+                        PluginParseLimits::default(),
+                        http_policy,
+                    )
                 {
                     let key_cfg = AppState::normalize_config_cache_key(&startup_cfg);
                     initial_plugins.insert((key_cfg, None), registry);
@@ -720,6 +758,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                 let chats_for_shutdown = Arc::clone(&chats);
                 let exports = Arc::new(ExportJobManager::new());
                 let exports_for_shutdown = Arc::clone(&exports);
+                let media_jobs = Arc::new(MediaJobManager::new());
+                let media_jobs_for_shutdown = Arc::clone(&media_jobs);
                 let state = AppState {
                     pid,
                     default_config_dir: thread_cfg_dir,
@@ -736,8 +776,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     security: security.clone(),
                     active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                     brand_kit_write_lock: Arc::new(Mutex::new(())),
+                    secrets_write_lock: Arc::new(Mutex::new(())),
+                    http_policy,
                     chats,
                     exports,
+                    media_jobs,
                     command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
@@ -828,6 +871,14 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/exports/list", post(handle_export_list))
                     .route("/v1/exports/get", post(handle_export_get))
                     .route("/v1/exports/cancel", post(handle_export_cancel))
+                    .route("/v1/secrets", get(handle_list_secrets))
+                    .route("/v1/secrets/set", post(handle_set_secret))
+                    .route("/v1/secrets/check", post(handle_check_secret))
+                    .route("/v1/secrets/delete", post(handle_delete_secret))
+                    .route("/v1/media-jobs/start", post(handle_media_job_start))
+                    .route("/v1/media-jobs/list", post(handle_media_job_list))
+                    .route("/v1/media-jobs/get", post(handle_media_job_get))
+                    .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
                     .route(MCP_ENDPOINT_PATH, post(handle_mcp))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
@@ -880,6 +931,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     }
                 });
                 let _ = server.await;
+                media_jobs_for_shutdown.cancel_all();
                 exports_for_shutdown.cancel_all();
                 chats_for_shutdown.shutdown_all().await;
                 watchdog_task.abort();
@@ -2474,6 +2526,152 @@ async fn handle_export_cancel(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretsQuery {
+    config_dir: Option<String>,
+}
+
+async fn handle_list_secrets(
+    State(state): State<AppState>,
+    Query(query): Query<SecretsQuery>,
+) -> Result<Json<SecretsListResponse>, ApiError> {
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    Ok(Json(SecretsListResponse {
+        secrets: store.list_metadata(),
+    }))
+}
+
+async fn handle_set_secret(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SetSecretResponse>, ApiError> {
+    let req: SetSecretRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let _guard = state.secrets_write_lock.lock().await;
+    let mut store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    let secret = store.set_secret(&req.key, &req.value)?;
+    let _ = store.save_atomic(&cfg_dir)?;
+    let secrets = store.list_metadata();
+    Ok(Json(SetSecretResponse { secret, secrets }))
+}
+
+async fn handle_check_secret(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SecretPresenceResponse>, ApiError> {
+    let req: SecretKeyRequest = read_bounded_body_json(body).await?;
+    zonda_plugin::validate_secret_key_name(&req.key)?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    let present = store.has_secret(&req.key);
+    Ok(Json(SecretPresenceResponse {
+        key: req.key,
+        present,
+    }))
+}
+
+async fn handle_delete_secret(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<DeleteSecretResponse>, ApiError> {
+    let req: SecretKeyRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let _guard = state.secrets_write_lock.lock().await;
+    let mut store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    let deleted = store.delete_secret(&req.key)?;
+    if deleted {
+        let _ = store.save_atomic(&cfg_dir)?;
+    }
+    let secrets = store.list_metadata();
+    Ok(Json(DeleteSecretResponse {
+        key: req.key,
+        deleted,
+        secrets,
+    }))
+}
+
+pub(crate) async fn start_media_job_for_state(
+    state: &AppState,
+    req: &MediaJobStartRequest,
+) -> Result<MediaJobResponse, DaemonError> {
+    validate_identifier(&req.tool_id, "tool_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+    let resolved = registry
+        .media_tool(&req.tool_id)
+        .cloned()
+        .ok_or_else(|| PluginError::ToolNotFound {
+            tool_id: req.tool_id.clone(),
+        })?;
+
+    let input_media_path = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        resolve_optional_input_media(
+            &canonical_dir,
+            session.engine.project(),
+            req.media_id.as_deref(),
+        )?
+    };
+
+    state.media_jobs.start_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        resolved.tool,
+        req,
+        input_media_path,
+    )
+}
+
+async fn handle_media_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MediaJobStartRequest = read_bounded_body_json(body).await?;
+    let resp = start_media_job_for_state(&state, &req).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_media_job_list(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobListResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    Ok(Json(state.media_jobs.list_jobs(&canonical_dir)))
+}
+
+async fn handle_media_job_get(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MediaJobRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.media_jobs.get_job(&canonical_dir, &req.job_id)?;
+    Ok(Json(resp))
+}
+
+async fn handle_media_job_cancel(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobCancelResponse>, ApiError> {
+    let req: MediaJobRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state
+        .media_jobs
+        .cancel_job(&canonical_dir, &req.job_id, &state.ws_tx)?;
+    Ok(Json(resp))
+}
+
 async fn handle_shutdown(State(state): State<AppState>) -> Json<ShutdownResponse> {
     let _ = state.shutdown_tx.send(true);
     Json(ShutdownResponse {
@@ -2590,6 +2788,7 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ChatSessionConfigUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::MediaJobEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. })
                             | (Some(_), WsServerMessage::SwitchProjectRequested { .. })
                             | (Some(_), WsServerMessage::ProjectsListUpdated) => true,
@@ -2759,6 +2958,7 @@ impl IntoResponse for ApiError {
             )
             | DaemonError::CopyDocNotFound { .. }
             | DaemonError::ExportJobNotFound { .. }
+            | DaemonError::MediaJobNotFound { .. }
             | DaemonError::Media(
                 MediaError::MediaNotFound { .. }
                 | MediaError::MissingSource { .. }
@@ -2811,6 +3011,8 @@ impl IntoResponse for ApiError {
                 | RenderError::ImageDecode { .. },
             )
             | DaemonError::InvalidMediaToolRequest { .. }
+            | DaemonError::InvalidSecretRequest { .. }
+            | DaemonError::MissingSecretReference { .. }
             | DaemonError::InvalidCopyGuideRequest { .. }
             | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
@@ -2845,6 +3047,7 @@ impl IntoResponse for ApiError {
             DaemonError::AlreadyRunning { .. }
             | DaemonError::ChatThreadExists { .. }
             | DaemonError::TooManyActiveExports { .. }
+            | DaemonError::TooManyActiveMediaJobs { .. }
             | DaemonError::ProjectInUse { .. }
             | DaemonError::Acp(AcpError::TurnInProgress) => StatusCode::CONFLICT,
             DaemonError::Acp(

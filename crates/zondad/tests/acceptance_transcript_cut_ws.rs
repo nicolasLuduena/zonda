@@ -79,6 +79,7 @@ fn write_mock_whisper_override(project_dir: &Path) {
         max_output_bytes: 1024 * 1024,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     };
     let path = project_dir
         .join(PLUGINS_DIR_NAME)

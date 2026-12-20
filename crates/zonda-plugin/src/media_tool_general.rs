@@ -1,0 +1,1141 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use zonda_doc::{Project, validate_identifier, validate_no_traversal};
+
+use crate::error::PluginError;
+use crate::media_tool::{
+    MAX_MEDIA_TOOL_OUTPUT_BYTES, MAX_MEDIA_TOOL_TIMEOUT_MS, MediaToolKind, validate_tool_binary,
+};
+
+/// Default poll interval in milliseconds for `HttpAsync` Media Tools.
+pub const DEFAULT_HTTP_POLL_INTERVAL_MS: u64 = 1_000;
+
+/// Minimum allowed poll interval in milliseconds for `HttpAsync` Media Tools.
+pub const MIN_HTTP_POLL_INTERVAL_MS: u64 = 10;
+
+/// Maximum allowed poll interval in milliseconds for `HttpAsync` Media Tools (60 seconds).
+pub const MAX_HTTP_POLL_INTERVAL_MS: u64 = 60_000;
+
+/// Default maximum poll attempts for `HttpAsync` Media Tools.
+pub const DEFAULT_HTTP_MAX_POLL_ATTEMPTS: u32 = 120;
+
+/// Hard upper bound on `max_attempts` configurable on an `HttpAsync` poll specification.
+pub const MAX_HTTP_POLL_ATTEMPTS: u32 = 600;
+
+/// Default maximum JSON response size (bytes) read from an `HttpAsync` submit/poll endpoint (4 MiB).
+pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound on `max_response_bytes` for `HttpAsync` JSON responses (16 MiB).
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum downloaded media artifact size (bytes) for `HttpAsync` (64 MiB).
+pub const DEFAULT_HTTP_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard upper bound on `max_download_bytes` for `HttpAsync` artifact downloads (256 MiB).
+pub const MAX_HTTP_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// Namespaced key under `Project.ext` storing sanitized Media Tool provenance metadata (ADR-0005).
+pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
+
+/// Current schema version for [`MediaProvenanceExt`].
+pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
+
+const MAX_SECRET_KEY_BYTES: usize = 64;
+const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
+const MAX_HTTP_HEADERS: usize = 32;
+const MAX_HTTP_HEADER_VALUE_BYTES: usize = 2048;
+const MAX_POLL_STATUS_VALUES: usize = 16;
+const MAX_SUBPROCESS_ARGS: usize = 64;
+const MAX_SUBPROCESS_ARG_BYTES: usize = 1024;
+const MAX_OUTPUT_EXT_BYTES: usize = 16;
+const MAX_JSON_PATH_BYTES: usize = 256;
+const MAX_URL_BYTES: usize = 2048;
+
+/// Coarse execution backend kind for a generalized Media Tool (ADR-0005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaToolBackendKind {
+    Subprocess,
+    HttpAsync,
+}
+
+/// Host-controlled policy governing outbound HTTP endpoints for `HttpAsync` Media Tools.
+///
+/// Intentionally NOT `Deserialize` so untrusted plugin manifests can never opt themselves into
+/// loopback HTTP access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpEndpointPolicy {
+    allow_loopback_http: bool,
+}
+
+impl HttpEndpointPolicy {
+    /// Default production policy: HTTPS-only, blocking loopback, private, link-local, and
+    /// metadata IP ranges (ADR-0005).
+    pub const fn strict() -> Self {
+        Self {
+            allow_loopback_http: false,
+        }
+    }
+
+    /// Explicit test-only policy permitting loopback HTTP/HTTPS (`127.0.0.1`, `[::1]`, `localhost`)
+    /// solely for hermetic local/CI mock HTTP servers while still blocking private/link-local/metadata
+    /// SSRF targets and non-loopback `http://`.
+    pub const fn allow_loopback_for_tests() -> Self {
+        Self {
+            allow_loopback_http: true,
+        }
+    }
+
+    /// Returns `true` only when this host policy explicitly enables test-only loopback HTTP access.
+    pub const fn allows_loopback_for_tests(&self) -> bool {
+        self.allow_loopback_http
+    }
+}
+
+impl Default for HttpEndpointPolicy {
+    fn default() -> Self {
+        Self::strict()
+    }
+}
+
+/// Declarative execution backend for a Media Tool manifest (ADR-0005).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaToolBackend {
+    Subprocess(SubprocessBackendConfig),
+    HttpAsync(HttpAsyncBackendConfig),
+}
+
+impl MediaToolBackend {
+    pub const fn kind(&self) -> MediaToolBackendKind {
+        match self {
+            Self::Subprocess(_) => MediaToolBackendKind::Subprocess,
+            Self::HttpAsync(_) => MediaToolBackendKind::HttpAsync,
+        }
+    }
+
+    pub fn validate(&self, policy: HttpEndpointPolicy) -> Result<(), PluginError> {
+        match self {
+            Self::Subprocess(cfg) => cfg.validate(),
+            Self::HttpAsync(cfg) => cfg.validate(policy),
+        }
+    }
+}
+
+/// Declarative local external-process Media Tool backend configuration (ADR-0003 / ADR-0005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubprocessBackendConfig {
+    pub binary: String,
+    pub args_template: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_extension: Option<String>,
+}
+
+impl SubprocessBackendConfig {
+    pub fn validate(&self) -> Result<(), PluginError> {
+        let Self {
+            binary,
+            args_template,
+            env,
+            timeout_ms,
+            max_output_bytes,
+            output_extension,
+        } = self;
+
+        validate_tool_binary(binary)?;
+        validate_general_args_template(args_template)?;
+        validate_subprocess_env(env)?;
+
+        if *timeout_ms == 0 || *timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.timeout_ms",
+                reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+            });
+        }
+        if *max_output_bytes == 0 || *max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.max_output_bytes",
+                reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+            });
+        }
+        if let Some(ext) = output_extension {
+            validate_output_extension(ext, "media_tool.backend.output_extension")?;
+        }
+        Ok(())
+    }
+}
+
+/// Allowed HTTP methods for declarative `HttpAsync` Media Tool requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    #[default]
+    Post,
+    Put,
+}
+
+/// Declarative submit request specification for an `HttpAsync` Media Tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSubmitSpec {
+    pub url: String,
+    #[serde(default)]
+    pub method: HttpMethod,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body_template: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id_path: Option<String>,
+}
+
+/// Declarative async polling specification for an `HttpAsync` Media Tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpPollSpec {
+    pub url_template: String,
+    #[serde(default)]
+    pub method: HttpMethod,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    pub interval_ms: u64,
+    pub max_attempts: u32,
+    pub status_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_path: Option<String>,
+    pub succeeded_values: Vec<String>,
+    pub failed_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_path: Option<String>,
+}
+
+/// Declarative result extraction specification for an `HttpAsync` Media Tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpResultSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_url_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_base64_path: Option<String>,
+    pub output_extension: String,
+}
+
+/// Declarative HTTPS / async-poll BYOK Media Tool backend configuration (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpAsyncBackendConfig {
+    pub submit: HttpSubmitSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<HttpPollSpec>,
+    pub result: HttpResultSpec,
+    pub timeout_ms: u64,
+    pub max_response_bytes: usize,
+    pub max_download_bytes: usize,
+}
+
+impl HttpAsyncBackendConfig {
+    pub fn validate(&self, policy: HttpEndpointPolicy) -> Result<(), PluginError> {
+        let Self {
+            submit,
+            poll,
+            result,
+            timeout_ms,
+            max_response_bytes,
+            max_download_bytes,
+        } = self;
+
+        validate_http_endpoint_url(&submit.url, policy)?;
+        validate_http_headers(&submit.headers, "media_tool.backend.submit.headers")?;
+        validate_body_template(&submit.body_template, 0)?;
+        if let Some(job_id_path) = &submit.job_id_path {
+            validate_json_path(job_id_path, "media_tool.backend.submit.job_id_path")?;
+        }
+
+        if let Some(poll_spec) = poll {
+            let expanded_url = poll_spec.url_template.replace("{job_id}", "job-placeholder");
+            validate_http_endpoint_url(&expanded_url, policy)?;
+            if poll_spec.url_template.contains("{job_id}") && submit.job_id_path.is_none() {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.submit.job_id_path",
+                    reason: "submit.job_id_path is required when poll.url_template references {job_id}",
+                });
+            }
+            validate_http_headers(&poll_spec.headers, "media_tool.backend.poll.headers")?;
+            if poll_spec.interval_ms < MIN_HTTP_POLL_INTERVAL_MS
+                || poll_spec.interval_ms > MAX_HTTP_POLL_INTERVAL_MS
+            {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.poll.interval_ms",
+                    reason: "poll.interval_ms must be within MIN_HTTP_POLL_INTERVAL_MS..=MAX_HTTP_POLL_INTERVAL_MS",
+                });
+            }
+            if poll_spec.max_attempts == 0 || poll_spec.max_attempts > MAX_HTTP_POLL_ATTEMPTS {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.poll.max_attempts",
+                    reason: "poll.max_attempts must be within 1..=MAX_HTTP_POLL_ATTEMPTS",
+                });
+            }
+            validate_json_path(&poll_spec.status_path, "media_tool.backend.poll.status_path")?;
+            if let Some(progress_path) = &poll_spec.progress_path {
+                validate_json_path(progress_path, "media_tool.backend.poll.progress_path")?;
+            }
+            if let Some(error_path) = &poll_spec.error_path {
+                validate_json_path(error_path, "media_tool.backend.poll.error_path")?;
+            }
+            if poll_spec.succeeded_values.is_empty()
+                || poll_spec.succeeded_values.len() > MAX_POLL_STATUS_VALUES
+            {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.poll.succeeded_values",
+                    reason: "poll.succeeded_values must contain between 1 and 16 values",
+                });
+            }
+            if poll_spec.failed_values.is_empty()
+                || poll_spec.failed_values.len() > MAX_POLL_STATUS_VALUES
+            {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.poll.failed_values",
+                    reason: "poll.failed_values must contain between 1 and 16 values",
+                });
+            }
+            for val in poll_spec
+                .succeeded_values
+                .iter()
+                .chain(poll_spec.failed_values.iter())
+            {
+                if val.trim().is_empty() || val.contains('\0') {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.backend.poll.status_values",
+                        reason: "poll status values cannot be empty or contain NUL",
+                    });
+                }
+            }
+        }
+
+        if result.result_url_path.is_none() && result.result_base64_path.is_none() {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.result",
+                reason: "result must specify result_url_path or result_base64_path",
+            });
+        }
+        if let Some(url_path) = &result.result_url_path {
+            validate_json_path(url_path, "media_tool.backend.result.result_url_path")?;
+        }
+        if let Some(b64_path) = &result.result_base64_path {
+            validate_json_path(b64_path, "media_tool.backend.result.result_base64_path")?;
+        }
+        validate_output_extension(
+            &result.output_extension,
+            "media_tool.backend.result.output_extension",
+        )?;
+
+        if *timeout_ms == 0 || *timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.timeout_ms",
+                reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+            });
+        }
+        if *max_response_bytes == 0 || *max_response_bytes > MAX_HTTP_RESPONSE_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.max_response_bytes",
+                reason: "max_response_bytes must be within 1..=MAX_HTTP_RESPONSE_BYTES",
+            });
+        }
+        if *max_download_bytes == 0 || *max_download_bytes > MAX_HTTP_DOWNLOAD_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.max_download_bytes",
+                reason: "max_download_bytes must be within 1..=MAX_HTTP_DOWNLOAD_BYTES",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Sanitized provenance record for a single Smart Media asset produced by a Media Tool (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaProvenanceEntry {
+    pub asset_id: String,
+    pub relative_path: String,
+    pub tool_id: String,
+    pub tool_kind: MediaToolKind,
+    pub backend_kind: MediaToolBackendKind,
+    pub created_at: String,
+    #[serde(default)]
+    pub sanitized_params: BTreeMap<String, Value>,
+    pub asset_sha256: String,
+}
+
+impl MediaProvenanceEntry {
+    pub fn validate(&self) -> Result<(), PluginError> {
+        validate_identifier(&self.asset_id, "media_provenance.asset_id")?;
+        if self.relative_path.trim().is_empty() || self.relative_path.contains('\0') {
+            return Err(PluginError::InvalidField {
+                field: "media_provenance.relative_path",
+                reason: "relative_path cannot be empty or contain NUL",
+            });
+        }
+        validate_no_traversal(Path::new(&self.relative_path)).map_err(|_| {
+            PluginError::PathTraversal {
+                path: PathBuf::from(&self.relative_path),
+            }
+        })?;
+        if self.tool_id.trim().is_empty() || self.tool_id.contains('\0') {
+            return Err(PluginError::InvalidField {
+                field: "media_provenance.tool_id",
+                reason: "tool_id cannot be empty",
+            });
+        }
+        if self.created_at.trim().is_empty() || self.created_at.contains('\0') {
+            return Err(PluginError::InvalidField {
+                field: "media_provenance.created_at",
+                reason: "created_at cannot be empty",
+            });
+        }
+        if self.asset_sha256.len() != 64
+            || !self
+                .asset_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(PluginError::InvalidField {
+                field: "media_provenance.asset_sha256",
+                reason: "asset_sha256 must be a 64-character lowercase hex SHA-256 digest",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Namespaced document stored at `Project.ext["zonda.media_provenance"]` (ADR-0005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaProvenanceExt {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub entries: BTreeMap<String, MediaProvenanceEntry>,
+}
+
+impl Default for MediaProvenanceExt {
+    fn default() -> Self {
+        Self {
+            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl MediaProvenanceExt {
+    pub fn validate(&self) -> Result<(), PluginError> {
+        if self.schema_version != MEDIA_PROVENANCE_SCHEMA_VERSION {
+            return Err(PluginError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                expected: MEDIA_PROVENANCE_SCHEMA_VERSION,
+            });
+        }
+        for (key, entry) in &self.entries {
+            if key != &entry.asset_id {
+                return Err(PluginError::InvalidField {
+                    field: "media_provenance.entries",
+                    reason: "provenance entry map key must match entry.asset_id",
+                });
+            }
+            entry.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads and validates `Project.ext["zonda.media_provenance"]` if present.
+pub fn read_media_provenance_ext(
+    project: &Project,
+) -> Result<Option<MediaProvenanceExt>, PluginError> {
+    let Some(value) = project.ext.get(MEDIA_PROVENANCE_EXT_NAMESPACE) else {
+        return Ok(None);
+    };
+    let parsed: MediaProvenanceExt = serde_json::from_value(value.clone())
+        .map_err(|source| PluginError::MalformedJson { source })?;
+    parsed.validate()?;
+    Ok(Some(parsed))
+}
+
+/// Validates a named user secret key (`1..=64` ASCII `[A-Za-z0-9_-]`, no traversal, no whitespace).
+pub fn validate_secret_key_name(name: &str) -> Result<(), PluginError> {
+    if name.is_empty() || name.len() > MAX_SECRET_KEY_BYTES {
+        return Err(PluginError::InvalidField {
+            field: "secret.key",
+            reason: "secret key name must be 1..=64 ASCII characters",
+        });
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(PluginError::InvalidField {
+            field: "secret.key",
+            reason: "secret key name may only contain ASCII letters, digits, '_' or '-'",
+        });
+    }
+    Ok(())
+}
+
+/// Validates an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only and SSRF rules (ADR-0005).
+pub fn validate_http_endpoint_url(
+    url: &str,
+    policy: HttpEndpointPolicy,
+) -> Result<(), PluginError> {
+    if url.is_empty() || url.len() > MAX_URL_BYTES {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "URL cannot be empty or exceed 2048 bytes",
+        });
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "URL cannot contain control or whitespace characters",
+        });
+    }
+
+    let (scheme, after_scheme) = url.split_once("://").ok_or(PluginError::InvalidField {
+        field: "http.url",
+        reason: "URL must include an explicit scheme (https://)",
+    })?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "only https:// URLs are permitted for HttpAsync endpoints",
+        });
+    }
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme.get(..authority_end).unwrap_or("");
+    if authority.is_empty() {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "URL must include a non-empty host",
+        });
+    }
+    if authority.contains('@') {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "URL cannot embed userinfo credentials",
+        });
+    }
+
+    let (host, port_opt) = parse_authority_host_port(authority)?;
+    if let Some(port_str) = port_opt
+        && port_str.parse::<u16>().is_err()
+    {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "URL port must be a valid u16",
+        });
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback_target = is_loopback_host(&host_lower);
+
+    if scheme_lower == "http" {
+        if !(policy.allows_loopback_for_tests() && is_loopback_target) {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "plain http:// is forbidden (https:// required except under explicit test loopback policy)",
+            });
+        }
+        return Ok(());
+    }
+
+    // `https://` scheme: check loopback & SSRF host/IP restrictions.
+    if is_loopback_target {
+        if policy.allows_loopback_for_tests() {
+            return Ok(());
+        }
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "loopback targets are blocked by default SSRF policy",
+        });
+    }
+
+    validate_non_ssrf_host(&host_lower)?;
+    Ok(())
+}
+
+/// Checks whether a resolved IP address is forbidden under `policy` (used both statically and at
+/// runtime after DNS resolution to block DNS rebinding / SSRF).
+pub fn is_forbidden_endpoint_ip(ip: IpAddr, policy: HttpEndpointPolicy) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4, policy),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6, policy),
+    }
+}
+
+fn is_forbidden_ipv4(ip: Ipv4Addr, policy: HttpEndpointPolicy) -> bool {
+    if ip.is_loopback() {
+        return !policy.allows_loopback_for_tests();
+    }
+    let [a, b, _, _] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_benchmark = a == 198 && (b == 18 || b == 19);
+    let is_reserved_high = a >= 240;
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        || is_cgnat
+        || is_benchmark
+        || is_reserved_high
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr, policy: HttpEndpointPolicy) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4, policy);
+    }
+    if ip.is_loopback() {
+        return !policy.allows_loopback_for_tests();
+    }
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+    let is_doc = seg0 == 0x2001 && ip.segments()[1] == 0x0db8;
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_unicast_link_local
+        || is_site_local
+        || is_doc
+}
+
+fn is_loopback_host(host_lower: &str) -> bool {
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        };
+    }
+    false
+}
+
+fn validate_non_ssrf_host(host_lower: &str) -> Result<(), PluginError> {
+    if host_lower.is_empty()
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower == "metadata.google.internal"
+    {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "local/internal metadata hostname blocked by SSRF policy",
+        });
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_forbidden_endpoint_ip(ip, HttpEndpointPolicy::strict()) {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "private, link-local, loopback, or reserved IP blocked by SSRF policy",
+            });
+        }
+        return Ok(());
+    }
+    if !host_lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        || host_lower.starts_with('.')
+        || host_lower.ends_with('.')
+        || host_lower.contains("..")
+    {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "invalid hostname syntax",
+        });
+    }
+    Ok(())
+}
+
+fn parse_authority_host_port(authority: &str) -> Result<(&str, Option<&str>), PluginError> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "unclosed IPv6 bracket in URL host",
+            });
+        };
+        let host = after_open.get(..close_idx).unwrap_or("");
+        let rest = after_open.get(close_idx + 1..).unwrap_or("");
+        if rest.is_empty() {
+            Ok((host, None))
+        } else if let Some(port) = rest.strip_prefix(':') {
+            if port.is_empty() {
+                return Err(PluginError::InvalidField {
+                    field: "http.url",
+                    reason: "empty port after colon in URL",
+                });
+            }
+            Ok((host, Some(port)))
+        } else {
+            Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "invalid suffix after IPv6 host literal",
+            })
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "IPv6 literals in URLs must be enclosed in brackets",
+            });
+        }
+        if host.is_empty() || port.is_empty() {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "invalid host:port in URL",
+            });
+        }
+        Ok((host, Some(port)))
+    } else {
+        Ok((authority, None))
+    }
+}
+
+fn validate_output_extension(ext: &str, field: &'static str) -> Result<(), PluginError> {
+    if ext.is_empty() || ext.len() > MAX_OUTPUT_EXT_BYTES {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "output_extension must be 1..=16 ASCII alphanumeric characters",
+        });
+    }
+    if !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "output_extension must contain only ASCII alphanumeric characters",
+        });
+    }
+    Ok(())
+}
+
+fn validate_json_path(path: &str, field: &'static str) -> Result<(), PluginError> {
+    if path.is_empty() || path.len() > MAX_JSON_PATH_BYTES || path.contains('\0') {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "JSON path must be non-empty and within 256 bytes",
+        });
+    }
+    for segment in path.split('.') {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "JSON path segments must be non-empty ASCII identifiers or indices",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_var_name(name: &str, field: &'static str) -> Result<(), PluginError> {
+    if name.is_empty() || name.len() > MAX_SECRET_KEY_BYTES {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "environment variable name must be 1..=64 ASCII characters",
+        });
+    }
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "environment variable name cannot be empty",
+        });
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "environment variable name must match [A-Za-z_][A-Za-z0-9_]*",
+        });
+    }
+    Ok(())
+}
+
+fn validate_secret_and_env_refs(value: &str, field: &'static str) -> Result<bool, PluginError> {
+    let mut found_ref = false;
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after = rest.get(start + 2..).unwrap_or("");
+        let Some(end) = after.find('}') else {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "unclosed `${...}` secret/env reference",
+            });
+        };
+        let inner = after.get(..end).unwrap_or("");
+        if let Some(secret_key) = inner.strip_prefix("secret:") {
+            validate_secret_key_name(secret_key)?;
+            found_ref = true;
+        } else if let Some(env_name) = inner.strip_prefix("env:") {
+            validate_env_var_name(env_name, field)?;
+            found_ref = true;
+        } else {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "unsupported `${...}` reference scheme (only `${secret:...}` and `${env:...}` are allowed)",
+            });
+        }
+        rest = after.get(end + 1..).unwrap_or("");
+    }
+    Ok(found_ref)
+}
+
+fn strip_secret_and_env_refs(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        if let Some(prefix) = rest.get(..start) {
+            out.push_str(prefix);
+        }
+        let after = rest.get(start + 2..).unwrap_or("");
+        if let Some(end) = after.find('}') {
+            rest = after.get(end + 1..).unwrap_or("");
+        } else {
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn looks_like_raw_credential_value(text: &str) -> bool {
+    const RAW_PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "r8_",
+        "ghp_",
+        "github_pat_",
+        "AIza",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+    ];
+    for prefix in RAW_PREFIXES {
+        if text.contains(prefix) {
+            return true;
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(after) = lower.strip_prefix("bearer ") {
+        let trimmed = after.trim();
+        if !trimmed.is_empty() && !trimmed.contains("${") {
+            return true;
+        }
+    }
+    if let Some(after) = lower.strip_prefix("basic ") {
+        let trimmed = after.trim();
+        if !trimmed.is_empty() && !trimmed.contains("${") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sensitive_key_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "api_key"
+            | "apikey"
+            | "x-auth-token"
+            | "x-goog-api-key"
+            | "xi-api-key"
+            | "cookie"
+    ) || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("auth")
+        || lower.contains("credential")
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+}
+
+fn validate_subprocess_env(env: &BTreeMap<String, String>) -> Result<(), PluginError> {
+    if env.len() > MAX_SUBPROCESS_ENV_ENTRIES {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.backend.env",
+            reason: "subprocess env cannot declare more than 32 entries",
+        });
+    }
+    for (key, val) in env {
+        validate_env_var_name(key, "media_tool.backend.env")?;
+        if val.contains('\0') {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.env",
+                reason: "subprocess env value cannot contain NUL bytes",
+            });
+        }
+        let has_ref = validate_secret_and_env_refs(val, "media_tool.backend.env")?;
+        let remainder = strip_secret_and_env_refs(val);
+        if looks_like_raw_credential_value(&remainder) {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.env",
+                reason: "raw credential tokens are forbidden in manifests; use ${secret:...} or ${env:...}",
+            });
+        }
+        if is_sensitive_key_name(key) && !has_ref {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.env",
+                reason: "credential environment variables must reference ${secret:...} or ${env:...}",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_headers(
+    headers: &BTreeMap<String, String>,
+    field: &'static str,
+) -> Result<(), PluginError> {
+    if headers.len() > MAX_HTTP_HEADERS {
+        return Err(PluginError::InvalidField {
+            field,
+            reason: "HTTP headers cannot exceed 32 entries",
+        });
+    }
+    for (name, val) in headers {
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "invalid HTTP header name",
+            });
+        }
+        if val.len() > MAX_HTTP_HEADER_VALUE_BYTES
+            || val.contains('\0')
+            || val.contains('\r')
+            || val.contains('\n')
+        {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "HTTP header value exceeds bounds or contains CR/LF/NUL",
+            });
+        }
+        let has_ref = validate_secret_and_env_refs(val, field)?;
+        let remainder = strip_secret_and_env_refs(val);
+        if looks_like_raw_credential_value(&remainder) {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "raw credential tokens are forbidden in HTTP headers; use ${secret:...} or ${env:...}",
+            });
+        }
+        if is_sensitive_key_name(name) {
+            if !has_ref {
+                return Err(PluginError::InvalidField {
+                    field,
+                    reason: "sensitive HTTP header must reference ${secret:...} or ${env:...}",
+                });
+            }
+            let trimmed_rem = remainder.trim();
+            let allowed_prefix = trimmed_rem.is_empty()
+                || matches!(
+                    trimmed_rem.to_ascii_lowercase().as_str(),
+                    "bearer" | "basic" | "token" | "key"
+                );
+            if !allowed_prefix {
+                return Err(PluginError::InvalidField {
+                    field,
+                    reason: "sensitive HTTP header cannot mix hardcoded literal credentials with secret refs",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_body_template(value: &Value, depth: usize) -> Result<(), PluginError> {
+    if depth > 32 {
+        return Err(PluginError::NestingTooDeep { max_depth: 32 });
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+        Value::String(s) => {
+            if s.contains('\0') {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "body_template string cannot contain NUL bytes",
+                });
+            }
+            let _ = validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?;
+            let remainder = strip_secret_and_env_refs(s);
+            if looks_like_raw_credential_value(&remainder) {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "raw credential tokens are forbidden in submit.body_template",
+                });
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_body_template(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Value::String(s) = v {
+                    let has_ref =
+                        validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?;
+                    let is_param_placeholder = s.starts_with('{') && s.ends_with('}');
+                    if is_sensitive_key_name(k) && !has_ref && !is_param_placeholder {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend.submit.body_template",
+                            reason: "credential-like fields in submit.body_template must use ${secret:...} or ${env:...}",
+                        });
+                    }
+                }
+                validate_body_template(v, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_general_args_template(args_template: &[String]) -> Result<(), PluginError> {
+    if args_template.is_empty() || args_template.len() > MAX_SUBPROCESS_ARGS {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.backend.args_template",
+            reason: "args_template must contain between 1 and 64 arguments",
+        });
+    }
+
+    for arg in args_template {
+        if arg.len() > MAX_SUBPROCESS_ARG_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "args_template entry exceeds maximum byte length",
+            });
+        }
+        if arg.contains('\0') {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "args_template entry cannot contain NUL bytes",
+            });
+        }
+        let _ = validate_secret_and_env_refs(arg, "media_tool.backend.args_template")?;
+        let without_refs = strip_secret_and_env_refs(arg);
+        if looks_like_raw_credential_value(&without_refs) {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "raw credential tokens are forbidden in args_template; pass secrets via env ${secret:...}",
+            });
+        }
+
+        // Validate `{placeholder}` tokens in `without_refs`.
+        let mut rest = without_refs.as_str();
+        while let Some(open_idx) = rest.find('{') {
+            let after_open = rest.get(open_idx + 1..).unwrap_or("");
+            let Some(close_rel) = after_open.find('}') else {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "unclosed placeholder in args_template",
+                });
+            };
+            let name = after_open.get(..close_rel).unwrap_or("");
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "invalid placeholder name in args_template",
+                });
+            }
+            rest = after_open.get(close_rel + 1..).unwrap_or("");
+        }
+        if rest.contains('}') {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "unmatched closing brace in args_template",
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Locates the `zonda-mock-media-tool` binary via `ZONDA_MOCK_MEDIA_TOOL_BIN` or next to the
+/// current executable (target debug/release directory), mirroring `find_mock_whisper_binary`.
+pub fn find_mock_media_tool_binary() -> Result<PathBuf, PluginError> {
+    if let Ok(explicit) = env::var("ZONDA_MOCK_MEDIA_TOOL_BIN")
+        && !explicit.trim().is_empty()
+    {
+        let path = PathBuf::from(&explicit);
+        validate_no_traversal(&path).map_err(|_| PluginError::PathTraversal { path: path.clone() })?;
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    let exe_name = if cfg!(windows) {
+        "zonda-mock-media-tool.exe"
+    } else {
+        "zonda-mock-media-tool"
+    };
+
+    if let Ok(current_exe) = env::current_exe()
+        && let Some(dir) = current_exe.parent()
+    {
+        let direct = dir.join(exe_name);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some("deps")
+            && let Some(parent) = dir.parent()
+        {
+            let sibling = parent.join(exe_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    Err(PluginError::MockBinaryNotFound)
+}

@@ -20,10 +20,12 @@ pub mod mcp_history;
 pub mod mcp_media_export;
 pub mod mcp_plugins;
 pub mod mcp_projects;
+pub mod media_job;
 pub mod media_tool;
 pub mod mirror;
 pub mod protocol;
 pub mod registry;
+pub mod secrets;
 pub mod security;
 pub mod server;
 mod time;
@@ -49,6 +51,7 @@ pub use export::{
     ExportJobManager, TimedMp4ExportOutcome, TimedMp4ExportRequest, run_timed_mp4_export,
 };
 pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
+pub use media_job::{MediaJobId, MediaJobManager, MediaJobRecord, MediaJobState};
 pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};
 pub use protocol::{
@@ -58,17 +61,25 @@ pub use protocol::{
     ChatCloseResponse, ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
     ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
     ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest, ChatThreadResponse,
-    ConsolidateMediaRequest, ConsolidateMediaResponse, ErrorResponse, EvaluateCopyGuideRequest,
-    EvaluateCopyGuideResponse, ExportCancelResponse, ExportJobListResponse, ExportJobRecord,
-    ExportJobRefRequest, ExportJobResponse, ExportStartRequest, HealthResponse,
-    ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest, MediaStatusResponse,
+    ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse, ErrorResponse,
+    EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRecord, ExportJobRefRequest, ExportJobResponse,
+    ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
+    InstantiateCopyTemplateRequest, MediaJobCancelResponse, MediaJobListResponse,
+    MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest, MediaStatusResponse,
     PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
     ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
-    RelinkMediaResponse, ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
-    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
-    TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse,
-    TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
+    SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest, SkillToggleResponse,
+    SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse,
+    SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest,
+    TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest,
+    TxResponse, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
+pub use secrets::{MASKED_SECRET_PREVIEW, SECRETS_FILE_NAME, SecretMetadata, UserSecretStore};
 pub use security::{RequestAuth, SecurityState, validate_loopback_bind};
-pub use server::{DaemonConfig, RunningDaemon, StartOutcome, start_daemon, start_or_converge};
+pub use server::{
+    DaemonConfig, RunningDaemon, StartOutcome, start_daemon, start_daemon_with_http_policy,
+    start_or_converge,
+};

@@ -592,6 +592,15 @@ pub(crate) async fn transcribe_media_response(
             })?;
     match resolved_tool.tool.kind {
         MediaToolKind::Transcribe => {}
+        MediaToolKind::ImageGen
+        | MediaToolKind::MatteSegment
+        | MediaToolKind::AudioSynth
+        | MediaToolKind::VideoGen
+        | MediaToolKind::InpaintEdit => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected media tool is not a transcription tool",
+            });
+        }
     }
 
     let transcript_id = match options.transcript_id {

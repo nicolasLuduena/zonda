@@ -736,6 +736,11 @@ pub enum WsEvent {
         sequence: u64,
         job: ExportJobRecord,
     },
+    MediaJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: MediaJobRecord,
+    },
     /// Daemon requested the UI to switch its active Project to `project_dir`.
     SwitchProjectRequested {
         project_dir: String,
@@ -785,6 +790,11 @@ enum WsEventWire {
         project_dir: String,
         sequence: u64,
         job: ExportJobRecord,
+    },
+    MediaJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: MediaJobRecord,
     },
     SwitchProjectRequested {
         project_dir: String,
@@ -865,6 +875,15 @@ impl<'de> Deserialize<'de> for WsEvent {
                 sequence,
                 job,
             } => Ok(Self::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            }),
+            WsEventWire::MediaJobEvent {
+                project_dir,
+                sequence,
+                job,
+            } => Ok(Self::MediaJobEvent {
                 project_dir,
                 sequence,
                 job,
@@ -1012,6 +1031,150 @@ struct ExportCancelEnvelope {
     #[allow(dead_code)]
     cancelled: bool,
     job: ExportJobRecord,
+}
+
+/// Redacted wrapper around a user-entered secret value sent to `zondad`.
+/// Always prints `[REDACTED]` in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretInput(String);
+
+impl SecretInput {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretInput([REDACTED])")
+    }
+}
+
+/// Masked metadata describing a stored user secret returned by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMetadata {
+    pub key: String,
+    pub present: bool,
+    pub masked_preview: String,
+    pub updated_at: String,
+}
+
+/// Lifecycle state of a tracked asynchronous Media Job streamed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaJobState {
+    Queued,
+    Running {
+        progress: f32,
+    },
+    Succeeded {
+        asset_id: String,
+        relative_path: String,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+impl MediaJobState {
+    pub const fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled
+        )
+    }
+}
+
+/// Wire snapshot of a tracked asynchronous Media Job streamed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobRecord {
+    pub job_id: String,
+    pub project_dir: String,
+    pub tool_id: String,
+    pub tool_kind: String,
+    pub backend_kind: String,
+    pub state: MediaJobState,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretsListEnvelope {
+    secrets: Vec<SecretMetadata>,
+}
+
+#[derive(Serialize)]
+struct SetSecretBody {
+    key: String,
+    value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSecretEnvelope {
+    #[allow(dead_code)]
+    secret: SecretMetadata,
+    secrets: Vec<SecretMetadata>,
+}
+
+#[derive(Serialize)]
+struct SecretKeyBody {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretPresenceEnvelope {
+    #[allow(dead_code)]
+    key: String,
+    present: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSecretEnvelope {
+    #[allow(dead_code)]
+    key: String,
+    deleted: bool,
+    secrets: Vec<SecretMetadata>,
+}
+
+#[derive(Debug, Serialize)]
+struct MediaJobRefBody {
+    project_dir: String,
+    job_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobListEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    jobs: Vec<MediaJobRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobCancelEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    job_id: String,
+    #[allow(dead_code)]
+    cancelled: bool,
+    job: MediaJobRecord,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1888,6 +2051,116 @@ impl DaemonConnection {
         Ok(env.job)
     }
 
+    /// Lists masked metadata for all stored user secrets (`GET /v1/secrets`).
+    pub async fn list_secrets(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<Vec<SecretMetadata>, DaemonError> {
+        let path = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/secrets?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/secrets".to_string(),
+        };
+        let env: SecretsListEnvelope = self.request_no_body(Method::GET, &path).await?;
+        Ok(env.secrets)
+    }
+
+    /// Saves or updates a named user secret (`POST /v1/secrets/set`) and returns masked metadata.
+    pub async fn set_secret(
+        &self,
+        key: &str,
+        value: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<Vec<SecretMetadata>, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SetSecretBody {
+            key: key.to_string(),
+            value: value.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: SetSecretEnvelope = self
+            .request_json(Method::POST, "/v1/secrets/set", &body)
+            .await?;
+        Ok(env.secrets)
+    }
+
+    /// Checks whether a named user secret is present (`POST /v1/secrets/check`).
+    pub async fn check_secret(
+        &self,
+        key: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<bool, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SecretKeyBody {
+            key: key.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: SecretPresenceEnvelope = self
+            .request_json(Method::POST, "/v1/secrets/check", &body)
+            .await?;
+        Ok(env.present)
+    }
+
+    /// Deletes a named user secret (`POST /v1/secrets/delete`), returning `(deleted, updated_list)`.
+    pub async fn delete_secret(
+        &self,
+        key: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<(bool, Vec<SecretMetadata>), DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SecretKeyBody {
+            key: key.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: DeleteSecretEnvelope = self
+            .request_json(Method::POST, "/v1/secrets/delete", &body)
+            .await?;
+        Ok((env.deleted, env.secrets))
+    }
+
+    /// Lists all tracked Media Jobs for `project_dir` (`POST /v1/media-jobs/list`).
+    pub async fn list_media_jobs(
+        &self,
+        project_dir: &Path,
+    ) -> Result<Vec<MediaJobRecord>, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        let env: MediaJobListEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/list", &body)
+            .await?;
+        Ok(env.jobs)
+    }
+
+    /// Cancels an active Media Job (`POST /v1/media-jobs/cancel`).
+    pub async fn cancel_media_job(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = MediaJobRefBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        let env: MediaJobCancelEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/cancel", &body)
+            .await?;
+        Ok(env.job)
+    }
+
     /// Queries enabled Skills via `GET /v1/skills?active_only=true`, optionally localized to `locale`.
     pub async fn list_active_skills(
         &self,
@@ -2518,6 +2791,7 @@ impl ReadOnlyMirror {
             | WsEvent::PermissionRequest { .. }
             | WsEvent::ChatSessionConfigUpdated { .. }
             | WsEvent::ExportJobEvent { .. }
+            | WsEvent::MediaJobEvent { .. }
             | WsEvent::SwitchProjectRequested { .. }
             | WsEvent::ProjectsListUpdated => Ok(None),
             WsEvent::Diff {
@@ -4599,6 +4873,18 @@ pub enum BridgeCommand {
     ConsolidateMedia {
         media_ids: Vec<String>,
     },
+    ListSecrets,
+    SetSecret {
+        key: String,
+        value: SecretInput,
+    },
+    DeleteSecret {
+        key: String,
+    },
+    ListMediaJobs,
+    CancelMediaJob {
+        job_id: String,
+    },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -4682,6 +4968,24 @@ pub enum BridgeEvent {
     },
     ExportJobUpdated {
         job: ExportJobRecord,
+    },
+    SecretsLoaded {
+        secrets: Vec<SecretMetadata>,
+    },
+    SecretSaved {
+        key: String,
+        secrets: Vec<SecretMetadata>,
+    },
+    SecretDeleted {
+        key: String,
+        deleted: bool,
+        secrets: Vec<SecretMetadata>,
+    },
+    MediaJobsLoaded {
+        jobs: Vec<MediaJobRecord>,
+    },
+    MediaJobUpdated {
+        job: MediaJobRecord,
     },
     ChatStateLoaded {
         project_dir: PathBuf,
@@ -4796,6 +5100,8 @@ pub enum BridgeActionErrorKind {
     ImportMedia,
     RelinkMedia,
     ConsolidateMedia,
+    Secrets,
+    MediaJob,
 }
 
 struct BridgeRequest {
@@ -5206,6 +5512,24 @@ impl DaemonBridge {
                                                     BridgeEvent::ExportJobUpdated { job },
                                                 );
                                             }
+                                        } else if let WsEvent::MediaJobEvent {
+                                            project_dir,
+                                            sequence: _,
+                                            job,
+                                        } = ws_ev
+                                        {
+                                            let matches_active = active_mirror.as_ref().is_some_and(
+                                                |mirror| {
+                                                    Path::new(&project_dir) == mirror.project_dir()
+                                                },
+                                            );
+                                            if matches_active {
+                                                push_event(
+                                                    &inbox_bg,
+                                                    &waker_bg,
+                                                    BridgeEvent::MediaJobUpdated { job },
+                                                );
+                                            }
                                         } else if let (Some(c), Some(mirror)) =
                                             (conn.as_ref(), active_mirror.as_mut())
                                         {
@@ -5501,6 +5825,7 @@ fn ws_event_touches_media(ev: &WsEvent) -> bool {
         | WsEvent::PermissionRequest { .. }
         | WsEvent::ChatSessionConfigUpdated { .. }
         | WsEvent::ExportJobEvent { .. }
+        | WsEvent::MediaJobEvent { .. }
         | WsEvent::SwitchProjectRequested { .. }
         | WsEvent::ProjectsListUpdated => false,
     }
@@ -6970,6 +7295,76 @@ async fn handle_bridge_command(
                     BridgeActionErrorKind::ConsolidateMedia,
                     err,
                 ),
+            }
+        }
+        BridgeCommand::ListSecrets => match c.list_secrets(Some(&paths.config_dir)).await {
+            Ok(secrets) => (BridgeEvent::SecretsLoaded { secrets }, None),
+            Err(err) => bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Secrets, err),
+        },
+        BridgeCommand::SetSecret { key, value } => {
+            match c
+                .set_secret(&key, value.as_str(), Some(&paths.config_dir))
+                .await
+            {
+                Ok(secrets) => (BridgeEvent::SecretSaved { key, secrets }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Secrets, err)
+                }
+            }
+        }
+        BridgeCommand::DeleteSecret { key } => {
+            match c.delete_secret(&key, Some(&paths.config_dir)).await {
+                Ok((deleted, secrets)) => (
+                    BridgeEvent::SecretDeleted {
+                        key,
+                        deleted,
+                        secrets,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Secrets, err)
+                }
+            }
+        }
+        BridgeCommand::ListMediaJobs => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.list_media_jobs(&project_dir).await {
+                Ok(jobs) => (BridgeEvent::MediaJobsLoaded { jobs }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::CancelMediaJob { job_id } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.cancel_media_job(&project_dir, &job_id).await {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
             }
         }
     }

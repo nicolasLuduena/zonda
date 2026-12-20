@@ -31,16 +31,19 @@ use crate::protocol::{
     ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
     ChatStartRequest, ChatThreadListResponse,
     ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
-    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse, ImportMediaRequest, ImportMediaResponse,
-    InstantiateCopyTemplateRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
-    RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
-    SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
+    ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
+    ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
+    InstantiateCopyTemplateRequest, MediaJobCancelResponse, MediaJobListResponse,
+    MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest, MediaStatusResponse,
+    PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
+    ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
+    RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
+    SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest, SkillToggleResponse,
+    SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse,
+    SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest,
+    TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest,
+    TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -789,6 +792,133 @@ impl DaemonClient {
             job_id: job_id.to_string(),
         };
         self.request_json(Method::POST, "/v1/exports/cancel", &req)
+            .await
+    }
+
+    /// Lists masked metadata for all stored user secrets (`GET /v1/secrets`).
+    pub async fn list_secrets(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<SecretsListResponse, DaemonError> {
+        let path = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/secrets?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/secrets".to_string(),
+        };
+        self.request_no_body(Method::GET, &path).await
+    }
+
+    /// Sets or updates a named user secret (`POST /v1/secrets/set`).
+    pub async fn set_secret(
+        &self,
+        key: &str,
+        value: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<SetSecretResponse, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = SetSecretRequest {
+            key: key.to_string(),
+            value: value.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/secrets/set", &req)
+            .await
+    }
+
+    /// Checks whether a named user secret is present (`POST /v1/secrets/check`).
+    pub async fn check_secret(
+        &self,
+        key: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<SecretPresenceResponse, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = SecretKeyRequest {
+            key: key.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/secrets/check", &req)
+            .await
+    }
+
+    /// Deletes a named user secret (`POST /v1/secrets/delete`).
+    pub async fn delete_secret(
+        &self,
+        key: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<DeleteSecretResponse, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let req = SecretKeyRequest {
+            key: key.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/secrets/delete", &req)
+            .await
+    }
+
+    /// Starts a tracked asynchronous Media Job (`POST /v1/media-jobs/start`).
+    pub async fn start_media_job(
+        &self,
+        req: &MediaJobStartRequest,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(cfg) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(cfg))?;
+        }
+        self.request_json(Method::POST, "/v1/media-jobs/start", req)
+            .await
+    }
+
+    /// Lists all tracked Media Jobs for `project_dir` (`POST /v1/media-jobs/list`).
+    pub async fn list_media_jobs(
+        &self,
+        project_dir: &Path,
+    ) -> Result<MediaJobListResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ProjectDirRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        self.request_json(Method::POST, "/v1/media-jobs/list", &req)
+            .await
+    }
+
+    /// Fetches a single tracked Media Job (`POST /v1/media-jobs/get`).
+    pub async fn get_media_job(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = MediaJobRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/media-jobs/get", &req)
+            .await
+    }
+
+    /// Cancels an active Media Job (`POST /v1/media-jobs/cancel`).
+    pub async fn cancel_media_job(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<MediaJobCancelResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = MediaJobRefRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/media-jobs/cancel", &req)
             .await
     }
 
