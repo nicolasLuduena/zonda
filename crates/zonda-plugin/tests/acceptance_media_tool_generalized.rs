@@ -1,4 +1,4 @@
-//! Frozen acceptance tests for Issue #136 (ADR-0005 — Generalized `MediaToolManifest`,
+//! Frozen acceptance tests for Issue #136 (Generalized `MediaToolManifest`,
 //! `MediaToolBackend` (`Subprocess` | `HttpAsync`), `MediaToolKind`, `HttpEndpointPolicy`,
 //! raw credential rejection, SSRF/HTTPS-only validation, and `MediaProvenanceExt`).
 
@@ -191,7 +191,7 @@ fn media_tool_kind_covers_all_adr0005_variants_exhaustively_with_snake_case_serd
             serde_json::from_str(&encoded).expect("deserialize MediaToolKind");
         assert_eq!(decoded, kind);
 
-        // Exhaustive match verifies no wildcard arm is needed for ADR-0005 capabilities.
+        // Exhaustive match verifies every media tool capability variant is handled without a wildcard arm.
         let label = match decoded {
             MediaToolKind::Transcribe => "transcribe",
             MediaToolKind::ImageGen => "image_gen",
