@@ -1292,7 +1292,7 @@ async fn e2e_subprocess_and_http_async_media_jobs_stream_progress_cancel_import_
         })
         .collect();
     assert!(
-        observed_progress.iter().any(|&p| p >= 0.20 && p <= 0.80),
+        observed_progress.iter().any(|&p| (0.20..=0.80).contains(&p)),
         "HttpAsync poll must stream intermediate progress over WS, saw: {observed_progress:?}"
     );
     let (_, http_final) = http_events.last().expect("final http event");

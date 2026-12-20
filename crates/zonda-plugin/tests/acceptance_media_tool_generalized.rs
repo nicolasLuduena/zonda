@@ -325,7 +325,9 @@ fn subprocess_backend_validates_env_secret_refs_and_rejects_shells_traversal_and
         );
     }
 
-    assert!(MAX_MEDIA_TOOL_OUTPUT_BYTES >= DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES);
+    const {
+        assert!(MAX_MEDIA_TOOL_OUTPUT_BYTES >= DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES);
+    }
 }
 
 #[test]
