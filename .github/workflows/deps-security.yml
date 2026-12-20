@@ -1,0 +1,170 @@
+name: Dependency & CI Security
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    # Daily check for newly published RustSec advisories and yanked crates.
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cargo-deny:
+    name: cargo-deny (Advisories, Licenses, Sources, Bans)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_ARCHIVE: "cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+      CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache pinned cargo-deny
+        id: cache-cargo-deny
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/zonda-ci/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_DENY_VERSION }}-${{ env.CARGO_DENY_SHA256 }}
+
+      - name: Provision and run cargo-deny
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache-cargo-deny.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          TOOL_DIR="${HOME}/.local/share/zonda-ci/cargo-deny"
+          TOOL_BIN="${TOOL_DIR}/cargo-deny"
+
+          if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${TOOL_BIN}" ]; then
+            ARCHIVE_PATH="${RUNNER_TEMP}/${CARGO_DENY_ARCHIVE}"
+            URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${CARGO_DENY_ARCHIVE}"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "${URL}" -o "${ARCHIVE_PATH}"
+            printf '%s  %s\n' "${CARGO_DENY_SHA256}" "${ARCHIVE_PATH}" | sha256sum -c -
+            rm -rf "${TOOL_DIR}"
+            mkdir -p "${TOOL_DIR}"
+            tar -xzf "${ARCHIVE_PATH}" --strip-components=1 --wildcards '*/cargo-deny' -C "${TOOL_DIR}"
+            chmod +x "${TOOL_BIN}"
+            rm -f "${ARCHIVE_PATH}"
+          fi
+
+          "${TOOL_BIN}" --version
+          "${TOOL_BIN}" --locked check
+
+  unused-and-lockfile-risks:
+    name: Unused Deps (cargo-machete) & Lockfile Risk Surface
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_MACHETE_VERSION: "v0.10.1"
+      CARGO_MACHETE_ARCHIVE: "cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz"
+      CARGO_MACHETE_SHA256: "785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache pinned cargo-machete
+        id: cache-cargo-machete
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/zonda-ci/cargo-machete
+          key: cargo-machete-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_MACHETE_VERSION }}-${{ env.CARGO_MACHETE_SHA256 }}
+
+      - name: Provision and run cargo-machete
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache-cargo-machete.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          TOOL_DIR="${HOME}/.local/share/zonda-ci/cargo-machete"
+          TOOL_BIN="${TOOL_DIR}/cargo-machete"
+
+          if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${TOOL_BIN}" ]; then
+            ARCHIVE_PATH="${RUNNER_TEMP}/${CARGO_MACHETE_ARCHIVE}"
+            URL="https://github.com/bnjbvr/cargo-machete/releases/download/${CARGO_MACHETE_VERSION}/${CARGO_MACHETE_ARCHIVE}"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "${URL}" -o "${ARCHIVE_PATH}"
+            printf '%s  %s\n' "${CARGO_MACHETE_SHA256}" "${ARCHIVE_PATH}" | sha256sum -c -
+            rm -rf "${TOOL_DIR}"
+            mkdir -p "${TOOL_DIR}"
+            tar -xzf "${ARCHIVE_PATH}" --strip-components=1 --wildcards '*/cargo-machete' -C "${TOOL_DIR}"
+            chmod +x "${TOOL_BIN}"
+            rm -f "${ARCHIVE_PATH}"
+          fi
+
+          "${TOOL_BIN}" --version
+          "${TOOL_BIN}" --with-metadata
+
+      - name: Audit lockfile and high-risk dependency surface
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ]; then
+            python3 scripts/check-dep-risks.py --base-ref "origin/${BASE_REF}"
+          else
+            python3 scripts/check-dep-risks.py
+          fi
+
+  zizmor:
+    name: GitHub Actions Security Audit (zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit .github workflows and actions with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.33.1"
+          inputs: ".github/"
+          config: ".github/zizmor.yml"
+          advanced-security: false
+          annotations: true
+          online-audits: true
+
+  dependency-review:
+    name: PR Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run GitHub Dependency Review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0, LGPL-3.0, SSPL-1.0
