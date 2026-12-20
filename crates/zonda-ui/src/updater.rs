@@ -124,7 +124,7 @@ pub fn zonda_product_spec_for_exe(
         .with_channels(channel.as_str(), feed_ch)
         .with_publisher(APP_PUBLISHER)
         .with_homepage(APP_HOMEPAGE)
-        .with_allowed_existing_exes(vec!["zondad.exe".to_owned(), "zonda.exe".to_owned()])
+        .with_allowed_existing_exes(vec!["zondad.exe".to_owned(), "zonda-cli.exe".to_owned()])
 }
 
 /// Decodes comma- or whitespace-separated Ed25519 verifying keys (64-char hex or standard base64).
@@ -260,7 +260,7 @@ pub fn build_updater_config(
     ];
     cfg.excluded_sibling_binaries = vec![
         "zondad.exe".to_owned(),
-        "zonda.exe".to_owned(),
+        "zonda-cli.exe".to_owned(),
         "zondad".to_owned(),
         "zonda".to_owned(),
     ];
@@ -335,9 +335,9 @@ pub fn stop_local_daemon(runtime_dir: Option<&Path>, exe_dir: Option<&Path>) {
         });
     }
 
-    // 2. Fallback: invoke sibling `zonda(.exe) daemon stop` if present beside the UI binary.
+    // 2. Fallback: invoke sibling `zonda-cli.exe` / `zonda` `daemon stop` if present beside the UI binary.
     if let Some(dir) = exe_dir {
-        let cli_name = if cfg!(windows) { "zonda.exe" } else { "zonda" };
+        let cli_name = if cfg!(windows) { "zonda-cli.exe" } else { "zonda" };
         let cli = dir.join(cli_name);
         if cli.is_file() {
             let mut cmd = Command::new(&cli);
@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(spec.app, "zonda");
         assert_eq!(spec.artifact, "desktop");
         assert!(spec.allowed_existing_exes.contains(&"zondad.exe".to_owned()));
-        assert!(spec.allowed_existing_exes.contains(&"zonda.exe".to_owned()));
+        assert!(spec.allowed_existing_exes.contains(&"zonda-cli.exe".to_owned()));
     }
 
     #[test]
@@ -720,7 +720,7 @@ mod tests {
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.bundle_id, "com.zonda.studio");
         assert!(cfg.excluded_sibling_binaries.iter().any(|s| s == "zondad.exe"));
-        assert!(cfg.excluded_sibling_binaries.iter().any(|s| s == "zonda.exe"));
+        assert!(cfg.excluded_sibling_binaries.iter().any(|s| s == "zonda-cli.exe"));
         assert!(!cfg.auto_install_on_ready);
         assert!(cfg.install_on_quit);
     }

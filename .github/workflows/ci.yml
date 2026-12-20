@@ -5,46 +5,98 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    # Nightly full release build and E2E test suite (06:00 UTC daily).
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check-and-test:
-    name: Check, Test, and Architecture (Rust 1.99.1 + Architecture)
+    name: Check, Test, Architecture, and Headless UI CI (Rust 1.99.1)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
+      # Software Vulkan rasterizers (lavapipe) assert warnings == [], tree
+      # structure, and snapshot goldens without gating on hardware 120Hz
+      # frame budgets (docs/agents/verification.md).
       ZONDA_UI_HEADLESS_TIER: ci
       ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Zonda CI toolchain and SDKs
+      - name: Setup Zonda CI toolchain, lavapipe, and SDKs
         uses: ./.github/actions/setup-zonda-ci
         with:
-          cache-key: check-and-test
+          cache-key: check-and-test-v2
           run-smoke-checks: "true"
 
       - name: Lint and typecheck (lint-and-types)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Workspace test suite (unit-tests)
+      - name: Workspace tests and architecture check (unit-tests, architecture-check)
+        # Executes all workspace unit/integration tests, including zonda-ui and
+        # acceptance_workspace_architecture, and produces target/debug/{zondad,zonda-ui}.
         run: cargo test --workspace
 
-      - name: Architecture boundary check (architecture-check)
-        run: cargo test -p zonda --test acceptance_workspace_architecture
+      - name: Headless UI CI smoke checks under lavapipe (ui-headless-ci)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x ./target/debug/zondad
+          test -x ./target/debug/zonda-ui
+
+          TMP_UI_CI="$(mktemp -d)"
+          cleanup() {
+            if [ -f "${TMP_UI_CI}/rt/daemon.json" ]; then
+              PID="$(jq -r '.pid // empty' "${TMP_UI_CI}/rt/daemon.json" || true)"
+              if [ -n "$PID" ]; then
+                kill "$PID" 2>/dev/null || true
+              fi
+            fi
+            rm -rf "$TMP_UI_CI"
+          }
+          trap cleanup EXIT
+
+          ZONDA_DAEMON_BIN="${PWD}/target/debug/zondad" ./target/debug/zonda-ui \
+            --snap "${TMP_UI_CI}/en.png" \
+            --tree "${TMP_UI_CI}/en.json" \
+            --fps 120 --at 0.2 --scale 2 \
+            -- --runtime-dir "${TMP_UI_CI}/rt" --config-dir "${TMP_UI_CI}/cfg" --projects-dir "${TMP_UI_CI}/proj" --locale en
+          jq -e '.warnings == []' "${TMP_UI_CI}/en.json"
+
+          printf '[{"t": 0.06, "type": "tap", "key": "locale-btn-es"}]\n' > "${TMP_UI_CI}/switch_es.json"
+          ZONDA_DAEMON_BIN="${PWD}/target/debug/zondad" ./target/debug/zonda-ui \
+            --script "${TMP_UI_CI}/switch_es.json" \
+            --snap "${TMP_UI_CI}/es.png" \
+            --tree "${TMP_UI_CI}/es.json" \
+            --fps 120 --at 0.25 --scale 2 \
+            -- --runtime-dir "${TMP_UI_CI}/rt" --config-dir "${TMP_UI_CI}/cfg" --projects-dir "${TMP_UI_CI}/proj" --locale en
+          jq -e '.warnings == []' "${TMP_UI_CI}/es.json"
+
+          printf '[{"t": 0.06, "type": "tap", "key": "mode-btn-editor-first"}]\n' > "${TMP_UI_CI}/toggle_editor.json"
+          ZONDA_DAEMON_BIN="${PWD}/target/debug/zondad" ./target/debug/zonda-ui \
+            --script "${TMP_UI_CI}/toggle_editor.json" \
+            --snap "${TMP_UI_CI}/editor_first.png" \
+            --tree "${TMP_UI_CI}/editor_first.json" \
+            --fps 120 --at 0.25 --scale 2 \
+            -- --runtime-dir "${TMP_UI_CI}/rt" --config-dir "${TMP_UI_CI}/cfg" --projects-dir "${TMP_UI_CI}/proj" --locale en
+          jq -e '.warnings == []' "${TMP_UI_CI}/editor_first.json"
+          jq -e '([.elements[] | select(.key == "pane-slot-resources" or .key == "pane-slot-canvas" or .key == "pane-slot-chat") | {key, x: .rect[0]}] | sort_by(.x) | map(.key)) == ["pane-slot-resources", "pane-slot-canvas", "pane-slot-chat"]' "${TMP_UI_CI}/editor_first.json"
 
   verus-trust-gate:
     name: Verus Formal Verification and Trust Gate (Rust 1.99.1 + 1.100.0, Verus 0.2026.11.29.f823b28)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,10 +112,11 @@ jobs:
           toolchain: 1.100.0
           components: rust-src
 
-      - name: Cache Cargo dependencies and build artifacts
+      - name: Cache Cargo registry for Verus
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: verus-trust-gate
+          shared-key: verus-cargo-registry
+          cache-targets: false
 
       - name: Cache pinned Verus 0.2026.11.29.f823b28
         id: cache-verus
@@ -71,6 +124,14 @@ jobs:
         with:
           path: ~/.pdd-kit/tools/verus/0.2026.11.29.f823b28/.verus
           key: verus-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+
+      - name: Cache Verus trust-gate build targets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pdd-kit/verus/targets
+          key: verus-targets-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-${{ hashFiles('Cargo.lock', 'crates/zonda-time/Cargo.toml', 'crates/zonda-doc/Cargo.toml') }}
+          restore-keys: |
+            verus-targets-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-
 
       - name: Provision pinned Verus 0.2026.11.29.f823b28
         shell: bash
@@ -97,6 +158,14 @@ jobs:
               "${VERUS_DIR}/verus-x86-linux/rust_verify" \
               "${VERUS_DIR}/verus-x86-linux/z3"
             rm -f "$ARCHIVE_PATH"
+          fi
+
+          # trust-gate.mjs enforces private mode 0700 on ~/.pdd-kit/verus/targets
+          # and its checkout target dirs (and go-w on ancestor directories).
+          if [ -d "${HOME}/.pdd-kit/verus/targets" ]; then
+            chmod go-w "${HOME}/.pdd-kit" "${HOME}/.pdd-kit/verus"
+            chmod 700 "${HOME}/.pdd-kit/verus/targets"
+            find "${HOME}/.pdd-kit/verus/targets" -mindepth 1 -maxdepth 1 -type d -exec chmod 700 {} +
           fi
 
           echo "${VERUS_DIR}/verus-x86-linux" >> "$GITHUB_PATH"
@@ -179,76 +248,11 @@ jobs:
           $crates
           EOF
 
-  ui-headless-ci:
-    name: Headless UI CI (lavapipe, no 120Hz frame-budget gate)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      # Software Vulkan rasterizers (lavapipe) assert warnings == [], tree
-      # structure, and snapshot goldens without gating on hardware 120Hz
-      # frame budgets (docs/agents/verification.md).
-      ZONDA_UI_HEADLESS_TIER: ci
-      ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Zonda CI toolchain, lavapipe, and SDKs
-        uses: ./.github/actions/setup-zonda-ci
-        with:
-          cache-key: ui-headless-ci
-          run-smoke-checks: "true"
-
-      - name: Run ui-headless-ci suite under lavapipe
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build -p zondad --bin zondad -p zonda-ui --bin zonda-ui
-          cargo test -p zonda-ui
-
-          TMP_UI_CI="$(mktemp -d)"
-          cleanup() {
-            if [ -f "${TMP_UI_CI}/rt/daemon.json" ]; then
-              PID="$(jq -r '.pid // empty' "${TMP_UI_CI}/rt/daemon.json" || true)"
-              if [ -n "$PID" ]; then
-                kill "$PID" 2>/dev/null || true
-              fi
-            fi
-            rm -rf "$TMP_UI_CI"
-          }
-          trap cleanup EXIT
-
-          ZONDA_DAEMON_BIN="${PWD}/target/debug/zondad" ./target/debug/zonda-ui \
-            --snap "${TMP_UI_CI}/en.png" \
-            --tree "${TMP_UI_CI}/en.json" \
-            --fps 120 --at 0.2 --scale 2 \
-            -- --runtime-dir "${TMP_UI_CI}/rt" --config-dir "${TMP_UI_CI}/cfg" --projects-dir "${TMP_UI_CI}/proj" --locale en
-          jq -e '.warnings == []' "${TMP_UI_CI}/en.json"
-
-          printf '[{"t": 0.06, "type": "tap", "key": "locale-btn-es"}]\n' > "${TMP_UI_CI}/switch_es.json"
-          ZONDA_DAEMON_BIN="${PWD}/target/debug/zondad" ./target/debug/zonda-ui \
-            --script "${TMP_UI_CI}/switch_es.json" \
-            --snap "${TMP_UI_CI}/es.png" \
-            --tree "${TMP_UI_CI}/es.json" \
-            --fps 120 --at 0.25 --scale 2 \
-            -- --runtime-dir "${TMP_UI_CI}/rt" --config-dir "${TMP_UI_CI}/cfg" --projects-dir "${TMP_UI_CI}/proj" --locale en
-          jq -e '.warnings == []' "${TMP_UI_CI}/es.json"
-
-          printf '[{"t": 0.06, "type": "tap", "key": "mode-btn-editor-first"}]\n' > "${TMP_UI_CI}/toggle_editor.json"
-          ZONDA_DAEMON_BIN="${PWD}/target/debug/zondad" ./target/debug/zonda-ui \
-            --script "${TMP_UI_CI}/toggle_editor.json" \
-            --snap "${TMP_UI_CI}/editor_first.png" \
-            --tree "${TMP_UI_CI}/editor_first.json" \
-            --fps 120 --at 0.25 --scale 2 \
-            -- --runtime-dir "${TMP_UI_CI}/rt" --config-dir "${TMP_UI_CI}/cfg" --projects-dir "${TMP_UI_CI}/proj" --locale en
-          jq -e '.warnings == []' "${TMP_UI_CI}/editor_first.json"
-          jq -e '([.elements[] | select(.key == "pane-slot-resources" or .key == "pane-slot-canvas" or .key == "pane-slot-chat") | {key, x: .rect[0]}] | sort_by(.x) | map(.key)) == ["pane-slot-resources", "pane-slot-canvas", "pane-slot-chat"]' "${TMP_UI_CI}/editor_first.json"
-
   release-and-e2e:
     name: Release Build and E2E Tests (release-and-e2e)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     env:
       ZONDA_UI_HEADLESS_TIER: ci
       ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
@@ -259,7 +263,8 @@ jobs:
       - name: Setup Zonda CI toolchain and SDKs
         uses: ./.github/actions/setup-zonda-ci
         with:
-          cache-key: release-and-e2e
+          cache-key: release-and-e2e-v2
+          rust-components: ""
           run-smoke-checks: "false"
 
       - name: Run release test suite (release-and-e2e)

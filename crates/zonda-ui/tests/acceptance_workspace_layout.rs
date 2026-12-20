@@ -651,10 +651,16 @@ fn headless_rune_workspace_toggle_splitter_resize_i18n_and_goldens_e2e() {
         "Editor-First toggle must preserve active Project title"
     );
 
+    let update_goldens = std::env::var("ZONDA_UPDATE_GOLDENS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let ed_en_golden_path = root
         .join("tests")
         .join("snapshots")
         .join("u2a_editor_first_en_golden.png");
+    if update_goldens {
+        fs::copy(&editor_en_snap, &ed_en_golden_path).expect("write Editor-First EN golden");
+    }
     assert!(
         ed_en_golden_path.is_file(),
         "missing Editor-First EN snapshot golden at {}",
@@ -906,6 +912,9 @@ fn headless_rune_workspace_toggle_splitter_resize_i18n_and_goldens_e2e() {
         .join("tests")
         .join("snapshots")
         .join("u2a_editor_first_es_golden.png");
+    if update_goldens {
+        fs::copy(&editor_es_snap, &ed_es_golden_path).expect("write Editor-First ES golden");
+    }
     assert!(
         ed_es_golden_path.is_file(),
         "missing Editor-First ES snapshot golden at {}",
