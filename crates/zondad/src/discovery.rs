@@ -208,45 +208,7 @@ pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
 
 /// Ensures `runtime_dir` exists with strict mode `0700` on Unix and returns its canonical path.
 pub fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<PathBuf, DaemonError> {
-    validate_no_traversal(runtime_dir)?;
-
-    if let Ok(meta) = fs::symlink_metadata(runtime_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(DaemonError::Doc(DocError::PathTraversal {
-            path: runtime_dir.to_path_buf(),
-        }));
-    }
-
-    if !runtime_dir.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder
-                .create(runtime_dir)
-                .map_err(|source| DaemonError::Io {
-                    path: runtime_dir.to_path_buf(),
-                    source,
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(runtime_dir).map_err(|source| DaemonError::Io {
-                path: runtime_dir.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-
-    let canonical = fs::canonicalize(runtime_dir).map_err(|source| DaemonError::Io {
-        path: runtime_dir.to_path_buf(),
-        source,
-    })?;
-    if !canonical.is_dir() {
-        return Err(DaemonError::Doc(DocError::NotADirectory { path: canonical }));
-    }
+    let canonical = ensure_dir_preserving_mode(runtime_dir)?;
 
     #[cfg(unix)]
     {
@@ -257,6 +219,50 @@ pub fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<PathBuf, DaemonErro
                 source,
             }
         })?;
+    }
+
+    Ok(canonical)
+}
+
+/// Ensures `dir` exists and returns its canonical path. Missing directories are created `0700` on
+/// Unix; a directory that already exists keeps its mode, because Zonda does not own it.
+pub(crate) fn ensure_dir_preserving_mode(dir: &Path) -> Result<PathBuf, DaemonError> {
+    validate_no_traversal(dir)?;
+
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: dir.to_path_buf(),
+        }));
+    }
+
+    if !dir.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(|source| DaemonError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir).map_err(|source| DaemonError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
+    let canonical = fs::canonicalize(dir).map_err(|source| DaemonError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical.is_dir() {
+        return Err(DaemonError::Doc(DocError::NotADirectory { path: canonical }));
     }
 
     Ok(canonical)

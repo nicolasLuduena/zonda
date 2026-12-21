@@ -2743,14 +2743,9 @@ fn has_project_file_in_ancestors(path: &Path) -> bool {
     })
 }
 
-fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), DaemonError> {
-    let err = || {
-        DaemonError::Acp(AcpError::InvalidExternalMcp {
-            field: "config_dir",
-            reason: "External MCP configuration cannot be stored inside a Project directory"
-                .to_string(),
-        })
-    };
+/// Returns `true` when `cfg_dir` is a Project root or lies below one, lexically or through
+/// symlinks, whether or not `cfg_dir` itself exists yet.
+fn is_config_dir_inside_project(cfg_dir: &Path) -> bool {
     let normalized: PathBuf = cfg_dir.components().collect();
     let effective = if normalized.is_absolute() {
         normalized
@@ -2760,15 +2755,22 @@ fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), Daem
         normalized
     };
     if has_project_file_in_ancestors(&effective) {
-        return Err(err());
+        return true;
     }
-    if let Some(existing_ancestor) = effective
+    effective
         .ancestors()
         .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
-        && let Ok(canonical) = fs::canonicalize(existing_ancestor)
-        && has_project_file_in_ancestors(&canonical)
-    {
-        return Err(err());
+        .and_then(|existing_ancestor| fs::canonicalize(existing_ancestor).ok())
+        .is_some_and(|canonical| has_project_file_in_ancestors(&canonical))
+}
+
+fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), DaemonError> {
+    if is_config_dir_inside_project(cfg_dir) {
+        return Err(DaemonError::Acp(AcpError::InvalidExternalMcp {
+            field: "config_dir",
+            reason: "External MCP configuration cannot be stored inside a Project directory"
+                .to_string(),
+        }));
     }
     Ok(())
 }
@@ -2962,11 +2964,25 @@ struct SecretsQuery {
     config_dir: Option<String>,
 }
 
+/// Resolves the User Secret Store directory for `/v1/secrets*`, refusing Project folders (ADR-0005).
+fn resolve_secrets_config_dir(
+    state: &AppState,
+    req_override: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    let cfg_dir = state.resolve_effective_config_dir(req_override)?;
+    if is_config_dir_inside_project(&cfg_dir) {
+        return Err(DaemonError::InvalidSecretRequest {
+            reason: "secrets cannot be stored inside a Project directory",
+        });
+    }
+    Ok(cfg_dir)
+}
+
 async fn handle_list_secrets(
     State(state): State<AppState>,
     Query(query): Query<SecretsQuery>,
 ) -> Result<Json<SecretsListResponse>, ApiError> {
-    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let cfg_dir = resolve_secrets_config_dir(&state, query.config_dir.as_deref())?;
     let store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
     Ok(Json(SecretsListResponse {
         secrets: store.list_metadata(),
@@ -2978,7 +2994,7 @@ async fn handle_set_secret(
     body: Body,
 ) -> Result<Json<SetSecretResponse>, ApiError> {
     let req: SetSecretRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let cfg_dir = resolve_secrets_config_dir(&state, req.config_dir.as_deref())?;
     let _guard = state.secrets_write_lock.lock().await;
     let mut store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
     let secret = store.set_secret(&req.key, &req.value)?;
@@ -2993,7 +3009,7 @@ async fn handle_check_secret(
 ) -> Result<Json<SecretPresenceResponse>, ApiError> {
     let req: SecretKeyRequest = read_bounded_body_json(body).await?;
     zonda_plugin::validate_secret_key_name(&req.key)?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let cfg_dir = resolve_secrets_config_dir(&state, req.config_dir.as_deref())?;
     let store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
     let present = store.has_secret(&req.key);
     Ok(Json(SecretPresenceResponse {
@@ -3007,7 +3023,7 @@ async fn handle_delete_secret(
     body: Body,
 ) -> Result<Json<DeleteSecretResponse>, ApiError> {
     let req: SecretKeyRequest = read_bounded_body_json(body).await?;
-    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let cfg_dir = resolve_secrets_config_dir(&state, req.config_dir.as_deref())?;
     let _guard = state.secrets_write_lock.lock().await;
     let mut store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
     let deleted = store.delete_secret(&req.key)?;
