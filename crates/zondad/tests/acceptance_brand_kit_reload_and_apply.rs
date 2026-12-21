@@ -22,7 +22,7 @@ use zonda_plugin::{
     DEFAULT_MAX_PLUGIN_MANIFEST_BYTES, DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
     PLUGIN_MANIFEST_SCHEMA_VERSION, PLUGINS_DIR_NAME, PluginSource, PluginWarningCode,
     brand_kit_color_variable_id, brand_kit_font_size_variable_id, brand_kit_font_variable_id,
-    read_applied_brand_kit,
+    builtin_brand_kit_manifests, read_applied_brand_kit,
 };
 use zonda_proto::{Command, Transaction};
 use zonda_render::{
@@ -475,9 +475,15 @@ async fn switching_brand_kits_updates_exported_png_and_single_undo_and_snapshot_
         .expect("read cobalt ext")
         .expect("cobalt ext present");
     assert_eq!(cobalt_meta.brand_kit_id, BUILTIN_BRAND_KIT_COBALT_ID);
+    // Issue #169 lets the built-in kit change families so they resolve, so follow its manifest.
+    let cobalt_heading = builtin_brand_kit_manifests()
+        .into_iter()
+        .find(|kit| kit.id == BUILTIN_BRAND_KIT_COBALT_ID)
+        .and_then(|kit| kit.typography.get("heading").cloned())
+        .expect("cobalt-signal heading font");
     assert_eq!(
         snap_cobalt.project.variable("font.heading").map(|v| &v.value),
-        Some(&VariableValue::Font("Space Grotesk".to_string()))
+        Some(&VariableValue::Font(cobalt_heading))
     );
     assert_eq!(
         snap_cobalt
