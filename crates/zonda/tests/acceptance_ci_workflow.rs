@@ -467,3 +467,69 @@ fn release_changeset_workflow_automates_rolling_release_pr_with_pinned_actions()
         "expected at least 2 external pinned actions in release-changeset.yml"
     );
 }
+
+#[test]
+fn ci_workflow_shards_ui_tests_with_pinned_nextest_and_optimized_dev_deps() {
+    let root = repo_root();
+    let (ci_yaml, combined) = read_workflow_and_local_actions();
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    let nextest_toml = fs::read_to_string(root.join(".config").join("nextest.toml"))
+        .expect("read .config/nextest.toml");
+
+    // External dev/test dependencies are optimized while workspace crates remain fast-rebuild dev.
+    assert!(
+        cargo_toml.contains("[profile.dev.package.\"*\"]")
+            && cargo_toml.contains("opt-level = 2"),
+        "Cargo.toml must optimize external dev/test dependencies via [profile.dev.package.\"*\"] opt-level = 2"
+    );
+
+    // .config/nextest.toml defines default/ci profiles and bundles workspace helper binaries.
+    for required in [
+        "[profile.default]",
+        "[profile.ci]",
+        "fail-fast = false",
+        "debug/zondad",
+        "debug/zonda",
+        "debug/zonda-mock-acp",
+        "debug/zonda-mock-whisper",
+    ] {
+        assert!(
+            nextest_toml.contains(required),
+            ".config/nextest.toml must contain `{required}`"
+        );
+    }
+
+    // Pinned cargo-nextest binary with SHA-256 verification and Mesa shader cache.
+    assert!(
+        combined.contains("0.9.154")
+            && combined.contains("4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"),
+        "setup-zonda-ci must pin cargo-nextest 0.9.154 with its SHA-256 digest"
+    );
+    assert!(
+        combined.contains("MESA_SHADER_CACHE_DIR"),
+        "setup-zonda-ci must export and cache MESA_SHADER_CACHE_DIR"
+    );
+    assert!(
+        combined.contains("install-rust"),
+        "setup-zonda-ci must support install-rust toggle for runtime-only shards"
+    );
+
+    // Parallel CI job topology: lint-and-core, ui-build, and 4-shard runtime-only ui-tests.
+    for required in [
+        "lint-and-core:",
+        "cargo nextest run --profile ci --workspace --exclude zonda-ui",
+        "ui-build:",
+        "cargo nextest archive --profile ci -p zonda-ui",
+        "ui-tests:",
+        "install-rust: \"false\"",
+        "cargo-nextest nextest run",
+        "--archive-file",
+        "--partition",
+        "LP_NUM_THREADS: \"2\"",
+    ] {
+        assert!(
+            ci_yaml.contains(required),
+            "ci.yml must contain `{required}` for parallel sharded CI"
+        );
+    }
+}

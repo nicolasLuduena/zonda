@@ -48,6 +48,19 @@ pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 /// Canonical `sanitized_params` key linking a derived cutout/edited asset back to its source asset ID.
 pub const MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY: &str = "source_asset_id";
 
+/// Supported raster file extensions for `MediaToolKind::ImageGen` outputs.
+pub const IMAGE_GEN_SUPPORTED_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+/// Returns `true` when `ext` is a supported `image_gen` raster extension (`png`, `jpg`, `jpeg`,
+/// or `webp`, matched ASCII case-insensitively without leading dots or control bytes).
+pub fn is_supported_image_gen_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && !ext.contains('\0')
+        && IMAGE_GEN_SUPPORTED_EXTENSIONS
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
 const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;

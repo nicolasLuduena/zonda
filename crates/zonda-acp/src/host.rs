@@ -5,7 +5,11 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zonda_proto::{DocumentDiff, MatteSegmentRequest, MatteSegmentResult, Transaction};
+pub use zonda_proto::{
+    ImageGenPlacement, ImageGenRequest, ImageGenResult, MatteApplyMode, MatteForegroundHint,
+    MatteSegmentRequest, MatteSegmentResult,
+};
+use zonda_proto::{DocumentDiff, Transaction};
 
 use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
@@ -102,11 +106,13 @@ pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
 pub const MCP_TOOL_MEDIA_JOB_STATUS: &str = "media_job_status";
 /// Canonical MCP tool name for cancelling a tracked asynchronous Media Job.
 pub const MCP_TOOL_MEDIA_JOB_CANCEL: &str = "media_job_cancel";
+/// Canonical MCP tool name for generating a raster image via an installed `image_gen` Media Tool.
+pub const MCP_TOOL_GENERATE_IMAGE: &str = "generate_image";
 /// Canonical MCP tool name for non-destructive AI background removal / RGBA PNG cutout.
 pub const MCP_TOOL_MATTE_SEGMENT: &str = "matte_segment";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 39] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 40] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -145,6 +151,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 39] = [
     MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_MEDIA_JOB_STATUS,
     MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_GENERATE_IMAGE,
     MCP_TOOL_MATTE_SEGMENT,
 ];
 
@@ -737,6 +744,17 @@ pub trait AgentHost: Send + Sync {
         capability_not_implemented()
     }
 
+    /// Generates a raster image through an installed `image_gen` Media Tool, imports it into
+    /// `<project>/assets/` with provenance, and optionally places an undoable Image Layer on a Page.
+    fn generate_image<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ImageGenRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, ImageGenResult> {
+        capability_not_implemented()
+    }
+
     /// Runs a configured `matte_segment` Media Tool to produce an RGBA PNG cutout non-destructively,
     /// importing it into `<project>/assets/` with provenance and optionally swapping or layering it.
     fn matte_segment<'a>(
@@ -749,7 +767,7 @@ pub trait AgentHost: Send + Sync {
     }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 39 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 40 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -829,7 +847,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RUN_MEDIA_TOOL.to_string(),
-            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`, `start_media_job`); source media files are never mutated.".to_string(),
+            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`, `start_media_job`, `image_gen`); source media files are never mutated.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -841,7 +859,8 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                             "verify_media",
                             "probe_media",
                             "transcribe_media",
-                            "start_media_job"
+                            "start_media_job",
+                            "image_gen"
                         ]
                     },
                     "args": { "type": "object" }
@@ -1451,6 +1470,65 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["job_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_GENERATE_IMAGE.to_string(),
+            description: "Generate a raster image (PNG, JPG, or WebP) via a configured `image_gen` Media Tool (discoverable with `list_plugins`), import it non-destructively into `<project>/assets/` via Smart Media with sanitized provenance, and optionally place it as an undoable Image Layer on a target Deliverable Page.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional installed `image_gen` Media Tool ID; omit when exactly one `image_gen` tool is configured."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Bounded UTF-8 text prompt describing the image to generate."
+                    },
+                    "negative_prompt": {
+                        "type": "string",
+                        "description": "Optional bounded negative prompt describing elements to avoid."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional target pixel width (must be paired with `height`)."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional target pixel height (must be paired with `width`)."
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "description": "Optional target aspect ratio in `W:H` format (for example `1:1`, `4:5`, `9:16`, `16:9`)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional deterministic generation seed."
+                    },
+                    "reference_asset_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional read-only Smart Media IDs resolved to local paths as references."
+                    },
+                    "placement": {
+                        "type": "object",
+                        "properties": {
+                            "deliverable_id": { "type": "string" },
+                            "page_index": { "type": "integer", "minimum": 0 },
+                            "layer_name": { "type": "string" }
+                        },
+                        "required": ["deliverable_id"],
+                        "additionalProperties": false,
+                        "description": "Optional target Deliverable Page where an undoable Image Layer will be placed atomically."
+                    }
+                },
+                "required": ["prompt"],
                 "additionalProperties": false
             }),
         },

@@ -894,6 +894,20 @@ impl DaemonClient {
             .await
     }
 
+    /// Starts a tracked asynchronous `image_gen` Media Job (`POST /v1/media-jobs/image-gen`).
+    pub async fn start_image_gen_job(
+        &self,
+        req: &crate::protocol::ImageGenJobStartRequest,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(cfg) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(cfg))?;
+        }
+        req.request.validate()?;
+        self.request_json(Method::POST, "/v1/media-jobs/image-gen", req)
+            .await
+    }
+
     /// Lists all tracked Media Jobs for `project_dir` (`POST /v1/media-jobs/list`).
     pub async fn list_media_jobs(
         &self,

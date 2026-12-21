@@ -37,6 +37,7 @@ fn run() -> Result<(), (u8, String)> {
     let mut require_env: Vec<(String, String)> = Vec::new();
     let mut require_env_sha256: Vec<(String, String)> = Vec::new();
     let mut oversized_bytes: Option<usize> = None;
+    let mut invalid_output: Option<String> = None;
     let mut should_fail = false;
 
     while let Some(arg) = args.next() {
@@ -74,10 +75,22 @@ fn run() -> Result<(), (u8, String)> {
                     .ok_or_else(|| (2, "missing value for --fixture".to_string()))?;
                 fixture_path = Some(PathBuf::from(value));
             }
-            "--prompt" => {
+            "--prompt"
+            | "--negative-prompt"
+            | "--width"
+            | "--height"
+            | "--aspect-ratio"
+            | "--seed"
+            | "--reference-paths" => {
                 let _ = args
                     .next()
-                    .ok_or_else(|| (2, "missing value for --prompt".to_string()))?;
+                    .ok_or_else(|| (2, format!("missing value for {flag}")))?;
+            }
+            "--invalid-output" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --invalid-output".to_string()))?;
+                invalid_output = Some(value.to_string_lossy().into_owned());
             }
             "--sleep-ms" => {
                 let value = args
@@ -223,6 +236,26 @@ fn run() -> Result<(), (u8, String)> {
             written = written.saturating_add(n);
         }
         let _ = writer.flush();
+        return Ok(());
+    }
+
+    if let Some(corrupt_text) = invalid_output {
+        let bytes = corrupt_text.as_bytes();
+        match &out_path {
+            Some(path) => {
+                fs::write(path, bytes)
+                    .map_err(|e| (1, format!("failed to write {}: {e}", path.display())))?;
+            }
+            None => {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(bytes)
+                    .map_err(|e| (1, format!("failed to write stdout: {e}")))?;
+                stdout
+                    .flush()
+                    .map_err(|e| (1, format!("failed to flush stdout: {e}")))?;
+            }
+        }
         return Ok(());
     }
 

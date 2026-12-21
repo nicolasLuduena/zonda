@@ -21,8 +21,8 @@ use zonda_plugin::{
     SkillStateScope,
 };
 use zonda_proto::{
-    DocumentDiff, MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, Transaction,
-    TranscriptCutMode, TranscriptCutSpan,
+    DocumentDiff, ImageGenRequest, MatteApplyMode, MatteForegroundHint, MatteSegmentRequest,
+    Transaction, TranscriptCutMode, TranscriptCutSpan,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -1129,6 +1129,16 @@ pub struct MediaJobStartRequest {
     pub params: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/media-jobs/image-gen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageGenJobStartRequest {
+    pub project_dir: String,
+    pub request: ImageGenRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
 }
