@@ -274,13 +274,15 @@ pub fn validate_snapshot_id(raw: &str) -> Result<&str, &'static str> {
 pub fn localize_client_error_reason(catalog: &I18nCatalog, reason: &str) -> String {
     let trimmed = reason.trim();
     let stripped = trimmed
-        .strip_prefix("mirror diff apply failed:")
+        .strip_prefix("mirror diff application error:")
+        .or_else(|| trimmed.strip_prefix("mirror diff apply failed:"))
         .map(str::trim)
         .unwrap_or(trimmed);
     let key = match stripped {
         "no active project" | "no active project mirror" | "time-travel-err-no-active-project" => {
             Some("time-travel-err-no-active-project")
         }
+        "skills-err-disconnected" => Some("skills-err-disconnected"),
         "transcript-err-stale-project" => Some("transcript-err-stale-project"),
         "transcript cut resolved to zero removable timeline ranges"
         | "transcript-err-no-removable-ranges" => Some("transcript-err-no-removable-ranges"),

@@ -21,8 +21,8 @@ use zonda_plugin::{
     SkillStateScope,
 };
 use zonda_proto::{
-    DocumentDiff, ImageGenRequest, MatteApplyMode, MatteForegroundHint, MatteSegmentRequest,
-    Transaction, TranscriptCutMode, TranscriptCutSpan,
+    AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, MatteApplyMode,
+    MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode, TranscriptCutSpan,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -1213,4 +1213,25 @@ impl MatteSegmentJobStartRequest {
             apply_mode: self.apply_mode,
         }
     }
+}
+
+/// Request payload for `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthDaemonRequest {
+    pub project_dir: String,
+    pub request: AudioSynthRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthResponse {
+    pub project_dir: String,
+    pub result: AudioSynthResult,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }

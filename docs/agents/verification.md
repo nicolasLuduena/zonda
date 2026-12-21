@@ -118,6 +118,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-plugin/tests/acceptance_matte_segment_plugin.rs`
 - `crates/zondad/tests/acceptance_matte_segment.rs`
 - `crates/zonda-ui/tests/acceptance_matte_segment_ui.rs`
+- `crates/zonda-proto/tests/acceptance_audio_synth_proto.rs`
+- `crates/zonda-plugin/tests/acceptance_audio_synth_plugin.rs`
+- `crates/zondad/tests/acceptance_audio_synth_e2e.rs`
+- `crates/zonda-ui/tests/acceptance_audio_synth_ui.rs`
 
 ## Threat model and adversarial checks
 

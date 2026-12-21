@@ -800,3 +800,12 @@ image-gen-err-invalid-request = Check your prompt, aspect ratio, and target sele
 image-gen-err-no-tool = Configure an image generator before generating an image.
 image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
 image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys
+
+# AI Voiceover & TTS (audio_synth)
+cmd-category-media = Media
+cmd-audio-synth-generate-title = Generate Voiceover
+copy-doc-generate-voiceover-btn = Generate Voiceover
+copy-doc-generate-voiceover-tooltip = Synthesize voiceover audio from this Copy Doc
+audio-synth-completed-notice = Generated voiceover at { $path }.
+audio-synth-failed-notice = Voiceover synthesis failed: { $reason }
+copy-doc-err-invalid-voiceover-request = Voiceover parameters are invalid for this Copy Doc.

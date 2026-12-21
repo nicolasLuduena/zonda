@@ -22,6 +22,9 @@ pub const PALETTE_CMD_GENERATE_IMAGE_ID: &str = "media.generate_image";
 /// Command Palette item ID for running `matte_segment` background removal on the selected Image Layer.
 pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: &str = "layer.remove_background";
 
+/// Command Palette item ID for synthesizing voiceover audio from text or a Copy Doc.
+pub const PALETTE_CMD_GENERATE_VOICEOVER_ID: &str = "audio_synth.generate";
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -40,6 +43,7 @@ pub enum PaletteAction {
     OpenProviders,
     OpenImageGen,
     RemoveBackground,
+    GenerateVoiceover,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -569,6 +573,28 @@ pub fn build_palette_items_for_workspace(
             ],
             enabled: registry.is_some(),
             action: PaletteAction::OpenImageGen,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VOICEOVER_ID.to_string(),
+            title: catalog.lookup("cmd-audio-synth-generate-title"),
+            category: catalog.lookup("cmd-category-media"),
+            subtitle: Some(catalog.lookup("copy-doc-generate-voiceover-tooltip")),
+            shortcut: None,
+            keywords: vec![
+                "voiceover".to_string(),
+                "tts".to_string(),
+                "audio".to_string(),
+                "synth".to_string(),
+                "speech".to_string(),
+                "narration".to_string(),
+                "generate".to_string(),
+                "locución".to_string(),
+                "locucion".to_string(),
+                "voz".to_string(),
+                "generar".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::GenerateVoiceover,
         });
     }
 

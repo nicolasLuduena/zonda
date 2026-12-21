@@ -61,6 +61,26 @@ pub fn is_supported_image_gen_extension(ext: &str) -> bool {
             .any(|allowed| ext.eq_ignore_ascii_case(allowed))
 }
 
+/// Supported audio container/codec file extensions for `MediaToolKind::AudioSynth` outputs.
+pub const AUDIO_SYNTH_OUTPUT_EXTENSIONS: [&str; 5] = ["wav", "mp3", "flac", "m4a", "ogg"];
+
+/// Canonical manifest placeholders supported by `MediaToolKind::AudioSynth` tools.
+pub const AUDIO_SYNTH_PLACEHOLDERS: [&str; 6] = [
+    "{text}",
+    "{text_file_path}",
+    "{language}",
+    "{voice_id}",
+    "{speed}",
+    "{output_path}",
+];
+
+/// Returns `true` when `ext` matches one of [`AUDIO_SYNTH_OUTPUT_EXTENSIONS`] (ASCII case-insensitive).
+pub fn is_supported_audio_synth_extension(ext: &str) -> bool {
+    AUDIO_SYNTH_OUTPUT_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
 const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;
@@ -273,7 +293,28 @@ impl HttpAsyncBackendConfig {
             max_download_bytes,
         } = self;
 
-        validate_http_endpoint_url(&submit.url, policy)?;
+        if submit.url.contains("{voice_id}") {
+            if let Some((scheme, after_scheme)) = submit.url.split_once("://") {
+                let authority_end = after_scheme
+                    .find(['/', '?', '#'])
+                    .unwrap_or(after_scheme.len());
+                let authority = after_scheme.get(..authority_end).unwrap_or("");
+                if scheme.contains('{')
+                    || scheme.contains('}')
+                    || authority.contains('{')
+                    || authority.contains('}')
+                {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.backend.submit.url",
+                        reason: "template placeholders such as {voice_id} are forbidden in URL scheme or authority",
+                    });
+                }
+            }
+            let expanded_submit_url = submit.url.replace("{voice_id}", "voice-placeholder");
+            validate_http_endpoint_url(&expanded_submit_url, policy)?;
+        } else {
+            validate_http_endpoint_url(&submit.url, policy)?;
+        }
         validate_http_headers(&submit.headers, "media_tool.backend.submit.headers")?;
         validate_body_template(&submit.body_template, 0)?;
         if let Some(job_id_path) = &submit.job_id_path {
@@ -1403,6 +1444,18 @@ mod tests {
             "https://api.example.com/v1/jobs/{job_id}?format=json",
         );
         assert!(good.validate(HttpEndpointPolicy::strict()).is_ok());
+
+        // `{voice_id}` is allowed in submit URL path (e.g. ElevenLabs) and forbidden in scheme/authority.
+        let voice_path = sample_http_cfg(
+            "https://api.example.com/v1/text-to-speech/{voice_id}",
+            "https://api.example.com/v1/jobs/{job_id}",
+        );
+        assert!(voice_path.validate(HttpEndpointPolicy::strict()).is_ok());
+        let voice_auth = sample_http_cfg(
+            "https://{voice_id}.evil.example/v1/tts",
+            "https://api.example.com/v1/jobs/{job_id}",
+        );
+        assert!(voice_auth.validate(HttpEndpointPolicy::strict()).is_err());
     }
 
     #[test]

@@ -56,31 +56,29 @@ use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_job::{
     ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_matte_segment_target,
-    resolve_optional_input_media,
+    resolve_optional_input_media, run_audio_synth_for_state,
 };
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
-    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
-    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
-    ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
-    ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
-    ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
-    ExportStartRequest, HealthResponse, ImageGenJobStartRequest, ImportMediaRequest,
-    ImportMediaResponse, InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest,
-    MediaJobCancelResponse,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, AudioSynthDaemonRequest,
+    AudioSynthResponse, ChatAgentInstallRequest, ChatAgentStatusRequest, ChatAgentStatusResponse,
+    ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
+    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
+    ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    HealthResponse, ImageGenJobStartRequest, ImportMediaRequest, ImportMediaResponse,
+    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
     MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
-    MediaStatusResponse,
-    PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
-    ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
-    RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
-    SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
-    SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
-    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
-    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
+    ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
+    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse,
+    SkillToggleRequest, SkillToggleResponse, SkillsResponse, SnapshotCreateRequest,
+    SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest,
+    TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest,
+    TranscriptDocResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::secrets::UserSecretStore;
@@ -893,6 +891,7 @@ pub async fn start_daemon_with_http_policy(
                     .route("/v1/media-jobs/list", post(handle_media_job_list))
                     .route("/v1/media-jobs/get", post(handle_media_job_get))
                     .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
+                    .route("/v1/media-tools/audio-synth", post(handle_audio_synth))
                     .route(MCP_ENDPOINT_PATH, post(handle_mcp))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
@@ -2628,6 +2627,11 @@ pub(crate) async fn start_media_job_for_state(
         .ok_or_else(|| PluginError::ToolNotFound {
             tool_id: req.tool_id.clone(),
         })?;
+    if resolved.tool.kind == zonda_plugin::MediaToolKind::AudioSynth {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "AudioSynth Media Tools must be invoked via /v1/media-tools/audio-synth (or MCP audio_synth)",
+        });
+    }
 
     let input_media_path = {
         let mut session = session_lock.lock().await;
@@ -2950,6 +2954,22 @@ async fn handle_media_job_cancel(
     let resp = state
         .media_jobs
         .cancel_job(&canonical_dir, &req.job_id, &state.ws_tx)?;
+    Ok(Json(resp))
+}
+
+async fn handle_audio_synth(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<AudioSynthResponse>, ApiError> {
+    let req: AudioSynthDaemonRequest = read_bounded_body_json(body).await?;
+    let resp = run_audio_synth_for_state(
+        &state,
+        &req.project_dir,
+        req.request,
+        req.config_dir.as_deref(),
+        None,
+    )
+    .await?;
     Ok(Json(resp))
 }
 

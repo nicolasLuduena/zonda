@@ -18,33 +18,31 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{validate_bcp47_language_tag, validate_json_depth, validate_no_traversal};
 use zonda_plugin::{SkillStateScope, validate_skill_id};
-use zonda_proto::{DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
+use zonda_proto::{AudioSynthRequest, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
 
 use crate::commands::CommandRegistryResponse;
 use crate::discovery::{DAEMON_PROTOCOL_VERSION, DiscoveryInfo};
 use crate::error::DaemonError;
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
-    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
-    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
-    ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
-    ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
-    ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
-    ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
-    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
-    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
-    MediaStatusResponse,
-    PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
-    ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
-    RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
-    SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest, SkillToggleResponse,
-    SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse,
-    SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest,
-    TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest,
-    TxResponse, WsServerMessage,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, AudioSynthDaemonRequest,
+    AudioSynthResponse, ChatAgentInstallRequest, ChatAgentStatusRequest, ChatAgentStatusResponse,
+    ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
+    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
+    ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
+    MatteSegmentJobStartRequest, MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest,
+    MediaJobResponse, MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest,
+    SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
+    ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
+    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
+    TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse,
+    TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest, TxResponse, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -948,6 +946,29 @@ impl DaemonClient {
             job_id: job_id.to_string(),
         };
         self.request_json(Method::POST, "/v1/media-jobs/cancel", &req)
+            .await
+    }
+
+    /// Synthesizes voiceover audio via a configured `audio_synth` Media Tool
+    /// (`POST /v1/media-tools/audio-synth`), probing exact duration in `zonda-time` ticks,
+    /// importing into Smart Media, and optionally placing an audio Clip onto a timed Composition.
+    pub async fn audio_synth(
+        &self,
+        project_dir: &Path,
+        request: &AudioSynthRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<AudioSynthResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        request.validate()?;
+        let body = AudioSynthDaemonRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request: request.clone(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/media-tools/audio-synth", &body)
             .await
     }
 

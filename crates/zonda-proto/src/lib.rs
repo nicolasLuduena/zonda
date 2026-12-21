@@ -8,6 +8,7 @@
     )
 )]
 
+mod audio_synth;
 mod bounds;
 mod command;
 mod diff;
@@ -16,6 +17,11 @@ mod image_gen;
 mod matte;
 mod schema;
 mod transcript_delta;
+
+pub use audio_synth::{
+    AudioSynthRequest, AudioSynthResult, MAX_AUDIO_SYNTH_SPEED, MAX_AUDIO_SYNTH_TEXT_BYTES,
+    MAX_AUDIO_SYNTH_VOICE_ID_BYTES, MIN_AUDIO_SYNTH_SPEED,
+};
 
 pub use bounds::{
     DEFAULT_MAX_COMMANDS_PER_TX, DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH,

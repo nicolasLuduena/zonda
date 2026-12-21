@@ -28,32 +28,35 @@ use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer, LayerKind,
-    MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME, Page, Project, SmartMedia,
-    Transform2D, resolve_smart_media_path, sha256_bytes, validate_identifier, validate_json_depth,
-    validate_label, validate_no_traversal,
+    AudioClip, AudioTrack, CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer,
+    LayerKind, MAX_AUDIO_TRACKS, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME,
+    Page, Project, SmartMedia, Transform2D, resolve_smart_media_path, sha256_bytes,
+    validate_identifier, validate_json_depth, validate_label, validate_no_traversal,
 };
 use zonda_engine::EngineError;
-use zonda_media::{ImportOptions, smart_media_import};
+use zonda_media::{ImportOptions, probe_audio, smart_media_import};
 use zonda_plugin::{
     HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
     MEDIA_PROVENANCE_SCHEMA_VERSION, MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY, MediaProvenanceEntry,
     MediaProvenanceExt, MediaToolBackend, MediaToolBackendKind, MediaToolKind, MediaToolManifest,
     ParsedHttpEndpointUrl, SubprocessBackendConfig, is_forbidden_endpoint_ip,
-    is_sensitive_key_name, parse_validated_download_url, parse_validated_http_endpoint_url,
-    read_media_provenance_ext, validate_http_download_url, validate_http_endpoint_url,
+    is_sensitive_key_name, is_supported_audio_synth_extension, parse_validated_download_url,
+    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_download_url,
+    validate_http_endpoint_url,
 };
 use zonda_proto::{
-    Command as ProtoCommand, ImageGenPlacement, ImageGenRequest, ImageGenResult, MatteApplyMode,
+    AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, ImageGenPlacement,
+    ImageGenRequest, ImageGenResult, MAX_AUDIO_SYNTH_TEXT_BYTES, MatteApplyMode,
     MatteSegmentResult, Transaction,
 };
 use zonda_render::{validate_raster_image_bytes, validate_rgba_png_file};
+use zonda_time::{Rational, Ticks};
 
 use crate::error::DaemonError;
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
-    MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
-    WsServerMessage,
+    AudioSynthResponse, MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse,
+    MediaJobStartRequest, WsServerMessage,
 };
 use crate::secrets::{UserSecretStore, redact_secrets_in_text};
 use crate::server::{
@@ -74,17 +77,18 @@ const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 /// base64-encoded studio image (accommodates 25 MiB `MAX_COPY_IMPORT_BYTES` raw image -> ~33.4 MiB
 /// base64 plus JSON envelope headroom).
 const MAX_HTTP_MEDIA_BODY_BYTES: usize = 36 * 1024 * 1024;
-const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
+const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = zonda_proto::MAX_AUDIO_SYNTH_TEXT_BYTES + 4 * 1024;
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
-const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 6] = [
+const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 7] = [
     "output_path",
     "output_prefix",
     "input_path",
     "media_path",
     "input_image_path",
     "reference_paths",
+    "text_file_path",
 ];
 
 fn validate_caller_media_job_params(params: &BTreeMap<String, Value>) -> Result<(), DaemonError> {
@@ -257,6 +261,18 @@ impl Default for MediaJobManager {
     }
 }
 
+/// Validated parameters carried by a tracked asynchronous `audio_synth` Media Job.
+pub(crate) struct AudioSynthJobSpec {
+    pub(crate) request: AudioSynthRequest,
+    pub(crate) source_copy_doc_path: Option<String>,
+    pub(crate) turn_context: Option<TurnSnapshotContext>,
+}
+
+struct AudioSynthCompletion {
+    spec: AudioSynthJobSpec,
+    tx: oneshot::Sender<Result<AudioSynthResponse, DaemonError>>,
+}
+
 /// Target layer coordinates resolved for `matte_segment` layer-apply modes.
 #[derive(Debug, Clone)]
 pub(crate) struct MatteLayerTarget {
@@ -297,6 +313,11 @@ impl MediaJobManager {
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
+        if tool.kind == MediaToolKind::AudioSynth {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "AudioSynth Media Tools must be invoked via audio_synth rather than generic media-jobs/start",
+            });
+        }
         validate_caller_media_job_params(&req.params)?;
         let params = req.params.clone();
         let (resp, _completion_rx) = self.start_job_internal(
@@ -312,10 +333,51 @@ impl MediaJobManager {
                 reference_paths: Vec::new(),
                 placement: None,
                 matte_plan: None,
+                audio_synth: None,
                 turn_context: None,
             },
         )?;
         Ok(resp)
+    }
+
+    /// Starts a tracked asynchronous `audio_synth` Media Job and returns both its initial
+    /// [`MediaJobResponse`] and a one-shot completion receiver yielding [`AudioSynthResponse`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_audio_synth_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        spec: AudioSynthJobSpec,
+    ) -> Result<
+        (
+            MediaJobResponse,
+            oneshot::Receiver<Result<AudioSynthResponse, DaemonError>>,
+        ),
+        DaemonError,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let turn_context = spec.turn_context.clone();
+        let (resp, _image_rx) = self.start_job_internal(
+            state,
+            canonical_dir,
+            cfg_dir,
+            MediaJobExecutionSpec {
+                tool,
+                template_params: params.clone(),
+                provenance_params: params,
+                input_media_id: None,
+                input_media_path: None,
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: None,
+                audio_synth: Some(AudioSynthCompletion { spec, tx }),
+                turn_context,
+            },
+        )?;
+        Ok((resp, rx))
     }
 
     /// Starts a tracked asynchronous `matte_segment` Media Job with RGBA PNG validation,
@@ -362,6 +424,7 @@ impl MediaJobManager {
                 reference_paths: Vec::new(),
                 placement: None,
                 matte_plan: Some(plan),
+                audio_synth: None,
                 turn_context,
             },
         )?;
@@ -409,6 +472,7 @@ impl MediaJobManager {
                 reference_paths: options.reference_paths,
                 placement: options.placement,
                 matte_plan: None,
+                audio_synth: None,
                 turn_context: options.turn_context,
             },
         )
@@ -739,19 +803,25 @@ fn effective_max_artifact_bytes(tool_kind: MediaToolKind, configured_limit: usiz
 /// Transitions the job to its terminal state in `MediaJobStore` (and emits WS event) BEFORE
 /// waking any awaiting MCP caller so subsequent `media_job_status` / `delete_project` calls
 /// always observe the terminal state consistently.
+#[allow(clippy::too_many_arguments)]
 fn finish_job_terminal_err(
     ctx: &MediaJobRunContext,
     matte_plan: &mut Option<MatteSegmentJobPlan>,
+    audio_synth: &mut Option<AudioSynthCompletion>,
     completion_tx: oneshot::Sender<Result<ImageGenResult, DaemonError>>,
     state: MediaJobState,
     image_err: DaemonError,
     matte_err: DaemonError,
+    audio_err: DaemonError,
 ) {
     ctx.finish_terminal(state);
     if let Some(plan) = matte_plan.as_mut()
         && let Some(tx) = plan.completion_tx.take()
     {
         let _ = tx.send(Err(matte_err));
+    }
+    if let Some(completion) = audio_synth.take() {
+        let _ = completion.tx.send(Err(audio_err));
     }
     let _ = completion_tx.send(Err(image_err));
 }
@@ -765,6 +835,7 @@ struct MediaJobExecutionSpec {
     reference_paths: Vec<PathBuf>,
     placement: Option<ImageGenPlacement>,
     matte_plan: Option<MatteSegmentJobPlan>,
+    audio_synth: Option<AudioSynthCompletion>,
     turn_context: Option<TurnSnapshotContext>,
 }
 
@@ -784,15 +855,20 @@ async fn run_media_job_worker(
     let cancelled_image_err = || DaemonError::InvalidMediaToolRequest {
         reason: "media job was cancelled",
     };
+    let cancelled_audio_err = || DaemonError::Transport {
+        reason: "audio_synth job was cancelled".to_string(),
+    };
 
     if ctx.is_cancelled() {
         finish_job_terminal_err(
             &ctx,
             &mut spec.matte_plan,
+            &mut spec.audio_synth,
             completion_tx,
             MediaJobState::Cancelled,
             cancelled_image_err(),
             cancelled_matte_err(),
+            cancelled_audio_err(),
         );
         return;
     }
@@ -801,9 +877,13 @@ async fn run_media_job_worker(
         Ok(store) => store,
         Err(err) => {
             let reason = err.to_string();
+            let audio_err = DaemonError::Transport {
+                reason: reason.clone(),
+            };
             finish_job_terminal_err(
                 &ctx,
                 &mut spec.matte_plan,
+                &mut spec.audio_synth,
                 completion_tx,
                 MediaJobState::Failed {
                     reason: reason.clone(),
@@ -812,6 +892,7 @@ async fn run_media_job_worker(
                     reason: reason.clone(),
                 },
                 err,
+                audio_err,
             );
             return;
         }
@@ -822,10 +903,12 @@ async fn run_media_job_worker(
         finish_job_terminal_err(
             &ctx,
             &mut spec.matte_plan,
+            &mut spec.audio_synth,
             completion_tx,
             MediaJobState::Cancelled,
             cancelled_image_err(),
             cancelled_matte_err(),
+            cancelled_audio_err(),
         );
         return;
     }
@@ -864,10 +947,12 @@ async fn run_media_job_worker(
             finish_job_terminal_err(
                 &ctx,
                 &mut spec.matte_plan,
+                &mut spec.audio_synth,
                 completion_tx,
                 MediaJobState::Cancelled,
                 cancelled_image_err(),
                 cancelled_matte_err(),
+                cancelled_audio_err(),
             );
             return;
         }
@@ -876,16 +961,20 @@ async fn run_media_job_worker(
                 finish_job_terminal_err(
                     &ctx,
                     &mut spec.matte_plan,
+                    &mut spec.audio_synth,
                     completion_tx,
                     MediaJobState::Cancelled,
                     cancelled_image_err(),
                     cancelled_matte_err(),
+                    cancelled_audio_err(),
                 );
             } else {
                 let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                let audio_err = sanitize_audio_synth_error(err, sanitized.clone());
                 finish_job_terminal_err(
                     &ctx,
                     &mut spec.matte_plan,
+                    &mut spec.audio_synth,
                     completion_tx,
                     MediaJobState::Failed {
                         reason: sanitized.clone(),
@@ -894,6 +983,7 @@ async fn run_media_job_worker(
                         reason: sanitized.clone(),
                     },
                     DaemonError::Transport { reason: sanitized },
+                    audio_err,
                 );
             }
             return;
@@ -905,11 +995,46 @@ async fn run_media_job_worker(
         finish_job_terminal_err(
             &ctx,
             &mut spec.matte_plan,
+            &mut spec.audio_synth,
             completion_tx,
             MediaJobState::Cancelled,
             cancelled_image_err(),
             cancelled_matte_err(),
+            cancelled_audio_err(),
         );
+        return;
+    }
+
+    if let Some(completion) = spec.audio_synth.take() {
+        match import_and_commit_audio_synth_artifact(
+            &ctx,
+            &spec.tool,
+            backend_kind,
+            &completion.spec,
+            &redactions,
+            artifact_guard.path(),
+        )
+        .await
+        {
+            Ok(resp) => {
+                drop(artifact_guard);
+                ctx.finish_terminal(MediaJobState::Succeeded {
+                    asset_id: resp.result.asset_id.clone(),
+                    relative_path: resp.result.relative_path.clone(),
+                });
+                let _ = completion.tx.send(Ok(resp));
+            }
+            Err(err) => {
+                drop(artifact_guard);
+                let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                ctx.finish_terminal(MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                });
+                let _ = completion
+                    .tx
+                    .send(Err(sanitize_audio_synth_error(err, sanitized)));
+            }
+        }
         return;
     }
 
@@ -934,8 +1059,12 @@ async fn run_media_job_worker(
             finish_job_terminal_err(
                 &ctx,
                 &mut spec.matte_plan,
+                &mut spec.audio_synth,
                 completion_tx,
                 MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
                     reason: sanitized.clone(),
                 },
                 DaemonError::Transport {
@@ -979,8 +1108,12 @@ async fn run_media_job_worker(
             finish_job_terminal_err(
                 &ctx,
                 &mut spec.matte_plan,
+                &mut spec.audio_synth,
                 completion_tx,
                 MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
                     reason: sanitized.clone(),
                 },
                 DaemonError::Transport {
@@ -1006,10 +1139,10 @@ async fn execute_subprocess_job(
 
     let tool_id = spec.tool.id.as_str();
     let tool_kind = spec.tool.kind;
-    let default_ext = if tool_kind == MediaToolKind::MatteSegment {
-        "png"
-    } else {
-        "bin"
+    let default_ext = match tool_kind {
+        MediaToolKind::AudioSynth => "wav",
+        MediaToolKind::MatteSegment => "png",
+        _ => "bin",
     };
     let ext = cfg.output_extension.as_deref().unwrap_or(default_ext);
     let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, ext)?;
@@ -1017,6 +1150,41 @@ async fn execute_subprocess_job(
         .args_template
         .iter()
         .any(|a| a.contains("{output_path}") || a.contains("{output_prefix}"));
+    let uses_text_file = cfg
+        .args_template
+        .iter()
+        .any(|a| a.contains("{text_file_path}"));
+
+    let text_file_guard = if uses_text_file {
+        let text_value = spec
+            .template_params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {text_file_path} but no text parameter was provided",
+            })?;
+        if text_value.len() > MAX_AUDIO_SYNTH_TEXT_BYTES || text_value.contains('\0') {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "text parameter for {text_file_path} exceeds bounds or contains NUL",
+            });
+        }
+        let guard = allocate_temp_artifact_path(&ctx.canonical_dir, "txt")?;
+        let text_owned = text_value.to_string();
+        let text_path = guard.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&text_path, text_owned.as_bytes()).map_err(|source| DaemonError::Io {
+                path: text_path,
+                source,
+            })
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("failed to write temporary text input file: {err}"),
+        })??;
+        Some(guard)
+    } else {
+        None
+    };
 
     // For MatteSegment subprocesses, stage a read-only copy of the source image inside
     // `.zonda/cache/media_jobs/` so even a buggy or hostile external binary can never mutate
@@ -1050,6 +1218,7 @@ async fn execute_subprocess_job(
         &cfg.args_template,
         &spec.template_params,
         effective_input_path,
+        text_file_guard.as_ref().map(TempArtifactGuard::path),
         &spec.reference_paths,
         artifact_guard.path(),
     )?;
@@ -1278,6 +1447,7 @@ async fn execute_subprocess_job(
         })??;
     }
 
+    drop(text_file_guard);
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
@@ -1391,12 +1561,23 @@ where
         }
     };
 
+    let submit_url = if cfg.submit.url.contains("{voice_id}") {
+        let encoded_voice =
+            validate_url_path_voice_id(params.get("voice_id").and_then(Value::as_str))?;
+        let expanded = cfg.submit.url.replace("{voice_id}", &encoded_voice);
+        validate_http_endpoint_url(&expanded, http_policy)?;
+        validate_no_dot_url_path_segments(&expanded)?;
+        expanded
+    } else {
+        cfg.submit.url.clone()
+    };
+
     if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
     let submit_bytes = match send_bounded_http_request(
-        &cfg.submit.url,
+        &submit_url,
         HttpUrlMode::ManifestEndpoint,
         cfg.submit.method,
         &submit_headers,
@@ -1573,6 +1754,80 @@ where
     })??;
 
     Ok(ExecutionOutcome::Artifact(artifact_guard))
+}
+
+async fn import_generated_media_with_rollback(
+    canonical_dir: &Path,
+    temp_artifact_path: &Path,
+    asset_id: String,
+    asset_file_name: String,
+) -> Result<(SmartMedia, Option<PathBuf>), DaemonError> {
+    let existing_assets_before = snapshot_existing_asset_files(canonical_dir);
+    let dir_for_import = canonical_dir.to_path_buf();
+    let src_for_import = temp_artifact_path.to_path_buf();
+
+    let imported: SmartMedia = tokio::task::spawn_blocking(move || {
+        smart_media_import(
+            &dir_for_import,
+            &src_for_import,
+            &asset_id,
+            ImportOptions {
+                asset_file_name: Some(asset_file_name),
+                is_ai_generated: true,
+            },
+        )
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("Smart Media import task failed: {err}"),
+    })?
+    .map_err(DaemonError::Media)?;
+
+    let newly_created_asset = match imported.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            let candidate = canonical_dir.join(&imported.asset_path);
+            let existed = existing_assets_before.contains(&candidate)
+                || fs::canonicalize(&candidate)
+                    .ok()
+                    .is_some_and(|canon| existing_assets_before.contains(&canon));
+            if existed { None } else { Some(candidate) }
+        }
+        MediaStorage::PathReference => None,
+    };
+
+    Ok((imported, newly_created_asset))
+}
+
+fn build_provenance_ext_command(
+    project: &Project,
+    imported: &SmartMedia,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    sanitized_params: BTreeMap<String, Value>,
+) -> Result<ProtoCommand, DaemonError> {
+    let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
+        schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+        entries: BTreeMap::new(),
+    });
+    let entry = MediaProvenanceEntry {
+        asset_id: imported.id.clone(),
+        relative_path: imported.asset_path.clone(),
+        tool_id: tool.id.clone(),
+        tool_kind: tool.kind,
+        backend_kind,
+        created_at: now_rfc3339(),
+        sanitized_params,
+        asset_sha256: imported.sha256.clone(),
+    };
+    entry.validate()?;
+    provenance.entries.insert(imported.id.clone(), entry);
+    provenance.validate()?;
+    let prov_value = serde_json::to_value(&provenance)
+        .map_err(|source| DaemonError::MalformedJson { source })?;
+    Ok(ProtoCommand::SetProjectExt {
+        namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+        value: Some(prov_value),
+    })
 }
 
 fn build_image_gen_param_maps(
@@ -1816,16 +2071,14 @@ async fn import_and_commit_generated_artifact(
     let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
     let dir_for_import = canonical_dir.clone();
     let src_for_import = temp_artifact_path.to_path_buf();
-    let id_for_import = asset_id.clone();
-    let file_name_for_import = asset_file_name.clone();
 
     let imported: SmartMedia = tokio::task::spawn_blocking(move || {
         smart_media_import(
             &dir_for_import,
             &src_for_import,
-            &id_for_import,
+            &asset_id,
             ImportOptions {
-                asset_file_name: Some(file_name_for_import),
+                asset_file_name: Some(asset_file_name),
                 is_ai_generated: true,
             },
         )
@@ -1899,11 +2152,6 @@ async fn import_and_commit_generated_artifact(
 
     let build_tx = || -> Result<(Transaction, Option<PlacedLayerMeta>, Option<MatteSegmentResult>), DaemonError> {
         let project = session.engine.project();
-        let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
-            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
-            entries: BTreeMap::new(),
-        });
-
         let mut sanitized_params = sanitize_provenance_params(params, redactions);
         if matte_plan.is_some() {
             // Structured `foreground_hint` is already persisted when present; drop the template-only
@@ -1919,30 +2167,19 @@ async fn import_and_commit_generated_artifact(
                 Value::String(source_id.to_string()),
             );
         }
-        let entry = MediaProvenanceEntry {
-            asset_id: imported.id.clone(),
-            relative_path: imported.asset_path.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
+        let prov_cmd = build_provenance_ext_command(
+            project,
+            &imported,
+            tool,
             backend_kind,
-            created_at: now_rfc3339(),
             sanitized_params,
-            asset_sha256: imported.sha256.clone(),
-        };
-        entry.validate()?;
-        provenance.entries.insert(imported.id.clone(), entry);
-        provenance.validate()?;
-        let prov_value = serde_json::to_value(&provenance)
-            .map_err(|source| DaemonError::MalformedJson { source })?;
+        )?;
 
         let mut commands = vec![
             ProtoCommand::AddSmartMedia {
                 media: imported.clone(),
             },
-            ProtoCommand::SetProjectExt {
-                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                value: Some(prov_value),
-            },
+            prov_cmd,
         ];
 
         let (tx_label, placed_meta, prevalidated_matte) = if let Some(plan) = matte_plan {
@@ -2192,6 +2429,512 @@ fn build_matte_apply_commands(
     }
 }
 
+fn clean_f32_json_value(value: f32) -> Value {
+    let formatted = format!("{value}");
+    if let Ok(num) = serde_json::from_str::<serde_json::Number>(&formatted) {
+        return Value::Number(num);
+    }
+    serde_json::Number::from_f64(f64::from(value))
+        .map_or_else(|| Value::String(formatted), Value::Number)
+}
+
+fn sanitize_audio_synth_error(err: DaemonError, sanitized: String) -> DaemonError {
+    match err {
+        DaemonError::InvalidMediaToolRequest { .. }
+        | DaemonError::InvalidSecretRequest { .. }
+        | DaemonError::MissingSecretReference { .. }
+        | DaemonError::MediaToolTimeout { .. }
+        | DaemonError::MediaToolOutputTooLarge { .. }
+        | DaemonError::PayloadTooLarge { .. }
+        | DaemonError::TooManyActiveMediaJobs { .. }
+        | DaemonError::Doc(_)
+        | DaemonError::Proto(_)
+        | DaemonError::Engine(_)
+        | DaemonError::Media(_)
+        | DaemonError::Plugin(_) => err,
+        _ => DaemonError::Transport { reason: sanitized },
+    }
+}
+
+fn allocate_unique_voiceover_track_id(existing: &[AudioTrack]) -> String {
+    for n in 1u64..=10_000 {
+        let candidate = format!("audio-voiceover-{n}");
+        if !existing.iter().any(|t| t.id == candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "audio-voiceover-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_audio_clip_id(existing: &[AudioTrack], asset_id: &str) -> String {
+    let base = format!("clip-{asset_id}");
+    let exists = |id: &str| {
+        existing
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == id))
+    };
+    if !exists(&base) {
+        return base;
+    }
+    for n in 1u64..=10_000 {
+        let candidate = format!("{base}-{n}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "clip-vo-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Validates requested `audio_synth` timeline placement against `project` before invoking an
+/// external TTS binary or cloud provider so invalid targets fail fast without side effects.
+pub(crate) fn precheck_audio_synth_placement(
+    project: &zonda_doc::Project,
+    request: &AudioSynthRequest,
+) -> Result<(), DaemonError> {
+    let Some(deliv_id) = request.deliverable_id.as_deref() else {
+        return Ok(());
+    };
+    let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliv_id.to_string(),
+        })
+    })?;
+    let composition = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "audio_synth timeline placement requires a timed Composition",
+            });
+        }
+    };
+    let start = request.timeline_start_ticks.unwrap_or(Ticks::ZERO);
+    if start < Ticks::ZERO || start >= timeline.duration {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "audio_synth timeline_start_ticks must lie within the Composition timeline duration",
+        });
+    }
+    let existing_tracks = project.audio_tracks(&composition.id);
+    let creates_new_track = match request.track_id.as_deref() {
+        Some(tid) => !existing_tracks.iter().any(|t| t.id == tid),
+        None => true,
+    };
+    if creates_new_track && existing_tracks.len() >= MAX_AUDIO_TRACKS {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "composition already reached MAX_AUDIO_TRACKS",
+        });
+    }
+    Ok(())
+}
+
+/// Executes the full `audio_synth` workflow via `MediaJobManager`: validates request, resolves
+/// inline text or canonical `docs/*.md` Copy Doc, pre-validates optional timeline placement,
+/// runs the configured `AudioSynth` Media Tool (subprocess or `HttpAsync`), probes exact audio
+/// duration in `zonda-time::Ticks`, imports non-destructively into `<project>/assets/` with
+/// sanitized provenance, and commits Smart Media + optional `AudioTrack`/`AudioClip` placement
+/// in a single atomic, undoable `zonda-proto` Transaction.
+pub(crate) async fn run_audio_synth_for_state(
+    state: &AppState,
+    project_dir: &str,
+    request: AudioSynthRequest,
+    config_dir: Option<&str>,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<AudioSynthResponse, DaemonError> {
+    request.validate()?;
+
+    // Open/resolve canonical project directory and read any referenced Copy Doc with an explicit
+    // `MAX_AUDIO_SYNTH_TEXT_BYTES` pre-read ceiling on a blocking thread BEFORE acquiring
+    // `registry_lock` so large `docs/*.md` files cannot amplify memory or stall other requests.
+    let (canonical_dir, session_lock) = state.get_or_open_session(project_dir).await?;
+    let (resolved_text, source_copy_doc_path) = match (&request.text, &request.copy_doc_path) {
+        (Some(inline), None) => (inline.clone(), None),
+        (None, Some(rel_path)) => {
+            let normalized = zonda_doc::validate_copy_doc_path(rel_path)?;
+            let dir_for_read = canonical_dir.clone();
+            let norm_for_read = normalized.clone();
+            let content = tokio::task::spawn_blocking(move || -> Result<String, DaemonError> {
+                let resolved_path = zonda_doc::resolve_copy_doc_path(&dir_for_read, &norm_for_read)?;
+                let limits = zonda_doc::ParseLimits {
+                    max_bytes: MAX_AUDIO_SYNTH_TEXT_BYTES,
+                    max_depth: zonda_doc::DEFAULT_MAX_JSON_DEPTH,
+                };
+                let bytes = zonda_doc::read_bounded_file(&resolved_path, limits)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|source| DaemonError::InvalidUtf8 { source })?;
+                if text.trim().is_empty() {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc is empty and cannot be synthesized to voiceover audio",
+                    });
+                }
+                if text.contains('\0') {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc content cannot contain NUL bytes",
+                    });
+                }
+                Ok(text.to_string())
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("Copy Doc read task failed: {err}"),
+            })??;
+            (content, Some(normalized))
+        }
+        _ => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "exactly one of `text` or `copy_doc_path` is required",
+            });
+        }
+    };
+
+    let completion_rx = {
+        // Coordinate job registration with `delete_project_tool` under `registry_lock`.
+        let _reg_guard = state.registry_lock.lock().await;
+        let cfg_dir = match config_dir {
+            Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+            None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+        };
+        let registry = state
+            .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+            .await?;
+
+        let resolved_tool = match request.tool_id.as_deref() {
+            Some(tid) => {
+                let found = registry.media_tool(tid).cloned().ok_or_else(|| {
+                    zonda_plugin::PluginError::ToolNotFound {
+                        tool_id: tid.to_string(),
+                    }
+                })?;
+                if found.tool.kind != MediaToolKind::AudioSynth {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "specified media tool is not of kind `audio_synth`",
+                    });
+                }
+                found.tool
+            }
+            None => {
+                let mut candidates: Vec<&zonda_plugin::ResolvedMediaTool> = registry
+                    .media_tools()
+                    .into_iter()
+                    .filter(|t| t.tool.kind == MediaToolKind::AudioSynth)
+                    .collect();
+                candidates.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
+                candidates
+                    .first()
+                    .map(|t| t.tool.clone())
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "no `audio_synth` Media Tool plugin is configured",
+                    })?
+            }
+        };
+
+        {
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            precheck_audio_synth_placement(session.engine.project(), &request)?;
+        }
+
+        let mut params = BTreeMap::new();
+        params.insert("text".to_string(), Value::String(resolved_text));
+        params.insert("language".to_string(), Value::String(request.language.clone()));
+        params.insert(
+            "voice_id".to_string(),
+            Value::String(request.voice_id.clone().unwrap_or_default()),
+        );
+        params.insert(
+            "speed".to_string(),
+            clean_f32_json_value(request.speed.unwrap_or(1.0)),
+        );
+
+        let spec = AudioSynthJobSpec {
+            request,
+            source_copy_doc_path,
+            turn_context,
+        };
+
+        let (_job_resp, rx) = state.media_jobs.start_audio_synth_job(
+            state.clone(),
+            canonical_dir,
+            cfg_dir,
+            resolved_tool,
+            params,
+            spec,
+        )?;
+        rx
+    };
+
+    completion_rx.await.map_err(|_| DaemonError::Transport {
+        reason: "audio_synth job terminated without returning a result".to_string(),
+    })?
+}
+
+async fn import_and_commit_audio_synth_artifact(
+    ctx: &MediaJobRunContext,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    spec: &AudioSynthJobSpec,
+    redactions: &[String],
+    temp_artifact_path: &Path,
+) -> Result<AudioSynthResponse, DaemonError> {
+    let ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| is_supported_audio_synth_extension(e))
+        .ok_or(DaemonError::InvalidMediaToolRequest {
+            reason: "audio_synth output file extension must be one of wav, mp3, flac, m4a, ogg",
+        })?
+        .to_ascii_lowercase();
+
+    // Validate and probe audio duration in exact `zonda-time::Ticks` BEFORE touching `assets/`.
+    let probe_path = temp_artifact_path.to_path_buf();
+    let probed = tokio::task::spawn_blocking(move || probe_audio(&probe_path))
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("audio probe task failed: {err}"),
+        })?
+        .map_err(DaemonError::Media)?;
+    if probed.duration <= Ticks::ZERO {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "probed synthesized audio has zero or negative duration",
+        });
+    }
+    let duration_ticks = probed.duration;
+
+    let raw_dir = ctx.canonical_dir.to_string_lossy();
+    let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
+    let mut session = session_lock.lock().await;
+    ctx.state
+        .reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    // Re-validate placement under lock before copying into `<project>/assets/`.
+    precheck_audio_synth_placement(session.engine.project(), &spec.request)?;
+
+    let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
+    let asset_file_name = format!("{asset_id}.{ext}");
+
+    let (mut imported, newly_created_asset) = import_generated_media_with_rollback(
+        &canonical_dir,
+        temp_artifact_path,
+        asset_id,
+        asset_file_name,
+    )
+    .await?;
+
+    if imported.kind != MediaKind::Audio {
+        if let Some(created) = newly_created_asset.as_deref() {
+            rollback_imported_asset_file(&canonical_dir, created);
+        }
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "synthesized artifact was not classified as audio SmartMedia",
+        });
+    }
+    imported.duration = Some(duration_ticks);
+
+    struct PlacementMeta {
+        deliverable_id: String,
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+    }
+
+    let build_tx = || -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
+        let project = session.engine.project();
+        let sanitized_params = build_audio_synth_provenance_params(
+            &spec.request,
+            spec.source_copy_doc_path.as_deref(),
+            duration_ticks,
+            redactions,
+        );
+
+        let prov_cmd = build_provenance_ext_command(
+            project,
+            &imported,
+            tool,
+            backend_kind,
+            sanitized_params,
+        )?;
+
+        let mut commands = vec![
+            ProtoCommand::AddSmartMedia {
+                media: imported.clone(),
+            },
+            prov_cmd,
+        ];
+
+        let placement_meta = if let Some(deliv_id) = spec.request.deliverable_id.as_deref() {
+            let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "deliverable",
+                    id: deliv_id.to_string(),
+                })
+            })?;
+            let composition = project
+                .compositions
+                .get(&deliverable.composition_id)
+                .ok_or_else(|| {
+                    DaemonError::Doc(DocError::MissingReference {
+                        kind: "composition",
+                        id: deliverable.composition_id.clone(),
+                    })
+                })?;
+            let timeline = match &composition.body {
+                CompositionKind::Timed { timeline } => timeline,
+                CompositionKind::Static { .. } => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "audio_synth timeline placement requires a timed Composition",
+                    });
+                }
+            };
+
+            let start = spec.request.timeline_start_ticks.unwrap_or(Ticks::ZERO);
+            let end = start.checked_add(duration_ticks).map_err(|_| {
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "audio clip end tick overflow",
+                }
+            })?;
+            if end > timeline.duration {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "synthesized audio clip exceeds Composition timeline duration",
+                });
+            }
+
+            let existing_tracks = project.audio_tracks(&composition.id);
+            let clip_id = allocate_unique_audio_clip_id(existing_tracks, &imported.id);
+            let clip_name = format!("Voiceover ({})", spec.request.language);
+            let clip = AudioClip {
+                id: clip_id.clone(),
+                name: clip_name,
+                media_id: imported.id.clone(),
+                timeline_in: start,
+                duration: duration_ticks,
+                source_in: Ticks::ZERO,
+                playback_rate: Rational::ONE,
+                gain: 1.0,
+                muted: false,
+            };
+
+            let resolved_track_id = match spec.request.track_id.as_deref() {
+                Some(tid) if existing_tracks.iter().any(|t| t.id == tid) => {
+                    commands.push(ProtoCommand::AddAudioClip {
+                        composition_id: composition.id.clone(),
+                        track_id: tid.to_string(),
+                        clip,
+                    });
+                    tid.to_string()
+                }
+                Some(new_tid) => {
+                    commands.push(ProtoCommand::AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: AudioTrack {
+                            id: new_tid.to_string(),
+                            name: "Voiceover".to_string(),
+                            gain: 1.0,
+                            muted: false,
+                            clips: vec![clip],
+                        },
+                        index: None,
+                    });
+                    new_tid.to_string()
+                }
+                None => {
+                    let auto_tid = allocate_unique_voiceover_track_id(existing_tracks);
+                    commands.push(ProtoCommand::AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: AudioTrack {
+                            id: auto_tid.clone(),
+                            name: "Voiceover".to_string(),
+                            gain: 1.0,
+                            muted: false,
+                            clips: vec![clip],
+                        },
+                        index: None,
+                    });
+                    auto_tid
+                }
+            };
+
+            Some(PlacementMeta {
+                deliverable_id: deliv_id.to_string(),
+                composition_id: composition.id.clone(),
+                track_id: resolved_track_id,
+                clip_id,
+            })
+        } else {
+            None
+        };
+
+        let tx = Transaction::new(
+            format!("Synthesize voiceover `{}` via `{}`", imported.id, tool.id),
+            commands,
+        )
+        .map_err(DaemonError::Proto)?;
+        Ok((tx, placement_meta))
+    };
+
+    let (tx, placement_meta) = match build_tx() {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    let diff = match commit_with_turn_context(
+        &ctx.state,
+        &canonical_dir,
+        &mut session,
+        tx,
+        spec.turn_context.as_ref(),
+    )
+    .await
+    {
+        Ok(diff) => diff,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    let result = AudioSynthResult {
+        job_id: ctx.job_id.as_str().to_string(),
+        tool_id: tool.id.clone(),
+        asset_id: imported.id,
+        relative_path: imported.asset_path,
+        duration_ticks,
+        deliverable_id: placement_meta.as_ref().map(|p| p.deliverable_id.clone()),
+        composition_id: placement_meta.as_ref().map(|p| p.composition_id.clone()),
+        track_id: placement_meta.as_ref().map(|p| p.track_id.clone()),
+        clip_id: placement_meta.as_ref().map(|p| p.clip_id.clone()),
+    };
+    result.validate()?;
+
+    Ok(AudioSynthResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        result,
+        base_revision: diff.base_revision,
+        revision: diff.revision,
+        diff,
+    })
+}
+
 fn allocate_unique_generated_asset_id(
     tool_id: &str,
     existing: &BTreeMap<String, SmartMedia>,
@@ -2427,12 +3170,16 @@ fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
+    text_file_path: Option<&Path>,
     reference_paths: &[PathBuf],
     output_path: &Path,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
     if let Some(inp) = input_media_path {
         validate_no_traversal(inp)?;
+    }
+    if let Some(tf) = text_file_path {
+        validate_no_traversal(tf)?;
     }
     for ref_path in reference_paths {
         validate_no_traversal(ref_path)?;
@@ -2482,6 +3229,20 @@ fn render_general_subprocess_argv(
             push_bounded_argv_chunk(
                 &mut arg,
                 output_prefix.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{text_file_path}" {
+            let tf = text_file_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {text_file_path} but no text input file was prepared",
+            })?;
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                tf.as_os_str(),
                 &mut arg_budget,
                 &mut total_budget,
             )?;
@@ -2551,6 +3312,17 @@ fn render_general_subprocess_argv(
                     &mut arg_budget,
                     &mut total_budget,
                 )?,
+                "text_file_path" => {
+                    let tf = text_file_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "tool args_template requires {text_file_path} but no text input file was prepared",
+                    })?;
+                    push_bounded_argv_chunk(
+                        &mut arg,
+                        tf.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
+                }
                 "input_path" | "media_path" | "input_image_path" => {
                     let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
                         reason: "tool args_template requires {input_path} / {input_image_path} but no media_id was provided",
@@ -3351,6 +4123,99 @@ fn validate_remote_job_id(id: &str) -> Result<(), DaemonError> {
         });
     }
     Ok(())
+}
+
+/// Validates and percent-encodes an optional `voice_id` before substituting `{voice_id}` into an
+/// `HttpAsync` `submit.url` path segment. Rejects missing/empty values and URL structure or
+/// injection characters while safely percent-encoding non-delimiter characters such as `:` or `+`.
+fn validate_url_path_voice_id(raw_voice: Option<&str>) -> Result<String, DaemonError> {
+    let voice = match raw_voice {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "HttpAsync submit.url contains {voice_id} placeholder but request.voice_id was not provided",
+            });
+        }
+    };
+    if voice == "."
+        || voice.len() > zonda_proto::MAX_AUDIO_SYNTH_VOICE_ID_BYTES
+        || voice.contains("..")
+        || voice.contains("${")
+        || voice.bytes().any(|b| {
+            !b.is_ascii()
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@' | b'{' | b'}')
+        })
+    {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+        });
+    }
+    let mut encoded = String::with_capacity(voice.len());
+    for b in voice.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
+            encoded.push(char::from(b));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{b:02X}"));
+        }
+    }
+    Ok(encoded)
+}
+
+fn validate_no_dot_url_path_segments(url: &str) -> Result<(), DaemonError> {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    if let Some((_, path_and_query)) = after_scheme.split_once('/') {
+        let path_only = path_and_query
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        if path_only
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
+        {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "expanded HttpAsync submit.url cannot contain dot path segments",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_audio_synth_provenance_params(
+    request: &AudioSynthRequest,
+    source_copy_doc_path: Option<&str>,
+    duration_ticks: Ticks,
+    redactions: &[String],
+) -> BTreeMap<String, Value> {
+    let mut sanitized_params = BTreeMap::new();
+    sanitized_params.insert(
+        "language".to_string(),
+        sanitize_json_value(&Value::String(request.language.clone()), redactions, 0),
+    );
+    sanitized_params.insert(
+        "duration_ticks".to_string(),
+        Value::Number(duration_ticks.as_i64().into()),
+    );
+    if let Some(voice_id) = &request.voice_id {
+        sanitized_params.insert(
+            "voice_id".to_string(),
+            sanitize_json_value(&Value::String(voice_id.clone()), redactions, 0),
+        );
+    }
+    if let Some(speed) = request.speed {
+        sanitized_params.insert("speed".to_string(), clean_f32_json_value(speed));
+    }
+    if let Some(copy_doc_path) = source_copy_doc_path {
+        sanitized_params.insert(
+            "source_copy_doc_path".to_string(),
+            sanitize_json_value(&Value::String(copy_doc_path.to_string()), redactions, 0),
+        );
+    }
+    sanitized_params
 }
 
 
@@ -4418,18 +5283,20 @@ mod tests {
         let empty_params = BTreeMap::new();
         for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
             let tpl = vec![forbidden.to_string()];
-            let err = render_general_subprocess_argv(&tpl, &empty_params, None, &[], out_path);
+            let err =
+                render_general_subprocess_argv(&tpl, &empty_params, None, None, &[], out_path);
             assert!(
                 matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
                 "subprocess argv render must reject `{forbidden}`, got {err:?}"
             );
         }
 
-        // 2. Single argument amplification exceeds per-arg 64 KiB cap cleanly.
+        // 2. Single argument amplification exceeds per-arg cap cleanly.
         let mut params = BTreeMap::new();
         params.insert("p".to_string(), json!("X".repeat(2048)));
         let single_arg_amp = vec!["{p}".repeat(40)];
-        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, &[], out_path);
+        let err_arg =
+            render_general_subprocess_argv(&single_arg_amp, &params, None, None, &[], out_path);
         assert!(matches!(
             err_arg,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -4439,8 +5306,14 @@ mod tests {
         let mut params_total = BTreeMap::new();
         params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
         let multi_arg_amp = vec!["{chunk}".to_string(); 10];
-        let err_total =
-            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, &[], out_path);
+        let err_total = render_general_subprocess_argv(
+            &multi_arg_amp,
+            &params_total,
+            None,
+            None,
+            &[],
+            out_path,
+        );
         assert!(matches!(
             err_total,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -4602,6 +5475,109 @@ mod tests {
         assert!(
             !empty_dir.join(INTERNALS_DIR_NAME).exists(),
             ".zonda must not be created when zonda.json is missing"
+        );
+    }
+
+    #[test]
+    fn validate_url_path_voice_id_rejects_missing_or_unsafe_and_encodes_non_delimiters() {
+        let missing = validate_url_path_voice_id(None).expect_err("missing voice_id must fail");
+        assert!(
+            matches!(missing, DaemonError::InvalidMediaToolRequest { reason } if reason.contains("not provided")),
+            "expected clear missing voice_id reason, got {missing:?}"
+        );
+        let empty = validate_url_path_voice_id(Some("")).expect_err("empty voice_id must fail");
+        assert!(matches!(
+            empty,
+            DaemonError::InvalidMediaToolRequest { .. }
+        ));
+
+        for bad in [
+            ".",
+            "..",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "v?foo=bar",
+            "v#frag",
+            "v%2fescape",
+            "evil@host",
+            "${secret:k}",
+            "voice{x}",
+            "has space",
+            "ctrl\nchar",
+            "café",
+        ] {
+            assert!(
+                matches!(
+                    validate_url_path_voice_id(Some(bad)),
+                    Err(DaemonError::InvalidMediaToolRequest { .. })
+                ),
+                "unsafe voice_id must be rejected: {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_url_path_voice_id(Some("21m00Tcm4TlvDq8ikWAM")).expect("plain"),
+            "21m00Tcm4TlvDq8ikWAM"
+        );
+        assert_eq!(
+            validate_url_path_voice_id(Some("provider:voice+v2")).expect("encoded"),
+            "provider%3Avoice%2Bv2"
+        );
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/tts/.").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/./tts").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/../tts").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice.v2").is_ok());
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_accepts_max_audio_synth_text_with_flag_prefix() {
+        let out_path = Path::new("/tmp/zonda-out.wav");
+        let max_text = "A".repeat(zonda_proto::MAX_AUDIO_SYNTH_TEXT_BYTES);
+        let mut params = BTreeMap::new();
+        params.insert("text".to_string(), Value::String(max_text.clone()));
+        let tpl = vec!["--text={text}".to_string(), "{output_path}".to_string()];
+        let rendered = render_general_subprocess_argv(&tpl, &params, None, None, &[], out_path)
+            .expect("64 KiB text inside --text={text} must render within arg budget");
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0], OsString::from(format!("--text={max_text}")));
+    }
+
+    #[test]
+    fn build_audio_synth_provenance_params_sanitizes_source_copy_doc_path_and_secrets() {
+        let req = AudioSynthRequest {
+            text: None,
+            copy_doc_path: Some("docs/voiceover.md".to_string()),
+            language: "en-US".to_string(),
+            tool_id: Some("user.tts.http".to_string()),
+            voice_id: Some("voice-sk-live-secret-123".to_string()),
+            speed: Some(1.1),
+            deliverable_id: None,
+            track_id: None,
+            timeline_start_ticks: None,
+        };
+        let redactions = vec!["sk-live-secret-123".to_string()];
+        let params = build_audio_synth_provenance_params(
+            &req,
+            Some("docs/${secret:tts_key}-sk-live-secret-123.md"),
+            Ticks::from_millis(500).expect("500ms"),
+            &redactions,
+        );
+        let copy_path_val = params
+            .get("source_copy_doc_path")
+            .and_then(Value::as_str)
+            .expect("source_copy_doc_path present");
+        assert!(
+            !copy_path_val.contains("${secret:") && !copy_path_val.contains("sk-live-secret-123"),
+            "source_copy_doc_path must never persist secret templates or secret values, got: {copy_path_val:?}"
+        );
+        let voice_val = params
+            .get("voice_id")
+            .and_then(Value::as_str)
+            .expect("voice_id present");
+        assert!(
+            !voice_val.contains("sk-live-secret-123"),
+            "voice_id must redact stored secret substrings, got: {voice_val:?}"
         );
     }
 
@@ -5044,7 +6020,7 @@ mod tests {
         };
         let out_path = tmp.path().join("out.png");
         let rendered_min_argv =
-            render_general_subprocess_argv(&sub_cfg.args_template, &min_params, None, &[], &out_path)
+            render_general_subprocess_argv(&sub_cfg.args_template, &min_params, None, None, &[], &out_path)
                 .expect("render minimal local argv");
         let min_strings: Vec<String> = rendered_min_argv
             .into_iter()
@@ -5094,7 +6070,7 @@ mod tests {
         );
 
         let rendered_full_argv =
-            render_general_subprocess_argv(&sub_cfg.args_template, &full_params, None, &[], &out_path)
+            render_general_subprocess_argv(&sub_cfg.args_template, &full_params, None, None, &[], &out_path)
                 .expect("render full local argv");
         let full_strings: Vec<String> = rendered_full_argv
             .into_iter()
@@ -5119,6 +6095,241 @@ mod tests {
                 out_path.to_string_lossy().into_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn http_async_voice_id_in_submit_url_executes_and_generic_start_rejects_audio_synth() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        use zonda_plugin::{
+            HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, HttpResultSpec, HttpSubmitSpec,
+            MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolBackend, MediaToolManifest,
+            MediaToolOutputFormat, PLUGIN_MANIFEST_SCHEMA_VERSION,
+        };
+
+        use crate::client::DaemonClient;
+        use crate::server::{DaemonConfig, start_daemon_with_http_policy};
+
+        fn encode_base64_std(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+                let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+                out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+                if chunk.len() > 1 {
+                    out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(char::from(TABLE[(n & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        // Build a minimal valid 16-bit PCM mono 16kHz 250ms WAV payload.
+        let sample_rate: u32 = 16_000;
+        let num_samples: u32 = sample_rate / 4;
+        let data_bytes: u32 = num_samples * 2;
+        let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        let wav_b64 = encode_base64_std(&wav);
+
+        // Start a minimal mock TTS HTTP server capturing the exact request path.
+        let seen_paths: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+        let seen_paths_srv = StdArc::clone(&seen_paths);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tts server");
+        let port = listener.local_addr().expect("local addr").port();
+        let response_json = serde_json::to_string(&json!({ "audio_base64": wav_b64 }))
+            .expect("encode mock json");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if let Some(path) = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                {
+                    seen_paths_srv
+                        .lock()
+                        .expect("lock seen_paths")
+                        .push(path.to_string());
+                }
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let rt_dir = tmp.path().join("rt");
+        let cfg_dir = tmp.path().join("cfg");
+        let projects_dir = tmp.path().join("projects");
+        let plugin_dir = cfg_dir.join("plugins").join("mock-voice-url-tts");
+        fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+
+        let tool_manifest = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.voice-url-tts.synth".to_string(),
+            name: "Voice URL Synth".to_string(),
+            version: "0.1.0".to_string(),
+            description: Some("Mock HTTP TTS using {voice_id} in submit.url".to_string()),
+            kind: MediaToolKind::AudioSynth,
+            binary: String::new(),
+            args_template: Vec::new(),
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+                submit: HttpSubmitSpec {
+                    url: format!("http://127.0.0.1:{port}/v1/tts/{{voice_id}}"),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template: json!({ "text": "{text}", "language": "{language}" }),
+                    job_id_path: None,
+                },
+                poll: None,
+                result: HttpResultSpec {
+                    result_url_path: None,
+                    result_base64_path: Some("audio_base64".to_string()),
+                    output_extension: "wav".to_string(),
+                },
+                timeout_ms: 10_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 2 * 1024 * 1024,
+            })),
+        };
+        fs::write(
+            plugin_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_string_pretty(&tool_manifest).expect("serialize tool manifest"),
+        )
+        .expect("write media_tool.json");
+
+        let daemon = start_daemon_with_http_policy(
+            DaemonConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                runtime_dir: rt_dir,
+                config_dir: Some(cfg_dir.clone()),
+                projects_dir: Some(projects_dir.clone()),
+            },
+            HttpEndpointPolicy::allow_loopback_for_tests(),
+        )
+        .await
+        .expect("start daemon");
+        let client = DaemonClient::from_discovery(daemon.discovery().clone());
+        let project_dir = projects_dir.join("voice-url-proj");
+        let _ = client
+            .new_project(
+                "Voice URL Project",
+                Some(&project_dir),
+                Some(&cfg_dir),
+                Some(&projects_dir),
+            )
+            .await
+            .expect("create project");
+
+        // 1. Generic POST /v1/media-jobs/start must reject MediaToolKind::AudioSynth.
+        let generic_err = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                tool_id: "user.voice-url-tts.synth".to_string(),
+                media_id: None,
+                params: BTreeMap::from([("text".to_string(), json!("hello"))]),
+                config_dir: Some(cfg_dir.to_string_lossy().into_owned()),
+            })
+            .await
+            .expect_err("generic start_media_job must reject AudioSynth tools");
+        assert!(
+            generic_err.to_string().contains("audio_synth")
+                || generic_err.to_string().contains("audio-synth"),
+            "unexpected generic start rejection error: {generic_err}"
+        );
+
+        // 2. Missing voice_id when submit.url contains {voice_id} fails with clear error.
+        let missing_voice_err = client
+            .audio_synth(
+                &project_dir,
+                &AudioSynthRequest {
+                    text: Some("No voice id".to_string()),
+                    copy_doc_path: None,
+                    language: "en".to_string(),
+                    tool_id: Some("user.voice-url-tts.synth".to_string()),
+                    voice_id: None,
+                    speed: None,
+                    deliverable_id: None,
+                    track_id: None,
+                    timeline_start_ticks: None,
+                },
+                Some(&cfg_dir),
+            )
+            .await
+            .expect_err("missing voice_id for {voice_id} submit.url must fail");
+        assert!(
+            missing_voice_err.to_string().contains("voice_id"),
+            "expected clear missing voice_id error, got: {missing_voice_err}"
+        );
+
+        // 3. Valid voice_id with `:` and `+` is percent-encoded cleanly into submit.url path.
+        let ok_resp = client
+            .audio_synth(
+                &project_dir,
+                &AudioSynthRequest {
+                    text: Some("Voice in URL path".to_string()),
+                    copy_doc_path: None,
+                    language: "en".to_string(),
+                    tool_id: Some("user.voice-url-tts.synth".to_string()),
+                    voice_id: Some("provider:voice+v2".to_string()),
+                    speed: None,
+                    deliverable_id: None,
+                    track_id: None,
+                    timeline_start_ticks: None,
+                },
+                Some(&cfg_dir),
+            )
+            .await
+            .expect("audio_synth with {voice_id} in submit.url must succeed");
+        assert_eq!(
+            ok_resp.result.duration_ticks,
+            Ticks::from_millis(250).expect("250ms")
+        );
+        let paths = seen_paths.lock().expect("lock seen_paths").clone();
+        assert_eq!(paths, vec!["/v1/tts/provider%3Avoice%2Bv2".to_string()]);
+
+        daemon.shutdown().await.expect("shutdown daemon");
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -5285,6 +6496,7 @@ mod tests {
             &opt_template,
             &injected_params,
             None,
+            None,
             &[],
             &out_path,
         )
@@ -5311,6 +6523,7 @@ mod tests {
             &inline_template,
             &injected_params,
             None,
+            None,
             &[],
             &out_path,
         );
@@ -5325,6 +6538,7 @@ mod tests {
         let rendered_with_refs = render_general_subprocess_argv(
             &opt_template,
             &injected_params,
+            None,
             None,
             &[ref_a.clone(), ref_b.clone()],
             &out_path,

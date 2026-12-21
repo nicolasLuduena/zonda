@@ -800,3 +800,12 @@ image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el d
 image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
 image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
 image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves
+
+# Locución y TTS con IA (audio_synth)
+cmd-category-media = Medios
+cmd-audio-synth-generate-title = Generar locución
+copy-doc-generate-voiceover-btn = Generar locución
+copy-doc-generate-voiceover-tooltip = Sintetizar audio de locución desde este documento
+audio-synth-completed-notice = Locución generada en { $path }.
+audio-synth-failed-notice = Error al generar la locución: { $reason }
+copy-doc-err-invalid-voiceover-request = Los parámetros de locución no son válidos para este documento.

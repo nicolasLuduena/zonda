@@ -18,12 +18,13 @@ use zonda_acp::context::ActiveWorkspaceContext;
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
-    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImageGenPlacement,
-    ImageGenRequest, ImageGenResult, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest,
-    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
-    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER,
+    AudioSynthRequest, AudioSynthResult, ConsolidateMediaHostRequest, CreateBrandKitHostRequest,
+    CreateProjectHostRequest, CreateSnapshotHostRequest, DeleteProjectHostRequest,
+    DescribeCommandsRequest, EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture,
+    ImageGenPlacement, ImageGenRequest, ImageGenResult, ImportMediaHostRequest,
+    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
+    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
+    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_AUDIO_SYNTH,
     MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_PROJECT,
     MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS,
     MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
@@ -562,6 +563,29 @@ impl AgentHost for FullStubHost {
             })
         })
     }
+
+    fn audio_synth<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        request: AudioSynthRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, AudioSynthResult> {
+        Box::pin(async move {
+            let result: AudioSynthResult = serde_json::from_value(json!({
+                "job_id": "media-job-stub",
+                "tool_id": request.tool_id.unwrap_or_else(|| "stub.tts".to_string()),
+                "asset_id": "gen-tts-stub",
+                "relative_path": "assets/gen-tts-stub.wav",
+                "duration_ticks": 705_600_000_i64,
+                "deliverable_id": request.deliverable_id,
+                "composition_id": Some("comp-stub"),
+                "track_id": request.track_id,
+                "clip_id": Some("clip-stub")
+            }))
+            .expect("valid stub AudioSynthResult");
+            Ok(result)
+        })
+    }
 }
 
 struct MinimalHost;
@@ -695,6 +719,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_MEDIA_JOB_CANCEL,
             MCP_TOOL_GENERATE_IMAGE,
             MCP_TOOL_MATTE_SEGMENT,
+            MCP_TOOL_AUDIO_SYNTH,
         ]
     );
 
@@ -731,14 +756,15 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "media_job_cancel",
         "generate_image",
         "matte_segment",
+        "audio_synth",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 40);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 41);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 40);
+    assert_eq!(descriptors.len(), 41);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -797,6 +823,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("media_job_cancel", &["job_id"]),
         ("generate_image", &["prompt"]),
         ("matte_segment", &[]),
+        ("audio_synth", &["language"]),
     ];
 
     for desc in &descriptors {
@@ -1053,6 +1080,20 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
                 "tool_id",
                 "foreground_hint",
                 "apply_mode",
+            ],
+        ),
+        (
+            "audio_synth",
+            &[
+                "text",
+                "copy_doc_path",
+                "language",
+                "tool_id",
+                "voice_id",
+                "speed",
+                "deliverable_id",
+                "track_id",
+                "timeline_start_ticks",
             ],
         ),
     ];
@@ -1744,8 +1785,35 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert_eq!(generated.layer_id.as_deref(), Some("layer-gen-stub"));
     assert_eq!(generated.deliverable_id.as_deref(), Some("deliv-main"));
 
+    let synth_req = AudioSynthRequest {
+        text: Some("Hello Zonda voiceover".to_string()),
+        copy_doc_path: None,
+        language: "en".to_string(),
+        tool_id: Some("stub.tts".to_string()),
+        voice_id: None,
+        speed: Some(1.0),
+        deliverable_id: Some("deliv-video".to_string()),
+        track_id: Some("track-vo".to_string()),
+        timeline_start_ticks: None,
+    };
+    let synth_res = host
+        .audio_synth(dir, synth_req.clone(), Some(turn_ctx()))
+        .await
+        .expect("audio_synth");
+    assert_eq!(synth_res.tool_id, "stub.tts");
+    assert_eq!(synth_res.deliverable_id.as_deref(), Some("deliv-video"));
+    assert_eq!(synth_res.track_id.as_deref(), Some("track-vo"));
+
     // Existing minimal implementations remain source-compatible and new methods fail closed.
     let minimal: Arc<dyn AgentHost> = Arc::new(MinimalHost);
+    let synth_err = minimal
+        .audio_synth(dir, synth_req, None)
+        .await
+        .expect_err("default audio_synth must fail closed");
+    assert!(
+        matches!(synth_err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
+        "unexpected default audio_synth error: {synth_err:?}"
+    );
     let err = minimal
         .describe_commands(DescribeCommandsRequest { filter: None })
         .await
