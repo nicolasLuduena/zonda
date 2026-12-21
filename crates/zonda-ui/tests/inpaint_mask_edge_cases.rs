@@ -8,12 +8,14 @@ use zonda_doc::{
     ColorRgba, Composition, CompositionKind, Deliverable, ExportFormat, Layer, LayerKind, Page,
     Project, Transform2D, import_image_copy, init_project_in_dir, save_project_dir,
 };
-use zonda_proto::{InpaintMask, NormalizedMaskPoint};
+use zonda_proto::{InpaintMask, MAX_INPAINT_TOTAL_BRUSH_POINTS, NormalizedMaskPoint};
 use zonda_render::{RgbaImageBuffer, encode_png_bytes};
 use zonda_ui::canvas_transform::CanvasViewportTransform;
 use zonda_ui::daemon::DaemonConnection;
+use zonda_ui::i18n::I18nCatalog;
 use zonda_ui::inpaint_mask::{
-    INPAINT_MASK_OVERLAY_KEY, INPAINT_MASK_TOOLBAR_KEY, InpaintMaskOverlayState, MaskToolKind,
+    INPAINT_MASK_OVERLAY_KEY, INPAINT_MASK_TOOLBAR_KEY, InpaintMaskOverlayError,
+    InpaintMaskOverlayState, MaskToolKind,
 };
 
 fn repo_root() -> PathBuf {
@@ -168,6 +170,94 @@ fn switching_mask_tool_and_drawing_replaces_prior_mode_without_silent_drop() {
 
     let req = state.build_erase_request(None).expect("build erase");
     assert!(matches!(req.mask, InpaintMask::BrushStrokes { .. }));
+}
+
+#[test]
+fn brush_overlay_enforces_total_point_cap_dedups_and_rejects_hidden_layer() {
+    let tmp = TempDir::new().expect("tempdir");
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch).expect("mkdir scratch");
+    let (_, mut project) = seed_project(&tmp.path().join("proj"), &scratch);
+
+    // Verify new error keys are localized in both en and es catalogs.
+    let mut catalog = I18nCatalog::bundled().expect("bundled catalog");
+    for locale in ["en", "es"] {
+        catalog.set_locale(locale).expect("set locale");
+        for err in [
+            InpaintMaskOverlayError::LayerHidden,
+            InpaintMaskOverlayError::InvalidRequest,
+        ] {
+            let msg = catalog.lookup(err.message_key());
+            assert!(
+                !msg.is_empty() && msg != err.message_key(),
+                "missing `{locale}` translation for `{}`",
+                err.message_key()
+            );
+        }
+    }
+
+    // Hidden Image Layer must be rejected on entry to match reconcile_inpaint_mask_overlay.
+    if let CompositionKind::Static { pages } =
+        &mut project.compositions.get_mut("comp-canvas").unwrap().body
+    {
+        pages[0].layers[0].visible = false;
+    }
+    let mut state = InpaintMaskOverlayState::new();
+    assert_eq!(
+        state.enter_for_selected_layer(&project, "comp-canvas", "page-1", "layer-hero"),
+        Err(InpaintMaskOverlayError::LayerHidden)
+    );
+
+    // Restore visibility and enter Mask Overlay Mode.
+    if let CompositionKind::Static { pages } =
+        &mut project.compositions.get_mut("comp-canvas").unwrap().body
+    {
+        pages[0].layers[0].visible = true;
+    }
+    state
+        .enter_for_selected_layer(&project, "comp-canvas", "page-1", "layer-hero")
+        .expect("enter visible unlocked layer");
+    state.set_tool(MaskToolKind::Brush);
+
+    // Consecutive duplicate UV points are deduplicated.
+    state.begin_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 });
+    state.update_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 });
+    state.update_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 });
+    state.end_drag();
+    assert_eq!(state.total_brush_points(), 1);
+    state.clear_mask();
+
+    // Attempt to draw 5 strokes × 2,000 distinct points = 10,000 > MAX_INPAINT_TOTAL_BRUSH_POINTS.
+    for s in 0..5 {
+        state.begin_drag(NormalizedMaskPoint {
+            x: (s as f32) * 0.1,
+            y: 0.0,
+        });
+        for i in 1..2_000 {
+            let t = (i as f32) / 2_000.0;
+            state.update_drag(NormalizedMaskPoint {
+                x: ((s as f32) * 0.1 + t * 0.09).min(1.0),
+                y: t,
+            });
+        }
+        state.end_drag();
+    }
+
+    assert_eq!(
+        state.total_brush_points(),
+        MAX_INPAINT_TOTAL_BRUSH_POINTS,
+        "overlay state must cap cumulative brush points at MAX_INPAINT_TOTAL_BRUSH_POINTS"
+    );
+    let erase_req = state
+        .build_erase_request(None)
+        .expect("capped brush mask must build valid erase request");
+    erase_req.validate().expect("erase request validates");
+
+    state.set_prompt("soft studio backdrop".to_string());
+    let fill_req = state
+        .build_fill_request(None)
+        .expect("capped brush mask must build valid fill request");
+    fill_req.validate().expect("fill request validates");
 }
 
 #[test]

@@ -1481,8 +1481,77 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                         "description": "Optional registered `inpaint_edit` Media Tool plugin ID; defaults to the first registered `inpaint_edit` tool."
                     },
                     "mask": {
-                        "type": "object",
-                        "description": "Mask specification (`normalized_rects`, `brush_strokes`, or `cache_mask_path` strictly under `.zonda/cache/`)."
+                        "description": "Tagged mask specification (`normalized_rects`, `brush_strokes`, or `cache_mask_path` strictly under `.zonda/cache/`).",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "normalized_rects" },
+                                    "rects": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                                "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                                "width": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+                                                "height": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
+                                            },
+                                            "required": ["x", "y", "width", "height"],
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "required": ["kind", "rects"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "brush_strokes" },
+                                    "strokes": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "points": {
+                                                    "type": "array",
+                                                    "minItems": 1,
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                                            "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                                                        },
+                                                        "required": ["x", "y"],
+                                                        "additionalProperties": false
+                                                    }
+                                                },
+                                                "radius": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 0.5 }
+                                            },
+                                            "required": ["points", "radius"],
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "required": ["kind", "strokes"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "cache_mask_path" },
+                                    "path": {
+                                        "type": "string",
+                                        "description": "Relative `.zonda/cache/**/*.png` path within the Project folder."
+                                    }
+                                },
+                                "required": ["kind", "path"],
+                                "additionalProperties": false
+                            }
+                        ]
                     },
                     "prompt": {
                         "type": "string",

@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
@@ -196,27 +198,124 @@ fn point_to_segment_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64
     dx * dx + dy * dy
 }
 
+/// Computes the exact horizontal `px` interval `[x_lo, x_hi]` where horizontal scanline `y = py`
+/// intersects the convex capsule `dist((px, py), segment AB) <= r`.
+fn capsule_row_x_bounds(
+    py: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    r: f64,
+    r_sq: f64,
+) -> Option<(f64, f64)> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+
+    let mut include_interval = |a: f64, b: f64| {
+        if a <= b {
+            if a < lo {
+                lo = a;
+            }
+            if b > hi {
+                hi = b;
+            }
+        }
+    };
+
+    // 1. Endpoint disk centered at A.
+    let dy_a = py - ay;
+    let rem_a = r_sq - dy_a * dy_a;
+    if rem_a >= 0.0 {
+        let dx = rem_a.sqrt();
+        include_interval(ax - dx, ax + dx);
+    }
+
+    // 2. Endpoint disk centered at B.
+    let dy_b = py - by;
+    let rem_b = r_sq - dy_b * dy_b;
+    if rem_b >= 0.0 {
+        let dx = rem_b.sqrt();
+        include_interval(bx - dx, bx + dx);
+    }
+
+    // 3. Oriented rectangle (slab) between A and B of half-width `r`:
+    //    |(P - A) · N| <= r  AND  0 <= (P - A) · AB <= |AB|^2.
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab_len_sq = abx * abx + aby * aby;
+    if ab_len_sq > 1e-12 {
+        let ab_len = ab_len_sq.sqrt();
+        let (strip_lo, strip_hi) = if aby.abs() > 1e-9 {
+            let x_center = ax + (py - ay) * (abx / aby);
+            let half_w = r * ab_len / aby.abs();
+            (x_center - half_w, x_center + half_w)
+        } else if (py - ay).abs() <= r {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            (f64::INFINITY, f64::NEG_INFINITY)
+        };
+
+        if strip_lo <= strip_hi {
+            let l = (py - ay) * aby;
+            let (proj_lo, proj_hi) = if abx > 1e-9 {
+                (ax - l / abx, ax + (ab_len_sq - l) / abx)
+            } else if abx < -1e-9 {
+                (ax + (ab_len_sq - l) / abx, ax - l / abx)
+            } else if l >= 0.0 && l <= ab_len_sq {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                (f64::INFINITY, f64::NEG_INFINITY)
+            };
+
+            let slab_lo = strip_lo.max(proj_lo);
+            let slab_hi = strip_hi.min(proj_hi);
+            include_interval(slab_lo, slab_hi);
+        }
+    }
+
+    if lo <= hi && lo.is_finite() && hi.is_finite() {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stamp_capsule(
     pixels: &mut [u8],
+    filled_pixels: &mut usize,
+    pixel_count: usize,
     width: u32,
     height: u32,
     start: (f64, f64),
     end: (f64, f64),
     radius_px: f64,
-) {
+    cancelled: &AtomicBool,
+) -> Result<(), DaemonError> {
+    if *filled_pixels >= pixel_count {
+        return Ok(());
+    }
     let (ax, ay) = start;
     let (bx, by) = end;
     let r_sq = radius_px * radius_px;
-    let min_x = ((ax.min(bx) - radius_px).floor() as i64).clamp(0, i64::from(width) - 1) as u32;
-    let max_x = ((ax.max(bx) + radius_px).ceil() as i64).clamp(0, i64::from(width) - 1) as u32;
     let min_y = ((ay.min(by) - radius_px).floor() as i64).clamp(0, i64::from(height) - 1) as u32;
     let max_y = ((ay.max(by) + radius_px).ceil() as i64).clamp(0, i64::from(height) - 1) as u32;
 
     let w_usize = width as usize;
-    for y in min_y..=max_y {
+    let max_x_bound = i64::from(width) - 1;
+    for (row_idx, y) in (min_y..=max_y).enumerate() {
+        if (row_idx & 0xFF) == 0 && cancelled.load(Ordering::Relaxed) {
+            return Err(DaemonError::MediaJobCancelled);
+        }
         let py = f64::from(y) + 0.5;
+        let Some((x_lo, x_hi)) = capsule_row_x_bounds(py, ax, ay, bx, by, radius_px, r_sq) else {
+            continue;
+        };
+        let row_min_x = (((x_lo - 0.5).floor() as i64) - 1).clamp(0, max_x_bound) as u32;
+        let row_max_x = (((x_hi - 0.5).ceil() as i64) + 1).clamp(0, max_x_bound) as u32;
         let row_offset = (y as usize).saturating_mul(w_usize);
-        for x in min_x..=max_x {
+        for x in row_min_x..=row_max_x {
             let idx = row_offset.saturating_add(x as usize);
             let Some(cell) = pixels.get_mut(idx) else {
                 continue;
@@ -227,9 +326,14 @@ fn stamp_capsule(
             let px = f64::from(x) + 0.5;
             if point_to_segment_dist_sq(px, py, ax, ay, bx, by) <= r_sq {
                 *cell = 255;
+                *filled_pixels = filled_pixels.saturating_add(1);
+                if *filled_pixels >= pixel_count {
+                    return Ok(());
+                }
             }
         }
     }
+    Ok(())
 }
 
 fn resolve_checked_cache_mask_file(
@@ -381,6 +485,22 @@ pub fn rasterize_inpaint_mask_png(
     height: u32,
     project_dir: &Path,
 ) -> Result<Vec<u8>, DaemonError> {
+    let never_cancelled = AtomicBool::new(false);
+    rasterize_inpaint_mask_png_cancellable(mask, width, height, project_dir, &never_cancelled)
+}
+
+/// Cancellable variant of [`rasterize_inpaint_mask_png`] that aborts promptly with
+/// [`DaemonError::MediaJobCancelled`] when `cancelled` becomes `true`.
+pub fn rasterize_inpaint_mask_png_cancellable(
+    mask: &InpaintMask,
+    width: u32,
+    height: u32,
+    project_dir: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, DaemonError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(DaemonError::MediaJobCancelled);
+    }
     if width == 0
         || height == 0
         || width > MAX_CANVAS_DIMENSION
@@ -410,6 +530,9 @@ pub fn rasterize_inpaint_mask_png(
             let w_f = f64::from(width);
             let h_f = f64::from(height);
             for rect in rects {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(DaemonError::MediaJobCancelled);
+                }
                 let x0 = ((f64::from(rect.x) * w_f).floor() as i64)
                     .clamp(0, i64::from(width.saturating_sub(1))) as u32;
                 let y0 = ((f64::from(rect.y) * h_f).floor() as i64)
@@ -431,40 +554,88 @@ pub fn rasterize_inpaint_mask_png(
                     }
                 }
             }
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(DaemonError::MediaJobCancelled);
+            }
             encode_grayscale_png_deterministic(width, height, &pixels)
         }
         InpaintMask::BrushStrokes { strokes } => {
             let mut pixels = vec![0u8; pixel_count];
+            let mut filled_pixels: usize = 0;
             let w_f = f64::from(width);
             let h_f = f64::from(height);
             let min_dim = f64::from(width.min(height));
 
-            for stroke in strokes {
+            'strokes: for stroke in strokes {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(DaemonError::MediaJobCancelled);
+                }
+                if filled_pixels >= pixel_count {
+                    break 'strokes;
+                }
                 let radius_px = (f64::from(stroke.radius) * min_dim).max(1.0);
                 if stroke.points.len() == 1 {
                     if let Some(pt) = stroke.points.first() {
                         let cx = f64::from(pt.x) * w_f;
                         let cy = f64::from(pt.y) * h_f;
-                        stamp_capsule(&mut pixels, width, height, (cx, cy), (cx, cy), radius_px);
+                        stamp_capsule(
+                            &mut pixels,
+                            &mut filled_pixels,
+                            pixel_count,
+                            width,
+                            height,
+                            (cx, cy),
+                            (cx, cy),
+                            radius_px,
+                            cancelled,
+                        )?;
                     }
                 } else {
+                    let mut seen_segments: HashSet<((u64, u64), (u64, u64))> = HashSet::new();
+                    let mut prev_emitted_single = false;
                     for pair in stroke.points.windows(2) {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(DaemonError::MediaJobCancelled);
+                        }
+                        if filled_pixels >= pixel_count {
+                            break 'strokes;
+                        }
                         if let (Some(a), Some(b)) = (pair.first(), pair.get(1)) {
                             let ax = f64::from(a.x) * w_f;
                             let ay = f64::from(a.y) * h_f;
                             let bx = f64::from(b.x) * w_f;
                             let by = f64::from(b.y) * h_f;
+                            let ak = (ax.to_bits(), ay.to_bits());
+                            let bk = (bx.to_bits(), by.to_bits());
+                            if ak == bk {
+                                if prev_emitted_single {
+                                    continue;
+                                }
+                                prev_emitted_single = true;
+                            } else {
+                                prev_emitted_single = false;
+                            }
+                            let canonical_seg = if ak <= bk { (ak, bk) } else { (bk, ak) };
+                            if !seen_segments.insert(canonical_seg) {
+                                continue;
+                            }
                             stamp_capsule(
                                 &mut pixels,
+                                &mut filled_pixels,
+                                pixel_count,
                                 width,
                                 height,
                                 (ax, ay),
                                 (bx, by),
                                 radius_px,
-                            );
+                                cancelled,
+                            )?;
                         }
                     }
                 }
+            }
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(DaemonError::MediaJobCancelled);
             }
             encode_grayscale_png_deterministic(width, height, &pixels)
         }
@@ -474,23 +645,68 @@ pub fn rasterize_inpaint_mask_png(
     }
 }
 
-/// Materializes an [`InpaintMask`] (or pre-validated `CacheMaskPath` bytes) into a private
-/// daemon-managed temp PNG strictly under `<canonical_project_dir>/.zonda/cache/inpaint_masks/`.
+/// Atomically creates a brand-new private file without following symlinks (`O_EXCL | O_NOFOLLOW`
+/// on Unix) and writes `bytes` into it.
+fn write_new_file_exclusive_nofollow(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|source| {
+        #[cfg(unix)]
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return DaemonError::Doc(DocError::PathTraversal {
+                path: path.to_path_buf(),
+            });
+        }
+        DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    file.write_all(bytes).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Materializes an [`InpaintMask`] (or pre-validated `CacheMaskPath` bytes, moved without cloning)
+/// into a private daemon-managed temp PNG strictly under
+/// `<canonical_project_dir>/.zonda/cache/inpaint_masks/`.
 ///
 /// Writing even `CacheMaskPath` bytes to a private temp file closes any TOCTOU swap window on the
 /// caller's file while guaranteeing the caller's original `.zonda/cache/` mask is never mutated
 /// or deleted on drop.
 pub(crate) fn materialize_inpaint_mask_temp_file(
     mask: &InpaintMask,
-    prefetched_cache_mask_bytes: Option<&[u8]>,
+    prefetched_cache_mask_bytes: Option<Vec<u8>>,
     width: u32,
     height: u32,
     canonical_project_dir: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<TempInpaintMaskGuard, DaemonError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(DaemonError::MediaJobCancelled);
+    }
     let png_bytes = match (mask, prefetched_cache_mask_bytes) {
-        (InpaintMask::CacheMaskPath { .. }, Some(prefetched)) => prefetched.to_vec(),
-        _ => rasterize_inpaint_mask_png(mask, width, height, canonical_project_dir)?,
+        (InpaintMask::CacheMaskPath { .. }, Some(prefetched)) => prefetched,
+        _ => rasterize_inpaint_mask_png_cancellable(
+            mask,
+            width,
+            height,
+            canonical_project_dir,
+            cancelled,
+        )?,
     };
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(DaemonError::MediaJobCancelled);
+    }
 
     let mask_path = allocate_checked_cache_temp_path(
         canonical_project_dir,
@@ -498,10 +714,7 @@ pub(crate) fn materialize_inpaint_mask_temp_file(
         "mask",
         "png",
     )?;
-    fs::write(&mask_path, &png_bytes).map_err(|source| DaemonError::Io {
-        path: mask_path.clone(),
-        source,
-    })?;
+    write_new_file_exclusive_nofollow(&mask_path, &png_bytes)?;
     Ok(TempInpaintMaskGuard { path: mask_path })
 }
 
@@ -562,6 +775,22 @@ pub(crate) fn validate_inpaint_output_image(path: &Path) -> Result<(u32, u32), D
                 reason: "inpaint_edit tool output must be PNG, JPEG, or WebP",
             });
         }
+    }
+    let mut header_reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    header_reader.limits(bounded_image_limits(
+        MAX_CANVAS_DIMENSION,
+        MAX_CANVAS_DIMENSION,
+    ));
+    let (hdr_w, hdr_h) =
+        header_reader
+            .into_dimensions()
+            .map_err(|_| DaemonError::InvalidMediaToolRequest {
+                reason: "inpaint_edit tool output image header dimensions exceed allowed bounds",
+            })?;
+    if hdr_w == 0 || hdr_h == 0 || hdr_w > MAX_CANVAS_DIMENSION || hdr_h > MAX_CANVAS_DIMENSION {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output image dimensions exceed allowed bounds",
+        });
     }
     reader.limits(bounded_image_limits(
         MAX_CANVAS_DIMENSION,

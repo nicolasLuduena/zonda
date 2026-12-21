@@ -4,7 +4,8 @@ use zonda_doc::{CompositionKind, LayerKind, Project};
 use zonda_proto::{
     InpaintApplyMode, InpaintBrushStroke, InpaintEditRequest, InpaintMask,
     MAX_INPAINT_BRUSH_STROKES, MAX_INPAINT_MASK_RECTS, MAX_INPAINT_PROMPT_BYTES,
-    MAX_INPAINT_STROKE_POINTS, NormalizedMaskPoint, NormalizedMaskRect,
+    MAX_INPAINT_STROKE_POINTS, MAX_INPAINT_TOTAL_BRUSH_POINTS, NormalizedMaskPoint,
+    NormalizedMaskRect,
 };
 
 use crate::canvas_transform::{CanvasViewportTransform, layer_natural_size};
@@ -53,8 +54,10 @@ pub enum InpaintMaskOverlayError {
     LayerNotFound,
     NotImageLayer,
     LayerLocked,
+    LayerHidden,
     EmptyMask,
     PromptTooLong,
+    InvalidRequest,
 }
 
 impl InpaintMaskOverlayError {
@@ -65,8 +68,10 @@ impl InpaintMaskOverlayError {
             Self::LayerNotFound => "inpaint-mask-err-layer-not-found",
             Self::NotImageLayer => "inpaint-mask-err-not-image-layer",
             Self::LayerLocked => "inpaint-mask-err-layer-locked",
+            Self::LayerHidden => "inpaint-mask-err-layer-hidden",
             Self::EmptyMask => "inpaint-mask-err-empty-mask",
             Self::PromptTooLong => "inpaint-mask-err-prompt-too-long",
+            Self::InvalidRequest => "inpaint-mask-err-invalid-request",
         }
     }
 }
@@ -188,6 +193,12 @@ impl InpaintMaskOverlayState {
         &self.strokes
     }
 
+    pub fn total_brush_points(&self) -> usize {
+        let committed: usize = self.strokes.iter().map(|s| s.points.len()).sum();
+        let active = self.active_stroke.as_ref().map_or(0, Vec::len);
+        committed.saturating_add(active)
+    }
+
     pub fn active_rect_preview(&self) -> Option<NormalizedMaskRect> {
         let a = self.active_rect_origin?;
         let b = self.active_rect_current?;
@@ -235,6 +246,9 @@ impl InpaintMaskOverlayState {
             .ok_or(InpaintMaskOverlayError::LayerNotFound)?;
         if layer.locked {
             return Err(InpaintMaskOverlayError::LayerLocked);
+        }
+        if !layer.visible {
+            return Err(InpaintMaskOverlayError::LayerHidden);
         }
         let media_id = match &layer.content {
             LayerKind::Image { media_id } => media_id.clone(),
@@ -346,9 +360,16 @@ impl InpaintMaskOverlayState {
             }
             MaskToolKind::Brush => {
                 self.rects.clear();
-                self.active_stroke = Some(vec![clamped]);
                 self.active_rect_origin = None;
                 self.active_rect_current = None;
+                let committed_points: usize = self.strokes.iter().map(|s| s.points.len()).sum();
+                if self.strokes.len() < MAX_INPAINT_BRUSH_STROKES
+                    && committed_points < MAX_INPAINT_TOTAL_BRUSH_POINTS
+                {
+                    self.active_stroke = Some(vec![clamped]);
+                } else {
+                    self.active_stroke = None;
+                }
             }
         }
     }
@@ -367,8 +388,12 @@ impl InpaintMaskOverlayState {
                 }
             }
             MaskToolKind::Brush => {
+                let committed_points: usize = self.strokes.iter().map(|s| s.points.len()).sum();
                 if let Some(points) = self.active_stroke.as_mut()
+                    && points.last().copied() != Some(clamped)
                     && points.len() < MAX_INPAINT_STROKE_POINTS
+                    && committed_points.saturating_add(points.len())
+                        < MAX_INPAINT_TOTAL_BRUSH_POINTS
                 {
                     points.push(clamped);
                 }
@@ -391,9 +416,12 @@ impl InpaintMaskOverlayState {
                 self.active_rect_current = None;
             }
             MaskToolKind::Brush => {
+                let committed_points: usize = self.strokes.iter().map(|s| s.points.len()).sum();
                 if let Some(points) = self.active_stroke.take()
                     && !points.is_empty()
                     && self.strokes.len() < MAX_INPAINT_BRUSH_STROKES
+                    && committed_points.saturating_add(points.len())
+                        <= MAX_INPAINT_TOTAL_BRUSH_POINTS
                 {
                     self.strokes.push(InpaintBrushStroke {
                         points,
@@ -462,7 +490,7 @@ impl InpaintMaskOverlayState {
             return Err(InpaintMaskOverlayError::NoSelectedLayer);
         }
         let mask = self.build_mask()?;
-        Ok(InpaintEditRequest {
+        let request = InpaintEditRequest {
             asset_id: self.asset_id.clone(),
             composition_id: self.composition_id.clone(),
             page_id: self.page_id.clone(),
@@ -472,7 +500,11 @@ impl InpaintMaskOverlayState {
             prompt: None,
             seed: None,
             apply_mode: self.apply_mode,
-        })
+        };
+        request
+            .validate()
+            .map_err(|_| InpaintMaskOverlayError::InvalidRequest)?;
+        Ok(request)
     }
 
     /// Builds a validated Generative Fill [`InpaintEditRequest`] using the current prompt.
@@ -493,7 +525,7 @@ impl InpaintMaskOverlayState {
         } else {
             Some(trimmed.to_string())
         };
-        Ok(InpaintEditRequest {
+        let request = InpaintEditRequest {
             asset_id: self.asset_id.clone(),
             composition_id: self.composition_id.clone(),
             page_id: self.page_id.clone(),
@@ -503,7 +535,11 @@ impl InpaintMaskOverlayState {
             prompt,
             seed: None,
             apply_mode: self.apply_mode,
-        })
+        };
+        request
+            .validate()
+            .map_err(|_| InpaintMaskOverlayError::InvalidRequest)?;
+        Ok(request)
     }
 }
 

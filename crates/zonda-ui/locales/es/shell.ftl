@@ -781,5 +781,7 @@ inpaint-mask-err-no-selected-layer = Selecciona una capa de imagen desbloqueada 
 inpaint-mask-err-layer-not-found = No se encontró la capa de imagen en la página activa.
 inpaint-mask-err-not-image-layer = El modo de máscara solo admite capas de imagen.
 inpaint-mask-err-layer-locked = Desbloquea esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
+inpaint-mask-err-layer-hidden = Haz visible esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
 inpaint-mask-err-empty-mask = Dibuja al menos una región de caja o pincel antes de enviar.
 inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima permitida.
+inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.

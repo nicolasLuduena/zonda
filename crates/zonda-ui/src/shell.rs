@@ -3148,10 +3148,9 @@ impl ShellState {
         };
         match built {
             Ok(request) => {
-                self.bridge
-                    .send_async(BridgeCommand::StartInpaintEdit { request });
                 self.cancel_inpaint_mask_overlay();
                 self.error_banner = None;
+                self.dispatch_bridge_command(BridgeCommand::StartInpaintEdit { request });
             }
             Err(err) => {
                 self.error_banner = Some(self.catalog.lookup(err.message_key()));

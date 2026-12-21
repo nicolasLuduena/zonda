@@ -2719,13 +2719,18 @@ pub(crate) async fn start_inpaint_job_for_state(
         (canonical_dir, cfg_dir, resolved_tool, target_meta)
     };
 
-    // Phase 2: off-lock header-only source image probe & synchronous CacheMaskPath validation.
+    // Phase 2: off-lock header-only source image probe & bounded synchronous CacheMaskPath validation.
     let src_path_for_probe = target_meta.source_image_path.clone();
     let dir_for_mask = canonical_dir.clone();
     let cache_mask_path_opt = match &req.request.mask {
         zonda_proto::InpaintMask::CacheMaskPath { path } => Some(path.clone()),
         zonda_proto::InpaintMask::NormalizedRects { .. }
         | zonda_proto::InpaintMask::BrushStrokes { .. } => None,
+    };
+    let _cache_mask_decode_permit = if cache_mask_path_opt.is_some() {
+        Some(state.media_jobs.try_acquire_cache_mask_decode_permit()?)
+    } else {
+        None
     };
     let (source_width, source_height, prefetched_cache_mask_bytes) =
         tokio::task::spawn_blocking(move || {
@@ -2740,6 +2745,7 @@ pub(crate) async fn start_inpaint_job_for_state(
         .map_err(|err| DaemonError::Transport {
             reason: format!("inpaint pre-flight image probe task failed: {err}"),
         })??;
+    drop(_cache_mask_decode_permit);
 
     let mode = req.request.effective_mode();
     let prompt_str = req.request.normalized_prompt().unwrap_or("").to_string();
@@ -2785,10 +2791,15 @@ pub(crate) async fn start_inpaint_job_for_state(
 
     // Phase 3: atomic registration under `registry_lock` coordinating with `delete_project_tool`.
     let _reg_guard = state.registry_lock.lock().await;
-    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let (canonical_dir_p3, _) = state.get_or_open_session(&req.project_dir).await?;
+    if canonical_dir_p3 != canonical_dir {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "project directory changed during inpaint pre-flight validation",
+        });
+    }
     state.media_jobs.start_job_with_inpaint(
         state.clone(),
-        canonical_dir,
+        canonical_dir_p3,
         cfg_dir,
         resolved_tool.tool,
         params,
@@ -3213,8 +3224,10 @@ impl IntoResponse for ApiError {
             | DaemonError::ChatThreadExists { .. }
             | DaemonError::TooManyActiveExports { .. }
             | DaemonError::TooManyActiveMediaJobs { .. }
+            | DaemonError::MediaJobCancelled
             | DaemonError::ProjectInUse { .. }
             | DaemonError::Acp(AcpError::TurnInProgress) => StatusCode::CONFLICT,
+            DaemonError::CacheMaskDecodeBusy { .. } => StatusCode::TOO_MANY_REQUESTS,
             DaemonError::Acp(
                 AcpError::Protocol { .. }
                 | AcpError::RpcError { .. }

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use zonda_doc::{
     CompositionKind, DocError, INTERNALS_DIR_NAME, Layer, LayerKind, MediaStorage,
@@ -63,6 +63,9 @@ use crate::tx_commit::commit_with_turn_context;
 const MAX_TRACKED_PROJECTS: usize = 64;
 const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
 const MAX_ACTIVE_MEDIA_JOBS: usize = 8;
+/// Maximum number of concurrent pre-admission `CacheMaskPath` PNG decodes allowed across all
+/// incoming `POST /v1/media-jobs/inpaint` requests, preventing unbounded memory amplification.
+pub const MAX_CONCURRENT_CACHE_MASK_DECODES: usize = 2;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -148,6 +151,7 @@ pub struct MediaJobRecord {
 struct TrackedMediaJobEntry {
     record: MediaJobRecord,
     cancel_tx: watch::Sender<bool>,
+    cancel_flag: Arc<AtomicBool>,
     task_handle: Option<JoinHandle<()>>,
 }
 
@@ -214,6 +218,7 @@ impl MediaJobStore {
 pub struct MediaJobManager {
     store: Arc<StdMutex<MediaJobStore>>,
     worker_permits: Arc<Semaphore>,
+    cache_mask_decode_permits: Arc<Semaphore>,
     next_job_id: AtomicU64,
     ws_sequence: Arc<AtomicU64>,
 }
@@ -229,9 +234,30 @@ impl MediaJobManager {
         Self {
             store: Arc::new(StdMutex::new(MediaJobStore::default())),
             worker_permits: Arc::new(Semaphore::new(MAX_ACTIVE_MEDIA_JOBS)),
+            cache_mask_decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CACHE_MASK_DECODES)),
             next_job_id: AtomicU64::new(1),
             ws_sequence: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Acquires a bounded pre-admission permit before decoding a caller-supplied `CacheMaskPath`
+    /// PNG in `spawn_blocking`. Rejects immediately if active media jobs are already at
+    /// `MAX_ACTIVE_MEDIA_JOBS` or if `MAX_CONCURRENT_CACHE_MASK_DECODES` decodes are already in
+    /// flight.
+    pub fn try_acquire_cache_mask_decode_permit(&self) -> Result<OwnedSemaphorePermit, DaemonError> {
+        {
+            let store = lock_store(&self.store);
+            if store.active_job_count() >= MAX_ACTIVE_MEDIA_JOBS {
+                return Err(DaemonError::TooManyActiveMediaJobs {
+                    limit: MAX_ACTIVE_MEDIA_JOBS,
+                });
+            }
+        }
+        Arc::clone(&self.cache_mask_decode_permits)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::CacheMaskDecodeBusy {
+                limit: MAX_CONCURRENT_CACHE_MASK_DECODES,
+            })
     }
 
     /// Validates a Media Tool job start request, registers a `Queued` job, broadcasts its initial
@@ -292,6 +318,8 @@ impl MediaJobManager {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_bg = Arc::clone(&cancel_flag);
 
         let store_bg = Arc::clone(&self.store);
         let ws_seq_bg = Arc::clone(&self.ws_sequence);
@@ -319,6 +347,7 @@ impl MediaJobManager {
                     cfg_dir,
                     job_id: job_id_bg,
                     cancel_rx,
+                    cancel_flag: cancel_flag_bg,
                 };
                 run_media_job_worker(ctx, tool, params, input_media_path, inpaint_ctx).await;
             });
@@ -328,6 +357,7 @@ impl MediaJobManager {
                 TrackedMediaJobEntry {
                     record: record.clone(),
                     cancel_tx,
+                    cancel_flag,
                     task_handle: Some(handle),
                 },
             );
@@ -395,6 +425,7 @@ impl MediaJobManager {
             if entry.record.state.is_terminal() {
                 (false, entry.record.clone())
             } else {
+                entry.cancel_flag.store(true, Ordering::Release);
                 let _ = entry.cancel_tx.send(true);
                 if matches!(entry.record.state, MediaJobState::Queued) {
                     if let Some(handle) = entry.task_handle.take() {
@@ -446,6 +477,7 @@ impl MediaJobManager {
             if entry.record.state.is_terminal() {
                 continue;
             }
+            entry.cancel_flag.store(true, Ordering::Release);
             let _ = entry.cancel_tx.send(true);
             if matches!(entry.record.state, MediaJobState::Queued) {
                 if let Some(handle) = entry.task_handle.take() {
@@ -467,6 +499,7 @@ struct MediaJobRunContext {
     cfg_dir: PathBuf,
     job_id: MediaJobId,
     cancel_rx: watch::Receiver<bool>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 fn update_running_progress(
@@ -565,7 +598,7 @@ async fn run_media_job_worker(
     tool: MediaToolManifest,
     mut params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
-    inpaint_ctx: Option<InpaintJobContext>,
+    mut inpaint_ctx: Option<InpaintJobContext>,
 ) {
     if ctx.is_cancelled() {
         drop(inpaint_ctx);
@@ -593,20 +626,22 @@ async fn run_media_job_worker(
 
     // Materialize inpaint mask strictly inside the background worker (after `registry_lock` is
     // released and `worker_permits` is acquired) so heavy brush/rect rasterization cannot stall
-    // daemon-wide project operations.
-    let mask_guard: Option<TempInpaintMaskGuard> = if let Some(ref inp) = inpaint_ctx {
+    // daemon-wide project operations and aborts promptly when `cancel_flag` is set.
+    let mask_guard: Option<TempInpaintMaskGuard> = if let Some(ref mut inp) = inpaint_ctx {
         let mask_clone = inp.mask.clone();
-        let prefetched = inp.prefetched_cache_mask_bytes.clone();
+        let prefetched = inp.prefetched_cache_mask_bytes.take();
         let width = inp.source_width;
         let height = inp.source_height;
         let dir_for_mask = ctx.canonical_dir.clone();
+        let cancel_flag = Arc::clone(&ctx.cancel_flag);
         let mat_res = tokio::task::spawn_blocking(move || {
             materialize_inpaint_mask_temp_file(
                 &mask_clone,
-                prefetched.as_deref(),
+                prefetched,
                 width,
                 height,
                 &dir_for_mask,
+                &cancel_flag,
             )
         })
         .await
@@ -627,6 +662,11 @@ async fn run_media_job_worker(
                     Value::String(guard.path().to_string_lossy().into_owned()),
                 );
                 Some(guard)
+            }
+            Err(DaemonError::MediaJobCancelled) => {
+                drop(inpaint_ctx);
+                ctx.finish_terminal(MediaJobState::Cancelled);
+                return;
             }
             Err(err) => {
                 drop(inpaint_ctx);
@@ -1382,6 +1422,11 @@ async fn import_and_commit_generated_artifact(
                     .ok_or(DaemonError::InvalidMediaToolRequest {
                         reason: "target Image Layer no longer exists in Project",
                     })?;
+                    if !matches!(target_layer.content, LayerKind::Image { .. }) {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "target layer is no longer an Image Layer",
+                        });
+                    }
                     let new_layer_id =
                         allocate_unique_inpaint_layer_id(&target.layer_id, existing_layers);
                     let new_layer = Layer {
@@ -3386,6 +3431,7 @@ mod tests {
         let manager = MediaJobManager::new();
         let (ws_tx, _ws_rx) = broadcast::channel(16);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let now = now_rfc3339();
         let job_id = MediaJobId("media-job-queued-1".to_string());
 
@@ -3405,6 +3451,7 @@ mod tests {
                         updated_at: now,
                     },
                     cancel_tx,
+                    cancel_flag: Arc::clone(&cancel_flag),
                     task_handle: None,
                 },
             );
@@ -3417,6 +3464,7 @@ mod tests {
         assert!(cancel_resp.cancelled);
         assert!(matches!(cancel_resp.job.state, MediaJobState::Cancelled));
         assert!(*cancel_rx.borrow());
+        assert!(cancel_flag.load(Ordering::Acquire));
         assert!(!manager.has_active_job_for_project(&project_dir));
 
         // A racing worker calling `update_running_progress(0.0)` must observe `false` and abort

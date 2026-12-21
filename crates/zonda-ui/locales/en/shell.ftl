@@ -781,5 +781,7 @@ inpaint-mask-err-no-selected-layer = Select an unlocked Image Layer before openi
 inpaint-mask-err-layer-not-found = Target Image Layer was not found on the active page.
 inpaint-mask-err-not-image-layer = Mask Overlay Mode only supports Image Layers.
 inpaint-mask-err-layer-locked = Unlock this Image Layer before running Magic Erase or Generative Fill.
+inpaint-mask-err-layer-hidden = Make this Image Layer visible before running Magic Erase or Generative Fill.
 inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before submitting.
 inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
+inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.

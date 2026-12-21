@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -23,10 +24,13 @@ use zonda_proto::{
     MAX_INPAINT_TOTAL_BRUSH_POINTS, NormalizedMaskPoint, NormalizedMaskRect, Transaction,
 };
 use zonda_render::{RgbaImageBuffer, encode_png_bytes};
-use zondad::inpaint::{INPAINT_MASKS_CACHE_SUBDIR, rasterize_inpaint_mask_png};
+use zondad::inpaint::{
+    INPAINT_MASKS_CACHE_SUBDIR, rasterize_inpaint_mask_png, rasterize_inpaint_mask_png_cancellable,
+};
+use zondad::media_job::MAX_CONCURRENT_CACHE_MASK_DECODES;
 use zondad::{
-    DaemonClient, DaemonConfig, InpaintMediaJobRequest, MediaJobStartRequest, MediaJobState,
-    WsServerMessage, start_daemon_with_http_policy,
+    DaemonClient, DaemonConfig, DaemonError, InpaintMediaJobRequest, MediaJobManager,
+    MediaJobStartRequest, MediaJobState, WsServerMessage, start_daemon_with_http_policy,
 };
 
 fn repo_root() -> PathBuf {
@@ -483,4 +487,131 @@ async fn inpaint_security_bypass_cache_mask_preservation_and_midflight_lock_roll
 
     ws.close().await.expect("close ws");
     daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[test]
+fn brush_rasterizer_diagonal_adversarial_completes_fast_and_cancels_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, _) = init_project_in_dir(
+        &tmp.path().join("dos-proj"),
+        "DoS Check",
+        "2026-12-21T00:00:00Z",
+    )
+    .expect("init project");
+
+    // 1. 8,192 points alternating (0,0) and (1,1) at tiny radius on 4K canvas.
+    let mut alt_strokes = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mut pts = Vec::with_capacity(2_048);
+        for i in 0..2_048 {
+            if i % 2 == 0 {
+                pts.push(NormalizedMaskPoint { x: 0.0, y: 0.0 });
+            } else {
+                pts.push(NormalizedMaskPoint { x: 1.0, y: 1.0 });
+            }
+        }
+        alt_strokes.push(InpaintBrushStroke {
+            points: pts,
+            radius: 1e-5,
+        });
+    }
+    let alt_mask = InpaintMask::BrushStrokes {
+        strokes: alt_strokes,
+    };
+    alt_mask.validate().expect("adversarial alt mask valid");
+
+    let t0 = Instant::now();
+    let png = rasterize_inpaint_mask_png(&alt_mask, 4096, 4096, &project_dir)
+        .expect("4K alternating diagonal mask must rasterize cleanly");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        t0.elapsed() < Duration::from_secs(15),
+        "4K 8,192-point alternating diagonal rasterization took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // 2. 8,192 distinct diagonal segments (defeating identical-segment dedup) on 2K canvas.
+    let mut distinct_strokes = Vec::with_capacity(4);
+    for s in 0..4 {
+        let mut pts = Vec::with_capacity(2_048);
+        for i in 0..2_048 {
+            let eps = ((s * 2_048 + i) as f32) * 1e-5;
+            if i % 2 == 0 {
+                pts.push(NormalizedMaskPoint {
+                    x: eps.min(0.25),
+                    y: 0.0,
+                });
+            } else {
+                pts.push(NormalizedMaskPoint {
+                    x: 1.0,
+                    y: (1.0 - eps).max(0.75),
+                });
+            }
+        }
+        distinct_strokes.push(InpaintBrushStroke {
+            points: pts,
+            radius: 1e-5,
+        });
+    }
+    let distinct_mask = InpaintMask::BrushStrokes {
+        strokes: distinct_strokes,
+    };
+    distinct_mask.validate().expect("distinct mask valid");
+
+    let t1 = Instant::now();
+    let png2 = rasterize_inpaint_mask_png(&distinct_mask, 2048, 2048, &project_dir)
+        .expect("2K distinct diagonal mask must rasterize cleanly");
+    assert!(png2.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        t1.elapsed() < Duration::from_secs(15),
+        "2K 8,192-point distinct diagonal rasterization took too long: {:?}",
+        t1.elapsed()
+    );
+
+    // 3. Cancellation flag aborts rasterization promptly with MediaJobCancelled.
+    let cancel_flag = AtomicBool::new(true);
+    let err = rasterize_inpaint_mask_png_cancellable(
+        &distinct_mask,
+        4096,
+        4096,
+        &project_dir,
+        &cancel_flag,
+    )
+    .expect_err("pre-cancelled rasterization must abort");
+    assert!(
+        matches!(err, DaemonError::MediaJobCancelled),
+        "expected MediaJobCancelled, got {err:?}"
+    );
+    cancel_flag.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn cache_mask_decode_admission_is_strictly_bounded() {
+    let manager = MediaJobManager::new();
+    let mut held_permits = Vec::new();
+    for _ in 0..MAX_CONCURRENT_CACHE_MASK_DECODES {
+        held_permits.push(
+            manager
+                .try_acquire_cache_mask_decode_permit()
+                .expect("permit within bound"),
+        );
+    }
+    let overflow = manager.try_acquire_cache_mask_decode_permit();
+    assert!(
+        matches!(
+            overflow,
+            Err(DaemonError::CacheMaskDecodeBusy {
+                limit
+            }) if limit == MAX_CONCURRENT_CACHE_MASK_DECODES
+        ),
+        "exceeding MAX_CONCURRENT_CACHE_MASK_DECODES must fail immediately with CacheMaskDecodeBusy"
+    );
+
+    // Releasing one permit restores admission.
+    drop(held_permits.pop());
+    let regained = manager
+        .try_acquire_cache_mask_decode_permit()
+        .expect("permit available after release");
+    drop(regained);
+    drop(held_permits);
 }
