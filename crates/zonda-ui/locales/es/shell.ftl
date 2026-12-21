@@ -843,3 +843,23 @@ video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo
 video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de video antes de colocar un clip en la línea de tiempo.
 video-gen-err-invalid-field = Uno o más identificadores opcionales no son válidos.
 video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
+
+# Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
+inpaint-mask-overlay-title = Modo de máscara
+inpaint-mask-tool-rect = Caja
+inpaint-mask-tool-brush = Pincel
+inpaint-mask-clear = Limpiar
+inpaint-mask-erase = Borrar
+inpaint-mask-fill = Rellenar
+inpaint-mask-cancel = Cancelar
+inpaint-mask-prompt-placeholder = Instrucción opcional (vacío para Borrado Mágico)
+inpaint-mask-hint = Arrastra sobre la imagen para marcar la región. Pulsa Escape para cancelar sin editar.
+palette-cmd-inpaint-mask-overlay = Máscara de Borrado Mágico / Relleno Generativo
+inpaint-mask-err-no-selected-layer = Selecciona una capa de imagen desbloqueada antes de abrir el modo de máscara.
+inpaint-mask-err-layer-not-found = No se encontró la capa de imagen en la página activa.
+inpaint-mask-err-not-image-layer = El modo de máscara solo admite capas de imagen.
+inpaint-mask-err-layer-locked = Desbloquea esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
+inpaint-mask-err-layer-hidden = Haz visible esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
+inpaint-mask-err-empty-mask = Dibuja al menos una región de caja o pincel antes de enviar.
+inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima permitida.
+inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.

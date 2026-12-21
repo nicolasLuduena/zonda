@@ -15,6 +15,7 @@ pub mod context;
 pub mod discovery;
 pub mod error;
 pub mod export;
+pub mod inpaint;
 pub mod mcp;
 pub mod mcp_history;
 pub mod mcp_media_export;
@@ -64,18 +65,18 @@ pub use protocol::{
     ChatThreadListResponse, ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest,
     ConsolidateMediaResponse, DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest,
     EvaluateCopyGuideResponse, ExportCancelResponse, ExportJobListResponse, ExportJobRecord,
-    ExportJobRefRequest, ExportJobResponse, ExportStartRequest, HealthResponse, ImageGenJobStartRequest,
-    ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
-    MatteSegmentJobStartRequest, MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest,
-    MediaJobResponse, MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest,
-    SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
-    ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
-    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
-    TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse,
-    TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest, TxResponse,
-    VideoGenStartRequest, WsServerMessage,
+    ExportJobRefRequest, ExportJobResponse, ExportStartRequest, HealthResponse,
+    ImageGenJobStartRequest, ImportMediaRequest, ImportMediaResponse, InpaintMediaJobRequest,
+    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
+    ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
+    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse,
+    SkillToggleRequest, SkillToggleResponse, SkillsResponse, SnapshotCreateRequest,
+    SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest,
+    TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest,
+    TranscriptDocResponse, TxDispatchRequest, TxResponse, VideoGenStartRequest, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
 pub use secrets::{MASKED_SECRET_PREVIEW, SECRETS_FILE_NAME, SecretMetadata, UserSecretStore};

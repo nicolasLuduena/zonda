@@ -33,17 +33,17 @@ use crate::protocol::{
     ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
-    MatteSegmentJobStartRequest, MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest,
-    MediaJobResponse, MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest,
-    SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
-    ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
-    SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
-    TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse,
-    TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest, TxResponse,
-    VideoGenStartRequest, WsServerMessage,
+    HealthResponse, ImportMediaRequest, ImportMediaResponse, InpaintMediaJobRequest,
+    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
+    ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
+    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse,
+    SkillToggleRequest, SkillToggleResponse, SkillsResponse, SnapshotCreateRequest,
+    SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest,
+    TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest,
+    TranscriptDocResponse, TxDispatchRequest, TxResponse, VideoGenStartRequest, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -919,6 +919,19 @@ impl DaemonClient {
         }
         req.request.validate()?;
         self.request_json(Method::POST, "/v1/media-jobs/video-gen", req)
+            .await
+    }
+
+    /// Starts a tracked asynchronous `inpaint_edit` Media Job (`POST /v1/media-jobs/inpaint`).
+    pub async fn start_inpaint_job(
+        &self,
+        req: &InpaintMediaJobRequest,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(cfg) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(cfg))?;
+        }
+        self.request_json(Method::POST, "/v1/media-jobs/inpaint", req)
             .await
     }
 

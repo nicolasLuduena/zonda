@@ -843,3 +843,23 @@ video-gen-err-negative-start-ticks = Timeline start position cannot be negative.
 video-gen-err-no-timed-deliverable = Select or create a timed Deliverable before placing a video clip on the Timeline.
 video-gen-err-invalid-field = One or more optional identifiers are invalid.
 video-gen-started-notice = Video generation job { $jobId } started.
+
+# AI Image Inpaint & Magic Erase (inpaint_edit) Mask Overlay Mode
+inpaint-mask-overlay-title = Mask Overlay Mode
+inpaint-mask-tool-rect = Box
+inpaint-mask-tool-brush = Brush
+inpaint-mask-clear = Clear
+inpaint-mask-erase = Erase
+inpaint-mask-fill = Fill
+inpaint-mask-cancel = Cancel
+inpaint-mask-prompt-placeholder = Optional fill prompt (leave empty for Magic Erase)
+inpaint-mask-hint = Drag over the image to mask a region. Press Escape to cancel without editing.
+palette-cmd-inpaint-mask-overlay = Magic Erase / Generative Fill Mask Overlay
+inpaint-mask-err-no-selected-layer = Select an unlocked Image Layer before opening Mask Overlay Mode.
+inpaint-mask-err-layer-not-found = Target Image Layer was not found on the active page.
+inpaint-mask-err-not-image-layer = Mask Overlay Mode only supports Image Layers.
+inpaint-mask-err-layer-locked = Unlock this Image Layer before running Magic Erase or Generative Fill.
+inpaint-mask-err-layer-hidden = Make this Image Layer visible before running Magic Erase or Generative Fill.
+inpaint-mask-err-empty-mask = Draw at least one box or brush mask region before submitting.
+inpaint-mask-err-prompt-too-long = Prompt exceeds the maximum allowed byte length.
+inpaint-mask-err-invalid-request = Mask edit request failed validation bounds.

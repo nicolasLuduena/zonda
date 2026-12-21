@@ -6,6 +6,7 @@ use crate::daemon::{
     TimeTravelSnapshotKind,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::inpaint_mask::PALETTE_CMD_INPAINT_MASK_OVERLAY_ID;
 use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
 use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
 
@@ -48,6 +49,7 @@ pub enum PaletteAction {
     GenerateVideo,
     RemoveBackground,
     GenerateVoiceover,
+    EnterInpaintMaskOverlay,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -618,6 +620,27 @@ pub fn build_palette_items_for_workspace(
             ],
             enabled: registry.is_some(),
             action: PaletteAction::GenerateVoiceover,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_INPAINT_MASK_OVERLAY_ID.to_string(),
+            title: catalog.lookup("palette-cmd-inpaint-mask-overlay"),
+            category: catalog.lookup("cmd-category-edit"),
+            subtitle: Some(catalog.lookup("inpaint-mask-overlay-title")),
+            shortcut: Some(format_shortcut_display("Mod+Shift+M")),
+            keywords: vec![
+                "inpaint".to_string(),
+                "erase".to_string(),
+                "magic".to_string(),
+                "fill".to_string(),
+                "mask".to_string(),
+                "brush".to_string(),
+                "borrar".to_string(),
+                "rellenar".to_string(),
+                "mascara".to_string(),
+                "pincel".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::EnterInpaintMaskOverlay,
         });
     }
 

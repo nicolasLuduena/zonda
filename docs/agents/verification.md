@@ -125,6 +125,9 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-plugin/tests/acceptance_video_gen_manifest.rs`
 - `crates/zondad/tests/acceptance_video_gen_media_tool.rs`
 - `crates/zonda-ui/tests/acceptance_video_gen_ui.rs`
+- `crates/zonda-proto/tests/acceptance_inpaint_edit_proto.rs`
+- `crates/zondad/tests/acceptance_inpaint_edit_jobs.rs`
+- `crates/zonda-ui/tests/acceptance_inpaint_mask_overlay.rs`
 
 ## Threat model and adversarial checks
 

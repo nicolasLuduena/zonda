@@ -14,6 +14,7 @@ mod command;
 mod diff;
 mod error;
 mod image_gen;
+mod inpaint;
 mod matte;
 mod schema;
 mod transcript_delta;
@@ -42,6 +43,12 @@ pub use image_gen::{
     ImageGenPlacement, ImageGenRequest, ImageGenResult, MAX_IMAGE_GEN_ASPECT_RATIO_BYTES,
     MAX_IMAGE_GEN_LAYER_NAME_BYTES, MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES,
     MAX_IMAGE_GEN_PROMPT_BYTES, MAX_IMAGE_GEN_REFERENCE_ASSETS,
+};
+pub use inpaint::{
+    InpaintApplyMode, InpaintBrushStroke, InpaintEditRequest, InpaintEditResult, InpaintMask,
+    InpaintMode, MAX_INPAINT_BRUSH_STROKES, MAX_INPAINT_MASK_RECTS, MAX_INPAINT_PROMPT_BYTES,
+    MAX_INPAINT_STROKE_POINTS, MAX_INPAINT_TOTAL_BRUSH_POINTS, NormalizedMaskPoint,
+    NormalizedMaskRect,
 };
 pub use matte::{
     MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult,

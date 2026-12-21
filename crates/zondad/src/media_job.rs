@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, broadcast, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
@@ -47,14 +47,20 @@ use zonda_plugin::{
 };
 use zonda_proto::{
     AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, ImageGenPlacement,
-    ImageGenRequest, ImageGenResult, MAX_AUDIO_SYNTH_TEXT_BYTES, MAX_VIDEO_GEN_DURATION_SECS,
-    MAX_VIDEO_GEN_PROMPT_BYTES, MIN_VIDEO_GEN_DURATION_SECS, MatteApplyMode, MatteSegmentResult,
-    Transaction, VideoGenRequest, VideoGenResult, validate_aspect_ratio,
+    ImageGenRequest, ImageGenResult, InpaintApplyMode, MAX_AUDIO_SYNTH_TEXT_BYTES,
+    MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES, MIN_VIDEO_GEN_DURATION_SECS,
+    MatteApplyMode, MatteSegmentResult, Transaction, VideoGenRequest, VideoGenResult,
+    validate_aspect_ratio,
 };
 use zonda_render::{validate_raster_image_bytes, validate_rgba_png_file};
 use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 
 use crate::error::DaemonError;
+use crate::inpaint::{
+    InpaintJobContext, PARAM_MODE, PARAM_PROMPT, PARAM_SEED, PROV_APPLY_MODE, PROV_MASK_KIND,
+    PROV_SOURCE_ASSET_ID, TempInpaintMaskGuard, materialize_inpaint_mask_temp_file,
+    validate_inpaint_output_image,
+};
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
     AudioSynthResponse, MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse,
@@ -70,6 +76,9 @@ use crate::tx_commit::commit_with_turn_context;
 const MAX_TRACKED_PROJECTS: usize = 64;
 const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
 const MAX_ACTIVE_MEDIA_JOBS: usize = 8;
+/// Maximum number of concurrent pre-admission `CacheMaskPath` PNG decodes allowed across all
+/// incoming `POST /v1/media-jobs/inpaint` requests, preventing unbounded memory amplification.
+pub const MAX_CONCURRENT_CACHE_MASK_DECODES: usize = 2;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -83,12 +92,13 @@ const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = zonda_proto::MAX_AUDIO_SYNTH_TE
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
-const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 9] = [
+const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 10] = [
     "output_path",
     "output_prefix",
     "input_path",
     "media_path",
     "input_image_path",
+    "mask_path",
     "reference_paths",
     "text_file_path",
     "reference_image_path",
@@ -126,6 +136,11 @@ pub(crate) fn validate_generic_start_request(
     if tool.kind == MediaToolKind::AudioSynth {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "AudioSynth Media Tools must be invoked via audio_synth rather than generic media-jobs/start",
+        });
+    }
+    if tool.kind == MediaToolKind::InpaintEdit {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "inpaint_edit tools must be started via POST /v1/media-jobs/inpaint or MCP inpaint_edit",
         });
     }
     tool.validate_with_policy(http_policy)?;
@@ -308,14 +323,17 @@ struct TrackedMediaJobEntry {
     record: MediaJobRecord,
     video_result: Option<VideoGenResult>,
     cancel_tx: watch::Sender<bool>,
+    cancel_flag: Arc<AtomicBool>,
     task_handle: Option<JoinHandle<()>>,
 }
 
-/// Host-resolved reference/end-frame paths for typed `video_gen` jobs.
+/// Host-resolved media paths for typed `video_gen` and `inpaint_edit` jobs.
 #[derive(Debug, Clone, Copy, Default)]
 struct ResolvedVideoRefPaths<'a> {
     reference_image_path: Option<&'a Path>,
     end_frame_path: Option<&'a Path>,
+    input_image_path: Option<&'a Path>,
+    mask_path: Option<&'a Path>,
 }
 
 /// Additional execution context for typed `video_gen` Media Tool jobs.
@@ -396,6 +414,7 @@ pub(crate) struct ImageGenJobOptions {
 pub struct MediaJobManager {
     store: Arc<StdMutex<MediaJobStore>>,
     worker_permits: Arc<Semaphore>,
+    cache_mask_decode_permits: Arc<Semaphore>,
     next_job_id: AtomicU64,
     ws_sequence: Arc<AtomicU64>,
 }
@@ -442,9 +461,50 @@ impl MediaJobManager {
         Self {
             store: Arc::new(StdMutex::new(MediaJobStore::default())),
             worker_permits: Arc::new(Semaphore::new(MAX_ACTIVE_MEDIA_JOBS)),
+            cache_mask_decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CACHE_MASK_DECODES)),
             next_job_id: AtomicU64::new(1),
             ws_sequence: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Acquires a bounded pre-admission permit before decoding a caller-supplied `CacheMaskPath`
+    /// PNG in `spawn_blocking`. Rejects immediately if active media jobs are already at
+    /// `MAX_ACTIVE_MEDIA_JOBS` or if `MAX_CONCURRENT_CACHE_MASK_DECODES` decodes are already in
+    /// flight.
+    pub fn try_acquire_cache_mask_decode_permit(&self) -> Result<OwnedSemaphorePermit, DaemonError> {
+        {
+            let store = lock_store(&self.store);
+            if store.active_job_count() >= MAX_ACTIVE_MEDIA_JOBS {
+                return Err(DaemonError::TooManyActiveMediaJobs {
+                    limit: MAX_ACTIVE_MEDIA_JOBS,
+                });
+            }
+        }
+        Arc::clone(&self.cache_mask_decode_permits)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::CacheMaskDecodeBusy {
+                limit: MAX_CONCURRENT_CACHE_MASK_DECODES,
+            })
+    }
+
+    /// Acquires a bounded pre-admission `CacheMaskPath` decode permit and runs `f` inside
+    /// `tokio::task::spawn_blocking`, transferring permit ownership into the blocking closure so
+    /// client disconnect or future cancellation cannot release the permit before `f` finishes and
+    /// drops its decoded buffers.
+    pub async fn run_with_cache_mask_decode_permit<F, T>(&self, f: F) -> Result<T, DaemonError>
+    where
+        F: FnOnce() -> Result<T, DaemonError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.try_acquire_cache_mask_decode_permit()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("inpaint pre-flight image probe task failed: {err}"),
+        })?
     }
 
     /// Validates a Media Tool job start request, registers a `Queued` job, broadcasts its initial
@@ -475,7 +535,48 @@ impl MediaJobManager {
                 matte_plan: None,
                 audio_synth: None,
                 video_gen: None,
+                inpaint_ctx: None,
                 turn_context: None,
+            },
+        )?;
+        Ok(resp)
+    }
+
+    /// Starts a tracked asynchronous `inpaint_edit` Media Job (Magic Erase or Generative Fill),
+    /// rasterizing/materializing the mask off-lock in the background worker and committing
+    /// imported Smart Media, provenance, and optional undoable Image Layer updates atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_job_with_inpaint(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        input_media_path: Option<PathBuf>,
+        inpaint_ctx: Option<InpaintJobContext>,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        let turn_context = inpaint_ctx
+            .as_ref()
+            .and_then(|inp| inp.turn_context.clone());
+        let input_media_id = inpaint_ctx.as_ref().map(|inp| inp.source_asset_id.clone());
+        let (resp, _completion_rx) = self.start_job_internal(
+            state,
+            canonical_dir,
+            cfg_dir,
+            MediaJobExecutionSpec {
+                tool,
+                template_params: params.clone(),
+                provenance_params: params,
+                input_media_id,
+                input_media_path,
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: None,
+                audio_synth: None,
+                video_gen: None,
+                inpaint_ctx,
+                turn_context,
             },
         )?;
         Ok(resp)
@@ -558,6 +659,7 @@ impl MediaJobManager {
                 matte_plan: None,
                 audio_synth: None,
                 video_gen: Some(video_opts),
+                inpaint_ctx: None,
                 turn_context,
             },
         )?;
@@ -599,6 +701,7 @@ impl MediaJobManager {
                 matte_plan: None,
                 audio_synth: Some(AudioSynthCompletion { spec, tx }),
                 video_gen: None,
+                inpaint_ctx: None,
                 turn_context,
             },
         )?;
@@ -651,6 +754,7 @@ impl MediaJobManager {
                 matte_plan: Some(plan),
                 audio_synth: None,
                 video_gen: None,
+                inpaint_ctx: None,
                 turn_context,
             },
         )?;
@@ -700,6 +804,7 @@ impl MediaJobManager {
                 matte_plan: None,
                 audio_synth: None,
                 video_gen: None,
+                inpaint_ctx: None,
                 turn_context: options.turn_context,
             },
         )
@@ -743,6 +848,8 @@ impl MediaJobManager {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_bg = Arc::clone(&cancel_flag);
         let (completion_tx, completion_rx) = oneshot::channel();
 
         let store_bg = Arc::clone(&self.store);
@@ -771,6 +878,7 @@ impl MediaJobManager {
                     cfg_dir,
                     job_id: job_id_bg,
                     cancel_rx,
+                    cancel_flag: cancel_flag_bg,
                 };
                 run_media_job_worker(ctx, spec, completion_tx).await;
             });
@@ -781,6 +889,7 @@ impl MediaJobManager {
                     record: record.clone(),
                     video_result: None,
                     cancel_tx,
+                    cancel_flag,
                     task_handle: Some(handle),
                 },
             );
@@ -853,6 +962,7 @@ impl MediaJobManager {
             if entry.record.state.is_terminal() {
                 (false, entry.record.clone())
             } else {
+                entry.cancel_flag.store(true, Ordering::Release);
                 let _ = entry.cancel_tx.send(true);
                 if matches!(entry.record.state, MediaJobState::Queued) {
                     if let Some(handle) = entry.task_handle.take() {
@@ -904,6 +1014,7 @@ impl MediaJobManager {
             if entry.record.state.is_terminal() {
                 continue;
             }
+            entry.cancel_flag.store(true, Ordering::Release);
             let _ = entry.cancel_tx.send(true);
             if matches!(entry.record.state, MediaJobState::Queued) {
                 if let Some(handle) = entry.task_handle.take() {
@@ -925,6 +1036,7 @@ struct MediaJobRunContext {
     cfg_dir: PathBuf,
     job_id: MediaJobId,
     cancel_rx: watch::Receiver<bool>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 fn update_running_progress(
@@ -1076,6 +1188,7 @@ struct MediaJobExecutionSpec {
     matte_plan: Option<MatteSegmentJobPlan>,
     audio_synth: Option<AudioSynthCompletion>,
     video_gen: Option<VideoGenJobOptions>,
+    inpaint_ctx: Option<InpaintJobContext>,
     turn_context: Option<TurnSnapshotContext>,
 }
 
@@ -1154,6 +1267,100 @@ async fn run_media_job_worker(
         return;
     }
 
+    // Materialize inpaint mask strictly inside the background worker (after `registry_lock` is
+    // released and `worker_permits` is acquired) so heavy brush/rect rasterization cannot stall
+    // daemon-wide project operations and aborts promptly when `cancel_flag` is set.
+    let mask_guard: Option<TempInpaintMaskGuard> = if let Some(ref mut inp) = spec.inpaint_ctx {
+        let mask_clone = inp.mask.clone();
+        let prefetched = inp.prefetched_cache_mask_bytes.take();
+        let width = inp.source_width;
+        let height = inp.source_height;
+        let dir_for_mask = ctx.canonical_dir.clone();
+        let cancel_flag = Arc::clone(&ctx.cancel_flag);
+        let mat_res = tokio::task::spawn_blocking(move || {
+            materialize_inpaint_mask_temp_file(
+                &mask_clone,
+                prefetched,
+                width,
+                height,
+                &dir_for_mask,
+                &cancel_flag,
+            )
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("inpaint mask rasterization task failed: {err}"),
+        })
+        .and_then(|inner| inner);
+        match mat_res {
+            Ok(guard) => {
+                if ctx.is_cancelled() {
+                    drop(guard);
+                    finish_job_terminal_err(
+                        &ctx,
+                        &mut spec.matte_plan,
+                        &mut spec.audio_synth,
+                        completion_tx,
+                        MediaJobState::Cancelled,
+                        cancelled_image_err(),
+                        cancelled_matte_err(),
+                        cancelled_audio_err(),
+                    );
+                    return;
+                }
+                Some(guard)
+            }
+            Err(DaemonError::MediaJobCancelled) => {
+                finish_job_terminal_err(
+                    &ctx,
+                    &mut spec.matte_plan,
+                    &mut spec.audio_synth,
+                    completion_tx,
+                    MediaJobState::Cancelled,
+                    cancelled_image_err(),
+                    cancelled_matte_err(),
+                    cancelled_audio_err(),
+                );
+                return;
+            }
+            Err(err) => {
+                if ctx.is_cancelled() {
+                    finish_job_terminal_err(
+                        &ctx,
+                        &mut spec.matte_plan,
+                        &mut spec.audio_synth,
+                        completion_tx,
+                        MediaJobState::Cancelled,
+                        cancelled_image_err(),
+                        cancelled_matte_err(),
+                        cancelled_audio_err(),
+                    );
+                } else {
+                    let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                    finish_job_terminal_err(
+                        &ctx,
+                        &mut spec.matte_plan,
+                        &mut spec.audio_synth,
+                        completion_tx,
+                        MediaJobState::Failed {
+                            reason: sanitized.clone(),
+                        },
+                        DaemonError::Transport {
+                            reason: sanitized.clone(),
+                        },
+                        DaemonError::Transport {
+                            reason: sanitized.clone(),
+                        },
+                        DaemonError::Transport { reason: sanitized },
+                    );
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let backend = spec.tool.effective_backend();
     let backend_kind = backend.kind();
     let max_artifact_bytes = effective_max_artifact_bytes(
@@ -1172,11 +1379,21 @@ async fn run_media_job_worker(
             .video_gen
             .as_ref()
             .and_then(|v| v.end_frame_path.as_deref()),
+        input_image_path: spec.input_media_path.as_deref(),
+        mask_path: mask_guard.as_ref().map(TempInpaintMaskGuard::path),
     };
     let exec_result = match backend {
         MediaToolBackend::Subprocess(mut cfg) => {
             cfg.max_output_bytes = max_artifact_bytes;
-            execute_subprocess_job(&ctx, &spec, &cfg, &secret_store, &mut redactions).await
+            execute_subprocess_job(
+                &ctx,
+                &spec,
+                &cfg,
+                mask_guard.as_ref().map(TempInpaintMaskGuard::path),
+                &secret_store,
+                &mut redactions,
+            )
+            .await
         }
         MediaToolBackend::HttpAsync(cfg) => {
             execute_http_async_job(
@@ -1196,6 +1413,7 @@ async fn run_media_job_worker(
     let artifact_guard = match exec_result {
         Ok(ExecutionOutcome::Artifact(guard)) => guard,
         Ok(ExecutionOutcome::Cancelled) => {
+            drop(mask_guard);
             finish_job_terminal_err(
                 &ctx,
                 &mut spec.matte_plan,
@@ -1209,6 +1427,7 @@ async fn run_media_job_worker(
             return;
         }
         Err(err) => {
+            drop(mask_guard);
             if ctx.is_cancelled() {
                 finish_job_terminal_err(
                     &ctx,
@@ -1244,6 +1463,7 @@ async fn run_media_job_worker(
 
     if ctx.is_cancelled() {
         drop(artifact_guard);
+        drop(mask_guard);
         finish_job_terminal_err(
             &ctx,
             &mut spec.matte_plan,
@@ -1255,6 +1475,39 @@ async fn run_media_job_worker(
             cancelled_audio_err(),
         );
         return;
+    }
+
+    if spec.inpaint_ctx.is_some() {
+        let out_path = artifact_guard.path().to_path_buf();
+        let validation_res =
+            tokio::task::spawn_blocking(move || validate_inpaint_output_image(&out_path))
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("inpaint output validation task failed: {err}"),
+                })
+                .and_then(|inner| inner);
+        if let Err(err) = validation_res {
+            drop(artifact_guard);
+            drop(mask_guard);
+            let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+            finish_job_terminal_err(
+                &ctx,
+                &mut spec.matte_plan,
+                &mut spec.audio_synth,
+                completion_tx,
+                MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport { reason: sanitized },
+            );
+            return;
+        }
     }
 
     if let Some(completion) = spec.audio_synth.take() {
@@ -1340,6 +1593,7 @@ async fn run_media_job_worker(
     {
         Ok(committed) => {
             drop(artifact_guard);
+            drop(mask_guard);
             let asset_id = committed.image_gen.asset_id.clone();
             let relative_path = committed.image_gen.relative_path.clone();
             ctx.finish_terminal_with_video_result(
@@ -1359,6 +1613,7 @@ async fn run_media_job_worker(
         }
         Err(err) => {
             drop(artifact_guard);
+            drop(mask_guard);
             let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
             finish_job_terminal_err(
                 &ctx,
@@ -1385,6 +1640,7 @@ async fn execute_subprocess_job(
     ctx: &MediaJobRunContext,
     spec: &MediaJobExecutionSpec,
     cfg: &SubprocessBackendConfig,
+    mask_path: Option<&Path>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
@@ -1441,11 +1697,13 @@ async fn execute_subprocess_job(
         None
     };
 
-    // For MatteSegment subprocesses, stage a read-only copy of the source image inside
-    // `.zonda/cache/media_jobs/` so even a buggy or hostile external binary can never mutate
+    // For MatteSegment and InpaintEdit subprocesses, stage a read-only copy of the source image
+    // inside `.zonda/cache/media_jobs/` so even a buggy or hostile external binary can never mutate
     // the user's live Smart Media asset on disk.
-    let staged_input_guard: Option<TempArtifactGuard> = if tool_kind == MediaToolKind::MatteSegment
-        && let Some(src_path) = spec.input_media_path.as_deref()
+    let staged_input_guard: Option<TempArtifactGuard> = if matches!(
+        tool_kind,
+        MediaToolKind::MatteSegment | MediaToolKind::InpaintEdit
+    ) && let Some(src_path) = spec.input_media_path.as_deref()
     {
         let src_ext = src_path
             .extension()
@@ -1478,6 +1736,8 @@ async fn execute_subprocess_job(
             .video_gen
             .as_ref()
             .and_then(|v| v.end_frame_path.as_deref()),
+        input_image_path: effective_input_path,
+        mask_path,
     };
     let argv = render_general_subprocess_argv_with_video_refs(
         &cfg.args_template,
@@ -2305,10 +2565,12 @@ async fn import_and_commit_generated_artifact(
     let placement = spec.placement.as_ref();
     let matte_plan = spec.matte_plan.as_ref();
     let video_gen_opts = spec.video_gen.as_ref();
+    let inpaint_ctx = spec.inpaint_ctx.as_ref();
     let turn_context = spec
         .turn_context
         .as_ref()
-        .or_else(|| matte_plan.and_then(|p| p.turn_context.as_ref()));
+        .or_else(|| matte_plan.and_then(|p| p.turn_context.as_ref()))
+        .or_else(|| inpaint_ctx.and_then(|inp| inp.turn_context.as_ref()));
 
     // For `video_gen` (both typed `/v1/media-jobs/video-gen` and generic `/v1/media-jobs/start`),
     // enforce the allowed video container extension and probe video + audio streams strictly
@@ -2500,15 +2762,45 @@ async fn import_and_commit_generated_artifact(
                 reason: "video_gen artifact did not import as a Video Smart Media asset",
             });
         }
-        let mut sanitized_params = sanitize_provenance_params(params, redactions);
+        let mut sanitized_params = if let Some(inp) = inpaint_ctx {
+            let mut map = BTreeMap::new();
+            map.insert(
+                PARAM_MODE.to_string(),
+                Value::String(inp.mode.as_str().to_string()),
+            );
+            map.insert(
+                PROV_SOURCE_ASSET_ID.to_string(),
+                Value::String(inp.source_asset_id.clone()),
+            );
+            map.insert(
+                PROV_APPLY_MODE.to_string(),
+                Value::String(inp.apply_mode.as_str().to_string()),
+            );
+            map.insert(
+                PROV_MASK_KIND.to_string(),
+                Value::String(inp.mask_kind.to_string()),
+            );
+            let prompt_val = match inp.sanitized_prompt.as_deref() {
+                Some(p) => sanitize_json_value(&Value::String(p.to_string()), redactions, 0),
+                None => Value::String(String::new()),
+            };
+            map.insert(PARAM_PROMPT.to_string(), prompt_val);
+            if let Some(seed) = inp.seed {
+                map.insert(PARAM_SEED.to_string(), Value::Number(seed.into()));
+            }
+            map
+        } else {
+            sanitize_provenance_params(params, redactions)
+        };
         if matte_plan.is_some() {
             // Structured `foreground_hint` is already persisted when present; drop the template-only
             // serialized `hint_json` helper parameter from persisted provenance.
             sanitized_params.remove("hint_json");
         }
-        if let Some(source_id) = matte_plan
-            .map(|p| p.source_asset_id.as_str())
-            .or(input_media_id)
+        if inpaint_ctx.is_none()
+            && let Some(source_id) = matte_plan
+                .map(|p| p.source_asset_id.as_str())
+                .or(input_media_id)
         {
             sanitized_params.insert(
                 MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY.to_string(),
@@ -2645,6 +2937,96 @@ async fn import_and_commit_generated_artifact(
                         deliverable_id: target.deliverable_id.clone(),
                         page_id: page.id.clone(),
                     }),
+                    None,
+                    None,
+                )
+            } else if let Some(inp) = inpaint_ctx {
+                match inp.apply_mode {
+                    InpaintApplyMode::ImportOnly => {}
+                    InpaintApplyMode::ReplaceLayerAsset => {
+                        let target = inp.layer_target.as_ref().ok_or(
+                            DaemonError::InvalidMediaToolRequest {
+                                reason: "replace_layer_asset requires a resolved target Image Layer",
+                            },
+                        )?;
+                        let layer = find_static_layer(
+                            project,
+                            &target.composition_id,
+                            &target.page_id,
+                            &target.layer_id,
+                        )
+                        .ok_or(DaemonError::InvalidMediaToolRequest {
+                            reason: "target Image Layer no longer exists in Project",
+                        })?;
+                        if layer.locked {
+                            return Err(DaemonError::InvalidMediaToolRequest {
+                                reason: "cannot replace_layer_asset on a locked Image Layer",
+                            });
+                        }
+                        if !matches!(layer.content, LayerKind::Image { .. }) {
+                            return Err(DaemonError::InvalidMediaToolRequest {
+                                reason: "target layer is no longer an Image Layer",
+                            });
+                        }
+                        commands.push(ProtoCommand::UpdateLayer {
+                            composition_id: target.composition_id.clone(),
+                            page_id: target.page_id.clone(),
+                            layer_id: target.layer_id.clone(),
+                            name: None,
+                            opacity: None,
+                            transform: None,
+                            content: Some(LayerKind::Image {
+                                media_id: imported.id.clone(),
+                            }),
+                        });
+                    }
+                    InpaintApplyMode::AddLayerAbove => {
+                        let target = inp.layer_target.as_ref().ok_or(
+                            DaemonError::InvalidMediaToolRequest {
+                                reason: "add_layer_above requires a resolved target Image Layer",
+                            },
+                        )?;
+                        let (target_idx, target_page, target_layer) =
+                            find_static_layer_with_index(
+                                project,
+                                &target.composition_id,
+                                &target.page_id,
+                                &target.layer_id,
+                            )?;
+                        if !matches!(target_layer.content, LayerKind::Image { .. }) {
+                            return Err(DaemonError::InvalidMediaToolRequest {
+                                reason: "target layer is no longer an Image Layer",
+                            });
+                        }
+                        let new_layer_id =
+                            allocate_unique_inpaint_layer_id(&target.layer_id, &target_page.layers);
+                        let new_layer = Layer {
+                            id: new_layer_id,
+                            name: format!("{} ({})", target_layer.name, inp.mode.as_str()),
+                            visible: true,
+                            locked: false,
+                            opacity: target_layer.opacity,
+                            transform: target_layer.transform,
+                            content: LayerKind::Image {
+                                media_id: imported.id.clone(),
+                            },
+                        };
+                        commands.push(ProtoCommand::AddLayer {
+                            composition_id: target.composition_id.clone(),
+                            page_id: target.page_id.clone(),
+                            layer: new_layer,
+                            index: Some(target_idx.saturating_add(1)),
+                        });
+                    }
+                }
+                (
+                    format!(
+                        "Inpaint ({}) Smart Media `{}` via `{}`",
+                        inp.mode.as_str(),
+                        imported.id,
+                        tool.id
+                    ),
+                    None,
                     None,
                     None,
                 )
@@ -3604,6 +3986,36 @@ async fn import_and_commit_audio_synth_artifact(
     })
 }
 
+fn find_static_layer<'a>(
+    project: &'a zonda_doc::Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+) -> Option<&'a Layer> {
+    let comp = project.compositions.get(composition_id)?;
+    let CompositionKind::Static { pages } = &comp.body else {
+        return None;
+    };
+    let page = pages.iter().find(|p| p.id == page_id)?;
+    page.layers.iter().find(|l| l.id == layer_id)
+}
+
+fn allocate_unique_inpaint_layer_id(base_layer_id: &str, existing: &[Layer]) -> String {
+    for attempt in 1u64..=10_000 {
+        let mut nonce = [0u8; 4];
+        let _ = getrandom::fill(&mut nonce);
+        let hex = u32::from_le_bytes(nonce);
+        let candidate = format!("{base_layer_id}-inpaint-{attempt}-{hex:08x}");
+        if !existing.iter().any(|l| l.id == candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "{base_layer_id}-inpaint-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 fn allocate_unique_generated_asset_id(
     tool_id: &str,
     existing: &BTreeMap<String, SmartMedia>,
@@ -3945,6 +4357,20 @@ fn render_general_subprocess_argv_with_video_refs(
             rendered.push(arg);
             continue;
         }
+        if entry == "{mask_path}" {
+            let mask = video_ref_paths.mask_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {mask_path} but no inpaint mask was prepared",
+            })?;
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                mask.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
         if entry == "{input_path}" || entry == "{media_path}" || entry == "{input_image_path}" {
             let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
                 reason: "tool args_template requires {input_path} / {input_image_path} but no media_id was provided",
@@ -4041,6 +4467,20 @@ fn render_general_subprocess_argv_with_video_refs(
                     push_bounded_argv_chunk(
                         &mut arg,
                         tf.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
+                }
+                "mask_path" => {
+                    let mask =
+                        video_ref_paths
+                            .mask_path
+                            .ok_or(DaemonError::InvalidMediaToolRequest {
+                                reason: "tool args_template requires {mask_path} but no inpaint mask was prepared",
+                            })?;
+                    push_bounded_argv_chunk(
+                        &mut arg,
+                        mask.as_os_str(),
                         &mut arg_budget,
                         &mut total_budget,
                     )?;
@@ -4221,6 +4661,18 @@ fn render_body_template_inner(
                         account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
                         return Ok(val);
                     }
+                } else if param_name == "input_image_path" {
+                    if let Some(inp_img) = video_ref_paths.input_image_path {
+                        let val = Value::String(inp_img.to_string_lossy().into_owned());
+                        account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
+                        return Ok(val);
+                    }
+                } else if param_name == "mask_path" {
+                    if let Some(mask_p) = video_ref_paths.mask_path {
+                        let val = Value::String(mask_p.to_string_lossy().into_owned());
+                        account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
+                        return Ok(val);
+                    }
                 } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
                     && let Some(val) = params.get(param_name)
                 {
@@ -4273,6 +4725,22 @@ fn render_body_template_inner(
                         let end_str = end_img.to_string_lossy();
                         consume_byte_budget(budget, json_escaped_str_len(&end_str), BODY_LIMIT_ERR)?;
                         out.push_str(&end_str);
+                    }
+                } else if key == "input_image_path" {
+                    if let Some(inp_img) = video_ref_paths.input_image_path {
+                        let inp_str = inp_img.to_string_lossy();
+                        consume_byte_budget(budget, json_escaped_str_len(&inp_str), BODY_LIMIT_ERR)?;
+                        out.push_str(&inp_str);
+                    }
+                } else if key == "mask_path" {
+                    if let Some(mask_p) = video_ref_paths.mask_path {
+                        let mask_str = mask_p.to_string_lossy();
+                        consume_byte_budget(
+                            budget,
+                            json_escaped_str_len(&mask_str),
+                            BODY_LIMIT_ERR,
+                        )?;
+                        out.push_str(&mask_str);
                     }
                 } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&key)
                     && let Some(val) = params.get(key)
@@ -5117,13 +5585,15 @@ fn push_bounded(out: &mut Vec<u8>, byte: u8, max_bytes: usize) -> Result<(), Dae
 }
 
 
-fn allocate_temp_artifact_path(
+/// Allocates a validated unique temporary file path under `<canonical_project_dir>/.zonda/cache/<subdir>/`,
+/// verifying that the project directory and `zonda.json` exist and are not symlinks before creating
+/// any cache subdirectories.
+pub(crate) fn allocate_checked_cache_temp_path(
     canonical_project_dir: &Path,
+    subdir: &str,
+    prefix: &str,
     ext: &str,
-) -> Result<TempArtifactGuard, DaemonError> {
-    // Verify the project directory and its `zonda.json` still exist on disk before creating
-    // `.zonda/cache/media_jobs`, so a cancelled or racing job can never recreate a ghost project
-    // directory after `delete_project`.
+) -> Result<PathBuf, DaemonError> {
     let dir_meta = fs::symlink_metadata(canonical_project_dir).map_err(|source| DaemonError::Io {
         path: canonical_project_dir.to_path_buf(),
         source,
@@ -5156,7 +5626,7 @@ fn allocate_temp_artifact_path(
 
     let internals = ensure_checked_subdir(canonical_project_dir, INTERNALS_DIR_NAME)?;
     let cache_dir = ensure_checked_subdir(&internals, CACHE_DIR_NAME)?;
-    let jobs_dir = ensure_checked_subdir(&cache_dir, MEDIA_JOBS_CACHE_DIR_NAME)?;
+    let target_dir = ensure_checked_subdir(&cache_dir, subdir)?;
 
     let safe_ext: String = ext
         .chars()
@@ -5174,8 +5644,21 @@ fn allocate_temp_artifact_path(
     let mut rand_bytes = [0u8; 4];
     let _ = getrandom::fill(&mut rand_bytes);
     let suffix = u32::from_le_bytes(rand_bytes);
-    let path = jobs_dir.join(format!("artifact-{pid}-{seq}-{suffix:08x}.{safe_ext}"));
+    let path = target_dir.join(format!("{prefix}-{pid}-{seq}-{suffix:08x}.{safe_ext}"));
     validate_no_traversal(&path)?;
+    Ok(path)
+}
+
+fn allocate_temp_artifact_path(
+    canonical_project_dir: &Path,
+    ext: &str,
+) -> Result<TempArtifactGuard, DaemonError> {
+    let path = allocate_checked_cache_temp_path(
+        canonical_project_dir,
+        MEDIA_JOBS_CACHE_DIR_NAME,
+        "artifact",
+        ext,
+    )?;
     Ok(TempArtifactGuard { path })
 }
 
@@ -6271,6 +6754,7 @@ mod tests {
         let manager = MediaJobManager::new();
         let (ws_tx, _ws_rx) = broadcast::channel(16);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let now = now_rfc3339();
         let job_id = MediaJobId("media-job-queued-1".to_string());
 
@@ -6290,6 +6774,7 @@ mod tests {
                         updated_at: now,
                     },
                     cancel_tx,
+                    cancel_flag: Arc::clone(&cancel_flag),
                     task_handle: None,
                     video_result: None,
                 },
@@ -6303,6 +6788,7 @@ mod tests {
         assert!(cancel_resp.cancelled);
         assert!(matches!(cancel_resp.job.state, MediaJobState::Cancelled));
         assert!(*cancel_rx.borrow());
+        assert!(cancel_flag.load(Ordering::Acquire));
         assert!(!manager.has_active_job_for_project(&project_dir));
 
         // A racing worker calling `update_running_progress(0.0)` must observe `false` and abort
@@ -7500,6 +7986,8 @@ mod tests {
         let host_paths = ResolvedVideoRefPaths {
             reference_image_path: Some(Path::new("/safe/project/assets/ref.png")),
             end_frame_path: Some(Path::new("/safe/project/assets/end.png")),
+            input_image_path: None,
+            mask_path: None,
         };
         let rendered_host = render_general_subprocess_argv_with_video_refs(
             &ref_tpl,

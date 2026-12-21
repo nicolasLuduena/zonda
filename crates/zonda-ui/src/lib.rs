@@ -19,6 +19,7 @@ mod deliverables_view;
 pub mod export;
 pub mod i18n;
 pub mod image_gen;
+pub mod inpaint_mask;
 pub mod inspector_view;
 pub mod kit;
 pub mod layers;

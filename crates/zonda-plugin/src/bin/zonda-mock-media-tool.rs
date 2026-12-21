@@ -107,6 +107,9 @@ fn run() -> Result<(), (u8, String)> {
     let mut hint_json: Option<String> = None;
     let mut write_hint_to: Option<PathBuf> = None;
     let mut fixture_path: Option<PathBuf> = None;
+    let mut mask_path: Option<PathBuf> = None;
+    let mut mode: Option<String> = None;
+    let mut require_mode: Option<String> = None;
     let mut embedded_fixture: Option<&'static [u8]> = None;
     let mut reference_image_path: Option<PathBuf> = None;
     let mut end_frame_path: Option<PathBuf> = None;
@@ -161,6 +164,33 @@ fn run() -> Result<(), (u8, String)> {
                     .ok_or_else(|| (2, "missing value for --fixture".to_string()))?;
                 fixture_path = Some(PathBuf::from(value));
             }
+            "--mask" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --mask".to_string()))?;
+                mask_path = Some(PathBuf::from(value));
+            }
+            "--mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --mode".to_string()))?;
+                mode = Some(value.to_string_lossy().into_owned());
+            }
+            "--require-mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --require-mode".to_string()))?;
+                require_mode = Some(value.to_string_lossy().into_owned());
+            }
+            "--seed" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --seed".to_string()))?;
+                let text = value.to_string_lossy();
+                if !text.is_empty() && text != "null" && text.parse::<u64>().is_err() {
+                    return Err((2, "invalid --seed u64".to_string()));
+                }
+            }
             "--generate-mp4" => {
                 embedded_fixture = Some(EMBEDDED_AV_MP4_FIXTURE);
             }
@@ -173,7 +203,6 @@ fn run() -> Result<(), (u8, String)> {
             | "--height"
             | "--aspect-ratio"
             | "--duration-secs"
-            | "--seed"
             | "--reference-paths" => {
                 let _ = args
                     .next()
@@ -307,6 +336,34 @@ fn run() -> Result<(), (u8, String)> {
             }
             other => {
                 return Err((2, format!("unexpected argument: {other}")));
+            }
+        }
+    }
+
+    if let Some(ref inp) = input_image_path {
+        let meta = fs::metadata(inp)
+            .map_err(|e| (3, format!("failed to stat --input-image {}: {e}", inp.display())))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err((3, format!("--input-image {} is not a non-empty file", inp.display())));
+        }
+    }
+
+    if let Some(ref mask) = mask_path {
+        let mask_bytes = fs::read(mask)
+            .map_err(|e| (3, format!("failed to read --mask {}: {e}", mask.display())))?;
+        if !mask_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err((3, format!("--mask {} is not a valid PNG", mask.display())));
+        }
+    }
+
+    if let Some(ref expected) = require_mode {
+        match mode.as_deref() {
+            Some(actual) if actual == expected => {}
+            other => {
+                return Err((
+                    3,
+                    format!("--mode `{other:?}` did not match --require-mode `{expected}`"),
+                ));
             }
         }
     }

@@ -21,9 +21,9 @@ use zonda_plugin::{
     SkillStateScope,
 };
 use zonda_proto::{
-    AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, MatteApplyMode,
-    MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode, TranscriptCutSpan,
-    VideoGenRequest, VideoGenResult,
+    AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, InpaintEditRequest,
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode,
+    TranscriptCutSpan, VideoGenRequest, VideoGenResult,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -1151,6 +1151,16 @@ pub struct VideoGenStartRequest {
 pub struct ImageGenJobStartRequest {
     pub project_dir: String,
     pub request: ImageGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/media-jobs/inpaint`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InpaintMediaJobRequest {
+    pub project_dir: String,
+    pub request: InpaintEditRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
 }

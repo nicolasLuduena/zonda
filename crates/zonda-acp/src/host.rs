@@ -10,7 +10,7 @@ pub use zonda_proto::{
     MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult, VideoGenRequest,
     VideoGenResult,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
 
 use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
@@ -115,9 +115,11 @@ pub const MCP_TOOL_MATTE_SEGMENT: &str = "matte_segment";
 pub const MCP_TOOL_AUDIO_SYNTH: &str = "audio_synth";
 /// Canonical MCP tool name for starting an asynchronous AI video generation (`video_gen`) job.
 pub const MCP_TOOL_VIDEO_GEN: &str = "video_gen";
+/// Canonical MCP tool name for non-destructive masked image Erase or Generative Fill (`inpaint_edit`).
+pub const MCP_TOOL_INPAINT_EDIT: &str = "inpaint_edit";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 42] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 43] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -160,6 +162,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 42] = [
     MCP_TOOL_MATTE_SEGMENT,
     MCP_TOOL_AUDIO_SYNTH,
     MCP_TOOL_VIDEO_GEN,
+    MCP_TOOL_INPAINT_EDIT,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -794,9 +797,19 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Starts a non-destructive masked image Magic Erase or Generative Fill (`inpaint_edit`) Media Job.
+    fn inpaint_edit<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: InpaintEditRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 42 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 43 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1733,6 +1746,125 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["prompt"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_INPAINT_EDIT.to_string(),
+            description: "Run non-destructive masked image Magic Erase (empty/omitted prompt) or Generative Fill (with prompt) on an Image Layer or Smart Media asset, saving a new Smart Media asset in `assets/` with provenance metadata and optionally committing an atomic undoable layer update preserving `Transform2D`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "asset_id": {
+                        "type": "string",
+                        "description": "Optional source Image Smart Media ID (inferred from `layer_id` when omitted)."
+                    },
+                    "composition_id": {
+                        "type": "string",
+                        "description": "Optional static Composition ID containing `layer_id`."
+                    },
+                    "page_id": {
+                        "type": "string",
+                        "description": "Optional Page ID containing `layer_id`."
+                    },
+                    "layer_id": {
+                        "type": "string",
+                        "description": "Optional target unlocked Image Layer ID (required for `replace_layer_asset` and `add_layer_above`)."
+                    },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional registered `inpaint_edit` Media Tool plugin ID; defaults to the first registered `inpaint_edit` tool."
+                    },
+                    "mask": {
+                        "description": "Tagged mask specification (`normalized_rects`, `brush_strokes`, or `cache_mask_path` strictly under `.zonda/cache/`).",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "normalized_rects" },
+                                    "rects": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                                "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                                "width": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+                                                "height": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
+                                            },
+                                            "required": ["x", "y", "width", "height"],
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "required": ["kind", "rects"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "brush_strokes" },
+                                    "strokes": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "points": {
+                                                    "type": "array",
+                                                    "minItems": 1,
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                                            "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                                                        },
+                                                        "required": ["x", "y"],
+                                                        "additionalProperties": false
+                                                    }
+                                                },
+                                                "radius": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
+                                            },
+                                            "required": ["points", "radius"],
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "required": ["kind", "strokes"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "cache_mask_path" },
+                                    "path": {
+                                        "type": "string",
+                                        "description": "Relative `.zonda/cache/**/*.png` path within the Project folder."
+                                    }
+                                },
+                                "required": ["kind", "path"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional UTF-8 edit prompt: empty/omitted triggers Magic Erase; non-empty triggers Generative Fill."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional deterministic provider seed."
+                    },
+                    "apply_mode": {
+                        "type": "string",
+                        "enum": ["import_only", "replace_layer_asset", "add_layer_above"],
+                        "description": "How to apply the newly imported Smart Media result (defaults to `import_only`)."
+                    }
+                },
+                "required": ["mask"],
                 "additionalProperties": false
             }),
         },
