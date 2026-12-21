@@ -75,8 +75,9 @@ pub use media_tool_general::{
     MIN_HTTP_POLL_INTERVAL_MS, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
     MediaToolBackendKind, ParsedHttpEndpointUrl, SubprocessBackendConfig,
     find_mock_media_tool_binary, is_forbidden_endpoint_ip, is_sensitive_key_name,
-    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_env_var_name,
-    validate_http_endpoint_url, validate_secret_key_name,
+    parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
+    validate_env_var_name, validate_http_download_url, validate_http_endpoint_url,
+    validate_secret_key_name,
 };
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,

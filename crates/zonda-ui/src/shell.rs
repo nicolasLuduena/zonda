@@ -3437,6 +3437,9 @@ impl ShellState {
         if self.time_travel.is_open() {
             self.time_travel.close();
         }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
         let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
@@ -3460,6 +3463,9 @@ impl ShellState {
     }
 
     pub(crate) fn open_providers_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
         if self.export_drawer.is_open() {
             self.close_export_drawer();
         }
@@ -3605,12 +3611,15 @@ impl ShellState {
         false
     }
 
-    fn open_palette(&mut self, tx: &mut Tx) {
+    fn open_palette_state(&mut self) {
         if self.export_drawer.is_open() {
             self.close_export_drawer();
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3627,6 +3636,10 @@ impl ShellState {
         self.palette_input = TextEdit::default();
         let items = self.build_current_palette_items();
         self.palette.open(items);
+    }
+
+    fn open_palette(&mut self, tx: &mut Tx) {
+        self.open_palette_state();
         tx.focus(PALETTE_INPUT_KEY, false);
     }
 
@@ -3828,6 +3841,9 @@ impl ShellState {
         }
         if self.export_drawer.is_open() {
             self.close_export_drawer();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
         }
         self.time_travel.open();
         self.time_travel.set_notice(None);
@@ -9807,5 +9823,43 @@ mod tests {
             reason: "offline".to_string(),
         });
         assert!(!state.copy_doc_tx_in_flight);
+    }
+
+    #[test]
+    fn drawers_and_palette_mutually_close_providers_drawer_and_clear_secret_edit() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // 1. Opening Export closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        state.providers_value_edit.text = "sk-unsent-secret-1".to_string();
+        assert!(state.providers_drawer.is_open());
+        state.open_export_drawer();
+        assert!(state.export_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 2. Opening Time Travel closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        assert!(!state.export_drawer.is_open());
+        state.providers_value_edit.text = "sk-unsent-secret-2".to_string();
+        state.open_time_travel_drawer(false, None);
+        assert!(state.time_travel.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 3. Opening Command Palette closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        assert!(!state.time_travel.is_open());
+        state.providers_value_edit.text = "sk-unsent-secret-3".to_string();
+        state.open_palette_state();
+        assert!(state.palette.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 4. Opening Providers drawer closes Command Palette.
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert!(!state.palette.is_open());
     }
 }

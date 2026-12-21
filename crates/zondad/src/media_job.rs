@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -36,7 +36,8 @@ use zonda_plugin::{
     MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
     MediaToolBackendKind, MediaToolKind, MediaToolManifest, ParsedHttpEndpointUrl,
     SubprocessBackendConfig, is_forbidden_endpoint_ip, is_sensitive_key_name,
-    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_endpoint_url,
+    parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
+    validate_http_download_url, validate_http_endpoint_url,
 };
 use zonda_proto::{Command as ProtoCommand, Transaction};
 
@@ -60,6 +61,9 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_JSON_RESPONSE_DEPTH: usize = 64;
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
+const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
 
@@ -438,6 +442,36 @@ struct MediaJobRunContext {
     cancel_rx: watch::Receiver<bool>,
 }
 
+fn update_running_progress(
+    store: &Arc<StdMutex<MediaJobStore>>,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ws_sequence: &Arc<AtomicU64>,
+    canonical_dir: &Path,
+    job_id: &str,
+    progress: f32,
+) {
+    let clamped = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut store = lock_store(store);
+    let Some(entry) = store.find_mut(canonical_dir, job_id) else {
+        return;
+    };
+    if entry.record.state.is_terminal() {
+        return;
+    }
+    if let MediaJobState::Running { progress: prev } = entry.record.state
+        && clamped < prev
+    {
+        return;
+    }
+    entry.record.state = MediaJobState::Running { progress: clamped };
+    entry.record.updated_at = now_rfc3339();
+    emit_media_job_ws(ws_tx, ws_sequence, &entry.record);
+}
+
 impl MediaJobRunContext {
     fn is_cancelled(&self) -> bool {
         *self.cancel_rx.borrow()
@@ -448,26 +482,14 @@ impl MediaJobRunContext {
     }
 
     fn set_running(&self, progress: f32) {
-        let clamped = if progress.is_finite() {
-            progress.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let mut store = lock_store(&self.store);
-        let Some(entry) = store.find_mut(&self.canonical_dir, self.job_id.as_str()) else {
-            return;
-        };
-        if entry.record.state.is_terminal() {
-            return;
-        }
-        if let MediaJobState::Running { progress: prev } = entry.record.state
-            && clamped < prev
-        {
-            return;
-        }
-        entry.record.state = MediaJobState::Running { progress: clamped };
-        entry.record.updated_at = now_rfc3339();
-        emit_media_job_ws(&self.ws_tx, &self.ws_sequence, &entry.record);
+        update_running_progress(
+            &self.store,
+            &self.ws_tx,
+            &self.ws_sequence,
+            &self.canonical_dir,
+            self.job_id.as_str(),
+            progress,
+        );
     }
 
     fn finish_terminal(&self, state: MediaJobState) {
@@ -618,6 +640,7 @@ async fn execute_subprocess_job(
         params,
         input_media_path,
         artifact_guard.path(),
+        redactions,
     )?;
 
     let mut resolved_env: Vec<(String, String)> = Vec::with_capacity(cfg.env.len());
@@ -674,22 +697,14 @@ async fn execute_subprocess_job(
                 && let Ok(val) = rest.trim().parse::<f32>()
                 && val.is_finite()
             {
-                let clamped = val.clamp(0.0, 1.0);
-                let mut store = lock_store(&store_progress);
-                if let Some(entry) = store.find_mut(&dir_progress, job_id_progress.as_str())
-                    && !entry.record.state.is_terminal()
-                {
-                    let should_update = match entry.record.state {
-                        MediaJobState::Running { progress: prev } => clamped >= prev,
-                        MediaJobState::Queued => true,
-                        _ => false,
-                    };
-                    if should_update {
-                        entry.record.state = MediaJobState::Running { progress: clamped };
-                        entry.record.updated_at = now_rfc3339();
-                        emit_media_job_ws(&ws_tx_progress, &ws_seq_progress, &entry.record);
-                    }
-                }
+                update_running_progress(
+                    &store_progress,
+                    &ws_tx_progress,
+                    &ws_seq_progress,
+                    &dir_progress,
+                    job_id_progress.as_str(),
+                    val,
+                );
             } else if captured.len() < MAX_STDERR_CAPTURE_BYTES {
                 let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
                 if remaining > 0
@@ -869,10 +884,16 @@ async fn execute_http_async_job(
     let submit_body = render_body_template(&cfg.submit.body_template, params, secret_store, redactions)?;
     let submit_body_bytes = match cfg.submit.method {
         HttpMethod::Get => None,
-        HttpMethod::Post | HttpMethod::Put => Some(
-            serde_json::to_vec(&submit_body)
-                .map_err(|source| DaemonError::MalformedJson { source })?,
-        ),
+        HttpMethod::Post | HttpMethod::Put => {
+            let encoded = serde_json::to_vec(&submit_body)
+                .map_err(|source| DaemonError::MalformedJson { source })?;
+            if encoded.len() > MAX_HTTP_BODY_BYTES {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "rendered HTTP submit body exceeds maximum allowed byte size",
+                });
+            }
+            Some(encoded)
+        }
     };
 
     if ctx.is_cancelled() {
@@ -881,6 +902,7 @@ async fn execute_http_async_job(
 
     let submit_bytes = match send_bounded_http_request(
         &cfg.submit.url,
+        HttpUrlMode::ManifestEndpoint,
         cfg.submit.method,
         &submit_headers,
         submit_body_bytes,
@@ -924,6 +946,7 @@ async fn execute_http_async_job(
             }
             let poll_bytes = match send_bounded_http_request(
                 &poll_url,
+                HttpUrlMode::ManifestEndpoint,
                 poll_spec.method,
                 &poll_headers,
                 None,
@@ -1002,9 +1025,10 @@ async fn execute_http_async_job(
     let artifact_bytes = if let Some(url_path) = &cfg.result.result_url_path
         && let Some(result_url) = extract_json_string(&final_json, url_path)
     {
-        validate_http_endpoint_url(&result_url, http_policy)?;
+        validate_http_download_url(&result_url, http_policy)?;
         match send_bounded_http_request(
             &result_url,
+            HttpUrlMode::PresignedDownload,
             HttpMethod::Get,
             &[],
             None,
@@ -1243,11 +1267,119 @@ fn sanitize_json_value(value: &Value, redactions: &[String], depth: usize) -> Va
     }
 }
 
+fn consume_byte_budget(
+    budget: &mut usize,
+    bytes: usize,
+    reason: &'static str,
+) -> Result<(), DaemonError> {
+    if bytes > *budget {
+        return Err(DaemonError::InvalidMediaToolRequest { reason });
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
+fn account_json_value_bytes(
+    val: &Value,
+    budget: &mut usize,
+    depth: usize,
+    reason: &'static str,
+) -> Result<(), DaemonError> {
+    if depth > 32 {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "body_template nesting depth exceeded",
+        });
+    }
+    match val {
+        Value::Null => consume_byte_budget(budget, 4, reason),
+        Value::Bool(b) => consume_byte_budget(budget, if *b { 4 } else { 5 }, reason),
+        Value::Number(n) => consume_byte_budget(budget, n.to_string().len(), reason),
+        Value::String(s) => consume_byte_budget(budget, s.len().saturating_add(2), reason),
+        Value::Array(items) => {
+            consume_byte_budget(budget, items.len().saturating_add(2), reason)?;
+            for item in items {
+                account_json_value_bytes(item, budget, depth + 1, reason)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            consume_byte_budget(budget, 2, reason)?;
+            for (k, v) in map {
+                consume_byte_budget(budget, k.len().saturating_add(4), reason)?;
+                account_json_value_bytes(v, budget, depth + 1, reason)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn format_json_scalar_bounded(
+    val: &Value,
+    max_bytes: usize,
+    reason: &'static str,
+) -> Result<String, DaemonError> {
+    match val {
+        Value::String(s) => {
+            if s.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(s.clone())
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            if s.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(s)
+        }
+        Value::Bool(b) => {
+            let s = if *b { "true" } else { "false" };
+            if s.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(s.to_string())
+        }
+        Value::Null => Ok(String::new()),
+        Value::Array(_) | Value::Object(_) => {
+            let mut probe = max_bytes;
+            account_json_value_bytes(val, &mut probe, 0, reason)?;
+            let serialized =
+                serde_json::to_string(val).map_err(|source| DaemonError::MalformedJson { source })?;
+            if serialized.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(serialized)
+        }
+    }
+}
+
+fn push_bounded_argv_chunk(
+    arg: &mut OsString,
+    chunk: &OsStr,
+    arg_budget: &mut usize,
+    total_budget: &mut usize,
+) -> Result<(), DaemonError> {
+    let len = chunk.len();
+    consume_byte_budget(
+        arg_budget,
+        len,
+        "rendered subprocess argument exceeds maximum byte length",
+    )?;
+    consume_byte_budget(
+        total_budget,
+        len,
+        "rendered subprocess argv exceeds maximum total byte length",
+    )?;
+    arg.push(chunk);
+    Ok(())
+}
+
 fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
     output_path: &Path,
+    _redactions: &mut Vec<String>,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
     if let Some(inp) = input_media_path {
@@ -1255,28 +1387,49 @@ fn render_general_subprocess_argv(
     }
 
     let output_prefix = output_path.with_extension("");
-    let empty_store = UserSecretStore::new();
-    let mut env_lookup = |name: &str| env::var(name).ok();
+    let mut total_budget = MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES;
     let mut rendered = Vec::with_capacity(template.len());
     for entry in template {
-        if entry.contains("${secret:") {
+        if entry.contains("${secret:") || entry.contains("${env:") {
             return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "${secret:...} references are forbidden in subprocess args_template; pass secrets via backend.env",
+                reason: "${secret:...} and ${env:...} references are forbidden in subprocess args_template; pass them via backend.env",
             });
         }
+        let mut arg_budget = MAX_RENDERED_SUBPROCESS_ARG_BYTES;
         if entry == "{output_path}" {
-            rendered.push(output_path.as_os_str().to_os_string());
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                output_path.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
             continue;
         }
         if entry == "{output_prefix}" {
-            rendered.push(output_prefix.as_os_str().to_os_string());
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                output_prefix.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
             continue;
         }
         if entry == "{input_path}" || entry == "{media_path}" {
             let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
                 reason: "tool args_template requires {input_path} but no media_id was provided",
             })?;
-            rendered.push(inp.as_os_str().to_os_string());
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                inp.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
             continue;
         }
 
@@ -1284,9 +1437,18 @@ fn render_general_subprocess_argv(
         let mut rest = entry.as_str();
         while let Some(open_idx) = rest.find('{') {
             let is_dollar_ref = open_idx > 0 && rest.as_bytes().get(open_idx - 1) == Some(&b'$');
-            let prefix_end = if is_dollar_ref { open_idx - 1 } else { open_idx };
-            if let Some(prefix) = rest.get(..prefix_end) {
-                arg.push(prefix);
+            if is_dollar_ref {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "${secret:...} and ${env:...} references are forbidden in subprocess args_template; pass them via backend.env",
+                });
+            }
+            if let Some(prefix) = rest.get(..open_idx) {
+                push_bounded_argv_chunk(
+                    &mut arg,
+                    OsStr::new(prefix),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?;
             }
             let after_open = rest.get(open_idx + 1..).unwrap_or("");
             let Some(close_rel) = after_open.find('}') else {
@@ -1295,57 +1457,63 @@ fn render_general_subprocess_argv(
                 });
             };
             let key = after_open.get(..close_rel).unwrap_or("");
-            if is_dollar_ref {
-                let raw_ref = format!("${{{key}}}");
-                let (resolved, _) =
-                    empty_store.resolve_template_tracking(&raw_ref, &mut env_lookup)?;
-                if resolved.contains('\0') {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "resolved env reference cannot contain NUL bytes",
-                    });
+            match key {
+                "output_path" => push_bounded_argv_chunk(
+                    &mut arg,
+                    output_path.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?,
+                "output_prefix" => push_bounded_argv_chunk(
+                    &mut arg,
+                    output_prefix.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?,
+                "input_path" | "media_path" => {
+                    let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "tool args_template requires {input_path} but no media_id was provided",
+                    })?;
+                    push_bounded_argv_chunk(
+                        &mut arg,
+                        inp.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
                 }
-                arg.push(resolved);
-            } else {
-                match key {
-                    "output_path" => arg.push(output_path.as_os_str()),
-                    "output_prefix" => arg.push(output_prefix.as_os_str()),
-                    "input_path" | "media_path" => {
-                        let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
-                            reason: "tool args_template requires {input_path} but no media_id was provided",
-                        })?;
-                        arg.push(inp.as_os_str());
-                    }
-                    other => {
-                        if let Some(val) = params.get(other) {
-                            let formatted = json_scalar_to_string(val)?;
-                            if formatted.contains('\0') {
-                                return Err(DaemonError::InvalidMediaToolRequest {
-                                    reason: "parameter value cannot contain NUL bytes",
-                                });
-                            }
-                            arg.push(formatted);
+                other => {
+                    if let Some(val) = params.get(other) {
+                        let max_piece = arg_budget.min(total_budget);
+                        let formatted = format_json_scalar_bounded(
+                            val,
+                            max_piece,
+                            "rendered subprocess argument exceeds maximum byte length",
+                        )?;
+                        if formatted.contains('\0') {
+                            return Err(DaemonError::InvalidMediaToolRequest {
+                                reason: "parameter value cannot contain NUL bytes",
+                            });
                         }
+                        push_bounded_argv_chunk(
+                            &mut arg,
+                            OsStr::new(&formatted),
+                            &mut arg_budget,
+                            &mut total_budget,
+                        )?;
                     }
                 }
             }
             rest = after_open.get(close_rel + 1..).unwrap_or("");
         }
-        arg.push(rest);
+        push_bounded_argv_chunk(
+            &mut arg,
+            OsStr::new(rest),
+            &mut arg_budget,
+            &mut total_budget,
+        )?;
         rendered.push(arg);
     }
     Ok(rendered)
-}
-
-fn json_scalar_to_string(val: &Value) -> Result<String, DaemonError> {
-    match val {
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Bool(b) => Ok(b.to_string()),
-        Value::Null => Ok(String::new()),
-        Value::Array(_) | Value::Object(_) => {
-            serde_json::to_string(val).map_err(|source| DaemonError::MalformedJson { source })
-        }
-    }
 }
 
 fn resolve_headers(
@@ -1375,7 +1543,8 @@ fn render_body_template(
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<Value, DaemonError> {
-    render_body_template_inner(template, params, secret_store, redactions, 0)
+    let mut budget = MAX_HTTP_BODY_BYTES;
+    render_body_template_inner(template, params, secret_store, redactions, 0, &mut budget)
 }
 
 fn render_body_template_inner(
@@ -1384,14 +1553,20 @@ fn render_body_template_inner(
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<Value, DaemonError> {
+    const BODY_LIMIT_ERR: &str = "rendered HTTP body template exceeds maximum allowed byte size";
+
     if depth > 32 {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "body_template nesting depth exceeded",
         });
     }
     match template {
-        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(template.clone()),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            account_json_value_bytes(template, budget, depth, BODY_LIMIT_ERR)?;
+            Ok(template.clone())
+        }
         Value::String(s) => {
             // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
             if !s.starts_with("${")
@@ -1400,18 +1575,21 @@ fn render_body_template_inner(
                 && !param_name.contains('}')
                 && let Some(val) = params.get(param_name)
             {
+                account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
                 return Ok(val.clone());
             }
 
             // Single left-to-right pass resolves `${secret:...}` / `${env:...}` and `{param}`
             // without ever re-scanning resolved secret or parameter values.
+            consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
             let mut env_lookup = |name: &str| env::var(name).ok();
-            let mut out = String::with_capacity(s.len());
+            let mut out = String::with_capacity(s.len().min(*budget));
             let mut rest = s.as_str();
             while let Some(open) = rest.find('{') {
                 let is_dollar_ref = open > 0 && rest.as_bytes().get(open - 1) == Some(&b'$');
                 let prefix_end = if is_dollar_ref { open - 1 } else { open };
                 if let Some(prefix) = rest.get(..prefix_end) {
+                    consume_byte_budget(budget, prefix.len(), BODY_LIMIT_ERR)?;
                     out.push_str(prefix);
                 }
                 let after = rest.get(open + 1..).unwrap_or("");
@@ -1421,6 +1599,7 @@ fn render_body_template_inner(
                             reason: "unclosed `${...}` reference in template",
                         });
                     }
+                    consume_byte_budget(budget, 1, BODY_LIMIT_ERR)?;
                     out.push('{');
                     rest = after;
                     continue;
@@ -1431,16 +1610,21 @@ fn render_body_template_inner(
                     let (resolved, secrets) =
                         secret_store.resolve_template_tracking(&raw_ref, &mut env_lookup)?;
                     redactions.extend(secrets);
+                    consume_byte_budget(budget, resolved.len(), BODY_LIMIT_ERR)?;
                     out.push_str(&resolved);
                 } else if let Some(val) = params.get(key) {
-                    out.push_str(&json_scalar_to_string(val)?);
+                    let formatted = format_json_scalar_bounded(val, *budget, BODY_LIMIT_ERR)?;
+                    consume_byte_budget(budget, formatted.len(), BODY_LIMIT_ERR)?;
+                    out.push_str(&formatted);
                 }
                 rest = after.get(close + 1..).unwrap_or("");
             }
+            consume_byte_budget(budget, rest.len(), BODY_LIMIT_ERR)?;
             out.push_str(rest);
             Ok(Value::String(out))
         }
         Value::Array(items) => {
+            consume_byte_budget(budget, items.len().saturating_add(2), BODY_LIMIT_ERR)?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(render_body_template_inner(
@@ -1449,21 +1633,37 @@ fn render_body_template_inner(
                     secret_store,
                     redactions,
                     depth + 1,
+                    budget,
                 )?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
+            consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
+                consume_byte_budget(budget, k.len().saturating_add(4), BODY_LIMIT_ERR)?;
                 out.insert(
                     k.clone(),
-                    render_body_template_inner(v, params, secret_store, redactions, depth + 1)?,
+                    render_body_template_inner(
+                        v,
+                        params,
+                        secret_store,
+                        redactions,
+                        depth + 1,
+                        budget,
+                    )?,
                 );
             }
             Ok(Value::Object(out))
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpUrlMode {
+    ManifestEndpoint,
+    PresignedDownload,
 }
 
 enum HttpTransferOutcome {
@@ -1524,6 +1724,7 @@ async fn resolve_validated_socket_addr(
 #[allow(clippy::too_many_arguments)]
 async fn send_bounded_http_request(
     url: &str,
+    url_mode: HttpUrlMode,
     method: HttpMethod,
     headers: &[(String, String)],
     body: Option<Vec<u8>>,
@@ -1534,6 +1735,7 @@ async fn send_bounded_http_request(
 ) -> Result<HttpTransferOutcome, DaemonError> {
     send_bounded_http_request_with_tls(
         url,
+        url_mode,
         method,
         headers,
         body,
@@ -1549,6 +1751,7 @@ async fn send_bounded_http_request(
 #[allow(clippy::too_many_arguments)]
 async fn send_bounded_http_request_with_tls(
     url: &str,
+    url_mode: HttpUrlMode,
     method: HttpMethod,
     headers: &[(String, String)],
     body: Option<Vec<u8>>,
@@ -1561,7 +1764,10 @@ async fn send_bounded_http_request_with_tls(
     if *cancel_rx.borrow() {
         return Ok(HttpTransferOutcome::Cancelled);
     }
-    let parsed = parse_validated_http_endpoint_url(url, policy)?;
+    let parsed = match url_mode {
+        HttpUrlMode::ManifestEndpoint => parse_validated_http_endpoint_url(url, policy)?,
+        HttpUrlMode::PresignedDownload => parse_validated_download_url(url, policy)?,
+    };
 
     let transfer_fut = async move {
         let validated_addr =
@@ -1711,6 +1917,19 @@ fn shared_tls_client_config() -> Result<Arc<rustls::ClientConfig>, DaemonError> 
         let native = rustls_native_certs::load_native_certs();
         for cert in native.certs {
             let _ = roots.add(cert);
+        }
+        if roots.is_empty() {
+            let details = if native.errors.is_empty() {
+                "no native root certificates found".to_string()
+            } else {
+                native
+                    .errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            return Err(format!("TLS root certificate store is empty: {details}"));
         }
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1877,19 +2096,15 @@ impl AsyncRead for AsyncRustlsClientStream {
                     }
                     return Poll::Ready(Ok(()));
                 }
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    // Many HTTPS/1.1 servers close TCP after Content-Length / chunked EOF without
-                    // TLS close_notify. Surface clean EOF to hyper so complete framed bodies
-                    // succeed while truncated bodies fail hyper's framing check.
-                    return Poll::Ready(Ok(()));
-                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => return Poll::Ready(Err(err)),
             }
 
             if this.write_pos < this.write_buf.len() || this.conn.wants_write() {
                 match this.poll_drain_tls_writes(cx) {
-                    Poll::Pending => return Poll::Pending,
+                    // Fall through to `tcp.poll_read` when writes are backpressured so an early
+                    // server response (e.g. 401/413) can still be read without stalling.
+                    Poll::Pending => {}
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     Poll::Ready(Ok(())) => {}
                 }
@@ -1903,8 +2118,13 @@ impl AsyncRead for AsyncRustlsClientStream {
                 Poll::Ready(Ok(())) => {
                     let filled = enc_buf.filled();
                     if filled.is_empty() {
-                        // TCP EOF reached; hyper validates Content-Length / chunked completeness.
-                        return Poll::Ready(Ok(()));
+                        // TCP EOF arrived before a TLS close_notify alert. Surface UnexpectedEof
+                        // so close-delimited responses cannot be silently truncated; complete
+                        // Content-Length and chunked responses finish at their HTTP frame boundary.
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TLS peer closed without close_notify",
+                        )));
                     }
                     let mut slice = filled;
                     while !slice.is_empty() {
@@ -2443,6 +2663,7 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         let outcome = send_bounded_http_request_with_tls(
             &format!("https://127.0.0.1:{}/v1/submit", addr.port()),
+            HttpUrlMode::ManifestEndpoint,
             HttpMethod::Post,
             &[],
             Some(br#"{"prompt":"hi"}"#.to_vec()),
@@ -2453,9 +2674,66 @@ mod tests {
             Some(Arc::clone(&client_cfg)),
         )
         .await
-        .expect("HTTPS response without close_notify must succeed");
+        .expect("HTTPS Content-Length response without close_notify must succeed");
         match outcome {
             HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, body),
+            HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
+        }
+
+        // 1b. Close-delimited HTTPS response WITHOUT close_notify MUST fail (prevents silent TLS truncation).
+        let close_delimited_trunc =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial-no-close-notify".to_vec();
+        let addr1b = spawn_raw_tls_server(
+            Arc::clone(&server_cfg),
+            close_delimited_trunc,
+            false,
+            None,
+        )
+        .await;
+        let (_tx1b, rx1b) = watch::channel(false);
+        let err1b = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/close-delimited", addr1b.port()),
+            HttpUrlMode::PresignedDownload,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx1b,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await;
+        assert!(
+            err1b.is_err(),
+            "close-delimited HTTPS response without TLS close_notify must fail"
+        );
+
+        // 1c. Close-delimited HTTPS response WITH TLS close_notify succeeds cleanly (and presigned query passes download mode).
+        let close_delimited_ok =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\ncomplete-artifact".to_vec();
+        let addr1c =
+            spawn_raw_tls_server(Arc::clone(&server_cfg), close_delimited_ok, true, None).await;
+        let (_tx1c, rx1c) = watch::channel(false);
+        let outcome1c = send_bounded_http_request_with_tls(
+            &format!(
+                "https://127.0.0.1:{}/out.png?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&X-Amz-Security-Token=tok123",
+                addr1c.port()
+            ),
+            HttpUrlMode::PresignedDownload,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx1c,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("close-delimited HTTPS response with close_notify and presigned query must succeed");
+        match outcome1c {
+            HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, b"complete-artifact"),
             HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
         }
 
@@ -2465,6 +2743,7 @@ mod tests {
         let (_tx2, rx2) = watch::channel(false);
         let outcome2 = send_bounded_http_request_with_tls(
             &format!("https://127.0.0.1:{}/v1/chunked", addr2.port()),
+            HttpUrlMode::ManifestEndpoint,
             HttpMethod::Get,
             &[],
             None,
@@ -2488,6 +2767,7 @@ mod tests {
         let (_tx3, rx3) = watch::channel(false);
         let err3 = send_bounded_http_request_with_tls(
             &format!("https://127.0.0.1:{}/v1/trunc", addr3.port()),
+            HttpUrlMode::ManifestEndpoint,
             HttpMethod::Get,
             &[],
             None,
@@ -2513,6 +2793,7 @@ mod tests {
         let start = Instant::now();
         let err4 = send_bounded_http_request_with_tls(
             &format!("https://127.0.0.1:{}/v1/slow", addr4.port()),
+            HttpUrlMode::ManifestEndpoint,
             HttpMethod::Get,
             &[],
             None,
@@ -2545,6 +2826,7 @@ mod tests {
         });
         let outcome5 = send_bounded_http_request_with_tls(
             &format!("https://127.0.0.1:{}/v1/cancel", addr5.port()),
+            HttpUrlMode::ManifestEndpoint,
             HttpMethod::Get,
             &[],
             None,
@@ -2557,6 +2839,76 @@ mod tests {
         .await
         .expect("cancelled HTTPS request returns Cancelled");
         assert!(matches!(outcome5, HttpTransferOutcome::Cancelled));
+    }
+
+    #[test]
+    fn render_body_template_rejects_oversized_amplification() {
+        let store = UserSecretStore::new();
+        let mut params = BTreeMap::new();
+        params.insert("p".to_string(), json!("A".repeat(4096)));
+        let amplified_template = json!({
+            "payload": "{p}".repeat(500)
+        });
+        let mut redactions = Vec::new();
+        let err = render_body_template(&amplified_template, &params, &store, &mut redactions);
+        assert!(
+            matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+            "amplified HTTP body template must fail cleanly, got {err:?}"
+        );
+
+        // Standalone huge array/object parameter is also bounded before cloning.
+        let mut big_params = BTreeMap::new();
+        big_params.insert("big".to_string(), json!("B".repeat(MAX_HTTP_BODY_BYTES + 16)));
+        let standalone_template = json!({ "data": "{big}" });
+        let err2 = render_body_template(&standalone_template, &big_params, &store, &mut redactions);
+        assert!(matches!(
+            err2,
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_rejects_amplification_and_env_refs() {
+        let out_path = Path::new("/tmp/zonda-out.png");
+        let mut redactions = Vec::new();
+
+        // 1. Rejects `${env:...}` and `${secret:...}` defensively at render time.
+        let empty_params = BTreeMap::new();
+        for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
+            let tpl = vec![forbidden.to_string()];
+            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path, &mut redactions);
+            assert!(
+                matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+                "subprocess argv render must reject `{forbidden}`, got {err:?}"
+            );
+        }
+
+        // 2. Single argument amplification exceeds per-arg 64 KiB cap cleanly.
+        let mut params = BTreeMap::new();
+        params.insert("p".to_string(), json!("X".repeat(2048)));
+        let single_arg_amp = vec!["{p}".repeat(40)];
+        let err_arg =
+            render_general_subprocess_argv(&single_arg_amp, &params, None, out_path, &mut redactions);
+        assert!(matches!(
+            err_arg,
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+
+        // 3. Total argv amplification across multiple valid-sized args exceeds 256 KiB cap cleanly.
+        let mut params_total = BTreeMap::new();
+        params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
+        let multi_arg_amp = vec!["{chunk}".to_string(); 10];
+        let err_total = render_general_subprocess_argv(
+            &multi_arg_amp,
+            &params_total,
+            None,
+            out_path,
+            &mut redactions,
+        );
+        assert!(matches!(
+            err_total,
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
     }
 
     #[test]

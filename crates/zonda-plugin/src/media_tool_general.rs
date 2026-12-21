@@ -524,6 +524,24 @@ pub fn parse_validated_http_endpoint_url(
     url: &str,
     policy: HttpEndpointPolicy,
 ) -> Result<ParsedHttpEndpointUrl, PluginError> {
+    parse_validated_http_url_inner(url, policy, false)
+}
+
+/// Validates and parses a runtime artifact download URL (`result_url`) against Zonda's
+/// HTTPS-only, userinfo-free, and SSRF rules while permitting ephemeral cloud presigned query
+/// parameters (e.g. S3 `X-Amz-Credential` / `X-Amz-Security-Token`, GCS `token`).
+pub fn parse_validated_download_url(
+    url: &str,
+    policy: HttpEndpointPolicy,
+) -> Result<ParsedHttpEndpointUrl, PluginError> {
+    parse_validated_http_url_inner(url, policy, true)
+}
+
+fn parse_validated_http_url_inner(
+    url: &str,
+    policy: HttpEndpointPolicy,
+    allow_presigned_query: bool,
+) -> Result<ParsedHttpEndpointUrl, PluginError> {
     if url.is_empty() || url.len() > MAX_URL_BYTES {
         return Err(PluginError::InvalidField {
             field: "http.url",
@@ -582,7 +600,9 @@ pub fn parse_validated_http_endpoint_url(
 
     let rest = after_scheme.get(authority_end..).unwrap_or("");
     let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
-    if let Some((_, query)) = without_fragment.split_once('?') {
+    if !allow_presigned_query
+        && let Some((_, query)) = without_fragment.split_once('?')
+    {
         validate_url_query_no_raw_credentials(query)?;
     }
 
@@ -668,6 +688,15 @@ pub fn validate_http_endpoint_url(
     parse_validated_http_endpoint_url(url, policy).map(|_| ())
 }
 
+/// Validates a runtime artifact download URL (`result_url`) against HTTPS-only, no-userinfo,
+/// and SSRF rules while allowing ephemeral presigned query parameters.
+pub fn validate_http_download_url(
+    url: &str,
+    policy: HttpEndpointPolicy,
+) -> Result<(), PluginError> {
+    parse_validated_download_url(url, policy).map(|_| ())
+}
+
 /// Checks whether a resolved IP address is forbidden under `policy` (used both statically and at
 /// runtime after DNS resolution to block DNS rebinding / SSRF).
 pub fn is_forbidden_endpoint_ip(ip: IpAddr, policy: HttpEndpointPolicy) -> bool {
@@ -704,17 +733,46 @@ fn is_forbidden_ipv6(ip: Ipv6Addr, policy: HttpEndpointPolicy) -> bool {
     if ip.is_loopback() {
         return !policy.allows_loopback_for_tests();
     }
-    let seg0 = ip.segments()[0];
-    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
-    let is_site_local = (seg0 & 0xffc0) == 0xfec0;
-    let is_doc = seg0 == 0x2001 && ip.segments()[1] == 0x0db8;
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
+    let is_unique_local = (s0 & 0xfe00) == 0xfc00;
+    let is_unicast_link_local = (s0 & 0xffc0) == 0xfe80;
+    let is_site_local = (s0 & 0xffc0) == 0xfec0;
+    let is_doc = s0 == 0x2001 && s1 == 0x0db8;
+    // Block IPv4-in-IPv6 transition/translation encodings (NAT64, IPv4-compatible, SIIT, 6to4,
+    // Teredo) and also check any embedded IPv4 address against `is_forbidden_ipv4`.
+    let is_nat64_well_known = s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
+    let is_nat64_local = s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001;
+    let is_ipv4_compatible = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && (s6 != 0 || s7 != 0);
+    let is_siit_translated = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0;
+    let is_6to4 = s0 == 0x2002;
+    let is_teredo = s0 == 0x2001 && s1 == 0x0000;
+    let has_forbidden_embedded_v4 = if is_nat64_well_known || is_ipv4_compatible || is_siit_translated {
+        let embedded = Ipv4Addr::new((s6 >> 8) as u8, s6 as u8, (s7 >> 8) as u8, s7 as u8);
+        is_forbidden_ipv4(embedded, policy)
+    } else if is_6to4 {
+        let embedded = Ipv4Addr::new((s1 >> 8) as u8, s1 as u8, (s2 >> 8) as u8, s2 as u8);
+        is_forbidden_ipv4(embedded, policy)
+    } else if is_teredo {
+        let inv6 = !s6;
+        let inv7 = !s7;
+        let embedded = Ipv4Addr::new((inv6 >> 8) as u8, inv6 as u8, (inv7 >> 8) as u8, inv7 as u8);
+        is_forbidden_ipv4(embedded, policy)
+    } else {
+        false
+    };
     ip.is_unspecified()
         || ip.is_multicast()
         || is_unique_local
         || is_unicast_link_local
         || is_site_local
         || is_doc
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_ipv4_compatible
+        || is_siit_translated
+        || is_6to4
+        || is_teredo
+        || has_forbidden_embedded_v4
 }
 
 fn is_loopback_host(host_lower: &str) -> bool {
@@ -1160,10 +1218,10 @@ fn validate_general_args_template(args_template: &[String]) -> Result<(), Plugin
                 reason: "args_template entry cannot contain NUL bytes",
             });
         }
-        if arg.contains("${secret:") {
+        if arg.contains("${secret:") || arg.contains("${env:") {
             return Err(PluginError::InvalidField {
                 field: "media_tool.backend.args_template",
-                reason: "${secret:...} references are forbidden in args_template (argv is process-list visible); pass secrets via backend.env",
+                reason: "${secret:...} and ${env:...} references are forbidden in args_template (argv is process-list visible); pass them via backend.env",
             });
         }
         let _ = validate_secret_and_env_refs(arg, "media_tool.backend.args_template")?;
@@ -1351,15 +1409,97 @@ mod tests {
     }
 
     #[test]
-    fn rejects_secret_ref_in_subprocess_args_template() {
-        let cfg = SubprocessBackendConfig {
-            binary: "tool-bin".to_string(),
-            args_template: vec!["--api-key".to_string(), "${secret:MY_KEY}".to_string()],
-            env: BTreeMap::new(),
-            timeout_ms: 10_000,
-            max_output_bytes: 1024 * 1024,
-            output_extension: Some("png".to_string()),
-        };
-        assert!(cfg.validate().is_err());
+    fn rejects_secret_and_env_refs_in_subprocess_args_template() {
+        for forbidden_arg in ["${secret:MY_KEY}", "${env:MY_SECRET_ENV}", "prefix-${env:TOKEN}"] {
+            let cfg = SubprocessBackendConfig {
+                binary: "tool-bin".to_string(),
+                args_template: vec!["--flag".to_string(), forbidden_arg.to_string()],
+                env: BTreeMap::new(),
+                timeout_ms: 10_000,
+                max_output_bytes: 1024 * 1024,
+                output_extension: Some("png".to_string()),
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "args_template reference must be rejected: {forbidden_arg}"
+            );
+        }
+    }
+
+    #[test]
+    fn presigned_download_url_passes_download_validation_but_fails_manifest_validation() {
+        let s3_presigned = "https://bucket.s3.us-east-1.amazonaws.com/renders/out.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Security-Token=IQoJb3JpZ2luX2Vj&X-Amz-Signature=deadbeef";
+        let gcs_presigned = "https://storage.googleapis.com/zonda-renders/out.png?token=ephemeral-gcs-token-123&Expires=1893456000";
+
+        for url in [s3_presigned, gcs_presigned] {
+            assert!(
+                validate_http_endpoint_url(url, HttpEndpointPolicy::strict()).is_err(),
+                "manifest endpoint validation must still reject credential-bearing query: {url}"
+            );
+            assert!(
+                validate_http_download_url(url, HttpEndpointPolicy::strict()).is_ok(),
+                "runtime download validation must allow presigned cloud URL: {url}"
+            );
+            let parsed = parse_validated_download_url(url, HttpEndpointPolicy::strict())
+                .expect("parsed presigned download URL");
+            assert!(parsed.is_https);
+            assert!(parsed.path_and_query.contains('?'));
+        }
+
+        // Download validation still enforces HTTPS-only, no userinfo, and SSRF checks.
+        for bad_download in [
+            "http://bucket.s3.amazonaws.com/out.png?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE",
+            "https://user:pass@bucket.s3.amazonaws.com/out.png?token=abc",
+            "https://169.254.169.254/latest/meta-data?token=abc",
+            "https://127.0.0.1/internal.png?token=abc",
+            "https://[64:ff9b::169.254.169.254]/meta?token=abc",
+        ] {
+            assert!(
+                validate_http_download_url(bad_download, HttpEndpointPolicy::strict()).is_err(),
+                "unsafe download URL must still be rejected: {bad_download}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_mapped_ipv4_in_ipv6_ssrf_encodings() {
+        let forbidden_ips = [
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "::127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "2002:0a00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        ];
+        for raw_ip in forbidden_ips {
+            let ip: IpAddr = raw_ip.parse().expect("valid IPv6 literal");
+            assert!(
+                is_forbidden_endpoint_ip(ip, HttpEndpointPolicy::strict()),
+                "IPv6 transition/embedded IP must be forbidden: {raw_ip}"
+            );
+            assert!(
+                is_forbidden_endpoint_ip(ip, HttpEndpointPolicy::allow_loopback_for_tests()),
+                "IPv6 transition/embedded IP must stay forbidden under loopback test policy: {raw_ip}"
+            );
+            let url = format!("https://[{raw_ip}]/v1/submit");
+            assert!(
+                validate_http_endpoint_url(&url, HttpEndpointPolicy::strict()).is_err(),
+                "URL with forbidden IPv6 literal must be rejected: {url}"
+            );
+        }
+
+        // Standard global unicast IPv6 continues to pass.
+        let public_v6: IpAddr = "2606:4700:4700::1111".parse().expect("public v6");
+        assert!(!is_forbidden_endpoint_ip(
+            public_v6,
+            HttpEndpointPolicy::strict()
+        ));
+        assert!(
+            validate_http_endpoint_url(
+                "https://[2606:4700:4700::1111]/v1/submit",
+                HttpEndpointPolicy::strict()
+            )
+            .is_ok()
+        );
     }
 }

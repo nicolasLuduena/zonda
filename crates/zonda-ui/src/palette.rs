@@ -283,11 +283,11 @@ pub fn build_palette_items_with_snapshots(
     // Core local UI viewport overlay action: Toggle Platform Preset Safe-Zone Guides (U4e).
     // Placed with core studio commands before dynamic per-pack rows; omitted when connected to
     // zondad with no active project so the empty-workspace palette stays clean.
-    let include_safe_zone_toggle = match registry {
+    let include_workspace_actions = match registry {
         Some(reg) => active_project_dir.is_some() || reg.active_project.is_some(),
         None => true,
     };
-    if include_safe_zone_toggle
+    if include_workspace_actions
         && !items
             .iter()
             .any(|item| item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID)
@@ -462,7 +462,7 @@ pub fn build_palette_items_with_snapshots(
     // 5. Local studio drawer action: Providers & API Keys. Included offline and whenever a
     // Project is open (omitted only when connected with no active project so the empty-workspace
     // palette snapshot remains clean; Mod+Shift+K still opens the drawer in all states).
-    if include_safe_zone_toggle {
+    if include_workspace_actions {
         items.push(PaletteItem {
             id: PALETTE_CMD_OPEN_PROVIDERS_ID.to_string(),
             title: catalog.lookup("providers-open-button"),

@@ -742,7 +742,7 @@ viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajusta
 providers-open-button = Proveedores y Claves
 providers-drawer-title = Proveedores y Claves API
 providers-drawer-close = Cerrar
-providers-keys-heading = Claves de Usuario Guardadas
+providers-keys-heading = Claves de usuario guardadas
 providers-keys-empty = Aún no hay claves API guardadas. Las claves permanecen en tu configuración personal y nunca entran al proyecto.
 providers-key-name-label = Nombre de la clave
 providers-key-value-label = Valor secreto
@@ -755,7 +755,7 @@ providers-key-invalid-name = El nombre de clave debe tener entre 1 y 64 letras, 
 providers-key-empty-value = El valor secreto no puede estar vacío.
 providers-secrets-failed = Error en el almacén de claves: { $reason }
 
-media-jobs-heading = Trabajos de Generación Multimedia
+media-jobs-heading = Trabajos de generación multimedia
 media-jobs-empty = No hay trabajos de generación multimedia en este proyecto.
 media-job-state-queued = En cola
 media-job-state-running = En progreso

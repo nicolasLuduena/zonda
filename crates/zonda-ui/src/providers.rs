@@ -7,7 +7,7 @@ use crate::brand_presets::sanitize_key_segment;
 use crate::daemon::{MediaJobRecord, MediaJobState, SecretInput, SecretMetadata};
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
-    zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
+    zonda_button_danger, zonda_button_primary, zonda_button_quiet, zonda_callout_banner,
     zonda_scroll_bar_style,
 };
 use crate::shell::ShellState;
@@ -343,7 +343,7 @@ pub(crate) fn view_providers_drawer_with_overlays(
         .label(key_name_label.clone())
         .placeholder(key_name_label.clone())
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.providers_key_edit)
         .build(kit)
@@ -354,7 +354,7 @@ pub(crate) fn view_providers_drawer_with_overlays(
         .placeholder(key_value_label.clone())
         .secure()
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.providers_value_edit)
         .on_submit(|s: &mut ShellState, tx: &mut Tx| {
@@ -379,8 +379,8 @@ pub(crate) fn view_providers_drawer_with_overlays(
         .gap(12.0)
         .child(
             text(keys_heading)
-                .font(DirectionCTheme::sans(12.5, 600.0))
-                .color(t.text_secondary),
+                .font(DirectionCTheme::sans(11.0, 600.0))
+                .color(t.text_muted),
         )
         .child(key_input)
         .child(value_input)
@@ -417,7 +417,7 @@ pub(crate) fn view_providers_drawer_with_overlays(
             let key_for_delete = meta.key.clone();
             let row_key = format!("providers-secret-row-{}", sanitize_key_segment(&meta.key));
             let del_key = format!("btn-providers-secret-del-{}", sanitize_key_segment(&meta.key));
-            let del_btn = zonda_button_secondary(delete_label.clone(), kit)
+            let del_btn = zonda_button_danger(delete_label.clone(), kit)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                     tx.instant();
@@ -438,22 +438,33 @@ pub(crate) fn view_providers_drawer_with_overlays(
         body = body.child(secrets_col);
     }
 
-    body = body.child(
-        text(jobs_heading)
-            .font(DirectionCTheme::sans(12.5, 600.0))
-            .color(t.text_secondary),
-    );
+    let mut jobs_section = col()
+        .key("providers-media-jobs-section")
+        .w_full()
+        .min_w(0.0)
+        .pt(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(8.0)
+        .child(
+            text(jobs_heading)
+                .font(DirectionCTheme::sans(11.0, 600.0))
+                .color(t.text_muted),
+        );
 
     if s.media_jobs.jobs().is_empty() {
-        body = body.child(
+        jobs_section = jobs_section.child(
             text(jobs_empty)
                 .w_full()
                 .wrap()
-                .font(DirectionCTheme::sans(12.0, 400.0))
+                .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                 .color(t.text_muted),
         );
     } else {
-        let mut jobs_col = col().key("providers-media-jobs-list").w_full().gap(8.0);
+        let mut jobs_col = col()
+            .key("providers-media-jobs-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0);
         for job in s.media_jobs.jobs() {
             let state_text = catalog.lookup(media_job_state_key(&job.state));
             let pct = media_job_progress_percent(&job.state);
@@ -463,38 +474,44 @@ pub(crate) fn view_providers_drawer_with_overlays(
             let job_id_for_cancel = job.job_id.clone();
             let row_key = format!("media-job-row-{}", sanitize_key_segment(&job.job_id));
             let bar_key = format!("media-job-bar-{}", sanitize_key_segment(&job.job_id));
+            let state_color = match job.state {
+                MediaJobState::Succeeded { .. } => t.status_ok,
+                MediaJobState::Failed { .. } => t.status_error,
+                MediaJobState::Cancelled => t.text_secondary,
+                MediaJobState::Queued | MediaJobState::Running { .. } => t.accent_amber,
+            };
 
-            let mut job_card = col()
-                .key(row_key)
+            let top_row = row()
                 .w_full()
-                .px(8.0)
-                .py(8.0)
-                .gap(6.0)
-                .fill(t.bg_surface_raised)
+                .min_w(0.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
                 .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(job.tool_id.clone())
-                                .font(DirectionCTheme::mono_tabular(11.5, 600.0))
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text(format!("{state_text} · {pct_label}"))
-                                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                                .color(t.text_secondary),
-                        ),
+                    text(job.tool_id.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::mono_tabular(11.5, 600.0))
+                        .color(t.text_primary),
                 )
                 .child(
-                    Progress::new(Some(f32::from(pct) / 100.0))
-                        .height(5.0)
-                        .color(t.accent_amber)
-                        .track_color(t.bg_input)
-                        .build(kit)
-                        .key(bar_key)
-                        .w(PROGRESS_TRACK_W),
+                    text(state_text)
+                        .font(DirectionCTheme::sans(11.0, 600.0))
+                        .color(state_color),
+                );
+
+            let mut progress_row = row()
+                .w_full()
+                .min_w(0.0)
+                .h(24.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(pct_label)
+                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                        .color(t.text_secondary),
                 );
 
             if !job.state.is_terminal() {
@@ -502,8 +519,8 @@ pub(crate) fn view_providers_drawer_with_overlays(
                     "btn-media-job-cancel-{}",
                     sanitize_key_segment(&job.job_id)
                 );
-                job_card = job_card.child(
-                    zonda_button_secondary(cancel_label.clone(), kit)
+                progress_row = progress_row.child(
+                    zonda_button_quiet(cancel_label.clone(), kit)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                             tx.instant();
@@ -514,10 +531,28 @@ pub(crate) fn view_providers_drawer_with_overlays(
                 );
             }
 
+            let job_card = col()
+                .key(row_key)
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(top_row)
+                .child(progress_row)
+                .child(
+                    Progress::new(Some(f32::from(pct) / 100.0))
+                        .height(5.0)
+                        .color(state_color)
+                        .track_color(t.bg_input)
+                        .build(kit)
+                        .key(bar_key)
+                        .w(PROGRESS_TRACK_W),
+                );
+
             jobs_col = jobs_col.child(job_card);
         }
-        body = body.child(jobs_col);
+        jobs_section = jobs_section.child(jobs_col);
     }
+    body = body.child(jobs_section);
 
     let scroll = el()
         .key("providers-drawer-scroll")

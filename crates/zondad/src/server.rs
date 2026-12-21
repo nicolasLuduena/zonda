@@ -2597,6 +2597,9 @@ pub(crate) async fn start_media_job_for_state(
     req: &MediaJobStartRequest,
 ) -> Result<MediaJobResponse, DaemonError> {
     validate_identifier(&req.tool_id, "tool_id")?;
+    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // verifying active-job guards before trashing a project directory are atomic.
+    let _reg_guard = state.registry_lock.lock().await;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let cfg_dir = match req.config_dir.as_deref() {
         Some(raw) => state.resolve_effective_config_dir(Some(raw))?,

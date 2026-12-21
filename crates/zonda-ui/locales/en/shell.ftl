@@ -742,7 +742,7 @@ viewport-zoom-reset-tooltip = Reset canvas zoom and pan to fit (Mod+0)
 providers-open-button = Providers & Keys
 providers-drawer-title = Providers & API Keys
 providers-drawer-close = Close
-providers-keys-heading = Stored User Keys
+providers-keys-heading = Stored user keys
 providers-keys-empty = No API keys saved yet. Keys stay in your user config folder and never enter project files.
 providers-key-name-label = Key Name
 providers-key-value-label = Secret Value
@@ -755,7 +755,7 @@ providers-key-invalid-name = Key name must use 1–64 letters, digits, underscor
 providers-key-empty-value = Secret value cannot be empty.
 providers-secrets-failed = Secret store action failed: { $reason }
 
-media-jobs-heading = Media Generation Jobs
+media-jobs-heading = Media generation jobs
 media-jobs-empty = No media generation jobs in this project.
 media-job-state-queued = Queued
 media-job-state-running = Running
