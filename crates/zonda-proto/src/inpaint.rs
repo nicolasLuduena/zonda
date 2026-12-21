@@ -17,6 +17,9 @@ pub const MAX_INPAINT_BRUSH_STROKES: usize = 512;
 /// Maximum number of control points permitted in a single [`InpaintBrushStroke`].
 pub const MAX_INPAINT_STROKE_POINTS: usize = 2_048;
 
+/// Maximum total control points permitted across all strokes in [`InpaintMask::BrushStrokes`].
+pub const MAX_INPAINT_TOTAL_BRUSH_POINTS: usize = 8_192;
+
 const MAX_INPAINT_CACHE_MASK_PATH_BYTES: usize = 512;
 const MAX_TOOL_ID_BYTES: usize = 128;
 
@@ -225,8 +228,16 @@ impl InpaintMask {
                         reason: "brush_strokes mask exceeds MAX_INPAINT_BRUSH_STROKES",
                     });
                 }
+                let mut total_points: usize = 0;
                 for stroke in strokes {
                     stroke.validate()?;
+                    total_points = total_points.saturating_add(stroke.points.len());
+                    if total_points > MAX_INPAINT_TOTAL_BRUSH_POINTS {
+                        return Err(ProtoError::InvalidField {
+                            field: "mask.strokes",
+                            reason: "brush_strokes total points exceed MAX_INPAINT_TOTAL_BRUSH_POINTS",
+                        });
+                    }
                 }
                 Ok(())
             }

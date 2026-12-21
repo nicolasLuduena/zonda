@@ -198,6 +198,30 @@ impl InpaintMaskOverlayState {
         self.active_stroke.as_deref()
     }
 
+    fn find_layer<'a>(
+        project: &'a Project,
+        composition_id: &str,
+        page_id: &str,
+        layer_id: &str,
+    ) -> Option<&'a zonda_doc::Layer> {
+        let comp = project.compositions.get(composition_id)?;
+        let CompositionKind::Static { pages } = &comp.body else {
+            return None;
+        };
+        let page = pages.iter().find(|p| p.id == page_id)?;
+        page.layers.iter().find(|l| l.id == layer_id)
+    }
+
+    fn find_target_layer<'a>(
+        &self,
+        project: &'a Project,
+        composition_id: &str,
+        page_id: &str,
+    ) -> Option<&'a zonda_doc::Layer> {
+        let layer_id = self.layer_id.as_deref()?;
+        Self::find_layer(project, composition_id, page_id, layer_id)
+    }
+
     /// Validates that `(composition_id, page_id, layer_id)` identifies an unlocked Image Layer in
     /// `project`, then enters Mask Overlay Mode without mutating `project`.
     pub fn enter_for_selected_layer(
@@ -207,21 +231,7 @@ impl InpaintMaskOverlayState {
         page_id: &str,
         layer_id: &str,
     ) -> Result<(), InpaintMaskOverlayError> {
-        let comp = project
-            .compositions
-            .get(composition_id)
-            .ok_or(InpaintMaskOverlayError::LayerNotFound)?;
-        let CompositionKind::Static { pages } = &comp.body else {
-            return Err(InpaintMaskOverlayError::LayerNotFound);
-        };
-        let page = pages
-            .iter()
-            .find(|p| p.id == page_id)
-            .ok_or(InpaintMaskOverlayError::LayerNotFound)?;
-        let layer = page
-            .layers
-            .iter()
-            .find(|l| l.id == layer_id)
+        let layer = Self::find_layer(project, composition_id, page_id, layer_id)
             .ok_or(InpaintMaskOverlayError::LayerNotFound)?;
         if layer.locked {
             return Err(InpaintMaskOverlayError::LayerLocked);
@@ -259,13 +269,7 @@ impl InpaintMaskOverlayState {
         if !cx.is_finite() || !cy.is_finite() {
             return None;
         }
-        let layer_id = self.layer_id.as_deref()?;
-        let comp = project.compositions.get(composition_id)?;
-        let CompositionKind::Static { pages } = &comp.body else {
-            return None;
-        };
-        let page = pages.iter().find(|p| p.id == page_id)?;
-        let layer = page.layers.iter().find(|l| l.id == layer_id)?;
+        let layer = self.find_target_layer(project, composition_id, page_id)?;
         let [nat_w, nat_h] = layer_natural_size(project, layer)?;
         if nat_w <= 0.0 || nat_h <= 0.0 {
             return None;
@@ -308,13 +312,7 @@ impl InpaintMaskOverlayState {
         if !uv.x.is_finite() || !uv.y.is_finite() {
             return None;
         }
-        let layer_id = self.layer_id.as_deref()?;
-        let comp = project.compositions.get(composition_id)?;
-        let CompositionKind::Static { pages } = &comp.body else {
-            return None;
-        };
-        let page = pages.iter().find(|p| p.id == page_id)?;
-        let layer = page.layers.iter().find(|l| l.id == layer_id)?;
+        let layer = self.find_target_layer(project, composition_id, page_id)?;
         let [nat_w, nat_h] = layer_natural_size(project, layer)?;
         let t = layer.transform;
         let lx = (f64::from(uv.x) - 0.5) * f64::from(nat_w) * f64::from(t.scale_x);
@@ -339,11 +337,15 @@ impl InpaintMaskOverlayState {
         };
         match self.tool {
             MaskToolKind::Rect => {
+                // `InpaintMask` submits a single geometry mode; clear any prior brush strokes so
+                // what is visible on canvas always matches what gets submitted.
+                self.strokes.clear();
                 self.active_rect_origin = Some(clamped);
                 self.active_rect_current = Some(clamped);
                 self.active_stroke = None;
             }
             MaskToolKind::Brush => {
+                self.rects.clear();
                 self.active_stroke = Some(vec![clamped]);
                 self.active_rect_origin = None;
                 self.active_rect_current = None;
@@ -540,50 +542,36 @@ fn rect_from_two_uv_points(
     })
 }
 
-fn slot_rect_for_uv_box(
+/// Computes an oriented slot-local rectangle (`[x, y, w, h]` centered at the rotated box's
+/// slot-local center, paired with `rotation_rad`) so rotated Image Layers render aligned overlays.
+fn oriented_slot_rect_for_uv_box(
     state: &InpaintMaskOverlayState,
     project: &Project,
     comp_id: &str,
     page_id: &str,
     vp: &CanvasViewportTransform,
     uv_rect: NormalizedMaskRect,
-) -> Option<[f32; 4]> {
-    let corners = [
-        NormalizedMaskPoint {
-            x: uv_rect.x,
-            y: uv_rect.y,
-        },
-        NormalizedMaskPoint {
-            x: uv_rect.x + uv_rect.width,
-            y: uv_rect.y,
-        },
-        NormalizedMaskPoint {
-            x: uv_rect.x,
-            y: uv_rect.y + uv_rect.height,
-        },
-        NormalizedMaskPoint {
-            x: uv_rect.x + uv_rect.width,
-            y: uv_rect.y + uv_rect.height,
-        },
-    ];
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for c in corners {
-        let canvas_pt = state.layer_uv_to_canvas_point(project, comp_id, page_id, c)?;
-        let [lx, ly] = vp.canvas_to_slot_local(canvas_pt)?;
-        min_x = min_x.min(lx);
-        min_y = min_y.min(ly);
-        max_x = max_x.max(lx);
-        max_y = max_y.max(ly);
-    }
-    let w = (max_x - min_x).max(2.0);
-    let h = (max_y - min_y).max(2.0);
-    if !min_x.is_finite() || !min_y.is_finite() || !w.is_finite() || !h.is_finite() {
+) -> Option<([f32; 4], f32)> {
+    let layer = state.find_target_layer(project, comp_id, page_id)?;
+    let [nat_w, nat_h] = layer_natural_size(project, layer)?;
+    let t = layer.transform;
+    let center_uv = NormalizedMaskPoint {
+        x: uv_rect.x + uv_rect.width * 0.5,
+        y: uv_rect.y + uv_rect.height * 0.5,
+    };
+    let center_canvas = state.layer_uv_to_canvas_point(project, comp_id, page_id, center_uv)?;
+    let [cx, cy] = vp.canvas_to_slot_local(center_canvas)?;
+
+    let scale_x = vp.fitted_rect[2] / (vp.canvas_width as f32).max(1.0);
+    let scale_y = vp.fitted_rect[3] / (vp.canvas_height as f32).max(1.0);
+    let w = (uv_rect.width * nat_w * t.scale_x.abs() * scale_x).max(2.0);
+    let h = (uv_rect.height * nat_h * t.scale_y.abs() * scale_y).max(2.0);
+    let x = cx - w * 0.5;
+    let y = cy - h * 0.5;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
         return None;
     }
-    Some([min_x, min_y, w, h])
+    Some(([x, y, w, h], t.rotation_deg.to_radians()))
 }
 
 /// Renders the lightweight non-destructive Mask Overlay Mode visual elements (bounding highlight,
@@ -601,8 +589,8 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     }
     let t = s.theme;
 
-    // 1. Target layer overlay frame + drawn mask preview regions.
-    if let Some([ox, oy, ow, oh]) = slot_rect_for_uv_box(
+    // 1. Target layer overlay frame + drawn mask preview regions (honoring layer rotation).
+    if let Some(([ox, oy, ow, oh], rot_rad)) = oriented_slot_rect_for_uv_box(
         &s.inpaint_mask,
         project,
         comp_id,
@@ -620,8 +608,9 @@ pub(crate) fn append_inpaint_mask_overlay_children(
             el().key(INPAINT_MASK_OVERLAY_KEY)
                 .label(overlay_label)
                 .absolute(ox, oy)
-                .size(ow.max(2.0), oh.max(2.0))
+                .size(ow, oh)
                 .border(2.0, t.accent_rose)
+                .rotate(rot_rad)
                 .motion(Spring::NONE),
         );
     }
@@ -630,8 +619,8 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     let region_fill = rune::Color::srgba_u8(235, 87, 115, 82);
 
     for &rect in s.inpaint_mask.rects() {
-        if let Some([rx, ry, rw, rh]) =
-            slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, rect)
+        if let Some(([rx, ry, rw, rh], rot_rad)) =
+            oriented_slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, rect)
         {
             viewport_layer = viewport_layer.child(
                 el().key(format!("{INPAINT_MASK_REGION_PREFIX}{region_index}"))
@@ -639,6 +628,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
                     .size(rw, rh)
                     .fill(region_fill)
                     .border(1.5, t.accent_rose)
+                    .rotate(rot_rad)
                     .motion(Spring::NONE),
             );
             region_index = region_index.saturating_add(1);
@@ -646,8 +636,14 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     }
 
     if let Some(live_rect) = s.inpaint_mask.active_rect_preview()
-        && let Some([rx, ry, rw, rh]) =
-            slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, live_rect)
+        && let Some(([rx, ry, rw, rh], rot_rad)) = oriented_slot_rect_for_uv_box(
+            &s.inpaint_mask,
+            project,
+            comp_id,
+            page_id,
+            vp,
+            live_rect,
+        )
     {
         viewport_layer = viewport_layer.child(
             el().key(format!("{INPAINT_MASK_REGION_PREFIX}{region_index}"))
@@ -655,6 +651,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
                 .size(rw, rh)
                 .fill(region_fill)
                 .border(1.5, t.accent_amber)
+                .rotate(rot_rad)
                 .motion(Spring::NONE),
         );
         region_index = region_index.saturating_add(1);
@@ -662,8 +659,14 @@ pub(crate) fn append_inpaint_mask_overlay_children(
 
     for stroke in s.inpaint_mask.strokes() {
         if let Some(uv_box) = stroke_bounding_uv_rect(&stroke.points, stroke.radius)
-            && let Some([rx, ry, rw, rh]) =
-                slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, uv_box)
+            && let Some(([rx, ry, rw, rh], rot_rad)) = oriented_slot_rect_for_uv_box(
+                &s.inpaint_mask,
+                project,
+                comp_id,
+                page_id,
+                vp,
+                uv_box,
+            )
         {
             viewport_layer = viewport_layer.child(
                 el().key(format!("{INPAINT_MASK_REGION_PREFIX}{region_index}"))
@@ -672,6 +675,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
                     .fill(region_fill)
                     .border(1.5, t.accent_rose)
                     .radius(4.0)
+                    .rotate(rot_rad)
                     .motion(Spring::NONE),
             );
             region_index = region_index.saturating_add(1);
@@ -680,8 +684,8 @@ pub(crate) fn append_inpaint_mask_overlay_children(
 
     if let Some(live_pts) = s.inpaint_mask.active_stroke_preview()
         && let Some(uv_box) = stroke_bounding_uv_rect(live_pts, s.inpaint_mask.brush_radius())
-        && let Some([rx, ry, rw, rh]) =
-            slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, uv_box)
+        && let Some(([rx, ry, rw, rh], rot_rad)) =
+            oriented_slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, uv_box)
     {
         viewport_layer = viewport_layer.child(
             el().key(format!("{INPAINT_MASK_REGION_PREFIX}{region_index}"))
@@ -690,15 +694,19 @@ pub(crate) fn append_inpaint_mask_overlay_children(
                 .fill(region_fill)
                 .border(1.5, t.accent_amber)
                 .radius(4.0)
+                .rotate(rot_rad)
                 .motion(Spring::NONE),
         );
     }
 
-    // 2. Floating bottom toolbar strictly within `vp.slot_rect` (zero layout shift, zero warnings).
-    let slot_w = vp.slot_rect[2].max(320.0);
-    let slot_h = vp.slot_rect[3].max(116.0);
-    let bar_w = (slot_w - 16.0).clamp(280.0, 760.0);
-    let bar_h = 68.0;
+    // 2. Compact two-row floating toolbar strictly within `vp.slot_rect` so both wide
+    // `editor-first` and narrow `chat-first` canvases (including Spanish copy) render with
+    // zero horizontal overflow warnings and zero canvas layout shift.
+    let slot_w = vp.slot_rect[2].max(0.0);
+    let slot_h = vp.slot_rect[3].max(0.0);
+    let max_bar_w = (slot_w - 16.0).max(0.0);
+    let bar_w = max_bar_w.min(560.0);
+    let bar_h = 98.0;
     let bar_x = ((slot_w - bar_w) * 0.5).max(8.0);
     let bar_y = (slot_h - bar_h - 8.0).max(8.0);
 
@@ -715,6 +723,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     let rect_active = s.inpaint_mask.tool() == MaskToolKind::Rect;
     let brush_active = s.inpaint_mask.tool() == MaskToolKind::Brush;
     let has_mask = s.inpaint_mask.has_mask();
+    let has_prompt = !s.inpaint_prompt_edit.text.trim().is_empty();
 
     let rect_btn = if rect_active {
         zonda_button_primary(rect_label, kit)
@@ -764,7 +773,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
 
     let fill_btn = zonda_button_quiet(fill_label, kit)
         .control_size(ControlSize::Small)
-        .disabled(!has_mask)
+        .disabled(!has_mask || !has_prompt)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
             s.submit_inpaint_mask_edit(true);
@@ -790,25 +799,39 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         .on_edit(|s: &mut ShellState| &mut s.inpaint_prompt_edit)
         .on_submit(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
-            s.submit_inpaint_mask_edit(true);
+            let use_prompt = !s.inpaint_prompt_edit.text.trim().is_empty();
+            s.submit_inpaint_mask_edit(use_prompt);
         })
         .build(kit)
         .key(INPAINT_MASK_PROMPT_INPUT_KEY)
         .grow(1.0)
-        .min_w(80.0);
+        .min_w(60.0);
 
-    let top_row = row()
+    let tools_row = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(6.0)
+        .child(
+            row()
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .child(rect_btn)
+                .child(brush_btn)
+                .child(clear_btn),
+        )
+        .child(cancel_btn);
+
+    let actions_row = row()
         .w_full()
         .min_w(0.0)
         .items_center()
         .gap(6.0)
-        .child(rect_btn)
-        .child(brush_btn)
-        .child(clear_btn)
         .child(prompt_input)
         .child(erase_btn)
-        .child(fill_btn)
-        .child(cancel_btn);
+        .child(fill_btn);
 
     let hint_row = text(hint_text)
         .w_full()
@@ -823,11 +846,12 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         .w(bar_w)
         .px(10.0)
         .py(8.0)
-        .gap(4.0)
+        .gap(6.0)
         .fill(t.bg_surface_raised)
         .border(1.0, t.border_strong)
         .radius(6.0)
-        .child(top_row)
+        .child(tools_row)
+        .child(actions_row)
         .child(hint_row);
 
     viewport_layer.child(toolbar)

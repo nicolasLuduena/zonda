@@ -49,7 +49,11 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
-use crate::inpaint::{InpaintJobContext, prepare_inpaint_mask_file, resolve_inpaint_target};
+use crate::inpaint::{
+    InpaintJobContext, PARAM_INPUT_IMAGE_PATH, PARAM_MASK_PATH, PARAM_MODE, PARAM_PROMPT,
+    PARAM_SEED, probe_image_dimensions_bounded, read_checked_cache_mask,
+    resolve_inpaint_target_metadata,
+};
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_job::{MediaJobManager, resolve_optional_input_media};
 use crate::protocol::{
@@ -2617,6 +2621,16 @@ pub(crate) async fn start_media_job_for_state(
         .ok_or_else(|| PluginError::ToolNotFound {
             tool_id: req.tool_id.clone(),
         })?;
+    if matches!(resolved.tool.kind, MediaToolKind::InpaintEdit) {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "inpaint_edit tools must be started via POST /v1/media-jobs/inpaint or MCP inpaint_edit",
+        });
+    }
+    if req.params.contains_key(PARAM_MASK_PATH) {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "generic media job params cannot supply mask_path directly",
+        });
+    }
 
     let input_media_path = {
         let mut session = session_lock.lock().await;
@@ -2653,109 +2667,132 @@ pub(crate) async fn start_inpaint_job_for_state(
     turn_context: Option<zonda_acp::TurnSnapshotContext>,
 ) -> Result<MediaJobResponse, DaemonError> {
     req.request.validate()?;
-    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
-    // verifying active-job guards before trashing a project directory are atomic.
-    let _reg_guard = state.registry_lock.lock().await;
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-    let cfg_dir = match req.config_dir.as_deref() {
-        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
-        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
-    };
-    let registry = state
-        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
-        .await?;
 
-    let resolved_tool = match req.request.tool_id.as_deref() {
-        Some(tool_id) => {
-            let found = registry
-                .media_tool(tool_id)
-                .cloned()
-                .ok_or_else(|| PluginError::ToolNotFound {
-                    tool_id: tool_id.to_string(),
-                })?;
-            match found.tool.kind {
-                MediaToolKind::InpaintEdit => found,
-                MediaToolKind::Transcribe
-                | MediaToolKind::ImageGen
-                | MediaToolKind::MatteSegment
-                | MediaToolKind::AudioSynth
-                | MediaToolKind::VideoGen => {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "selected media tool is not an inpaint_edit tool",
-                    });
+    // Phase 1: short-locked metadata resolution (no disk image I/O or mask rasterization under locks).
+    let (canonical_dir, cfg_dir, resolved_tool, target_meta) = {
+        let _reg_guard = state.registry_lock.lock().await;
+        let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+        let cfg_dir = match req.config_dir.as_deref() {
+            Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+            None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+        };
+        let registry = state
+            .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+            .await?;
+
+        let resolved_tool = match req.request.tool_id.as_deref() {
+            Some(tool_id) => {
+                let found = registry
+                    .media_tool(tool_id)
+                    .cloned()
+                    .ok_or_else(|| PluginError::ToolNotFound {
+                        tool_id: tool_id.to_string(),
+                    })?;
+                match found.tool.kind {
+                    MediaToolKind::InpaintEdit => found,
+                    MediaToolKind::Transcribe
+                    | MediaToolKind::ImageGen
+                    | MediaToolKind::MatteSegment
+                    | MediaToolKind::AudioSynth
+                    | MediaToolKind::VideoGen => {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "selected media tool is not an inpaint_edit tool",
+                        });
+                    }
                 }
             }
-        }
-        None => registry
-            .media_tools()
-            .into_iter()
-            .find(|t| matches!(t.tool.kind, MediaToolKind::InpaintEdit))
-            .cloned()
-            .ok_or(DaemonError::InvalidMediaToolRequest {
-                reason: "no inpaint_edit media tool plugin is registered",
-            })?,
+            None => registry
+                .media_tools()
+                .into_iter()
+                .find(|t| matches!(t.tool.kind, MediaToolKind::InpaintEdit))
+                .cloned()
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "no inpaint_edit media tool plugin is registered",
+                })?,
+        };
+
+        let target_meta = {
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            resolve_inpaint_target_metadata(&canonical_dir, session.engine.project(), &req.request)?
+        };
+        (canonical_dir, cfg_dir, resolved_tool, target_meta)
     };
 
-    let target = {
-        let mut session = session_lock.lock().await;
-        state.reload_session_and_notify(&canonical_dir, &mut session)?;
-        resolve_inpaint_target(&canonical_dir, session.engine.project(), &req.request)?
-    };
-
-    let mask_clone = req.request.mask.clone();
+    // Phase 2: off-lock header-only source image probe & synchronous CacheMaskPath validation.
+    let src_path_for_probe = target_meta.source_image_path.clone();
     let dir_for_mask = canonical_dir.clone();
-    let width = target.source_width;
-    let height = target.source_height;
-    let mask_guard = tokio::task::spawn_blocking(move || {
-        prepare_inpaint_mask_file(&mask_clone, width, height, &dir_for_mask)
-    })
-    .await
-    .map_err(|err| DaemonError::Transport {
-        reason: format!("inpaint mask rasterization task failed: {err}"),
-    })??;
+    let cache_mask_path_opt = match &req.request.mask {
+        zonda_proto::InpaintMask::CacheMaskPath { path } => Some(path.clone()),
+        zonda_proto::InpaintMask::NormalizedRects { .. }
+        | zonda_proto::InpaintMask::BrushStrokes { .. } => None,
+    };
+    let (source_width, source_height, prefetched_cache_mask_bytes) =
+        tokio::task::spawn_blocking(move || {
+            let (w, h) = probe_image_dimensions_bounded(&src_path_for_probe)?;
+            let prefetched = match cache_mask_path_opt {
+                Some(ref rel_path) => Some(read_checked_cache_mask(&dir_for_mask, rel_path, w, h)?),
+                None => None,
+            };
+            Ok::<(u32, u32, Option<Vec<u8>>), DaemonError>((w, h, prefetched))
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("inpaint pre-flight image probe task failed: {err}"),
+        })??;
 
     let mode = req.request.effective_mode();
     let prompt_str = req.request.normalized_prompt().unwrap_or("").to_string();
 
     let mut params = BTreeMap::new();
     params.insert(
-        "input_image_path".to_string(),
-        serde_json::Value::String(target.source_image_path.to_string_lossy().into_owned()),
+        PARAM_INPUT_IMAGE_PATH.to_string(),
+        serde_json::Value::String(
+            target_meta
+                .source_image_path
+                .to_string_lossy()
+                .into_owned(),
+        ),
     );
     params.insert(
-        "mask_path".to_string(),
-        serde_json::Value::String(mask_guard.path().to_string_lossy().into_owned()),
+        PARAM_PROMPT.to_string(),
+        serde_json::Value::String(prompt_str),
     );
-    params.insert("prompt".to_string(), serde_json::Value::String(prompt_str));
     params.insert(
-        "mode".to_string(),
+        PARAM_MODE.to_string(),
         serde_json::Value::String(mode.as_str().to_string()),
     );
     if let Some(seed) = req.request.seed {
-        params.insert("seed".to_string(), serde_json::Value::Number(seed.into()));
+        params.insert(PARAM_SEED.to_string(), serde_json::Value::Number(seed.into()));
     } else {
-        params.insert("seed".to_string(), serde_json::Value::Null);
+        params.insert(PARAM_SEED.to_string(), serde_json::Value::Null);
     }
 
     let inpaint_ctx = InpaintJobContext {
         mode,
         apply_mode: req.request.apply_mode,
-        source_asset_id: target.source_asset_id,
+        source_asset_id: target_meta.source_asset_id,
+        source_width,
+        source_height,
+        mask: req.request.mask.clone(),
+        prefetched_cache_mask_bytes,
         sanitized_prompt: req.request.normalized_prompt().map(ToOwned::to_owned),
         seed: req.request.seed,
         mask_kind: req.request.mask.kind_str(),
-        _mask_guard: mask_guard,
-        layer_target: target.layer_target,
+        layer_target: target_meta.layer_target,
         turn_context,
     };
 
+    // Phase 3: atomic registration under `registry_lock` coordinating with `delete_project_tool`.
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
     state.media_jobs.start_job_with_inpaint(
         state.clone(),
         canonical_dir,
         cfg_dir,
         resolved_tool.tool,
         params,
-        Some(target.source_image_path),
+        Some(target_meta.source_image_path),
         Some(inpaint_ctx),
     )
 }

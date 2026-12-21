@@ -43,7 +43,11 @@ use zonda_plugin::{
 use zonda_proto::{Command as ProtoCommand, InpaintApplyMode, Transaction};
 
 use crate::error::DaemonError;
-use crate::inpaint::{InpaintJobContext, validate_inpaint_output_image};
+use crate::inpaint::{
+    InpaintJobContext, PARAM_MASK_PATH, PARAM_MODE, PARAM_PROMPT, PARAM_SEED, PROV_APPLY_MODE,
+    PROV_MASK_KIND, PROV_SOURCE_ASSET_ID, TempInpaintMaskGuard,
+    materialize_inpaint_mask_temp_file, validate_inpaint_output_image,
+};
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
     MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
@@ -559,7 +563,7 @@ impl Drop for TempArtifactGuard {
 async fn run_media_job_worker(
     ctx: MediaJobRunContext,
     tool: MediaToolManifest,
-    params: BTreeMap<String, Value>,
+    mut params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
     inpaint_ctx: Option<InpaintJobContext>,
 ) {
@@ -587,6 +591,58 @@ async fn run_media_job_worker(
         return;
     }
 
+    // Materialize inpaint mask strictly inside the background worker (after `registry_lock` is
+    // released and `worker_permits` is acquired) so heavy brush/rect rasterization cannot stall
+    // daemon-wide project operations.
+    let mask_guard: Option<TempInpaintMaskGuard> = if let Some(ref inp) = inpaint_ctx {
+        let mask_clone = inp.mask.clone();
+        let prefetched = inp.prefetched_cache_mask_bytes.clone();
+        let width = inp.source_width;
+        let height = inp.source_height;
+        let dir_for_mask = ctx.canonical_dir.clone();
+        let mat_res = tokio::task::spawn_blocking(move || {
+            materialize_inpaint_mask_temp_file(
+                &mask_clone,
+                prefetched.as_deref(),
+                width,
+                height,
+                &dir_for_mask,
+            )
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("inpaint mask rasterization task failed: {err}"),
+        })
+        .and_then(|inner| inner);
+        match mat_res {
+            Ok(guard) => {
+                if ctx.is_cancelled() {
+                    drop(guard);
+                    drop(inpaint_ctx);
+                    ctx.finish_terminal(MediaJobState::Cancelled);
+                    return;
+                }
+                params.insert(
+                    PARAM_MASK_PATH.to_string(),
+                    Value::String(guard.path().to_string_lossy().into_owned()),
+                );
+                Some(guard)
+            }
+            Err(err) => {
+                drop(inpaint_ctx);
+                if ctx.is_cancelled() {
+                    ctx.finish_terminal(MediaJobState::Cancelled);
+                } else {
+                    let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                    ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let backend = tool.effective_backend();
     let backend_kind = backend.kind();
     let exec_result = match backend {
@@ -610,11 +666,13 @@ async fn run_media_job_worker(
     let artifact_guard = match exec_result {
         Ok(ExecutionOutcome::Artifact(guard)) => guard,
         Ok(ExecutionOutcome::Cancelled) => {
+            drop(mask_guard);
             drop(inpaint_ctx);
             ctx.finish_terminal(MediaJobState::Cancelled);
             return;
         }
         Err(err) => {
+            drop(mask_guard);
             drop(inpaint_ctx);
             if ctx.is_cancelled() {
                 ctx.finish_terminal(MediaJobState::Cancelled);
@@ -628,6 +686,7 @@ async fn run_media_job_worker(
 
     if ctx.is_cancelled() {
         drop(artifact_guard);
+        drop(mask_guard);
         drop(inpaint_ctx);
         ctx.finish_terminal(MediaJobState::Cancelled);
         return;
@@ -644,6 +703,7 @@ async fn run_media_job_worker(
                 .and_then(|inner| inner);
         if let Err(err) = validation_res {
             drop(artifact_guard);
+            drop(mask_guard);
             drop(inpaint_ctx);
             let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
             ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
@@ -664,6 +724,7 @@ async fn run_media_job_worker(
     {
         Ok((asset_id, relative_path)) => {
             drop(artifact_guard);
+            drop(mask_guard);
             drop(inpaint_ctx);
             ctx.finish_terminal(MediaJobState::Succeeded {
                 asset_id,
@@ -672,6 +733,7 @@ async fn run_media_job_worker(
         }
         Err(err) => {
             drop(artifact_guard);
+            drop(mask_guard);
             drop(inpaint_ctx);
             let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
             ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
@@ -1210,23 +1272,29 @@ async fn import_and_commit_generated_artifact(
 
         let sanitized_params = if let Some(inp) = inpaint_ctx {
             let mut map = BTreeMap::new();
-            map.insert("mode".to_string(), Value::String(inp.mode.as_str().to_string()));
             map.insert(
-                "source_asset_id".to_string(),
+                PARAM_MODE.to_string(),
+                Value::String(inp.mode.as_str().to_string()),
+            );
+            map.insert(
+                PROV_SOURCE_ASSET_ID.to_string(),
                 Value::String(inp.source_asset_id.clone()),
             );
             map.insert(
-                "apply_mode".to_string(),
+                PROV_APPLY_MODE.to_string(),
                 Value::String(inp.apply_mode.as_str().to_string()),
             );
-            map.insert("mask_kind".to_string(), Value::String(inp.mask_kind.to_string()));
+            map.insert(
+                PROV_MASK_KIND.to_string(),
+                Value::String(inp.mask_kind.to_string()),
+            );
             let prompt_val = match inp.sanitized_prompt.as_deref() {
                 Some(p) => sanitize_json_value(&Value::String(p.to_string()), redactions, 0),
                 None => Value::String(String::new()),
             };
-            map.insert("prompt".to_string(), prompt_val);
+            map.insert(PARAM_PROMPT.to_string(), prompt_val);
             if let Some(seed) = inp.seed {
-                map.insert("seed".to_string(), Value::Number(seed.into()));
+                map.insert(PARAM_SEED.to_string(), Value::Number(seed.into()));
             }
             map
         } else {
@@ -2599,13 +2667,15 @@ fn push_bounded(out: &mut Vec<u8>, byte: u8, max_bytes: usize) -> Result<(), Dae
 }
 
 
-fn allocate_temp_artifact_path(
+/// Allocates a validated unique temporary file path under `<canonical_project_dir>/.zonda/cache/<subdir>/`,
+/// verifying that the project directory and `zonda.json` exist and are not symlinks before creating
+/// any cache subdirectories.
+pub(crate) fn allocate_checked_cache_temp_path(
     canonical_project_dir: &Path,
+    subdir: &str,
+    prefix: &str,
     ext: &str,
-) -> Result<TempArtifactGuard, DaemonError> {
-    // Verify the project directory and its `zonda.json` still exist on disk before creating
-    // `.zonda/cache/media_jobs`, so a cancelled or racing job can never recreate a ghost project
-    // directory after `delete_project`.
+) -> Result<PathBuf, DaemonError> {
     let dir_meta = fs::symlink_metadata(canonical_project_dir).map_err(|source| DaemonError::Io {
         path: canonical_project_dir.to_path_buf(),
         source,
@@ -2638,7 +2708,7 @@ fn allocate_temp_artifact_path(
 
     let internals = ensure_checked_subdir(canonical_project_dir, INTERNALS_DIR_NAME)?;
     let cache_dir = ensure_checked_subdir(&internals, CACHE_DIR_NAME)?;
-    let jobs_dir = ensure_checked_subdir(&cache_dir, MEDIA_JOBS_CACHE_DIR_NAME)?;
+    let target_dir = ensure_checked_subdir(&cache_dir, subdir)?;
 
     let safe_ext: String = ext
         .chars()
@@ -2656,8 +2726,21 @@ fn allocate_temp_artifact_path(
     let mut rand_bytes = [0u8; 4];
     let _ = getrandom::fill(&mut rand_bytes);
     let suffix = u32::from_le_bytes(rand_bytes);
-    let path = jobs_dir.join(format!("artifact-{pid}-{seq}-{suffix:08x}.{safe_ext}"));
+    let path = target_dir.join(format!("{prefix}-{pid}-{seq}-{suffix:08x}.{safe_ext}"));
     validate_no_traversal(&path)?;
+    Ok(path)
+}
+
+fn allocate_temp_artifact_path(
+    canonical_project_dir: &Path,
+    ext: &str,
+) -> Result<TempArtifactGuard, DaemonError> {
+    let path = allocate_checked_cache_temp_path(
+        canonical_project_dir,
+        MEDIA_JOBS_CACHE_DIR_NAME,
+        "artifact",
+        ext,
+    )?;
     Ok(TempArtifactGuard { path })
 }
 

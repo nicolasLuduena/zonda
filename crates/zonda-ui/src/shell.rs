@@ -1989,6 +1989,7 @@ impl ShellState {
             self.active_static_canvas = None;
             self.base_static_scene = None;
             self.canvas_manipulation.clear_selection();
+            self.cancel_inpaint_mask_overlay();
             self.pending_layer_preview = None;
             self.layout.selection_mut().selected_layer_id = None;
             self.video_playback = None;
@@ -2080,12 +2081,15 @@ impl ShellState {
             self.layers_panel
                 .reconcile_with_project(proj, self.selected_composition_id.as_deref());
             self.transcript_panel.reconcile_with_view(None, 0);
+            self.reconcile_inpaint_mask_overlay();
             self.refresh_active_safe_zone_preset();
             return;
         }
         self.active_static_canvas = None;
         self.base_static_scene = None;
         self.canvas_manipulation.clear_selection();
+        self.inpaint_mask.cancel();
+        self.inpaint_prompt_edit.clear();
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
 
@@ -2343,6 +2347,7 @@ impl ShellState {
         self.selected_timeline_clip = None;
         self.reset_canvas_viewport();
         self.canvas_manipulation.clear_selection();
+        self.cancel_inpaint_mask_overlay();
         self.pending_layer_preview = None;
         self.pending_select_copy_doc_id = None;
         self.pending_copy_notice = None;
@@ -2454,9 +2459,16 @@ impl ShellState {
     }
 
     pub(crate) fn select_layer_from_tree(&mut self, page_id: String, layer_id: String) {
+        if self.inpaint_mask.is_active()
+            && (self.inpaint_mask.target_page_id() != Some(page_id.as_str())
+                || self.inpaint_mask.target_layer_id() != Some(layer_id.as_str()))
+        {
+            self.cancel_inpaint_mask_overlay();
+        }
         if self.selected_page_id.as_deref() != Some(page_id.as_str()) {
             self.selected_page_id = Some(page_id);
             self.canvas_manipulation.clear_selection();
+            self.cancel_inpaint_mask_overlay();
             self.pending_layer_preview = None;
             self.layout.selection_mut().selected_layer_id = None;
             self.refresh_active_canvas();
@@ -2776,6 +2788,7 @@ impl ShellState {
     fn select_slide_page(&mut self, page_id: String) {
         self.selected_page_id = Some(page_id);
         self.canvas_manipulation.clear_selection();
+        self.cancel_inpaint_mask_overlay();
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
         self.reset_canvas_viewport();
@@ -3097,6 +3110,32 @@ impl ShellState {
     pub(crate) fn cancel_inpaint_mask_overlay(&mut self) {
         self.inpaint_mask.cancel();
         self.inpaint_prompt_edit.clear();
+    }
+
+    fn reconcile_inpaint_mask_overlay(&mut self) {
+        if !self.inpaint_mask.is_active() {
+            return;
+        }
+        let still_valid = resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        )
+        .is_some_and(|(_, active, page)| {
+            self.inpaint_mask.target_composition_id() == Some(active.composition_id.as_str())
+                && self.inpaint_mask.target_page_id() == Some(page.id.as_str())
+                && self.inpaint_mask.target_layer_id().is_some_and(|tid| {
+                    page.layers.iter().any(|l| {
+                        l.id == tid
+                            && l.visible
+                            && !l.locked
+                            && matches!(l.content, zonda_doc::LayerKind::Image { .. })
+                    })
+                })
+        });
+        if !still_valid {
+            self.cancel_inpaint_mask_overlay();
+        }
     }
 
     pub(crate) fn submit_inpaint_mask_edit(&mut self, use_prompt: bool) {
@@ -4620,20 +4659,6 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.toggle_providers_drawer();
         return true;
     }
-    if s.inpaint_mask.is_active() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.cancel_inpaint_mask_overlay();
-        return true;
-    }
-    if !s.palette.is_open() && is_inpaint_mask_overlay_shortcut(ev) {
-        tx.instant();
-        if s.inpaint_mask.is_active() {
-            s.cancel_inpaint_mask_overlay();
-        } else {
-            s.enter_inpaint_mask_overlay();
-        }
-        return true;
-    }
     if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
         tx.instant();
         s.close_export_drawer();
@@ -4642,6 +4667,25 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_export_shortcut(ev) {
         tx.instant();
         s.toggle_export_drawer();
+        return true;
+    }
+    if s.inpaint_mask.is_active() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.cancel_inpaint_mask_overlay();
+        return true;
+    }
+    if !s.palette.is_open()
+        && !s.export_drawer.is_open()
+        && !s.providers_drawer.is_open()
+        && !s.time_travel.is_open()
+        && is_inpaint_mask_overlay_shortcut(ev)
+    {
+        tx.instant();
+        if s.inpaint_mask.is_active() {
+            s.cancel_inpaint_mask_overlay();
+        } else {
+            s.enter_inpaint_mask_overlay();
+        }
         return true;
     }
     if !s.palette.is_open() && s.canvas_manipulation.is_dragging() && matches!(&ev.key, Key::Escape)
