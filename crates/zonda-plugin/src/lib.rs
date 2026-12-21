@@ -19,6 +19,7 @@ mod registry;
 mod shader_pack;
 mod skill;
 mod social_copy;
+mod video_gen;
 mod wgsl_validate;
 
 pub use brand_kit::{
@@ -34,11 +35,13 @@ pub use builtin::{
     BUILTIN_BRAND_KIT_COBALT_ID, BUILTIN_BRAND_KIT_STUDIO_ID, BUILTIN_BRAND_KITS_PLUGIN_ID,
     BUILTIN_CAPTION_STYLES_PLUGIN_ID, BUILTIN_COLOR_GRADE_WGSL, BUILTIN_CROSSFADE_WGSL,
     BUILTIN_PLATFORM_PRESETS_PLUGIN_ID, BUILTIN_SHADER_PACK_PLUGIN_ID,
-    BUILTIN_SOCIAL_COPY_PLUGIN_ID, BUILTIN_VIGNETTE_WGSL, BUILTIN_WHISPER_PLUGIN_ID,
-    BUILTIN_WHISPER_TOOL_ID, BUILTIN_WIPE_HORIZONTAL_WGSL, CAPTION_STYLE_KARAOKE_ID,
-    CAPTION_STYLE_POP_ID, CAPTION_STYLE_WORD_HIGHLIGHT_ID, COPY_GUIDE_CAROUSEL_ID,
-    COPY_GUIDE_LINKEDIN_ID, COPY_GUIDE_REELS_ID, COPY_GUIDE_SHORTS_ID, COPY_GUIDE_TIKTOK_ID,
-    COPY_GUIDE_X_POST_ID, COPY_TEMPLATE_CAROUSEL_SLIDES_ID, COPY_TEMPLATE_LINKEDIN_POST_ID,
+    BUILTIN_SOCIAL_COPY_PLUGIN_ID, BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID,
+    BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY, BUILTIN_VIDEO_GEN_STARTER_TOOL_ID,
+    BUILTIN_VIGNETTE_WGSL, BUILTIN_WHISPER_PLUGIN_ID, BUILTIN_WHISPER_TOOL_ID,
+    BUILTIN_WIPE_HORIZONTAL_WGSL, CAPTION_STYLE_KARAOKE_ID, CAPTION_STYLE_POP_ID,
+    CAPTION_STYLE_WORD_HIGHLIGHT_ID, COPY_GUIDE_CAROUSEL_ID, COPY_GUIDE_LINKEDIN_ID,
+    COPY_GUIDE_REELS_ID, COPY_GUIDE_SHORTS_ID, COPY_GUIDE_TIKTOK_ID, COPY_GUIDE_X_POST_ID,
+    COPY_TEMPLATE_CAROUSEL_SLIDES_ID, COPY_TEMPLATE_LINKEDIN_POST_ID,
     COPY_TEMPLATE_REELS_CAPTION_ID, COPY_TEMPLATE_SHORTS_POST_ID, COPY_TEMPLATE_TIKTOK_HOOK_ID,
     PRESET_ID_1_1, PRESET_ID_4_5, PRESET_ID_9_16, PRESET_ID_16_9, SHADER_FILTER_COLOR_GRADE_ID,
     SHADER_FILTER_VIGNETTE_ID, SHADER_TRANSITION_CROSSFADE_ID,
@@ -46,8 +49,8 @@ pub use builtin::{
     STARTER_IMAGE_GEN_LOCAL_TOOL_ID, builtin_brand_kit_manifests,
     builtin_caption_styles_manifest, builtin_image_gen_starter_templates,
     builtin_platform_presets_manifest, builtin_shader_pack_manifest, builtin_social_copy_manifest,
-    builtin_starter_skills, builtin_whisper_media_tool_manifest, starter_image_gen_byok_manifest,
-    starter_image_gen_local_manifest,
+    builtin_starter_skills, builtin_video_gen_starter_manifest, builtin_whisper_media_tool_manifest,
+    starter_image_gen_byok_manifest, starter_image_gen_local_manifest,
 };
 pub use caption_style::{
     ApplyCaptionStyleOptions, CAPTION_STYLE_MANIFEST_FILE_NAME, CaptionStylePackManifest,
@@ -93,6 +96,9 @@ pub use shader_pack::{
     MAX_SHADERS_PER_MANIFEST, SHADER_PACK_MANIFEST_FILE_NAME, ShaderFilterTarget, ShaderPackEntry,
     ShaderPackManifest, build_apply_clip_transition_commands, build_apply_shader_filter_commands,
     build_shader_effects_transaction,
+};
+pub use video_gen::{
+    ALLOWED_VIDEO_OUTPUT_EXTENSIONS, VIDEO_GEN_PLACEHOLDERS, validate_video_gen_manifest,
 };
 pub use wgsl_validate::validate_wgsl_shader_source;
 pub use social_copy::{

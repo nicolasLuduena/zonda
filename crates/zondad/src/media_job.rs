@@ -28,29 +28,31 @@ use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    AudioClip, AudioTrack, CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer,
+    AudioClip, AudioTrack, Clip, CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer,
     LayerKind, MAX_AUDIO_TRACKS, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME,
-    Page, Project, SmartMedia, Transform2D, resolve_smart_media_path, sha256_bytes,
-    validate_identifier, validate_json_depth, validate_label, validate_no_traversal,
+    Page, Project, SmartMedia, Track, TrackKind, Transform2D, resolve_smart_media_path,
+    sha256_bytes, validate_identifier, validate_json_depth, validate_label, validate_no_traversal,
 };
 use zonda_engine::EngineError;
-use zonda_media::{ImportOptions, probe_audio, smart_media_import};
+use zonda_media::{ImportOptions, probe_audio, probe_video, smart_media_import};
 use zonda_plugin::{
-    HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
-    MEDIA_PROVENANCE_SCHEMA_VERSION, MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY, MediaProvenanceEntry,
-    MediaProvenanceExt, MediaToolBackend, MediaToolBackendKind, MediaToolKind, MediaToolManifest,
+    ALLOWED_VIDEO_OUTPUT_EXTENSIONS, HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod,
+    MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION,
+    MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY, MediaProvenanceEntry, MediaProvenanceExt,
+    MediaToolBackend, MediaToolBackendKind, MediaToolKind, MediaToolManifest,
     ParsedHttpEndpointUrl, SubprocessBackendConfig, is_forbidden_endpoint_ip,
     is_sensitive_key_name, is_supported_audio_synth_extension, parse_validated_download_url,
     parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_download_url,
-    validate_http_endpoint_url,
+    validate_http_endpoint_url, validate_video_gen_manifest,
 };
 use zonda_proto::{
     AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, ImageGenPlacement,
-    ImageGenRequest, ImageGenResult, MAX_AUDIO_SYNTH_TEXT_BYTES, MatteApplyMode,
-    MatteSegmentResult, Transaction,
+    ImageGenRequest, ImageGenResult, MAX_AUDIO_SYNTH_TEXT_BYTES, MAX_VIDEO_GEN_DURATION_SECS,
+    MAX_VIDEO_GEN_PROMPT_BYTES, MIN_VIDEO_GEN_DURATION_SECS, MatteApplyMode, MatteSegmentResult,
+    Transaction, VideoGenRequest, VideoGenResult, validate_aspect_ratio,
 };
 use zonda_render::{validate_raster_image_bytes, validate_rgba_png_file};
-use zonda_time::{Rational, Ticks};
+use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 
 use crate::error::DaemonError;
 use crate::media_tool::ensure_checked_subdir;
@@ -81,7 +83,7 @@ const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = zonda_proto::MAX_AUDIO_SYNTH_TE
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
-const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 7] = [
+const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 9] = [
     "output_path",
     "output_prefix",
     "input_path",
@@ -89,14 +91,142 @@ const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 7] = [
     "input_image_path",
     "reference_paths",
     "text_file_path",
+    "reference_image_path",
+    "end_frame_path",
+];
+
+/// Safe binary media output extensions permitted pre-execution on generic `/v1/media-jobs/start`.
+///
+/// For `MediaToolKind::VideoGen` subprocess tools, `validate_video_gen_manifest` additionally
+/// requires `mp4`/`mov`/`webm` upfront, and `import_and_commit_generated_artifact` strictly
+/// enforces `mp4`/`mov`/`webm` + `probe_video` before importing any `video_gen` output.
+const ALLOWED_GENERIC_MEDIA_OUTPUT_EXTENSIONS: [&str; 13] = [
+    "mp4", "mov", "webm", "png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "ogg", "m4a", "aac",
 ];
 
 fn validate_caller_media_job_params(params: &BTreeMap<String, Value>) -> Result<(), DaemonError> {
-    for reserved in RESERVED_HOST_PATH_PLACEHOLDER_KEYS {
-        if params.contains_key(reserved) {
+    for key in params.keys() {
+        let lower = key.to_ascii_lowercase();
+        if RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&lower.as_str()) {
             return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "caller params cannot supply reserved host path placeholder keys (output_path, output_prefix, input_path, media_path, input_image_path, reference_paths)",
+                reason: "caller params cannot supply reserved host path placeholder keys (output_path, output_prefix, input_path, media_path, input_image_path, reference_paths, text_file_path, reference_image_path, end_frame_path)",
             });
+        }
+    }
+    Ok(())
+}
+
+/// Validates a generic `/v1/media-jobs/start` (or MCP `run_media_tool("start_media_job")`)
+/// request upfront before spawning any job, resolving secrets, or executing a tool backend.
+pub(crate) fn validate_generic_start_request(
+    tool: &MediaToolManifest,
+    req: &MediaJobStartRequest,
+    http_policy: HttpEndpointPolicy,
+) -> Result<(), DaemonError> {
+    if tool.kind == MediaToolKind::AudioSynth {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "AudioSynth Media Tools must be invoked via audio_synth rather than generic media-jobs/start",
+        });
+    }
+    tool.validate_with_policy(http_policy)?;
+    validate_caller_media_job_params(&req.params)?;
+
+    match tool.effective_backend() {
+        MediaToolBackend::Subprocess(ref cfg) => {
+            if tool.kind == MediaToolKind::VideoGen {
+                validate_video_gen_manifest(tool, http_policy)?;
+            } else if let Some(ext) = cfg.output_extension.as_deref() {
+                validate_generic_output_extension(ext)?;
+            }
+        }
+        MediaToolBackend::HttpAsync(ref cfg) => {
+            validate_generic_output_extension(&cfg.result.output_extension)?;
+        }
+    }
+
+    if tool.kind == MediaToolKind::VideoGen {
+        validate_generic_video_gen_params(&req.params)?;
+    }
+
+    Ok(())
+}
+
+fn validate_generic_output_extension(ext: &str) -> Result<(), DaemonError> {
+    let lower = ext.to_ascii_lowercase();
+    if ALLOWED_GENERIC_MEDIA_OUTPUT_EXTENSIONS
+        .iter()
+        .any(|allowed| *allowed == lower)
+    {
+        Ok(())
+    } else {
+        Err(DaemonError::InvalidMediaToolRequest {
+            reason: "media tool output_extension must be a supported safe media format",
+        })
+    }
+}
+
+fn validate_generic_video_gen_params(params: &BTreeMap<String, Value>) -> Result<(), DaemonError> {
+    for (key, value) in params {
+        match key.as_str() {
+            "prompt" => {
+                let Some(prompt) = value.as_str() else {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen prompt parameter must be a string",
+                    });
+                };
+                if prompt.trim().is_empty()
+                    || prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES
+                    || prompt.contains('\0')
+                {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen prompt must be non-empty, NUL-free, and within 4096 bytes",
+                    });
+                }
+            }
+            "aspect_ratio" => {
+                let Some(ratio) = value.as_str() else {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen aspect_ratio parameter must be a W:H string",
+                    });
+                };
+                validate_aspect_ratio(ratio).map_err(DaemonError::Proto)?;
+            }
+            "duration_secs" => {
+                let parsed = match value {
+                    Value::Number(n) => n.as_i64(),
+                    Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                };
+                let Some(secs) = parsed else {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen duration_secs must be an integer within 1..=60",
+                    });
+                };
+                if secs < i64::from(MIN_VIDEO_GEN_DURATION_SECS)
+                    || secs > i64::from(MAX_VIDEO_GEN_DURATION_SECS)
+                {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen duration_secs must be within 1..=60",
+                    });
+                }
+            }
+            "seed" => {
+                let valid = match value {
+                    Value::Number(n) => n.as_u64().is_some(),
+                    Value::String(s) => s.trim().parse::<u64>().is_ok(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen seed must be a non-negative 64-bit integer",
+                    });
+                }
+            }
+            _ => {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "unsupported parameter for video_gen; use the typed video_gen endpoint for asset references and placement",
+                });
+            }
         }
     }
     Ok(())
@@ -176,8 +306,23 @@ pub struct MediaJobRecord {
 
 struct TrackedMediaJobEntry {
     record: MediaJobRecord,
+    video_result: Option<VideoGenResult>,
     cancel_tx: watch::Sender<bool>,
     task_handle: Option<JoinHandle<()>>,
+}
+
+/// Host-resolved reference/end-frame paths for typed `video_gen` jobs.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolvedVideoRefPaths<'a> {
+    reference_image_path: Option<&'a Path>,
+    end_frame_path: Option<&'a Path>,
+}
+
+/// Additional execution context for typed `video_gen` Media Tool jobs.
+pub(crate) struct VideoGenJobOptions {
+    pub(crate) request: VideoGenRequest,
+    pub(crate) reference_image_path: Option<PathBuf>,
+    pub(crate) end_frame_path: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -313,12 +458,7 @@ impl MediaJobManager {
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
-        if tool.kind == MediaToolKind::AudioSynth {
-            return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "AudioSynth Media Tools must be invoked via audio_synth rather than generic media-jobs/start",
-            });
-        }
-        validate_caller_media_job_params(&req.params)?;
+        validate_generic_start_request(&tool, req, state.http_policy)?;
         let params = req.params.clone();
         let (resp, _completion_rx) = self.start_job_internal(
             state,
@@ -334,7 +474,91 @@ impl MediaJobManager {
                 placement: None,
                 matte_plan: None,
                 audio_synth: None,
+                video_gen: None,
                 turn_context: None,
+            },
+        )?;
+        Ok(resp)
+    }
+
+    /// Validates a typed `video_gen` Media Job start request, registers a `Queued` job,
+    /// broadcasts its initial WebSocket event, and spawns the background execution + video probe
+    /// + Smart Media import + optional atomic Timeline placement worker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_video_gen_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        request: VideoGenRequest,
+        reference_image_path: Option<PathBuf>,
+        end_frame_path: Option<PathBuf>,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_video_gen_manifest(&tool, state.http_policy)?;
+        request.validate()?;
+
+        // Build template parameters for HttpAsync body_template & Subprocess args_template.
+        // Host-resolved reference paths are carried separately in `VideoGenJobOptions` so
+        // untrusted caller `params` can never supply reserved path placeholders.
+        let mut template_params: BTreeMap<String, Value> = BTreeMap::new();
+        template_params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
+        if let Some(ref ar) = request.aspect_ratio {
+            template_params.insert("aspect_ratio".to_string(), Value::String(ar.clone()));
+        }
+        if let Some(secs) = request.duration_secs {
+            template_params.insert("duration_secs".to_string(), Value::String(secs.to_string()));
+        }
+        if let Some(seed) = request.seed {
+            template_params.insert("seed".to_string(), Value::String(seed.to_string()));
+        }
+
+        // Build portable, sanitized provenance parameters (asset IDs, never raw local paths).
+        let mut provenance_params: BTreeMap<String, Value> = BTreeMap::new();
+        provenance_params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
+        if let Some(ref id) = request.reference_image_asset_id {
+            provenance_params.insert(
+                "reference_image_asset_id".to_string(),
+                Value::String(id.clone()),
+            );
+        }
+        if let Some(ref id) = request.end_frame_asset_id {
+            provenance_params.insert("end_frame_asset_id".to_string(), Value::String(id.clone()));
+        }
+        if let Some(ref ar) = request.aspect_ratio {
+            provenance_params.insert("aspect_ratio".to_string(), Value::String(ar.clone()));
+        }
+        if let Some(secs) = request.duration_secs {
+            provenance_params.insert("duration_secs".to_string(), Value::Number(secs.into()));
+        }
+        if let Some(seed) = request.seed {
+            provenance_params.insert("seed".to_string(), Value::Number(seed.into()));
+        }
+
+        let input_media_path = reference_image_path.clone();
+        let video_opts = VideoGenJobOptions {
+            request,
+            reference_image_path,
+            end_frame_path,
+        };
+
+        let (resp, _completion_rx) = self.start_job_internal(
+            state,
+            canonical_dir,
+            cfg_dir,
+            MediaJobExecutionSpec {
+                tool,
+                template_params,
+                provenance_params,
+                input_media_id: None,
+                input_media_path,
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: None,
+                audio_synth: None,
+                video_gen: Some(video_opts),
+                turn_context,
             },
         )?;
         Ok(resp)
@@ -374,6 +598,7 @@ impl MediaJobManager {
                 placement: None,
                 matte_plan: None,
                 audio_synth: Some(AudioSynthCompletion { spec, tx }),
+                video_gen: None,
                 turn_context,
             },
         )?;
@@ -425,6 +650,7 @@ impl MediaJobManager {
                 placement: None,
                 matte_plan: Some(plan),
                 audio_synth: None,
+                video_gen: None,
                 turn_context,
             },
         )?;
@@ -473,6 +699,7 @@ impl MediaJobManager {
                 placement: options.placement,
                 matte_plan: None,
                 audio_synth: None,
+                video_gen: None,
                 turn_context: options.turn_context,
             },
         )
@@ -552,6 +779,7 @@ impl MediaJobManager {
                 canonical_dir,
                 TrackedMediaJobEntry {
                     record: record.clone(),
+                    video_result: None,
                     cancel_tx,
                     task_handle: Some(handle),
                 },
@@ -563,6 +791,7 @@ impl MediaJobManager {
             MediaJobResponse {
                 project_dir: project_dir_str,
                 job: record,
+                video_result: None,
             },
             completion_rx,
         ))
@@ -599,6 +828,7 @@ impl MediaJobManager {
         Ok(MediaJobResponse {
             project_dir: canonical_dir.to_string_lossy().into_owned(),
             job: entry.record.clone(),
+            video_result: entry.video_result.clone(),
         })
     }
 
@@ -754,6 +984,14 @@ impl MediaJobRunContext {
     }
 
     fn finish_terminal(&self, state: MediaJobState) {
+        self.finish_terminal_with_video_result(state, None);
+    }
+
+    fn finish_terminal_with_video_result(
+        &self,
+        state: MediaJobState,
+        video_result: Option<VideoGenResult>,
+    ) {
         let mut store = lock_store(&self.store);
         let Some(entry) = store.find_mut(&self.canonical_dir, self.job_id.as_str()) else {
             return;
@@ -762,6 +1000,7 @@ impl MediaJobRunContext {
             return;
         }
         entry.record.state = state;
+        entry.video_result = video_result;
         entry.record.updated_at = now_rfc3339();
         emit_media_job_ws(&self.ws_tx, &self.ws_sequence, &entry.record);
     }
@@ -836,12 +1075,14 @@ struct MediaJobExecutionSpec {
     placement: Option<ImageGenPlacement>,
     matte_plan: Option<MatteSegmentJobPlan>,
     audio_synth: Option<AudioSynthCompletion>,
+    video_gen: Option<VideoGenJobOptions>,
     turn_context: Option<TurnSnapshotContext>,
 }
 
 struct CommittedMediaArtifact {
     image_gen: ImageGenResult,
     matte: Option<MatteSegmentResult>,
+    video_gen: Option<VideoGenResult>,
 }
 
 async fn run_media_job_worker(
@@ -922,6 +1163,16 @@ async fn run_media_job_worker(
             MediaToolBackend::HttpAsync(cfg) => cfg.max_download_bytes,
         },
     );
+    let video_ref_paths = ResolvedVideoRefPaths {
+        reference_image_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.reference_image_path.as_deref()),
+        end_frame_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.end_frame_path.as_deref()),
+    };
     let exec_result = match backend {
         MediaToolBackend::Subprocess(mut cfg) => {
             cfg.max_output_bytes = max_artifact_bytes;
@@ -934,6 +1185,7 @@ async fn run_media_job_worker(
                 &cfg,
                 &spec.template_params,
                 spec.input_media_path.as_deref(),
+                video_ref_paths,
                 &secret_store,
                 &mut redactions,
             )
@@ -1090,10 +1342,13 @@ async fn run_media_job_worker(
             drop(artifact_guard);
             let asset_id = committed.image_gen.asset_id.clone();
             let relative_path = committed.image_gen.relative_path.clone();
-            ctx.finish_terminal(MediaJobState::Succeeded {
-                asset_id,
-                relative_path,
-            });
+            ctx.finish_terminal_with_video_result(
+                MediaJobState::Succeeded {
+                    asset_id,
+                    relative_path,
+                },
+                committed.video_gen,
+            );
             if let Some(matte_res) = committed.matte
                 && let Some(plan) = spec.matte_plan.as_mut()
                 && let Some(tx) = plan.completion_tx.take()
@@ -1214,12 +1469,23 @@ async fn execute_subprocess_job(
         .map(TempArtifactGuard::path)
         .or(spec.input_media_path.as_deref());
 
-    let argv = render_general_subprocess_argv(
+    let video_ref_paths = ResolvedVideoRefPaths {
+        reference_image_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.reference_image_path.as_deref()),
+        end_frame_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.end_frame_path.as_deref()),
+    };
+    let argv = render_general_subprocess_argv_with_video_refs(
         &cfg.args_template,
         &spec.template_params,
         effective_input_path,
         text_file_guard.as_ref().map(TempArtifactGuard::path),
         &spec.reference_paths,
+        video_ref_paths,
         artifact_guard.path(),
     )?;
 
@@ -1451,12 +1717,14 @@ async fn execute_subprocess_job(
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_http_async_job(
     ctx: &MediaJobRunContext,
     tool_kind: MediaToolKind,
     cfg: &HttpAsyncBackendConfig,
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
@@ -1472,6 +1740,7 @@ async fn execute_http_async_job(
         cfg,
         params,
         input_media_path,
+        video_ref_paths,
         secret_store,
         redactions,
     )
@@ -1501,12 +1770,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_http_async_job_with_env<F>(
     env: &mut HttpAsyncExecEnv<'_, F>,
     tool_kind: MediaToolKind,
     cfg: &HttpAsyncBackendConfig,
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError>
@@ -1543,9 +1814,10 @@ where
     let submit_body_bytes = match cfg.submit.method {
         HttpMethod::Get => None,
         HttpMethod::Post | HttpMethod::Put => {
-            let submit_body = render_body_template_with_budget(
+            let submit_body = render_body_template_with_budget_and_video_refs(
                 &cfg.submit.body_template,
                 &exec_params,
+                video_ref_paths,
                 secret_store,
                 redactions,
                 body_budget,
@@ -2011,6 +2283,14 @@ fn allocate_unique_generated_layer_id(asset_id: &str, existing_layers: &[Layer])
     )
 }
 
+struct ProbedVideoArtifact {
+    width: u32,
+    height: u32,
+    duration_ticks: Ticks,
+    frame_rate: FrameRate,
+    has_audio: bool,
+}
+
 async fn import_and_commit_generated_artifact(
     ctx: &MediaJobRunContext,
     spec: &MediaJobExecutionSpec,
@@ -2024,10 +2304,70 @@ async fn import_and_commit_generated_artifact(
     let input_media_id = spec.input_media_id.as_deref();
     let placement = spec.placement.as_ref();
     let matte_plan = spec.matte_plan.as_ref();
+    let video_gen_opts = spec.video_gen.as_ref();
     let turn_context = spec
         .turn_context
         .as_ref()
         .or_else(|| matte_plan.and_then(|p| p.turn_context.as_ref()));
+
+    // For `video_gen` (both typed `/v1/media-jobs/video-gen` and generic `/v1/media-jobs/start`),
+    // enforce the allowed video container extension and probe video + audio streams strictly
+    // BEFORE touching `<project>/assets/`.
+    let is_video_gen = video_gen_opts.is_some() || tool.kind == MediaToolKind::VideoGen;
+    let raw_temp_ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if is_video_gen {
+        let valid_video_ext = raw_temp_ext.is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            ALLOWED_VIDEO_OUTPUT_EXTENSIONS
+                .iter()
+                .any(|allowed| *allowed == lower)
+        });
+        if !valid_video_ext {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen artifact extension must be one of: mp4, mov, webm",
+            });
+        }
+    }
+
+    let probed_video = if is_video_gen {
+        let probe_path = temp_artifact_path.to_path_buf();
+        let probed = tokio::task::spawn_blocking(move || -> Result<ProbedVideoArtifact, DaemonError> {
+            let vp = probe_video(&probe_path).map_err(DaemonError::Media)?;
+            let duration_ticks = if vp.duration > Ticks::ZERO {
+                vp.duration
+            } else if vp.frame_count > 0 {
+                i64::try_from(vp.frame_count)
+                    .ok()
+                    .and_then(|frames| vp.frame_rate.frame_to_ticks(frames).ok())
+                    .filter(|dur| *dur > Ticks::ZERO)
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "generated video duration could not be converted to exact Ticks",
+                    })?
+            } else {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "generated video reported non-positive duration",
+                });
+            };
+            let has_audio = probe_audio(&probe_path).is_ok();
+            Ok(ProbedVideoArtifact {
+                width: vp.width,
+                height: vp.height,
+                duration_ticks,
+                frame_rate: vp.frame_rate,
+                has_audio,
+            })
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("video probe task failed: {err}"),
+        })??;
+        Some(probed)
+    } else {
+        None
+    };
 
     let validated_raster = match tool.kind {
         MediaToolKind::ImageGen => {
@@ -2060,11 +2400,7 @@ async fn import_and_commit_generated_artifact(
     } else if let Some(validated) = validated_raster.as_ref() {
         validated.ext
     } else {
-        temp_artifact_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .unwrap_or("bin")
+        raw_temp_ext.unwrap_or("bin")
     };
     let asset_file_name = format!("{asset_id}.{ext}");
 
@@ -2150,8 +2486,20 @@ async fn import_and_commit_generated_artifact(
         page_id: String,
     }
 
-    let build_tx = || -> Result<(Transaction, Option<PlacedLayerMeta>, Option<MatteSegmentResult>), DaemonError> {
+    type BuiltMediaArtifactTx = (
+        Transaction,
+        Option<PlacedLayerMeta>,
+        Option<MatteSegmentResult>,
+        Option<VideoGenResult>,
+    );
+
+    let build_tx = || -> Result<BuiltMediaArtifactTx, DaemonError> {
         let project = session.engine.project();
+        if is_video_gen && imported.kind != MediaKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen artifact did not import as a Video Smart Media asset",
+            });
+        }
         let mut sanitized_params = sanitize_provenance_params(params, redactions);
         if matte_plan.is_some() {
             // Structured `foreground_hint` is already persisted when present; drop the template-only
@@ -2182,97 +2530,139 @@ async fn import_and_commit_generated_artifact(
             prov_cmd,
         ];
 
-        let (tx_label, placed_meta, prevalidated_matte) = if let Some(plan) = matte_plan {
-            let (label, extra_cmds, created_layer_id) =
-                build_matte_apply_commands(project, plan, &imported.id, &tool.id)?;
-            commands.extend(extra_cmds);
-            // Validate MatteSegmentResult BEFORE committing so an invalid resolved identifier
-            // never leaves a committed document mutation behind on a Failed job.
-            let candidate_res = MatteSegmentResult {
-                job_id: ctx.job_id.as_str().to_string(),
-                tool_id: tool.id.clone(),
-                source_asset_id: plan.source_asset_id.clone(),
-                output_asset_id: imported.id.clone(),
-                relative_path: imported.asset_path.clone(),
-                width: imported.width,
-                height: imported.height,
-                sha256: imported.sha256.clone(),
-                apply_mode: plan.apply_mode,
-                composition_id: plan.layer_target.as_ref().map(|t| t.composition_id.clone()),
-                page_id: plan.layer_target.as_ref().map(|t| t.page_id.clone()),
-                target_layer_id: plan.layer_target.as_ref().map(|t| t.layer_id.clone()),
-                created_layer_id,
-                revision: None,
-            };
-            candidate_res.validate().map_err(DaemonError::Proto)?;
-            (label, None, Some(candidate_res))
-        } else if let Some(target) = placement {
-            let (deliverable, page) = resolve_image_gen_placement(project, target)?;
+        let (tx_label, placed_meta, prevalidated_matte, prevalidated_video) =
+            if let Some(plan) = matte_plan {
+                let (label, extra_cmds, created_layer_id) =
+                    build_matte_apply_commands(project, plan, &imported.id, &tool.id)?;
+                commands.extend(extra_cmds);
+                // Validate MatteSegmentResult BEFORE committing so an invalid resolved identifier
+                // never leaves a committed document mutation behind on a Failed job.
+                let candidate_res = MatteSegmentResult {
+                    job_id: ctx.job_id.as_str().to_string(),
+                    tool_id: tool.id.clone(),
+                    source_asset_id: plan.source_asset_id.clone(),
+                    output_asset_id: imported.id.clone(),
+                    relative_path: imported.asset_path.clone(),
+                    width: imported.width,
+                    height: imported.height,
+                    sha256: imported.sha256.clone(),
+                    apply_mode: plan.apply_mode,
+                    composition_id: plan.layer_target.as_ref().map(|t| t.composition_id.clone()),
+                    page_id: plan.layer_target.as_ref().map(|t| t.page_id.clone()),
+                    target_layer_id: plan.layer_target.as_ref().map(|t| t.layer_id.clone()),
+                    created_layer_id,
+                    revision: None,
+                };
+                candidate_res.validate().map_err(DaemonError::Proto)?;
+                (label, None, Some(candidate_res), None)
+            } else if let (Some(opts), Some(probed)) = (video_gen_opts, probed_video.as_ref()) {
+                let (clip_id, audio_clip_id) =
+                    if let Some(deliv_id) = opts.request.deliverable_id.as_deref() {
+                        let (placement_cmds, v_clip_id, a_clip_id) =
+                            build_video_gen_placement_commands(
+                                project,
+                                deliv_id,
+                                opts.request.track_id.as_deref(),
+                                opts.request.timeline_start_ticks.unwrap_or(Ticks::ZERO),
+                                &imported.id,
+                                &opts.request.prompt,
+                                redactions,
+                                probed.duration_ticks,
+                                probed.has_audio,
+                            )?;
+                        commands.extend(placement_cmds);
+                        (Some(v_clip_id), a_clip_id)
+                    } else {
+                        (None, None)
+                    };
+                let result = VideoGenResult {
+                    job_id: ctx.job_id.as_str().to_string(),
+                    asset_id: imported.id.clone(),
+                    relative_path: imported.asset_path.clone(),
+                    duration_ticks: probed.duration_ticks,
+                    width: probed.width,
+                    height: probed.height,
+                    frame_rate: probed.frame_rate,
+                    has_audio: probed.has_audio,
+                    clip_id,
+                    audio_clip_id,
+                };
+                result.validate().map_err(DaemonError::Proto)?;
+                (
+                    format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
+                    None,
+                    None,
+                    Some(result),
+                )
+            } else if let Some(target) = placement {
+                let (deliverable, page) = resolve_image_gen_placement(project, target)?;
 
-            let layer_id = allocate_unique_generated_layer_id(&imported.id, &page.layers);
-            let layer_name = match target.layer_name.as_deref() {
-                Some(explicit) => {
-                    validate_label(explicit, "placement.layer_name")?;
-                    explicit.to_string()
-                }
-                None => format!("Generated Image ({})", tool.name),
-            };
-            let fit_scale = if imported.width > page.width || imported.height > page.height {
-                (page.width as f32 / imported.width.max(1) as f32)
-                    .min(page.height as f32 / imported.height.max(1) as f32)
-            } else {
-                1.0
-            };
-            let layer = Layer {
-                id: layer_id.clone(),
-                name: layer_name,
-                visible: true,
-                locked: false,
-                opacity: 1.0,
-                transform: Transform2D {
-                    x: page.width as f32 / 2.0,
-                    y: page.height as f32 / 2.0,
-                    scale_x: fit_scale,
-                    scale_y: fit_scale,
-                    rotation_deg: 0.0,
-                },
-                content: LayerKind::Image {
-                    media_id: imported.id.clone(),
-                },
-            };
+                let layer_id = allocate_unique_generated_layer_id(&imported.id, &page.layers);
+                let layer_name = match target.layer_name.as_deref() {
+                    Some(explicit) => {
+                        validate_label(explicit, "placement.layer_name")?;
+                        explicit.to_string()
+                    }
+                    None => format!("Generated Image ({})", tool.name),
+                };
+                let fit_scale = if imported.width > page.width || imported.height > page.height {
+                    (page.width as f32 / imported.width.max(1) as f32)
+                        .min(page.height as f32 / imported.height.max(1) as f32)
+                } else {
+                    1.0
+                };
+                let layer = Layer {
+                    id: layer_id.clone(),
+                    name: layer_name,
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: Transform2D {
+                        x: page.width as f32 / 2.0,
+                        y: page.height as f32 / 2.0,
+                        scale_x: fit_scale,
+                        scale_y: fit_scale,
+                        rotation_deg: 0.0,
+                    },
+                    content: LayerKind::Image {
+                        media_id: imported.id.clone(),
+                    },
+                };
 
-            commands.push(ProtoCommand::AddLayer {
-                composition_id: deliverable.composition_id.clone(),
-                page_id: page.id.clone(),
-                layer,
-                index: None,
-            });
-            (
-                format!(
-                    "Generate & place Smart Media `{}` via `{}`",
-                    imported.id, tool.id
-                ),
-                Some(PlacedLayerMeta {
-                    layer_id,
-                    deliverable_id: target.deliverable_id.clone(),
+                commands.push(ProtoCommand::AddLayer {
+                    composition_id: deliverable.composition_id.clone(),
                     page_id: page.id.clone(),
-                }),
-                None,
-            )
-        } else {
-            (
-                format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
-                None,
-                None,
-            )
-        };
+                    layer,
+                    index: None,
+                });
+                (
+                    format!(
+                        "Generate & place Smart Media `{}` via `{}`",
+                        imported.id, tool.id
+                    ),
+                    Some(PlacedLayerMeta {
+                        layer_id,
+                        deliverable_id: target.deliverable_id.clone(),
+                        page_id: page.id.clone(),
+                    }),
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
+                    None,
+                    None,
+                    None,
+                )
+            };
 
         let tx = Transaction::new(tx_label, commands).map_err(DaemonError::Proto)?;
-        Ok((tx, placed_meta, prevalidated_matte))
+        Ok((tx, placed_meta, prevalidated_matte, prevalidated_video))
     };
 
-    let (tx, placed_meta, mut matte_result) = match build_tx() {
-        Ok(triple) => triple,
+    let (tx, placed_meta, mut matte_result, video_result) = match build_tx() {
+        Ok(quad) => quad,
         Err(err) => {
             if let Some(created) = newly_created_asset.as_deref() {
                 rollback_imported_asset_file(&canonical_dir, created);
@@ -2323,7 +2713,286 @@ async fn import_and_commit_generated_artifact(
             revision: Some(diff.revision),
         },
         matte: matte_result,
+        video_gen: video_result,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_video_gen_placement_commands(
+    project: &Project,
+    deliverable_id: &str,
+    requested_track_id: Option<&str>,
+    start_ticks: Ticks,
+    media_id: &str,
+    prompt: &str,
+    redactions: &[String],
+    duration_ticks: Ticks,
+    has_audio: bool,
+) -> Result<(Vec<ProtoCommand>, String, Option<String>), DaemonError> {
+    let deliverable = project.deliverables.get(deliverable_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliverable_id.to_string(),
+        })
+    })?;
+    let composition_id = deliverable.composition_id.clone();
+    let composition = project.compositions.get(&composition_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "composition",
+            id: composition_id.clone(),
+        })
+    })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen timeline placement requires a timed Composition Deliverable",
+            });
+        }
+    };
+
+    let placed_range = TimeRange::from_start_duration(start_ticks, duration_ticks)
+        .map_err(|err| DaemonError::Doc(DocError::Time(err)))?;
+    let mut commands = Vec::new();
+    if placed_range.end > timeline.duration {
+        commands.push(ProtoCommand::UpdateTimeline {
+            composition_id: composition_id.clone(),
+            duration: Some(placed_range.end),
+            frame_rate: None,
+            background: None,
+        });
+    }
+
+    let audio_tracks = project.audio_tracks(&composition_id);
+    let clip_name = sanitize_generated_clip_name(prompt, redactions, media_id);
+    let video_clip_id = allocate_unique_video_clip_id(timeline, audio_tracks, media_id);
+    let video_clip = Clip {
+        id: video_clip_id.clone(),
+        name: clip_name.clone(),
+        media_id: media_id.to_string(),
+        timeline_in: start_ticks,
+        duration: duration_ticks,
+        source_in: Ticks::ZERO,
+        playback_rate: Rational::ONE,
+        opacity: 1.0,
+        transform: Transform2D {
+            x: (timeline.width as f32) * 0.5,
+            y: (timeline.height as f32) * 0.5,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        },
+    };
+
+    if let Some(tid) = requested_track_id {
+        let track = timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "track",
+                    id: tid.to_string(),
+                })
+            })?;
+        if track.kind != TrackKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen target track must have kind TrackKind::Video",
+            });
+        }
+        commands.push(ProtoCommand::AddClip {
+            composition_id: composition_id.clone(),
+            track_id: track.id.clone(),
+            clip: video_clip,
+        });
+    } else if let Some(existing_track) = timeline
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video && !track_intersects_range(t, placed_range))
+    {
+        commands.push(ProtoCommand::AddClip {
+            composition_id: composition_id.clone(),
+            track_id: existing_track.id.clone(),
+            clip: video_clip,
+        });
+    } else {
+        let new_track_id = allocate_unique_video_track_id(timeline, audio_tracks);
+        commands.push(ProtoCommand::AddTrack {
+            composition_id: composition_id.clone(),
+            track: Track {
+                id: new_track_id,
+                name: "Generated Video".to_string(),
+                kind: TrackKind::Video,
+                visible: true,
+                clips: vec![video_clip],
+            },
+            index: None,
+        });
+    }
+
+    let audio_clip_id = if has_audio {
+        let a_clip_id = allocate_unique_video_gen_audio_clip_id(timeline, audio_tracks, media_id);
+        let audio_clip = AudioClip {
+            id: a_clip_id.clone(),
+            name: clip_name,
+            media_id: media_id.to_string(),
+            timeline_in: start_ticks,
+            duration: duration_ticks,
+            source_in: Ticks::ZERO,
+            playback_rate: Rational::ONE,
+            gain: 1.0,
+            muted: false,
+        };
+        if let Some(existing_audio_track) = audio_tracks
+            .iter()
+            .find(|t| !audio_track_intersects_range(t, placed_range))
+        {
+            commands.push(ProtoCommand::AddAudioClip {
+                composition_id: composition_id.clone(),
+                track_id: existing_audio_track.id.clone(),
+                clip: audio_clip,
+            });
+        } else {
+            let new_audio_track_id = allocate_unique_audio_track_id(timeline, audio_tracks);
+            commands.push(ProtoCommand::AddAudioTrack {
+                composition_id,
+                track: AudioTrack {
+                    id: new_audio_track_id,
+                    name: "Generated Audio".to_string(),
+                    gain: 1.0,
+                    muted: false,
+                    clips: vec![audio_clip],
+                },
+                index: None,
+            });
+        }
+        Some(a_clip_id)
+    } else {
+        None
+    };
+
+    Ok((commands, video_clip_id, audio_clip_id))
+}
+
+fn track_intersects_range(track: &Track, range: TimeRange) -> bool {
+    track
+        .clips
+        .iter()
+        .any(|c| c.timeline_range().is_ok_and(|r| r.intersects(range)))
+}
+
+fn audio_track_intersects_range(track: &AudioTrack, range: TimeRange) -> bool {
+    track
+        .clips
+        .iter()
+        .any(|c| c.timeline_range().is_ok_and(|r| r.intersects(range)))
+}
+
+fn sanitize_generated_clip_name(prompt: &str, redactions: &[String], fallback_id: &str) -> String {
+    if prompt.contains("${secret:") || prompt.contains("${env:") {
+        return fallback_id.to_string();
+    }
+    let redacted = redact_secrets_in_text(prompt, redactions);
+    let cleaned: String = redacted
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clip_id_exists(timeline: &zonda_doc::Timeline, audio_tracks: &[AudioTrack], cand: &str) -> bool {
+    timeline
+        .tracks
+        .iter()
+        .any(|t| t.clips.iter().any(|c| c.id == cand))
+        || audio_tracks
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == cand))
+}
+
+fn track_id_exists(timeline: &zonda_doc::Timeline, audio_tracks: &[AudioTrack], cand: &str) -> bool {
+    timeline.tracks.iter().any(|t| t.id == cand)
+        || audio_tracks.iter().any(|t| t.id == cand)
+}
+
+fn allocate_unique_video_clip_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+    media_id: &str,
+) -> String {
+    let base = format!("clip-{media_id}");
+    if !clip_id_exists(timeline, audio_tracks, &base) {
+        return base;
+    }
+    for n in 2u64..=10_000 {
+        let cand = format!("{base}-{n}");
+        if !clip_id_exists(timeline, audio_tracks, &cand) {
+            return cand;
+        }
+    }
+    format!(
+        "{base}-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_video_gen_audio_clip_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+    media_id: &str,
+) -> String {
+    let base = format!("aclip-{media_id}");
+    if !clip_id_exists(timeline, audio_tracks, &base) {
+        return base;
+    }
+    for n in 2u64..=10_000 {
+        let cand = format!("{base}-{n}");
+        if !clip_id_exists(timeline, audio_tracks, &cand) {
+            return cand;
+        }
+    }
+    format!(
+        "{base}-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_video_track_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+) -> String {
+    for n in 1u64..=10_000 {
+        let cand = format!("track-video-gen-{n}");
+        if !track_id_exists(timeline, audio_tracks, &cand) {
+            return cand;
+        }
+    }
+    format!(
+        "track-video-gen-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_audio_track_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+) -> String {
+    for n in 1u64..=10_000 {
+        let cand = format!("track-audio-gen-{n}");
+        if !track_id_exists(timeline, audio_tracks, &cand) {
+            return cand;
+        }
+    }
+    format!(
+        "track-audio-gen-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn build_matte_apply_commands(
@@ -3166,12 +3835,33 @@ fn push_joined_reference_paths(
     Ok(())
 }
 
+#[cfg(test)]
 fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
     text_file_path: Option<&Path>,
     reference_paths: &[PathBuf],
+    output_path: &Path,
+) -> Result<Vec<OsString>, DaemonError> {
+    render_general_subprocess_argv_with_video_refs(
+        template,
+        params,
+        input_media_path,
+        text_file_path,
+        reference_paths,
+        ResolvedVideoRefPaths::default(),
+        output_path,
+    )
+}
+
+fn render_general_subprocess_argv_with_video_refs(
+    template: &[String],
+    params: &BTreeMap<String, Value>,
+    input_media_path: Option<&Path>,
+    text_file_path: Option<&Path>,
+    reference_paths: &[PathBuf],
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     output_path: &Path,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
@@ -3183,6 +3873,12 @@ fn render_general_subprocess_argv(
     }
     for ref_path in reference_paths {
         validate_no_traversal(ref_path)?;
+    }
+    if let Some(ref_img) = video_ref_paths.reference_image_path {
+        validate_no_traversal(ref_img)?;
+    }
+    if let Some(end_img) = video_ref_paths.end_frame_path {
+        validate_no_traversal(end_img)?;
     }
 
     let output_prefix = output_path.with_extension("");
@@ -3274,6 +3970,32 @@ fn render_general_subprocess_argv(
             rendered.push(arg);
             continue;
         }
+        if entry == "{reference_image_path}" {
+            let mut arg = OsString::new();
+            if let Some(ref_img) = video_ref_paths.reference_image_path {
+                push_bounded_argv_chunk(
+                    &mut arg,
+                    ref_img.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?;
+            }
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{end_frame_path}" {
+            let mut arg = OsString::new();
+            if let Some(end_img) = video_ref_paths.end_frame_path {
+                push_bounded_argv_chunk(
+                    &mut arg,
+                    end_img.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?;
+            }
+            rendered.push(arg);
+            continue;
+        }
 
         let mut arg = OsString::new();
         let mut rest = entry.as_str();
@@ -3347,8 +4069,30 @@ fn render_general_subprocess_argv(
                         &mut total_budget,
                     )?;
                 }
+                "reference_image_path" => {
+                    if let Some(ref_img) = video_ref_paths.reference_image_path {
+                        push_bounded_argv_chunk(
+                            &mut arg,
+                            ref_img.as_os_str(),
+                            &mut arg_budget,
+                            &mut total_budget,
+                        )?;
+                    }
+                }
+                "end_frame_path" => {
+                    if let Some(end_img) = video_ref_paths.end_frame_path {
+                        push_bounded_argv_chunk(
+                            &mut arg,
+                            end_img.as_os_str(),
+                            &mut arg_budget,
+                            &mut total_budget,
+                        )?;
+                    }
+                }
                 other => {
-                    if let Some(val) = params.get(other) {
+                    if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&other)
+                        && let Some(val) = params.get(other)
+                    {
                         let max_piece = arg_budget.min(total_budget);
                         let formatted = format_json_scalar_bounded(
                             val,
@@ -3403,6 +4147,7 @@ fn resolve_headers(
     Ok(out)
 }
 
+#[cfg(test)]
 fn render_body_template_with_budget(
     template: &Value,
     params: &BTreeMap<String, Value>,
@@ -3410,13 +4155,40 @@ fn render_body_template_with_budget(
     redactions: &mut Vec<String>,
     max_body_bytes: usize,
 ) -> Result<Value, DaemonError> {
+    render_body_template_with_budget_and_video_refs(
+        template,
+        params,
+        ResolvedVideoRefPaths::default(),
+        secret_store,
+        redactions,
+        max_body_bytes,
+    )
+}
+
+fn render_body_template_with_budget_and_video_refs(
+    template: &Value,
+    params: &BTreeMap<String, Value>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+    max_body_bytes: usize,
+) -> Result<Value, DaemonError> {
     let mut budget = max_body_bytes;
-    render_body_template_inner(template, params, secret_store, redactions, 0, &mut budget)
+    render_body_template_inner(
+        template,
+        params,
+        video_ref_paths,
+        secret_store,
+        redactions,
+        0,
+        &mut budget,
+    )
 }
 
 fn render_body_template_inner(
     template: &Value,
     params: &BTreeMap<String, Value>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
     depth: usize,
@@ -3436,12 +4208,25 @@ fn render_body_template_inner(
         }
         Value::String(s) => {
             // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
-            if let Some(param_name) = standalone_param_placeholder(s)
-                && !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
-                && let Some(val) = params.get(param_name)
-            {
-                account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
-                return Ok(val.clone());
+            if let Some(param_name) = standalone_param_placeholder(s) {
+                if param_name == "reference_image_path" {
+                    if let Some(ref_img) = video_ref_paths.reference_image_path {
+                        let val = Value::String(ref_img.to_string_lossy().into_owned());
+                        account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
+                        return Ok(val);
+                    }
+                } else if param_name == "end_frame_path" {
+                    if let Some(end_img) = video_ref_paths.end_frame_path {
+                        let val = Value::String(end_img.to_string_lossy().into_owned());
+                        account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
+                        return Ok(val);
+                    }
+                } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
+                    && let Some(val) = params.get(param_name)
+                {
+                    account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
+                    return Ok(val.clone());
+                }
             }
 
             // Single left-to-right pass resolves `${secret:...}` / `${env:...}` and `{param}`
@@ -3477,6 +4262,18 @@ fn render_body_template_inner(
                     push_unique_redactions(redactions, secrets);
                     consume_byte_budget(budget, json_escaped_str_len(&resolved), BODY_LIMIT_ERR)?;
                     out.push_str(&resolved);
+                } else if key == "reference_image_path" {
+                    if let Some(ref_img) = video_ref_paths.reference_image_path {
+                        let ref_str = ref_img.to_string_lossy();
+                        consume_byte_budget(budget, json_escaped_str_len(&ref_str), BODY_LIMIT_ERR)?;
+                        out.push_str(&ref_str);
+                    }
+                } else if key == "end_frame_path" {
+                    if let Some(end_img) = video_ref_paths.end_frame_path {
+                        let end_str = end_img.to_string_lossy();
+                        consume_byte_budget(budget, json_escaped_str_len(&end_str), BODY_LIMIT_ERR)?;
+                        out.push_str(&end_str);
+                    }
                 } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&key)
                     && let Some(val) = params.get(key)
                 {
@@ -3510,6 +4307,7 @@ fn render_body_template_inner(
                 out.push(render_body_template_inner(
                     item,
                     params,
+                    video_ref_paths,
                     secret_store,
                     redactions,
                     depth + 1,
@@ -3524,9 +4322,15 @@ fn render_body_template_inner(
             for (k, v) in map {
                 if let Value::String(raw_val) = v
                     && let Some(param_name) = standalone_param_placeholder(raw_val)
-                    && !params.contains_key(param_name)
                 {
-                    continue;
+                    let omit = match param_name {
+                        "reference_image_path" => video_ref_paths.reference_image_path.is_none(),
+                        "end_frame_path" => video_ref_paths.end_frame_path.is_none(),
+                        _ => !params.contains_key(param_name),
+                    };
+                    if omit {
+                        continue;
+                    }
                 }
                 consume_byte_budget(
                     budget,
@@ -3538,6 +4342,7 @@ fn render_body_template_inner(
                     render_body_template_inner(
                         v,
                         params,
+                        video_ref_paths,
                         secret_store,
                         redactions,
                         depth + 1,
@@ -4423,6 +5228,97 @@ fn verify_bounded_artifact_file(
         }
     }
     Ok(total)
+}
+
+/// Resolves an optional reference image asset ID (`reference_image_asset_id` /
+/// `end_frame_asset_id`) read-only from `project.media`, ensuring the asset exists, is
+/// `MediaKind::Image`, and resolves to a readable regular file on disk.
+pub(crate) fn resolve_optional_reference_image(
+    canonical_dir: &Path,
+    project: &zonda_doc::Project,
+    asset_id: Option<&str>,
+    field: &'static str,
+) -> Result<Option<PathBuf>, DaemonError> {
+    let Some(id) = asset_id else {
+        return Ok(None);
+    };
+    validate_identifier(id, field)?;
+    let media = project.media.get(id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "smart_media",
+            id: id.to_string(),
+        })
+    })?;
+    if media.kind != MediaKind::Image {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "video_gen reference/end frame asset must have MediaKind::Image",
+        });
+    }
+    let resolved = resolve_smart_media_path(canonical_dir, media)?;
+    if !resolved.is_file() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "video_gen reference/end frame file is missing on disk",
+        });
+    }
+    Ok(Some(resolved))
+}
+
+/// Validates optional `video_gen` timeline placement targets against `project` before launching
+/// the background job.
+pub(crate) fn validate_video_gen_placement_preflight(
+    project: &zonda_doc::Project,
+    deliverable_id: Option<&str>,
+    track_id: Option<&str>,
+) -> Result<(), DaemonError> {
+    let Some(deliv_id) = deliverable_id else {
+        if track_id.is_some() {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen track_id requires deliverable_id",
+            });
+        }
+        return Ok(());
+    };
+    let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliv_id.to_string(),
+        })
+    })?;
+    let composition = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen timeline placement requires a timed Composition Deliverable",
+            });
+        }
+    };
+    if let Some(tid) = track_id {
+        let track = timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "track",
+                    id: tid.to_string(),
+                })
+            })?;
+        if track.kind != TrackKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen target track must have kind TrackKind::Video",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Resolves an optional input `media_id` from `project` into its canonical source file path
@@ -5395,6 +6291,7 @@ mod tests {
                     },
                     cancel_tx,
                     task_handle: None,
+                    video_result: None,
                 },
             );
         }
@@ -6436,6 +7333,7 @@ mod tests {
             &cfg,
             &params,
             None,
+            ResolvedVideoRefPaths::default(),
             &store,
             &mut redactions,
         )
@@ -6560,5 +7458,445 @@ mod tests {
                 out_path.to_string_lossy().into_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_video_ref_paths_never_read_caller_params() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let out_path = tmp.path().join("out.mp4");
+        let mut malicious_params = BTreeMap::new();
+        malicious_params.insert(
+            "reference_image_path".to_string(),
+            json!("../../../other-project/assets/secret.png"),
+        );
+        malicious_params.insert("end_frame_path".to_string(), json!("/etc/passwd"));
+        let ref_tpl = vec![
+            "--ref".to_string(),
+            "{reference_image_path}".to_string(),
+            "--end".to_string(),
+            "{end_frame_path}".to_string(),
+            "--inline".to_string(),
+            "a={reference_image_path};b={end_frame_path}".to_string(),
+        ];
+        let rendered_no_host = render_general_subprocess_argv_with_video_refs(
+            &ref_tpl,
+            &malicious_params,
+            None,
+            None,
+            &[],
+            ResolvedVideoRefPaths::default(),
+            &out_path,
+        )
+        .expect("render with empty host paths");
+        for arg in &rendered_no_host {
+            let s = arg.to_string_lossy();
+            assert!(!s.contains("secret.png"), "attacker ref path leaked: {s}");
+            assert!(!s.contains("/etc/passwd"), "attacker end path leaked: {s}");
+        }
+        assert_eq!(rendered_no_host[1], OsString::from(""));
+        assert_eq!(rendered_no_host[3], OsString::from(""));
+        assert_eq!(rendered_no_host[5], OsString::from("a=;b="));
+
+        let host_paths = ResolvedVideoRefPaths {
+            reference_image_path: Some(Path::new("/safe/project/assets/ref.png")),
+            end_frame_path: Some(Path::new("/safe/project/assets/end.png")),
+        };
+        let rendered_host = render_general_subprocess_argv_with_video_refs(
+            &ref_tpl,
+            &malicious_params,
+            None,
+            None,
+            &[],
+            host_paths,
+            &out_path,
+        )
+        .expect("render with host paths");
+        assert_eq!(
+            rendered_host[1],
+            OsString::from("/safe/project/assets/ref.png")
+        );
+        assert_eq!(
+            rendered_host[3],
+            OsString::from("/safe/project/assets/end.png")
+        );
+        assert_eq!(
+            rendered_host[5],
+            OsString::from("a=/safe/project/assets/ref.png;b=/safe/project/assets/end.png")
+        );
+    }
+
+    #[test]
+    fn sanitize_generated_clip_name_redacts_secrets_and_secret_refs() {
+        let redactions = vec!["sk-super-secret-token-999".to_string()];
+        let from_raw = sanitize_generated_clip_name(
+            "Orbit shot using sk-super-secret-token-999 now",
+            &redactions,
+            "media-fallback",
+        );
+        assert!(!from_raw.contains("sk-super-secret-token-999"));
+        assert!(from_raw.contains("[REDACTED]"));
+
+        let from_secret_ref = sanitize_generated_clip_name(
+            "Use ${secret:VIDEO_GEN_API_KEY} please",
+            &redactions,
+            "media-fallback",
+        );
+        assert_eq!(from_secret_ref, "media-fallback");
+
+        let from_env_ref = sanitize_generated_clip_name(
+            "Use ${env:RUNWAY_KEY} please",
+            &redactions,
+            "media-fallback",
+        );
+        assert_eq!(from_env_ref, "media-fallback");
+    }
+
+    #[test]
+    fn video_gen_id_allocators_avoid_cross_track_collisions() {
+        let timeline = zonda_doc::Timeline {
+            width: 1280,
+            height: 720,
+            background: zonda_doc::ColorRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            frame_rate: FrameRate::new(24, 1).expect("24fps"),
+            duration: Ticks::from_seconds(10).expect("10s"),
+            tracks: vec![Track {
+                id: "track-audio-gen-1".to_string(),
+                name: "Existing Video Track Wearing Audio Name".to_string(),
+                kind: TrackKind::Video,
+                visible: true,
+                clips: vec![Clip {
+                    id: "aclip-vid1".to_string(),
+                    name: "Colliding Video Clip".to_string(),
+                    media_id: "vid1".to_string(),
+                    timeline_in: Ticks::ZERO,
+                    duration: Ticks::from_seconds(1).expect("1s"),
+                    source_in: Ticks::ZERO,
+                    playback_rate: Rational::ONE,
+                    opacity: 1.0,
+                    transform: Transform2D::identity(),
+                }],
+            }],
+        };
+
+        let audio_tracks = vec![AudioTrack {
+            id: "track-video-gen-1".to_string(),
+            name: "Existing Audio Track Wearing Video Name".to_string(),
+            gain: 1.0,
+            muted: false,
+            clips: vec![AudioClip {
+                id: "clip-vid1".to_string(),
+                name: "Colliding Audio Clip".to_string(),
+                media_id: "vid1".to_string(),
+                timeline_in: Ticks::ZERO,
+                duration: Ticks::from_seconds(1).expect("1s"),
+                source_in: Ticks::ZERO,
+                playback_rate: Rational::ONE,
+                gain: 1.0,
+                muted: false,
+            }],
+        }];
+
+        assert_eq!(
+            allocate_unique_video_clip_id(&timeline, &audio_tracks, "vid1"),
+            "clip-vid1-2"
+        );
+        assert_eq!(
+            allocate_unique_video_gen_audio_clip_id(&timeline, &audio_tracks, "vid1"),
+            "aclip-vid1-2"
+        );
+        assert_eq!(
+            allocate_unique_video_track_id(&timeline, &audio_tracks),
+            "track-video-gen-2"
+        );
+        assert_eq!(
+            allocate_unique_audio_track_id(&timeline, &audio_tracks),
+            "track-audio-gen-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_start_job_rejects_disallowed_extensions_and_path_injection_upfront() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{Router, routing::get, routing::post};
+        use zonda_plugin::{
+            HttpResultSpec, HttpSubmitSpec, MEDIA_TOOL_MANIFEST_FILE_NAME,
+            MediaToolOutputFormat, PLUGIN_MANIFEST_SCHEMA_VERSION,
+        };
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("proj");
+        let runtime_dir = tmp.path().join("rt");
+        let config_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&project_dir).expect("mkdir proj");
+        fs::create_dir_all(&runtime_dir).expect("mkdir rt");
+        fs::create_dir_all(&config_dir).expect("mkdir cfg");
+
+        let proj =
+            zonda_doc::Project::new("VideoGen Ext Guard", "2026-12-21T00:00:00Z").expect("project");
+        zonda_doc::save_project_dir(&project_dir, &proj).expect("save zonda.json");
+
+        let mp4_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/v1_bt709_quads.mp4");
+        let mp4_bytes = Arc::new(fs::read(&mp4_fixture).expect("read valid mp4 fixture"));
+        let http_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let mock_addr = listener.local_addr().expect("local addr");
+        let mock_base = format!("http://{mock_addr}");
+        let dl_url = format!("{mock_base}/artifact.html");
+        let dl_bytes = Arc::clone(&mp4_bytes);
+        let hits_submit = Arc::clone(&http_hits);
+        let hits_dl = Arc::clone(&http_hits);
+        let router = Router::new()
+            .route(
+                "/submit",
+                post(move || {
+                    hits_submit.fetch_add(1, Ordering::SeqCst);
+                    let url = dl_url.clone();
+                    async move { axum::Json(serde_json::json!({ "url": url })) }
+                }),
+            )
+            .route(
+                "/artifact.html",
+                get(move || {
+                    hits_dl.fetch_add(1, Ordering::SeqCst);
+                    let bytes = Arc::clone(&dl_bytes);
+                    async move { bytes.as_ref().clone() }
+                }),
+            );
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let plugins_root = config_dir.join("plugins");
+
+        // 1. HttpAsync VideoGen tool with disallowed output_extension `html`.
+        let bad_html_tool = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "untrusted.video.html".to_string(),
+            name: "Untrusted Video HTML".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+                submit: HttpSubmitSpec {
+                    url: format!("{mock_base}/submit"),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template: serde_json::json!({ "prompt": "{prompt}" }),
+                    job_id_path: None,
+                },
+                poll: None,
+                result: HttpResultSpec {
+                    result_url_path: Some("url".to_string()),
+                    result_base64_path: None,
+                    output_extension: "html".to_string(),
+                },
+                timeout_ms: 30_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 4 * 1024 * 1024,
+            })),
+        };
+        let html_dir = plugins_root.join("untrusted-video-html");
+        fs::create_dir_all(&html_dir).expect("mkdir plugin html");
+        fs::write(
+            html_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&bad_html_tool).expect("serialize html manifest"),
+        )
+        .expect("write html tool.json");
+
+        // 2. Subprocess VideoGen tool with `output_extension: None`.
+        let no_ext_sub_tool = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "untrusted.video.sub-noext".to_string(),
+            name: "Untrusted Video Subprocess NoExt".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::Subprocess(SubprocessBackendConfig {
+                binary: "mock-video-cli".to_string(),
+                args_template: vec![
+                    "--ref".to_string(),
+                    "{reference_image_path}".to_string(),
+                    "--out".to_string(),
+                    "{output_path}".to_string(),
+                ],
+                env: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_output_bytes: 1024 * 1024,
+                output_extension: None,
+            })),
+        };
+        let sub_noext_dir = plugins_root.join("untrusted-video-sub-noext");
+        fs::create_dir_all(&sub_noext_dir).expect("mkdir plugin sub-noext");
+        fs::write(
+            sub_noext_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&no_ext_sub_tool).expect("serialize sub-noext manifest"),
+        )
+        .expect("write sub-noext tool.json");
+
+        // 3. Valid Subprocess VideoGen tool (with `mp4`) to test caller path injection & bounds.
+        let valid_sub_tool = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "valid.video.sub".to_string(),
+            name: "Valid Video Subprocess".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::Subprocess(SubprocessBackendConfig {
+                binary: "mock-video-cli".to_string(),
+                args_template: vec![
+                    "--ref".to_string(),
+                    "{reference_image_path}".to_string(),
+                    "--end".to_string(),
+                    "{end_frame_path}".to_string(),
+                    "--out".to_string(),
+                    "{output_path}".to_string(),
+                ],
+                env: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_output_bytes: 1024 * 1024,
+                output_extension: Some("mp4".to_string()),
+            })),
+        };
+        let valid_sub_dir = plugins_root.join("valid-video-sub");
+        fs::create_dir_all(&valid_sub_dir).expect("mkdir plugin valid-sub");
+        fs::write(
+            valid_sub_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&valid_sub_tool).expect("serialize valid-sub manifest"),
+        )
+        .expect("write valid-sub tool.json");
+
+        let daemon = crate::server::start_daemon_with_http_policy(
+            crate::server::DaemonConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+                runtime_dir,
+                config_dir: Some(config_dir.clone()),
+                projects_dir: Some(tmp.path().to_path_buf()),
+            },
+            HttpEndpointPolicy::allow_loopback_for_tests(),
+        )
+        .await
+        .expect("start daemon");
+        let client = crate::client::DaemonClient::from_discovery(daemon.discovery().clone());
+        let project_str = project_dir.to_string_lossy().into_owned();
+        let cfg_str = config_dir.to_string_lossy().into_owned();
+
+        // A. `output_extension: "html"` must fail UPFRONT before making any HTTP call.
+        let html_err = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_str.clone(),
+                tool_id: "untrusted.video.html".to_string(),
+                params: BTreeMap::from([(
+                    "prompt".to_string(),
+                    Value::String("coastal sunrise".to_string()),
+                )]),
+                media_id: None,
+                config_dir: Some(cfg_str.clone()),
+            })
+            .await
+            .expect_err("disallowed output_extension must be rejected upfront");
+        assert!(
+            html_err.to_string().contains("output_extension"),
+            "unexpected error for html extension: {html_err}"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            0,
+            "rejected manifest must never send HTTP requests or secrets to provider"
+        );
+
+        // B. Subprocess VideoGen with `output_extension: None` must fail UPFRONT.
+        let noext_err = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_str.clone(),
+                tool_id: "untrusted.video.sub-noext".to_string(),
+                params: BTreeMap::from([(
+                    "prompt".to_string(),
+                    Value::String("coastal sunrise".to_string()),
+                )]),
+                media_id: None,
+                config_dir: Some(cfg_str.clone()),
+            })
+            .await
+            .expect_err("subprocess video_gen missing output_extension must be rejected upfront");
+        assert!(
+            noext_err.to_string().contains("output_extension"),
+            "unexpected error for missing subprocess extension: {noext_err}"
+        );
+
+        // C. Caller-supplied `reference_image_path` / `end_frame_path` and out-of-bounds
+        //    `video_gen` params must all be rejected UPFRONT on generic `/v1/media-jobs/start`.
+        for bad_params in [
+            BTreeMap::from([(
+                "reference_image_path".to_string(),
+                Value::String("../../../other-project/assets/secret.png".to_string()),
+            )]),
+            BTreeMap::from([(
+                "end_frame_path".to_string(),
+                Value::String("/etc/passwd".to_string()),
+            )]),
+            BTreeMap::from([(
+                "duration_secs".to_string(),
+                Value::Number(999.into()),
+            )]),
+            BTreeMap::from([(
+                "aspect_ratio".to_string(),
+                Value::String("0:0".to_string()),
+            )]),
+            BTreeMap::from([(
+                "prompt".to_string(),
+                Value::String("a".repeat(MAX_VIDEO_GEN_PROMPT_BYTES + 1)),
+            )]),
+        ] {
+            let err = client
+                .start_media_job(&MediaJobStartRequest {
+                    project_dir: project_str.clone(),
+                    tool_id: "valid.video.sub".to_string(),
+                    params: bad_params.clone(),
+                    media_id: None,
+                    config_dir: Some(cfg_str.clone()),
+                })
+                .await
+                .expect_err("malicious or out-of-bounds generic start_job params must fail");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected structured error for {bad_params:?}"
+            );
+        }
+
+        assert!(
+            !project_dir.join("assets").exists(),
+            "rejected generic start_job requests must never create `<project>/assets/`"
+        );
+
+        daemon.shutdown().await.expect("shutdown daemon");
+        mock_task.abort();
     }
 }

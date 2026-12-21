@@ -35,8 +35,8 @@ use zonda_acp::{
     MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
     MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
     MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
-    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MatteApplyMode,
-    MatteSegmentRequest, McpToolDescriptor, OpenProjectHostRequest,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN,
+    MatteApplyMode, MatteSegmentRequest, McpToolDescriptor, OpenProjectHostRequest,
     RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderedSessionContext,
     RestoreSnapshotHostRequest, SessionContextInput, SwitchProjectHostRequest,
     TranscribeMediaHostRequest, TurnSnapshotContext, ZONDA_MCP_TOOL_NAMES,
@@ -720,6 +720,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_GENERATE_IMAGE,
             MCP_TOOL_MATTE_SEGMENT,
             MCP_TOOL_AUDIO_SYNTH,
+            MCP_TOOL_VIDEO_GEN,
         ]
     );
 
@@ -757,14 +758,15 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "generate_image",
         "matte_segment",
         "audio_synth",
+        "video_gen",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 41);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 42);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 41);
+    assert_eq!(descriptors.len(), 42);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -824,6 +826,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("generate_image", &["prompt"]),
         ("matte_segment", &[]),
         ("audio_synth", &["language"]),
+        ("video_gen", &["prompt"]),
     ];
 
     for desc in &descriptors {
@@ -1091,6 +1094,21 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
                 "tool_id",
                 "voice_id",
                 "speed",
+                "deliverable_id",
+                "track_id",
+                "timeline_start_ticks",
+            ],
+        ),
+        (
+            "video_gen",
+            &[
+                "tool_id",
+                "prompt",
+                "reference_image_asset_id",
+                "end_frame_asset_id",
+                "aspect_ratio",
+                "duration_secs",
+                "seed",
                 "deliverable_id",
                 "track_id",
                 "timeline_start_ticks",

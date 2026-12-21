@@ -33,9 +33,10 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    GlobalSkillsState, HttpEndpointPolicy, MediaToolBackend, MediaToolKind, PluginError,
-    PluginParseLimits, PluginRegistry, ProjectSkillsExt, SkillStateScope,
-    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
+    BUILTIN_VIDEO_GEN_STARTER_TOOL_ID, GlobalSkillsState, HttpEndpointPolicy, MediaToolBackend,
+    MediaToolKind, PluginError, PluginParseLimits, PluginRegistry, ProjectSkillsExt,
+    SkillStateScope, build_set_project_skill_enabled_transaction, read_project_skills_ext,
+    validate_skill_id, validate_video_gen_manifest,
 };
 use zonda_proto::{
     Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, ImageGenRequest, ImageGenResult, Transaction,
@@ -56,7 +57,8 @@ use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_job::{
     ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_matte_segment_target,
-    resolve_optional_input_media, run_audio_synth_for_state,
+    resolve_optional_input_media, resolve_optional_reference_image, run_audio_synth_for_state,
+    validate_video_gen_placement_preflight,
 };
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
@@ -74,11 +76,11 @@ use crate::protocol::{
     MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
     ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
     RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
-    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse,
-    SkillToggleRequest, SkillToggleResponse, SkillsResponse, SnapshotCreateRequest,
-    SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest,
-    TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest,
-    TranscriptDocResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
+    SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
+    SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
+    TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
+    TxDispatchRequest, TxResponse, VideoGenStartRequest, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::secrets::UserSecretStore;
@@ -888,6 +890,7 @@ pub async fn start_daemon_with_http_policy(
                         "/v1/media-jobs/matte-segment",
                         post(handle_matte_segment_job_start),
                     )
+                    .route("/v1/media-jobs/video-gen", post(handle_video_gen_start))
                     .route("/v1/media-jobs/list", post(handle_media_job_list))
                     .route("/v1/media-jobs/get", post(handle_media_job_get))
                     .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
@@ -2633,6 +2636,8 @@ pub(crate) async fn start_media_job_for_state(
         });
     }
 
+    crate::media_job::validate_generic_start_request(&resolved.tool, req, state.http_policy)?;
+
     let input_media_path = {
         let mut session = session_lock.lock().await;
         state.reload_session_and_notify(&canonical_dir, &mut session)?;
@@ -2659,6 +2664,110 @@ async fn handle_media_job_start(
 ) -> Result<Json<MediaJobResponse>, ApiError> {
     let req: MediaJobStartRequest = read_bounded_body_json(body).await?;
     let resp = start_media_job_for_state(&state, &req).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_video_gen_for_state(
+    state: &AppState,
+    req: &VideoGenStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<MediaJobResponse, DaemonError> {
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+    req.request.validate()?;
+
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let resolved_tool = if let Some(explicit_id) = req.request.tool_id.as_deref() {
+        let resolved = registry
+            .media_tool(explicit_id)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: explicit_id.to_string(),
+            })?;
+        if resolved.tool.kind != MediaToolKind::VideoGen {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected Media Tool does not implement kind `video_gen`",
+            });
+        }
+        resolved.tool
+    } else {
+        let mut video_tools: Vec<_> = registry
+            .media_tools()
+            .into_iter()
+            .filter(|t| t.tool.kind == MediaToolKind::VideoGen)
+            .collect();
+        // Prefer higher-precedence PluginSource (ProjectLocal > Global > BuiltIn), then
+        // user-configured custom tools over the unconfigured built-in starter.
+        video_tools.sort_by_key(|t| {
+            (
+                std::cmp::Reverse(t.source),
+                u8::from(t.tool.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID),
+                t.tool.id.clone(),
+            )
+        });
+        video_tools
+            .first()
+            .map(|t| t.tool.clone())
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: BUILTIN_VIDEO_GEN_STARTER_TOOL_ID.to_string(),
+            })?
+    };
+
+    validate_video_gen_manifest(&resolved_tool, state.http_policy)?;
+
+    let (ref_image_path, end_frame_path) = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        let project = session.engine.project();
+        let ref_img = resolve_optional_reference_image(
+            &canonical_dir,
+            project,
+            req.request.reference_image_asset_id.as_deref(),
+            "video_gen.reference_image_asset_id",
+        )?;
+        let end_img = resolve_optional_reference_image(
+            &canonical_dir,
+            project,
+            req.request.end_frame_asset_id.as_deref(),
+            "video_gen.end_frame_asset_id",
+        )?;
+        validate_video_gen_placement_preflight(
+            project,
+            req.request.deliverable_id.as_deref(),
+            req.request.track_id.as_deref(),
+        )?;
+        (ref_img, end_img)
+    };
+
+    state.media_jobs.start_video_gen_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        resolved_tool,
+        req.request.clone(),
+        ref_image_path,
+        end_frame_path,
+        turn_context,
+    )
+}
+
+async fn handle_video_gen_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: VideoGenStartRequest = read_bounded_body_json(body).await?;
+    let resp = start_video_gen_for_state(&state, &req, None).await?;
     Ok(Json(resp))
 }
 

@@ -268,6 +268,24 @@ pub(crate) fn view_smart_media_sidebar_panel(
         import_form = import_form.child(btn_generate);
     }
 
+    if s.has_configured_video_gen_trigger() {
+        let gen_video_label = s.catalog.lookup("video-gen-trigger-button");
+        let btn_generate_video = ellipsize_button(
+            zonda_button_quiet(gen_video_label.clone(), &s.kit)
+                .control_size(ControlSize::Large),
+            gen_video_label,
+        )
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.open_video_gen_drawer();
+        })
+        .build(&s.kit)
+        .key("btn-media-generate-video")
+        .w_full()
+        .min_w(0.0);
+        import_form = import_form.child(btn_generate_video);
+    }
+
     // When all missing media is resolved but external PathReference assets remain, offer
     // Consolidate Into Project under the import button as the quieter of the two actions.
     if missing_media.is_empty() && linked_count > 0 {

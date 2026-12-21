@@ -15,9 +15,10 @@ use crate::brand_kit::{
     BRAND_KIT_MANIFEST_FILE_NAME, BrandKitManifest, check_optional_logo_within_root,
 };
 use crate::builtin::{
-    BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
-    builtin_caption_styles_manifest, builtin_platform_presets_manifest,
-    builtin_shader_pack_manifest, builtin_social_copy_manifest, builtin_starter_skills,
+    BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID,
+    builtin_brand_kit_manifests, builtin_caption_styles_manifest,
+    builtin_platform_presets_manifest, builtin_shader_pack_manifest, builtin_social_copy_manifest,
+    builtin_starter_skills, builtin_video_gen_starter_manifest,
     builtin_whisper_media_tool_manifest,
 };
 use crate::caption_style::{
@@ -267,6 +268,14 @@ impl PluginRegistry {
         registry.register_media_tool(
             builtin_whisper,
             BUILTIN_WHISPER_PLUGIN_ID.to_string(),
+            PluginSource::BuiltIn,
+        );
+
+        let builtin_video_gen = builtin_video_gen_starter_manifest();
+        builtin_video_gen.validate()?;
+        registry.register_media_tool(
+            builtin_video_gen,
+            BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID.to_string(),
             PluginSource::BuiltIn,
         );
 

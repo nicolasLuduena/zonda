@@ -278,9 +278,11 @@ impl MediaToolManifest {
                     }
                 }
             }
+            MediaToolKind::VideoGen => {
+                crate::video_gen::validate_video_gen_common_rules(self)?;
+            }
             MediaToolKind::Transcribe
             | MediaToolKind::MatteSegment
-            | MediaToolKind::VideoGen
             | MediaToolKind::InpaintEdit => {}
         }
 

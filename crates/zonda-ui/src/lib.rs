@@ -43,4 +43,5 @@ pub mod transcript;
 mod transcript_view;
 pub mod updater;
 pub(crate) mod updater_identity;
+pub mod video_gen;
 pub mod viewport;

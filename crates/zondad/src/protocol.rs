@@ -23,6 +23,7 @@ use zonda_plugin::{
 use zonda_proto::{
     AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, MatteApplyMode,
     MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode, TranscriptCutSpan,
+    VideoGenRequest, VideoGenResult,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -1133,6 +1134,17 @@ pub struct MediaJobStartRequest {
     pub config_dir: Option<String>,
 }
 
+/// Request payload for `POST /v1/media-jobs/video-gen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoGenStartRequest {
+    pub project_dir: String,
+    #[serde(flatten)]
+    pub request: VideoGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
 /// Request payload for `POST /v1/media-jobs/image-gen`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1151,12 +1163,14 @@ pub struct MediaJobRefRequest {
     pub job_id: String,
 }
 
-/// Response returned by `POST /v1/media-jobs/start` and `POST /v1/media-jobs/get`.
+/// Response returned by `POST /v1/media-jobs/start`, `POST /v1/media-jobs/video-gen`, and `POST /v1/media-jobs/get`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaJobResponse {
     pub project_dir: String,
     pub job: MediaJobRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_result: Option<VideoGenResult>,
 }
 
 /// Response returned by `POST /v1/media-jobs/list`.

@@ -19,6 +19,9 @@ pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
 /// Command Palette item ID for opening the Generate Image (`image_gen`) drawer.
 pub const PALETTE_CMD_GENERATE_IMAGE_ID: &str = "media.generate_image";
 
+/// Command Palette item ID for opening the Generate Video (`video_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_VIDEO_ID: &str = "media.generate_video";
+
 /// Command Palette item ID for running `matte_segment` background removal on the selected Image Layer.
 pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: &str = "layer.remove_background";
 
@@ -42,6 +45,7 @@ pub enum PaletteAction {
     ToggleSafeZones,
     OpenProviders,
     OpenImageGen,
+    GenerateVideo,
     RemoveBackground,
     GenerateVoiceover,
     /// Extensible hook for daemon commands registered by later slices.
@@ -573,6 +577,25 @@ pub fn build_palette_items_for_workspace(
             ],
             enabled: registry.is_some(),
             action: PaletteAction::OpenImageGen,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VIDEO_ID.to_string(),
+            title: catalog.lookup("cmd-media-generate-video-title"),
+            category: catalog.lookup("cmd-category-media"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Shift+V")),
+            keywords: vec![
+                "generate".to_string(),
+                "video".to_string(),
+                "ai".to_string(),
+                "clip".to_string(),
+                "video_gen".to_string(),
+                "timeline".to_string(),
+                "generar".to_string(),
+                "ia".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::GenerateVideo,
         });
         items.push(PaletteItem {
             id: PALETTE_CMD_GENERATE_VOICEOVER_ID.to_string(),

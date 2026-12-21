@@ -42,7 +42,8 @@ use crate::protocol::{
     ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
     SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse, SnapshotRestoreRequest,
     TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest, TranscriptCutResponse,
-    TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest, TxResponse, WsServerMessage,
+    TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest, TxResponse,
+    VideoGenStartRequest, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 
@@ -903,6 +904,21 @@ impl DaemonClient {
         }
         req.request.validate()?;
         self.request_json(Method::POST, "/v1/media-jobs/image-gen", req)
+            .await
+    }
+
+    /// Starts a tracked asynchronous AI video generation (`video_gen`) Media Job
+    /// (`POST /v1/media-jobs/video-gen`).
+    pub async fn start_video_gen(
+        &self,
+        req: &VideoGenStartRequest,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(cfg) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(cfg))?;
+        }
+        req.request.validate()?;
+        self.request_json(Method::POST, "/v1/media-jobs/video-gen", req)
             .await
     }
 

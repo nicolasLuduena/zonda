@@ -17,6 +17,7 @@ mod image_gen;
 mod matte;
 mod schema;
 mod transcript_delta;
+mod video_gen;
 
 pub use audio_synth::{
     AudioSynthRequest, AudioSynthResult, MAX_AUDIO_SYNTH_SPEED, MAX_AUDIO_SYNTH_TEXT_BYTES,
@@ -50,4 +51,8 @@ pub use transcript_delta::{
     TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,
     apply_transcript_words_delta, collapse_tick_across_removed_ranges,
     expand_tick_across_removed_ranges,
+};
+pub use video_gen::{
+    MAX_VIDEO_GEN_ASPECT_RATIO_BYTES, MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES,
+    MIN_VIDEO_GEN_DURATION_SECS, VideoGenRequest, VideoGenResult, validate_aspect_ratio,
 };

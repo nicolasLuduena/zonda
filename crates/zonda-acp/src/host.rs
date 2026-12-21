@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use zonda_proto::{
     AudioSynthRequest, AudioSynthResult, ImageGenPlacement, ImageGenRequest, ImageGenResult,
-    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult,
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult, VideoGenRequest,
+    VideoGenResult,
 };
 use zonda_proto::{DocumentDiff, Transaction};
 
@@ -112,9 +113,11 @@ pub const MCP_TOOL_GENERATE_IMAGE: &str = "generate_image";
 pub const MCP_TOOL_MATTE_SEGMENT: &str = "matte_segment";
 /// Canonical MCP tool name for synthesizing voiceover audio from text or a Copy Doc.
 pub const MCP_TOOL_AUDIO_SYNTH: &str = "audio_synth";
+/// Canonical MCP tool name for starting an asynchronous AI video generation (`video_gen`) job.
+pub const MCP_TOOL_VIDEO_GEN: &str = "video_gen";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 41] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 42] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -156,6 +159,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 41] = [
     MCP_TOOL_GENERATE_IMAGE,
     MCP_TOOL_MATTE_SEGMENT,
     MCP_TOOL_AUDIO_SYNTH,
+    MCP_TOOL_VIDEO_GEN,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -780,9 +784,19 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, AudioSynthResult> {
         capability_not_implemented()
     }
+
+    /// Starts a tracked asynchronous AI video generation (`video_gen`) Media Job.
+    fn video_gen<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: VideoGenRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 41 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 42 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1663,6 +1677,62 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["language"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_VIDEO_GEN.to_string(),
+            description: "Start a tracked asynchronous AI video generation (`video_gen`) Media Job via a configured BYOK HTTPS/poll provider or local CLI tool, importing the probed video non-destructively into `<project>/assets/` with provenance and optionally placing an atomic undoable video Clip (plus linked AudioClip when audio is present) onto a timed Composition's Timeline at exact `zonda-time` ticks. Poll completion with `media_job_status`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional Media Tool plugin identifier (`kind: video_gen`)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Bounded UTF-8 text prompt describing the video to generate (1..=4096 bytes)."
+                    },
+                    "reference_image_asset_id": {
+                        "type": "string",
+                        "description": "Optional Smart Media image asset ID used read-only as start/reference frame."
+                    },
+                    "end_frame_asset_id": {
+                        "type": "string",
+                        "description": "Optional Smart Media image asset ID used read-only as end frame."
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "description": "Optional aspect ratio in `W:H` format (for example `16:9` or `9:16`)."
+                    },
+                    "duration_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "Optional target clip duration in whole seconds (1..=60)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional deterministic provider seed."
+                    },
+                    "deliverable_id": {
+                        "type": "string",
+                        "description": "Optional timed Deliverable ID to place the generated clip onto its Timeline."
+                    },
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional existing video Track ID on the Deliverable's Timeline."
+                    },
+                    "timeline_start_ticks": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional exact non-negative `zonda-time` start tick on the Timeline (705_600_000 ticks/sec)."
+                    }
+                },
+                "required": ["prompt"],
                 "additionalProperties": false
             }),
         },
