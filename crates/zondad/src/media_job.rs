@@ -42,7 +42,11 @@ use zonda_plugin::{
     read_media_provenance_ext, validate_http_download_url, validate_http_endpoint_url,
     validate_video_gen_manifest,
 };
-use zonda_proto::{Command as ProtoCommand, Transaction, VideoGenRequest, VideoGenResult};
+use zonda_proto::{
+    Command as ProtoCommand, MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES,
+    MIN_VIDEO_GEN_DURATION_SECS, Transaction, VideoGenRequest, VideoGenResult,
+    validate_aspect_ratio,
+};
 use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 
 use crate::error::DaemonError;
@@ -70,6 +74,25 @@ const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
+
+/// Host-managed filesystem path keys that callers may never supply directly via generic `params`.
+const HOST_MANAGED_PATH_PARAM_KEYS: [&str; 6] = [
+    "reference_image_path",
+    "end_frame_path",
+    "input_path",
+    "media_path",
+    "output_path",
+    "output_prefix",
+];
+
+/// Safe binary media output extensions permitted pre-execution on generic `/v1/media-jobs/start`.
+///
+/// For `MediaToolKind::VideoGen` subprocess tools, `validate_video_gen_manifest` additionally
+/// requires `mp4`/`mov`/`webm` upfront, and `import_and_commit_generated_artifact` strictly
+/// enforces `mp4`/`mov`/`webm` + `probe_video` before importing any `video_gen` output.
+const ALLOWED_GENERIC_MEDIA_OUTPUT_EXTENSIONS: [&str; 13] = [
+    "mp4", "mov", "webm", "png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "ogg", "m4a", "aac",
+];
 
 static TEMP_ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -152,8 +175,129 @@ struct TrackedMediaJobEntry {
 
 pub(crate) struct VideoGenJobOptions {
     pub(crate) request: VideoGenRequest,
+    pub(crate) reference_image_path: Option<PathBuf>,
+    pub(crate) end_frame_path: Option<PathBuf>,
     pub(crate) provenance_params: BTreeMap<String, Value>,
     pub(crate) turn_context: Option<TurnSnapshotContext>,
+}
+
+/// Validates a generic `/v1/media-jobs/start` (or MCP `run_media_tool("start_media_job")`)
+/// request upfront before spawning any job, resolving secrets, or executing a tool backend.
+pub(crate) fn validate_generic_start_request(
+    tool: &MediaToolManifest,
+    req: &MediaJobStartRequest,
+    http_policy: HttpEndpointPolicy,
+) -> Result<(), DaemonError> {
+    tool.validate_with_policy(http_policy)?;
+
+    for key in req.params.keys() {
+        let lower = key.to_ascii_lowercase();
+        if HOST_MANAGED_PATH_PARAM_KEYS.contains(&lower.as_str()) {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "host-managed file path parameters cannot be supplied directly; pass asset IDs or use the typed video_gen endpoint",
+            });
+        }
+    }
+
+    match tool.effective_backend() {
+        MediaToolBackend::Subprocess(ref cfg) => {
+            if tool.kind == MediaToolKind::VideoGen {
+                validate_video_gen_manifest(tool, http_policy)?;
+            } else if let Some(ext) = cfg.output_extension.as_deref() {
+                validate_generic_output_extension(ext)?;
+            }
+        }
+        MediaToolBackend::HttpAsync(ref cfg) => {
+            validate_generic_output_extension(&cfg.result.output_extension)?;
+        }
+    }
+
+    if tool.kind == MediaToolKind::VideoGen {
+        validate_generic_video_gen_params(&req.params)?;
+    }
+
+    Ok(())
+}
+
+fn validate_generic_output_extension(ext: &str) -> Result<(), DaemonError> {
+    let lower = ext.to_ascii_lowercase();
+    if ALLOWED_GENERIC_MEDIA_OUTPUT_EXTENSIONS
+        .iter()
+        .any(|allowed| *allowed == lower)
+    {
+        Ok(())
+    } else {
+        Err(DaemonError::InvalidMediaToolRequest {
+            reason: "media tool output_extension must be a supported safe media format",
+        })
+    }
+}
+
+fn validate_generic_video_gen_params(params: &BTreeMap<String, Value>) -> Result<(), DaemonError> {
+    for (key, value) in params {
+        match key.as_str() {
+            "prompt" => {
+                let Some(prompt) = value.as_str() else {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen prompt parameter must be a string",
+                    });
+                };
+                if prompt.trim().is_empty()
+                    || prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES
+                    || prompt.contains('\0')
+                {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen prompt must be non-empty, NUL-free, and within 4096 bytes",
+                    });
+                }
+            }
+            "aspect_ratio" => {
+                let Some(ratio) = value.as_str() else {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen aspect_ratio parameter must be a W:H string",
+                    });
+                };
+                validate_aspect_ratio(ratio).map_err(DaemonError::Proto)?;
+            }
+            "duration_secs" => {
+                let parsed = match value {
+                    Value::Number(n) => n.as_i64(),
+                    Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                };
+                let Some(secs) = parsed else {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen duration_secs must be an integer within 1..=60",
+                    });
+                };
+                if secs < i64::from(MIN_VIDEO_GEN_DURATION_SECS)
+                    || secs > i64::from(MAX_VIDEO_GEN_DURATION_SECS)
+                {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen duration_secs must be within 1..=60",
+                    });
+                }
+            }
+            "seed" => {
+                let valid = match value {
+                    Value::Number(n) => n.as_u64().is_some(),
+                    Value::String(s) => s.trim().parse::<u64>().is_ok(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "video_gen seed must be a non-negative 64-bit integer",
+                    });
+                }
+            }
+            _ => {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "unsupported parameter for video_gen; use the typed video_gen endpoint for asset references and placement",
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -251,7 +395,7 @@ impl MediaJobManager {
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
         let http_policy = state.http_policy;
-        tool.validate_with_policy(http_policy)?;
+        validate_generic_start_request(&tool, req, http_policy)?;
 
         self.spawn_tracked_job(
             state,
@@ -332,6 +476,8 @@ impl MediaJobManager {
 
         let video_opts = VideoGenJobOptions {
             request,
+            reference_image_path: reference_image_path.clone(),
+            end_frame_path,
             provenance_params,
             turn_context,
         };
@@ -687,6 +833,16 @@ async fn run_media_job_worker(
         return;
     }
 
+    let resolved_paths = ResolvedMediaPaths {
+        input_media_path: input_media_path.as_deref(),
+        reference_image_path: video_gen_opts
+            .as_ref()
+            .and_then(|o| o.reference_image_path.as_deref()),
+        end_frame_path: video_gen_opts
+            .as_ref()
+            .and_then(|o| o.end_frame_path.as_deref()),
+    };
+
     let backend = tool.effective_backend();
     let backend_kind = backend.kind();
     let exec_result = match backend {
@@ -696,7 +852,7 @@ async fn run_media_job_worker(
                 &tool.id,
                 &cfg,
                 &params,
-                input_media_path.as_deref(),
+                resolved_paths,
                 &secret_store,
                 &mut redactions,
             )
@@ -780,12 +936,19 @@ enum ImportCommitOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolvedMediaPaths<'a> {
+    input_media_path: Option<&'a Path>,
+    reference_image_path: Option<&'a Path>,
+    end_frame_path: Option<&'a Path>,
+}
+
 async fn execute_subprocess_job(
     ctx: &MediaJobRunContext,
     tool_id: &str,
     cfg: &SubprocessBackendConfig,
     params: &BTreeMap<String, Value>,
-    input_media_path: Option<&Path>,
+    resolved_paths: ResolvedMediaPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
@@ -803,7 +966,7 @@ async fn execute_subprocess_job(
     let argv = render_general_subprocess_argv(
         &cfg.args_template,
         params,
-        input_media_path,
+        resolved_paths,
         artifact_guard.path(),
     )?;
 
@@ -1987,12 +2150,18 @@ fn push_bounded_argv_chunk(
 fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
-    input_media_path: Option<&Path>,
+    resolved_paths: ResolvedMediaPaths<'_>,
     output_path: &Path,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
-    if let Some(inp) = input_media_path {
+    if let Some(inp) = resolved_paths.input_media_path {
         validate_no_traversal(inp)?;
+    }
+    if let Some(ref_img) = resolved_paths.reference_image_path {
+        validate_no_traversal(ref_img)?;
+    }
+    if let Some(end_img) = resolved_paths.end_frame_path {
+        validate_no_traversal(end_img)?;
     }
 
     let output_prefix = output_path.with_extension("");
@@ -2028,9 +2197,11 @@ fn render_general_subprocess_argv(
             continue;
         }
         if entry == "{input_path}" || entry == "{media_path}" {
-            let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
-                reason: "tool args_template requires {input_path} but no media_id was provided",
-            })?;
+            let inp = resolved_paths
+                .input_media_path
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "tool args_template requires {input_path} but no media_id was provided",
+                })?;
             let mut arg = OsString::new();
             push_bounded_argv_chunk(
                 &mut arg,
@@ -2038,6 +2209,32 @@ fn render_general_subprocess_argv(
                 &mut arg_budget,
                 &mut total_budget,
             )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{reference_image_path}" {
+            let mut arg = OsString::new();
+            if let Some(ref_img) = resolved_paths.reference_image_path {
+                push_bounded_argv_chunk(
+                    &mut arg,
+                    ref_img.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?;
+            }
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{end_frame_path}" {
+            let mut arg = OsString::new();
+            if let Some(end_img) = resolved_paths.end_frame_path {
+                push_bounded_argv_chunk(
+                    &mut arg,
+                    end_img.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?;
+            }
             rendered.push(arg);
             continue;
         }
@@ -2080,15 +2277,37 @@ fn render_general_subprocess_argv(
                     &mut total_budget,
                 )?,
                 "input_path" | "media_path" => {
-                    let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
-                        reason: "tool args_template requires {input_path} but no media_id was provided",
-                    })?;
+                    let inp = resolved_paths.input_media_path.ok_or(
+                        DaemonError::InvalidMediaToolRequest {
+                            reason: "tool args_template requires {input_path} but no media_id was provided",
+                        },
+                    )?;
                     push_bounded_argv_chunk(
                         &mut arg,
                         inp.as_os_str(),
                         &mut arg_budget,
                         &mut total_budget,
                     )?;
+                }
+                "reference_image_path" => {
+                    if let Some(ref_img) = resolved_paths.reference_image_path {
+                        push_bounded_argv_chunk(
+                            &mut arg,
+                            ref_img.as_os_str(),
+                            &mut arg_budget,
+                            &mut total_budget,
+                        )?;
+                    }
+                }
+                "end_frame_path" => {
+                    if let Some(end_img) = resolved_paths.end_frame_path {
+                        push_bounded_argv_chunk(
+                            &mut arg,
+                            end_img.as_os_str(),
+                            &mut arg_budget,
+                            &mut total_budget,
+                        )?;
+                    }
                 }
                 other => {
                     if let Some(val) = params.get(other) {
@@ -3666,7 +3885,12 @@ mod tests {
         let empty_params = BTreeMap::new();
         for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
             let tpl = vec![forbidden.to_string()];
-            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path);
+            let err = render_general_subprocess_argv(
+                &tpl,
+                &empty_params,
+                ResolvedMediaPaths::default(),
+                out_path,
+            );
             assert!(
                 matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
                 "subprocess argv render must reject `{forbidden}`, got {err:?}"
@@ -3677,7 +3901,12 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("p".to_string(), json!("X".repeat(2048)));
         let single_arg_amp = vec!["{p}".repeat(40)];
-        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, out_path);
+        let err_arg = render_general_subprocess_argv(
+            &single_arg_amp,
+            &params,
+            ResolvedMediaPaths::default(),
+            out_path,
+        );
         assert!(matches!(
             err_arg,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -3687,12 +3916,70 @@ mod tests {
         let mut params_total = BTreeMap::new();
         params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
         let multi_arg_amp = vec!["{chunk}".to_string(); 10];
-        let err_total =
-            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, out_path);
+        let err_total = render_general_subprocess_argv(
+            &multi_arg_amp,
+            &params_total,
+            ResolvedMediaPaths::default(),
+            out_path,
+        );
         assert!(matches!(
             err_total,
             Err(DaemonError::InvalidMediaToolRequest { .. })
         ));
+
+        // 4. Caller `params` can NEVER inject `{reference_image_path}` or `{end_frame_path}`:
+        //    only host-resolved `ResolvedMediaPaths` are substituted.
+        let mut malicious_params = BTreeMap::new();
+        malicious_params.insert(
+            "reference_image_path".to_string(),
+            json!("../../../other-project/assets/secret.png"),
+        );
+        malicious_params.insert("end_frame_path".to_string(), json!("/etc/passwd"));
+        let ref_tpl = vec![
+            "--ref".to_string(),
+            "{reference_image_path}".to_string(),
+            "--end".to_string(),
+            "{end_frame_path}".to_string(),
+            "--inline".to_string(),
+            "a={reference_image_path};b={end_frame_path}".to_string(),
+        ];
+        let rendered_no_host = render_general_subprocess_argv(
+            &ref_tpl,
+            &malicious_params,
+            ResolvedMediaPaths::default(),
+            out_path,
+        )
+        .expect("render with empty host paths");
+        for arg in &rendered_no_host {
+            let s = arg.to_string_lossy();
+            assert!(!s.contains("secret.png"), "attacker ref path leaked: {s}");
+            assert!(!s.contains("/etc/passwd"), "attacker end path leaked: {s}");
+        }
+        assert_eq!(rendered_no_host[1], OsString::from(""));
+        assert_eq!(rendered_no_host[3], OsString::from(""));
+        assert_eq!(rendered_no_host[5], OsString::from("a=;b="));
+
+        // When host-resolved paths are provided, they are substituted instead of `params`.
+        let host_paths = ResolvedMediaPaths {
+            input_media_path: None,
+            reference_image_path: Some(Path::new("/safe/project/assets/ref.png")),
+            end_frame_path: Some(Path::new("/safe/project/assets/end.png")),
+        };
+        let rendered_host =
+            render_general_subprocess_argv(&ref_tpl, &malicious_params, host_paths, out_path)
+                .expect("render with host paths");
+        assert_eq!(
+            rendered_host[1],
+            OsString::from("/safe/project/assets/ref.png")
+        );
+        assert_eq!(
+            rendered_host[3],
+            OsString::from("/safe/project/assets/end.png")
+        );
+        assert_eq!(
+            rendered_host[5],
+            OsString::from("a=/safe/project/assets/ref.png;b=/safe/project/assets/end.png")
+        );
     }
 
     #[test]
@@ -3949,7 +4236,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generic_start_job_rejects_non_video_extension_for_video_gen_before_touching_assets() {
+    async fn generic_start_job_rejects_disallowed_extensions_and_path_injection_upfront() {
+        use std::sync::atomic::AtomicUsize;
+
         use axum::{Router, routing::get, routing::post};
         use zonda_plugin::{
             HttpResultSpec, HttpSubmitSpec, MEDIA_TOOL_MANIFEST_FILE_NAME,
@@ -3967,11 +4256,11 @@ mod tests {
         let proj = Project::new("VideoGen Ext Guard", "2026-12-21T00:00:00Z").expect("project");
         zonda_doc::save_project_dir(&project_dir, &proj).expect("save zonda.json");
 
-        // Serve a real valid MP4 fixture from a loopback HTTP endpoint while the manifest
-        // declares disallowed output_extension `html`.
+        // Mock HTTP server tracks whether any request ever reached the provider.
         let mp4_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/v1_bt709_quads.mp4");
         let mp4_bytes = Arc::new(fs::read(&mp4_fixture).expect("read valid mp4 fixture"));
+        let http_hits = Arc::new(AtomicUsize::new(0));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -3980,10 +4269,13 @@ mod tests {
         let mock_base = format!("http://{mock_addr}");
         let dl_url = format!("{mock_base}/artifact.html");
         let dl_bytes = Arc::clone(&mp4_bytes);
+        let hits_submit = Arc::clone(&http_hits);
+        let hits_dl = Arc::clone(&http_hits);
         let router = Router::new()
             .route(
                 "/submit",
                 post(move || {
+                    hits_submit.fetch_add(1, Ordering::SeqCst);
                     let url = dl_url.clone();
                     async move { axum::Json(serde_json::json!({ "url": url })) }
                 }),
@@ -3991,6 +4283,7 @@ mod tests {
             .route(
                 "/artifact.html",
                 get(move || {
+                    hits_dl.fetch_add(1, Ordering::SeqCst);
                     let bytes = Arc::clone(&dl_bytes);
                     async move { bytes.as_ref().clone() }
                 }),
@@ -3999,7 +4292,10 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let tool = MediaToolManifest {
+        let plugins_root = config_dir.join("plugins");
+
+        // 1. HttpAsync VideoGen tool with disallowed output_extension `html`.
+        let bad_html_tool = MediaToolManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
             id: "untrusted.video.html".to_string(),
             name: "Untrusted Video HTML".to_string(),
@@ -4031,13 +4327,87 @@ mod tests {
                 max_download_bytes: 4 * 1024 * 1024,
             })),
         };
-        let tool_dir = config_dir.join("plugins").join("untrusted-video-html");
-        fs::create_dir_all(&tool_dir).expect("mkdir plugin");
+        let html_dir = plugins_root.join("untrusted-video-html");
+        fs::create_dir_all(&html_dir).expect("mkdir plugin html");
         fs::write(
-            tool_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
-            serde_json::to_vec_pretty(&tool).expect("serialize manifest"),
+            html_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&bad_html_tool).expect("serialize html manifest"),
         )
-        .expect("write tool.json");
+        .expect("write html tool.json");
+
+        // 2. Subprocess VideoGen tool with `output_extension: None` (would fall back to `.bin`).
+        let no_ext_sub_tool = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "untrusted.video.sub-noext".to_string(),
+            name: "Untrusted Video Subprocess NoExt".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::Subprocess(SubprocessBackendConfig {
+                binary: "mock-video-cli".to_string(),
+                args_template: vec![
+                    "--ref".to_string(),
+                    "{reference_image_path}".to_string(),
+                    "--out".to_string(),
+                    "{output_path}".to_string(),
+                ],
+                env: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_output_bytes: 1024 * 1024,
+                output_extension: None,
+            })),
+        };
+        let sub_noext_dir = plugins_root.join("untrusted-video-sub-noext");
+        fs::create_dir_all(&sub_noext_dir).expect("mkdir plugin sub-noext");
+        fs::write(
+            sub_noext_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&no_ext_sub_tool).expect("serialize sub-noext manifest"),
+        )
+        .expect("write sub-noext tool.json");
+
+        // 3. Valid Subprocess VideoGen tool (with `mp4`) to test caller path injection & bounds.
+        let valid_sub_tool = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "valid.video.sub".to_string(),
+            name: "Valid Video Subprocess".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::Subprocess(SubprocessBackendConfig {
+                binary: "mock-video-cli".to_string(),
+                args_template: vec![
+                    "--ref".to_string(),
+                    "{reference_image_path}".to_string(),
+                    "--end".to_string(),
+                    "{end_frame_path}".to_string(),
+                    "--out".to_string(),
+                    "{output_path}".to_string(),
+                ],
+                env: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_output_bytes: 1024 * 1024,
+                output_extension: Some("mp4".to_string()),
+            })),
+        };
+        let valid_sub_dir = plugins_root.join("valid-video-sub");
+        fs::create_dir_all(&valid_sub_dir).expect("mkdir plugin valid-sub");
+        fs::write(
+            valid_sub_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&valid_sub_tool).expect("serialize valid-sub manifest"),
+        )
+        .expect("write valid-sub tool.json");
 
         let daemon = crate::server::start_daemon_with_http_policy(
             crate::server::DaemonConfig {
@@ -4051,47 +4421,95 @@ mod tests {
         .await
         .expect("start daemon");
         let client = crate::client::DaemonClient::from_discovery(daemon.discovery().clone());
+        let project_str = project_dir.to_string_lossy().into_owned();
+        let cfg_str = config_dir.to_string_lossy().into_owned();
 
-        let started = client
+        // A. `output_extension: "html"` must fail UPFRONT before making any HTTP call.
+        let html_err = client
             .start_media_job(&MediaJobStartRequest {
-                project_dir: project_dir.to_string_lossy().into_owned(),
+                project_dir: project_str.clone(),
                 tool_id: "untrusted.video.html".to_string(),
                 params: BTreeMap::from([(
                     "prompt".to_string(),
                     Value::String("coastal sunrise".to_string()),
                 )]),
                 media_id: None,
-                config_dir: Some(config_dir.to_string_lossy().into_owned()),
+                config_dir: Some(cfg_str.clone()),
             })
             .await
-            .expect("start generic media job");
+            .expect_err("disallowed output_extension must be rejected upfront");
+        assert!(
+            html_err.to_string().contains("output_extension"),
+            "unexpected error for html extension: {html_err}"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            0,
+            "rejected manifest must never send HTTP requests or secrets to provider"
+        );
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let final_state = loop {
-            let fetched = client
-                .get_media_job(&project_dir, started.job.job_id.as_str())
+        // B. Subprocess VideoGen with `output_extension: None` must fail UPFRONT.
+        let noext_err = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_str.clone(),
+                tool_id: "untrusted.video.sub-noext".to_string(),
+                params: BTreeMap::from([(
+                    "prompt".to_string(),
+                    Value::String("coastal sunrise".to_string()),
+                )]),
+                media_id: None,
+                config_dir: Some(cfg_str.clone()),
+            })
+            .await
+            .expect_err("subprocess video_gen missing output_extension must be rejected upfront");
+        assert!(
+            noext_err.to_string().contains("output_extension"),
+            "unexpected error for missing subprocess extension: {noext_err}"
+        );
+
+        // C. Caller-supplied `reference_image_path` / `end_frame_path` and out-of-bounds
+        //    `video_gen` params must all be rejected UPFRONT on generic `/v1/media-jobs/start`.
+        for bad_params in [
+            BTreeMap::from([(
+                "reference_image_path".to_string(),
+                Value::String("../../../other-project/assets/secret.png".to_string()),
+            )]),
+            BTreeMap::from([(
+                "end_frame_path".to_string(),
+                Value::String("/etc/passwd".to_string()),
+            )]),
+            BTreeMap::from([(
+                "duration_secs".to_string(),
+                Value::Number(999.into()),
+            )]),
+            BTreeMap::from([(
+                "aspect_ratio".to_string(),
+                Value::String("0:0".to_string()),
+            )]),
+            BTreeMap::from([(
+                "prompt".to_string(),
+                Value::String("a".repeat(MAX_VIDEO_GEN_PROMPT_BYTES + 1)),
+            )]),
+        ] {
+            let err = client
+                .start_media_job(&MediaJobStartRequest {
+                    project_dir: project_str.clone(),
+                    tool_id: "valid.video.sub".to_string(),
+                    params: bad_params.clone(),
+                    media_id: None,
+                    config_dir: Some(cfg_str.clone()),
+                })
                 .await
-                .expect("get media job");
-            if fetched.job.state.is_terminal() {
-                break fetched.job.state;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for job failure");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-
-        match final_state {
-            MediaJobState::Failed { reason } => {
-                assert!(
-                    reason.contains("mp4, mov, webm"),
-                    "expected disallowed extension error, got: {reason}"
-                );
-            }
-            other => panic!("expected MediaJobState::Failed, got {other:?}"),
+                .expect_err("malicious or out-of-bounds generic start_job params must fail");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected structured error for {bad_params:?}"
+            );
         }
 
         assert!(
             !project_dir.join("assets").exists(),
-            "rejected video_gen artifacts must never create or populate `<project>/assets/`"
+            "rejected generic start_job requests must never create `<project>/assets/`"
         );
 
         daemon.shutdown().await.expect("shutdown daemon");

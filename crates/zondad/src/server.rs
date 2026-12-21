@@ -2622,6 +2622,8 @@ pub(crate) async fn start_media_job_for_state(
             tool_id: req.tool_id.clone(),
         })?;
 
+    crate::media_job::validate_generic_start_request(&resolved.tool, req, state.http_policy)?;
+
     let input_media_path = {
         let mut session = session_lock.lock().await;
         state.reload_session_and_notify(&canonical_dir, &mut session)?;
