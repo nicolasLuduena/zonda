@@ -192,7 +192,7 @@ pub fn generate_bearer_token() -> Result<String, DaemonError> {
     Ok(encode_hex_lower(&bytes))
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {

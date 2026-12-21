@@ -13,6 +13,7 @@ pub mod bounds;
 pub mod client;
 pub mod context;
 pub mod error;
+pub mod external_mcp;
 pub mod host;
 pub mod managed;
 pub mod permission;
@@ -20,6 +21,11 @@ pub mod profile;
 pub mod protocol;
 pub mod session_config;
 pub mod store;
+
+pub use zonda_proto::{
+    InpaintApplyMode, InpaintBrushStroke, InpaintEditRequest, InpaintEditResult, InpaintMask,
+    InpaintMode, NormalizedMaskPoint, NormalizedMaskRect,
+};
 
 pub use attachment::{
     AttachmentBlockKind, AttachmentSourceKind, ChatAttachmentRecord, PromptContentBlock,
@@ -45,25 +51,35 @@ pub use context::{
     SessionContextInput, SessionContextLimits, validate_bcp47_locale,
 };
 pub use error::AcpError;
+pub use external_mcp::{
+    DEFAULT_MAX_EXTERNAL_MCP_FILE_BYTES, DEFAULT_MAX_EXTERNAL_MCP_JSON_DEPTH,
+    DEFAULT_MAX_EXTERNAL_MCP_SERVERS, EXTERNAL_MCP_FILE_NAME, EXTERNAL_MCP_SCHEMA_VERSION,
+    ExternalMcpLimits, ExternalMcpRegistry, ExternalMcpServer, REDACTED_VALUE,
+    RedactedExternalMcpServer, SecretRefKind, load_optional_user_secret_store,
+};
+pub use zonda_proto::{AudioSynthRequest, AudioSynthResult};
 pub use host::{
     AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
     ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
     CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InspectLayoutDiagnosticsRequest, InspectLayoutDiagnosticsResult,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
-    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
-    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
-    MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE,
-    MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS,
-    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
-    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
-    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImageGenPlacement,
+    ImageGenRequest, ImageGenResult, ImportMediaHostRequest, InspectLayoutDiagnosticsRequest,
+    InspectLayoutDiagnosticsResult, InstantiateCopyTemplateHostRequest, ListPluginsRequest,
+    MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION,
+    MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_AUDIO_SYNTH,
+    MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_PROJECT,
+    MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS,
+    MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
+    MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE, MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE,
+    MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
+    MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS,
+    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT, MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
+    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
+    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN, McpToolDescriptor,
     OpenProjectHostRequest, RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult,
     RenderFrameTarget, RestoreSnapshotHostRequest, SwitchProjectHostRequest,
     TranscribeMediaHostRequest, TurnSnapshotContext, ZONDA_MCP_SERVER_NAME, ZONDA_MCP_TOOL_NAMES,
@@ -71,7 +87,10 @@ pub use host::{
 };
 pub use zonda_proto::{
     CanvasEdge, LayoutDiagnostic, LayoutDiagnosticReport, MAX_LAYOUT_DIAGNOSTICS,
-    NormalizedZoneRect, SafeZoneBounds, SafeZoneKind,
+    MAX_VIDEO_GEN_ASPECT_RATIO_BYTES, MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES,
+    MIN_VIDEO_GEN_DURATION_SECS, MatteApplyMode, MatteForegroundHint, MatteSegmentRequest,
+    MatteSegmentResult, NormalizedZoneRect, SafeZoneBounds, SafeZoneKind, VideoGenRequest,
+    VideoGenResult,
 };
 pub use managed::{
     AGENT_INSTALL_TIMEOUT, AgentInstallError, ManagedAgentPackage, install_managed_agent,

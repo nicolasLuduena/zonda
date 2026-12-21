@@ -306,6 +306,15 @@ pub(crate) async fn delete_project_tool(
         });
     }
     if state
+        .media_jobs
+        .has_active_job_for_project(&canonical_target)
+    {
+        return Err(DaemonError::ProjectInUse {
+            project_dir: canonical_target.to_string_lossy().into_owned(),
+            reason: "project has an active media job".to_string(),
+        });
+    }
+    if state
         .security
         .has_active_mcp_token_for_project(&canonical_target)
     {
@@ -360,6 +369,9 @@ pub(crate) async fn delete_project_tool(
     state
         .exports
         .clear_terminal_exports_for_project(&canonical_target);
+    state
+        .media_jobs
+        .clear_terminal_jobs_for_project(&canonical_target);
     state
         .security
         .revoke_mcp_session_tokens_for_project(&canonical_target);

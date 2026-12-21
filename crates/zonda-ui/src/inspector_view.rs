@@ -1,6 +1,9 @@
 use rune::{El, Spring, Tx, col, el, row, text};
-use zonda_doc::{ColorRgba, CompositionKind, Layer, LayerKind, Page, Project, TextStyle, Transform2D};
-use zonda_proto::{Command, Transaction};
+use zonda_doc::{
+    ColorRgba, CompositionKind, GradientStop, Layer, LayerKind, LayerProperty, Page, Project,
+    ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, TextStyle, Transform2D, VariableValue,
+};
+use zonda_proto::{Command, MatteApplyMode, MatteSegmentRequest, ShapeStrokeUpdate, Transaction};
 
 use crate::canvas_transform::{StaticTextMeasurements, evaluate_single_text_layer_overflow};
 use crate::daemon::ReadOnlyMirror;
@@ -46,6 +49,123 @@ const STEP_SCALE_DELTA: f32 = 0.10;
 const STEP_ROT_DEG: f32 = 15.0;
 const STEP_OPACITY_DELTA: f32 = 0.10;
 const STEP_FONT_SIZE_PT: f32 = 4.0;
+const STEP_STROKE_WIDTH_PX: f32 = 1.0;
+const STEP_CORNER_RADIUS_PX: f32 = 4.0;
+
+/// Why the Inspector's "Remove Background" (`matte_segment`) action is currently unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveBackgroundDisabledReason {
+    NotImageLayer,
+    LayerLocked,
+    NoToolConfigured,
+    JobInProgress,
+}
+
+/// Pure UI state describing whether "Remove Background" is visible, enabled, and which Fluent hint
+/// key to render when disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveBackgroundActionState {
+    pub visible: bool,
+    pub enabled: bool,
+    pub disabled_reason: Option<RemoveBackgroundDisabledReason>,
+}
+
+impl RemoveBackgroundActionState {
+    /// Returns the Fluent `.ftl` hint key describing why the action is disabled, if applicable.
+    pub const fn hint_key(&self) -> Option<&'static str> {
+        match self.disabled_reason {
+            None | Some(RemoveBackgroundDisabledReason::NotImageLayer) => None,
+            Some(RemoveBackgroundDisabledReason::LayerLocked) => {
+                Some("inspector-layer-locked-hint")
+            }
+            Some(RemoveBackgroundDisabledReason::NoToolConfigured) => {
+                Some("matte-segment-setup-hint")
+            }
+            Some(RemoveBackgroundDisabledReason::JobInProgress) => {
+                Some("matte-segment-running-hint")
+            }
+        }
+    }
+}
+
+/// Evaluates availability of the Layer Inspector "Remove Background" trigger for `layer`.
+pub fn evaluate_remove_background_action(
+    layer: &Layer,
+    has_matte_segment_tool: bool,
+    has_active_matte_job: bool,
+) -> RemoveBackgroundActionState {
+    match &layer.content {
+        LayerKind::Image { media_id: _ } => {}
+        LayerKind::Text {
+            text: _,
+            style: _,
+            language: _,
+        }
+        | LayerKind::Shape(_) => {
+            return RemoveBackgroundActionState {
+                visible: false,
+                enabled: false,
+                disabled_reason: Some(RemoveBackgroundDisabledReason::NotImageLayer),
+            };
+        }
+    }
+    if layer.locked {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: Some(RemoveBackgroundDisabledReason::LayerLocked),
+        };
+    }
+    if !has_matte_segment_tool {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: Some(RemoveBackgroundDisabledReason::NoToolConfigured),
+        };
+    }
+    if has_active_matte_job {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: Some(RemoveBackgroundDisabledReason::JobInProgress),
+        };
+    }
+    RemoveBackgroundActionState {
+        visible: true,
+        enabled: true,
+        disabled_reason: None,
+    }
+}
+
+/// Builds a validated [`MatteSegmentRequest`] for an Image Layer from the Inspector.
+///
+/// Returns `None` for non-Image layers, when `apply_mode` is `ReplaceLayerAsset` on a locked layer,
+/// or if any identifier fails protocol validation.
+pub fn build_inspector_matte_segment_request(
+    composition_id: &str,
+    page_id: &str,
+    layer: &Layer,
+    apply_mode: MatteApplyMode,
+    tool_id: Option<String>,
+) -> Option<MatteSegmentRequest> {
+    let LayerKind::Image { media_id } = &layer.content else {
+        return None;
+    };
+    if apply_mode == MatteApplyMode::ReplaceLayerAsset && layer.locked {
+        return None;
+    }
+    let req = MatteSegmentRequest {
+        asset_id: Some(media_id.clone()),
+        composition_id: Some(composition_id.to_string()),
+        page_id: Some(page_id.to_string()),
+        layer_id: Some(layer.id.clone()),
+        tool_id,
+        foreground_hint: None,
+        apply_mode,
+    };
+    req.validate().ok()?;
+    Some(req)
+}
 
 /// Builds a validated `Command::TransformLayer` transaction for a static page layer.
 pub fn build_inspector_transform_tx(
@@ -175,6 +295,86 @@ pub fn build_inspector_clip_opacity_tx(
     .ok()
 }
 
+/// Builds a validated `Command::UpdateShapeLayer` transaction updating a Shape layer's fill.
+pub fn build_inspector_shape_fill_tx(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    fill: ShapeFill,
+    tx_label: String,
+) -> Option<Transaction> {
+    if fill.validate().is_err() {
+        return None;
+    }
+    Transaction::single(
+        tx_label,
+        Command::UpdateShapeLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            geometry: None,
+            fill: Some(fill),
+            stroke: None,
+            corner_radius: None,
+        },
+    )
+    .ok()
+}
+
+/// Builds a validated `Command::UpdateShapeLayer` transaction updating or clearing a Shape stroke.
+pub fn build_inspector_shape_stroke_tx(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    stroke: ShapeStrokeUpdate,
+    tx_label: String,
+) -> Option<Transaction> {
+    if let ShapeStrokeUpdate::Set { stroke: ref s } = stroke
+        && s.validate().is_err()
+    {
+        return None;
+    }
+    Transaction::single(
+        tx_label,
+        Command::UpdateShapeLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            geometry: None,
+            fill: None,
+            stroke: Some(stroke),
+            corner_radius: None,
+        },
+    )
+    .ok()
+}
+
+/// Builds a validated `Command::UpdateShapeLayer` transaction updating a Rect's corner radius.
+pub fn build_inspector_shape_corner_radius_tx(
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    corner_radius: f32,
+    tx_label: String,
+) -> Option<Transaction> {
+    if !corner_radius.is_finite() || corner_radius < 0.0 {
+        return None;
+    }
+    Transaction::single(
+        tx_label,
+        Command::UpdateShapeLayer {
+            composition_id: composition_id.to_string(),
+            page_id: page_id.to_string(),
+            layer_id: layer_id.to_string(),
+            geometry: None,
+            fill: None,
+            stroke: None,
+            corner_radius: Some(corner_radius),
+        },
+    )
+    .ok()
+}
+
 fn normalize_rotation_deg(deg: f32) -> f32 {
     let mut r = deg % 360.0;
     if r > 180.0 {
@@ -299,6 +499,7 @@ fn view_layer_inspector(
     let (kind_label, kind_color) = match &layer.content {
         LayerKind::Image { .. } => (s.catalog.lookup("layers-kind-image"), t.status_ok),
         LayerKind::Text { .. } => (s.catalog.lookup("layers-kind-text"), t.accent_blush),
+        LayerKind::Shape(_) => (s.catalog.lookup("layers-kind-shape"), t.text_secondary),
     };
 
     let cid_vis = comp_id.to_string();
@@ -768,11 +969,559 @@ fn view_layer_inspector(
                     t,
                 ));
             }
+            let matte_state = evaluate_remove_background_action(
+                layer,
+                s.has_matte_segment_tool(),
+                s.has_active_matte_segment_job(),
+            );
+            if matte_state.visible {
+                let req_opt = build_inspector_matte_segment_request(
+                    comp_id,
+                    &page.id,
+                    layer,
+                    MatteApplyMode::ReplaceLayerAsset,
+                    None,
+                );
+                let remove_bg_btn = inspector_small_btn(
+                    "inspector-remove-background-btn",
+                    s.catalog.lookup("inspector-remove-background-button"),
+                    matte_state.enabled && req_opt.is_some(),
+                    t,
+                    move |s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        if let Some(req) = req_opt.clone() {
+                            s.trigger_start_matte_segment(req);
+                        }
+                    },
+                );
+                img_group = img_group.child(remove_bg_btn);
+                if matte_state.disabled_reason != Some(RemoveBackgroundDisabledReason::LayerLocked)
+                    && let Some(hint_key) = matte_state.hint_key()
+                {
+                    img_group = img_group.child(
+                        text(s.catalog.lookup(hint_key))
+                            .key("inspector-remove-background-hint")
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap()
+                            .font(DirectionCTheme::sans(11.0, 400.0))
+                            .color(t.text_muted),
+                    );
+                }
+            }
             panel = panel.child(img_group);
+        }
+        LayerKind::Shape(shape) => {
+            panel = panel.child(view_shape_inspector_group(
+                s, proj, comp_id, page, layer, shape, editable,
+            ));
         }
     }
 
     panel
+}
+
+fn shape_swatch_palette() -> [(&'static str, ColorRgba); 5] {
+    [
+        ("amber", ColorRgba::from_u8(231, 164, 59, 255)),
+        ("coral", ColorRgba::from_u8(216, 100, 120, 255)),
+        ("teal", ColorRgba::from_u8(140, 184, 197, 255)),
+        ("cobalt", ColorRgba::from_u8(59, 130, 246, 255)),
+        ("ink", ColorRgba::from_u8(245, 245, 250, 255)),
+    ]
+}
+
+fn format_stroke_width_px(width: f32) -> String {
+    if !width.is_finite() {
+        return "1 px".to_string();
+    }
+    if width < 1.0 || (width - width.round()).abs() > 0.05 {
+        format!("{width:.1} px")
+    } else {
+        format!("{width:.0} px")
+    }
+}
+
+fn decrement_stroke_width_px(width: f32) -> f32 {
+    if width > STEP_STROKE_WIDTH_PX {
+        (width - STEP_STROKE_WIDTH_PX).max(0.5)
+    } else {
+        (width * 0.5).max(0.25).min(width)
+    }
+}
+
+fn next_shape_fill_cycle(current: &ShapeFill) -> ShapeFill {
+    match current {
+        ShapeFill::None => ShapeFill::Solid(ColorRgba::from_u8(231, 164, 59, 255)),
+        ShapeFill::Solid(c) => ShapeFill::LinearGradient {
+            angle_deg: 0.0,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: *c,
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: ColorRgba::from_u8(216, 100, 120, 255),
+                },
+            ],
+        },
+        ShapeFill::LinearGradient {
+            angle_deg: _,
+            stops: _,
+        } => ShapeFill::None,
+    }
+}
+
+fn resolve_shape_bound_variable(
+    proj: &Project,
+    comp_id: &str,
+    page_id: &str,
+    layer_id: &str,
+    property: LayerProperty,
+) -> Option<(String, Option<ColorRgba>)> {
+    let binding = proj.variable_bindings.iter().find(|b| {
+        b.composition_id == comp_id
+            && b.page_id == page_id
+            && b.layer_id == layer_id
+            && b.property == property
+    })?;
+    let color = proj
+        .variables
+        .get(&binding.variable_id)
+        .and_then(|v| match &v.value {
+            VariableValue::Color(c) => Some(*c),
+            VariableValue::String(_) | VariableValue::Scalar(_) | VariableValue::Font(_) => None,
+        });
+    Some((binding.variable_id.as_str().to_string(), color))
+}
+
+fn view_shape_inspector_group(
+    s: &ShellState,
+    proj: &Project,
+    comp_id: &str,
+    page: &Page,
+    layer: &Layer,
+    shape: &ShapeLayer,
+    editable: bool,
+) -> El {
+    let t = s.theme;
+
+    let (geom_name, geom_dims) = match &shape.geometry {
+        ShapeGeometry::Rect {
+            width,
+            height,
+            corner_radius: _,
+        } => (
+            s.catalog.lookup("inspector-shape-geom-rect"),
+            format!("{width:.0} × {height:.0} px"),
+        ),
+        ShapeGeometry::Ellipse { width, height } => (
+            s.catalog.lookup("inspector-shape-geom-ellipse"),
+            format!("{width:.0} × {height:.0} px"),
+        ),
+        ShapeGeometry::Line { x2, y2 } => {
+            let len = x2.hypot(*y2);
+            (
+                s.catalog.lookup("inspector-shape-geom-line"),
+                format!("{len:.0} px"),
+            )
+        }
+    };
+
+    let mut shape_group = col()
+        .key("inspector-shape-group")
+        .w_full()
+        .min_w(0.0)
+        .pt(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .gap(6.0)
+        .child(section_heading(
+            s.catalog.lookup("inspector-shape-heading"),
+            t,
+        ))
+        .child(kv_row(
+            s.catalog.lookup("inspector-shape-geometry-label"),
+            format!("{geom_name} · {geom_dims}"),
+            true,
+            t,
+        ));
+
+    // Fill readout + mode button + curated color swatches & gradient angle stepper (closed shapes).
+    let is_line = matches!(shape.geometry, ShapeGeometry::Line { x2: _, y2: _ });
+    if !is_line {
+        let (fill_mode_label, fill_hex, fill_swatch_a, fill_swatch_b) = match &shape.fill {
+            ShapeFill::None => (
+                s.catalog.lookup("inspector-shape-fill-none"),
+                None,
+                None,
+                None,
+            ),
+            ShapeFill::Solid(c) => (
+                s.catalog.lookup("inspector-shape-fill-solid"),
+                Some(format_hex_rgba(*c)),
+                Some(doc_color_to_rune(*c)),
+                None,
+            ),
+            ShapeFill::LinearGradient {
+                angle_deg: _,
+                stops,
+            } => {
+                let first = stops.first().map(|st| doc_color_to_rune(st.color));
+                let last = stops.last().map(|st| doc_color_to_rune(st.color));
+                (
+                    s.catalog.lookup("inspector-shape-fill-gradient"),
+                    None,
+                    first,
+                    last,
+                )
+            }
+        };
+
+        let mut fill_value_row = row().min_w(0.0).items_center().gap(6.0);
+        if let Some(ca) = fill_swatch_a {
+            fill_value_row = fill_value_row.child(
+                el().size(12.0, 12.0)
+                    .fill(ca)
+                    .border(1.0, t.border_strong)
+                    .a11y_hidden(),
+            );
+        }
+        if let Some(cb) = fill_swatch_b {
+            fill_value_row = fill_value_row.child(
+                el().size(12.0, 12.0)
+                    .fill(cb)
+                    .border(1.0, t.border_strong)
+                    .a11y_hidden(),
+            );
+        }
+        if let Some(hex) = fill_hex {
+            fill_value_row = fill_value_row.child(
+                text(hex)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .color(t.text_primary),
+            );
+        }
+        let next_fill = next_shape_fill_cycle(&shape.fill);
+        let (cf, pf, lf) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        fill_value_row = fill_value_row.child(inspector_small_btn(
+            "inspector-shape-fill-cycle",
+            fill_mode_label,
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_shape_fill(
+                    cf.clone(),
+                    pf.clone(),
+                    lf.clone(),
+                    next_fill.clone(),
+                );
+            },
+        ));
+
+        shape_group = shape_group.child(
+            row()
+                .key("inspector-shape-fill-row")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(s.catalog.lookup("inspector-shape-fill-label"))
+                        .min_w(0.0)
+                        .truncate()
+                        .font(DirectionCTheme::sans(11.5, 400.0))
+                        .color(t.text_secondary),
+                )
+                .child(fill_value_row),
+        );
+
+        let fill_bound = resolve_shape_bound_variable(
+            proj,
+            comp_id,
+            &page.id,
+            &layer.id,
+            LayerProperty::ShapeFillColor,
+        );
+        if let Some((var_id, resolved_col)) = &fill_bound {
+            shape_group = shape_group.child(bound_variable_row(
+                "inspector-shape-fill-var-row",
+                s.catalog.lookup("inspector-shape-var-bound-label"),
+                var_id.clone(),
+                *resolved_col,
+                t,
+            ));
+        }
+
+        // Quick studio fill color swatches (updates Solid color or Gradient start stop).
+        // Disabled while a ShapeFillColor Variable binding overrides the fill color so clicking
+        // a swatch cannot emit a visually no-op undo entry.
+        let fill_swatches_enabled = editable && fill_bound.is_none();
+        let current_fill = shape.fill.clone();
+        let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        shape_group = shape_group.child(color_swatch_row(
+            "inspector-shape-fill-swatches",
+            "inspector-shape-fill-swatch",
+            fill_swatches_enabled,
+            t,
+            move |s, tx, swatch_color| {
+                let target_fill = match &current_fill {
+                    ShapeFill::LinearGradient { angle_deg, stops } => {
+                        let mut next_stops = stops.clone();
+                        if let Some(first) = next_stops.first_mut() {
+                            first.color = swatch_color;
+                        }
+                        ShapeFill::LinearGradient {
+                            angle_deg: *angle_deg,
+                            stops: next_stops,
+                        }
+                    }
+                    ShapeFill::None | ShapeFill::Solid(_) => ShapeFill::Solid(swatch_color),
+                };
+                tx.instant();
+                s.trigger_inspector_shape_fill(cs.clone(), ps.clone(), ls.clone(), target_fill);
+            },
+        ));
+
+        if let ShapeFill::LinearGradient { angle_deg, stops } = &shape.fill {
+            let dec_angle = (*angle_deg - 45.0).rem_euclid(360.0);
+            let inc_angle = (*angle_deg + 45.0).rem_euclid(360.0);
+            let dec_fill = ShapeFill::LinearGradient {
+                angle_deg: dec_angle,
+                stops: stops.clone(),
+            };
+            let inc_fill = ShapeFill::LinearGradient {
+                angle_deg: inc_angle,
+                stops: stops.clone(),
+            };
+            let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+            shape_group = shape_group.child(stepper_row(
+                "inspector-shape-gradient-angle",
+                s.catalog.lookup("inspector-shape-gradient-angle-label"),
+                format!("{angle_deg:.0}°"),
+                editable,
+                t,
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_shape_fill(
+                        c1.clone(),
+                        p1.clone(),
+                        l1.clone(),
+                        dec_fill.clone(),
+                    );
+                },
+                move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_inspector_shape_fill(
+                        c2.clone(),
+                        p2.clone(),
+                        l2.clone(),
+                        inc_fill.clone(),
+                    );
+                },
+            ));
+        }
+    }
+
+    // Stroke readout + toggle + color swatches + width stepper.
+    let (stroke_btn_label, next_stroke_toggle, stroke_swatch) = match &shape.stroke {
+        Some(st) => (
+            s.catalog.lookup("inspector-shape-stroke-clear"),
+            ShapeStrokeUpdate::Clear,
+            Some((doc_color_to_rune(st.color), format_hex_rgba(st.color))),
+        ),
+        None => (
+            s.catalog.lookup("inspector-shape-stroke-add"),
+            ShapeStrokeUpdate::Set {
+                stroke: ShapeStroke {
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    width: 2.0,
+                },
+            },
+            None,
+        ),
+    };
+    let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+    let mut stroke_right = row().min_w(0.0).items_center().gap(6.0);
+    if let Some((swatch_col, hex)) = stroke_swatch {
+        stroke_right = stroke_right
+            .child(
+                el().size(12.0, 12.0)
+                    .fill(swatch_col)
+                    .border(1.0, t.border_strong)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(hex)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .color(t.text_primary),
+            );
+    } else {
+        stroke_right = stroke_right.child(
+            text(s.catalog.lookup("inspector-shape-stroke-none"))
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        );
+    }
+    if !is_line || shape.stroke.is_none() {
+        stroke_right = stroke_right.child(inspector_small_btn(
+            "inspector-shape-stroke-toggle",
+            stroke_btn_label,
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_shape_stroke(
+                    cs.clone(),
+                    ps.clone(),
+                    ls.clone(),
+                    next_stroke_toggle.clone(),
+                );
+            },
+        ));
+    }
+
+    shape_group = shape_group.child(
+        row()
+            .key("inspector-shape-stroke-row")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(s.catalog.lookup("inspector-shape-stroke-label"))
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.5, 400.0))
+                    .color(t.text_secondary),
+            )
+            .child(stroke_right),
+    );
+
+    let stroke_bound = resolve_shape_bound_variable(
+        proj,
+        comp_id,
+        &page.id,
+        &layer.id,
+        LayerProperty::ShapeStrokeColor,
+    );
+    if let Some((var_id, resolved_col)) = &stroke_bound {
+        shape_group = shape_group.child(bound_variable_row(
+            "inspector-shape-stroke-var-row",
+            s.catalog.lookup("inspector-shape-var-bound-label"),
+            var_id.clone(),
+            *resolved_col,
+            t,
+        ));
+    }
+
+    if let Some(st) = &shape.stroke {
+        let stroke_swatches_enabled = editable && stroke_bound.is_none();
+        let stroke_width = st.width;
+        let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        shape_group = shape_group.child(color_swatch_row(
+            "inspector-shape-stroke-swatches",
+            "inspector-shape-stroke-swatch",
+            stroke_swatches_enabled,
+            t,
+            move |s, tx, swatch_color| {
+                tx.instant();
+                s.trigger_inspector_shape_stroke(
+                    cs.clone(),
+                    ps.clone(),
+                    ls.clone(),
+                    ShapeStrokeUpdate::Set {
+                        stroke: ShapeStroke {
+                            color: swatch_color,
+                            width: stroke_width,
+                        },
+                    },
+                );
+            },
+        ));
+
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let dec_stroke = ShapeStrokeUpdate::Set {
+            stroke: ShapeStroke {
+                color: st.color,
+                width: decrement_stroke_width_px(st.width),
+            },
+        };
+        let inc_stroke = ShapeStrokeUpdate::Set {
+            stroke: ShapeStroke {
+                color: st.color,
+                width: (st.width + STEP_STROKE_WIDTH_PX).min(zonda_doc::MAX_SHAPE_STROKE_WIDTH),
+            },
+        };
+        shape_group = shape_group.child(stepper_row(
+            "inspector-shape-stroke-width",
+            s.catalog.lookup("inspector-shape-stroke-width-label"),
+            format_stroke_width_px(st.width),
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_shape_stroke(
+                    c1.clone(),
+                    p1.clone(),
+                    l1.clone(),
+                    dec_stroke.clone(),
+                );
+            },
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_shape_stroke(
+                    c2.clone(),
+                    p2.clone(),
+                    l2.clone(),
+                    inc_stroke.clone(),
+                );
+            },
+        ));
+    }
+
+    // Corner radius stepper for Rect shapes.
+    if let ShapeGeometry::Rect {
+        width,
+        height,
+        corner_radius,
+    } = &shape.geometry
+    {
+        let (width, height, corner_radius) = (*width, *height, *corner_radius);
+        let max_radius = (width.min(height) * 0.5).max(0.0);
+        let dec_r = (corner_radius - STEP_CORNER_RADIUS_PX).max(0.0);
+        let inc_r = (corner_radius + STEP_CORNER_RADIUS_PX).min(max_radius);
+        let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        shape_group = shape_group.child(stepper_row(
+            "inspector-shape-corner-radius",
+            s.catalog.lookup("inspector-shape-corner-radius-label"),
+            format!("{corner_radius:.0} px"),
+            editable,
+            t,
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_shape_corner_radius(c1.clone(), p1.clone(), l1.clone(), dec_r);
+            },
+            move |s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_inspector_shape_corner_radius(c2.clone(), p2.clone(), l2.clone(), inc_r);
+            },
+        ));
+    }
+
+    shape_group
 }
 
 fn view_selected_clip_inspector(s: &ShellState, proj: &Project) -> Option<El> {
@@ -1221,6 +1970,90 @@ where
     }
 }
 
+fn bound_variable_row(
+    key: &'static str,
+    bound_label: String,
+    var_id: String,
+    resolved_col: Option<ColorRgba>,
+    t: DirectionCTheme,
+) -> El {
+    let mut var_right = row().min_w(0.0).items_center().gap(6.0);
+    if let Some(col_rgba) = resolved_col {
+        var_right = var_right.child(
+            el().size(10.0, 10.0)
+                .fill(doc_color_to_rune(col_rgba))
+                .border(1.0, t.border_strong)
+                .a11y_hidden(),
+        );
+    }
+    var_right = var_right.child(
+        text(var_id)
+            .min_w(0.0)
+            .truncate()
+            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+            .color(t.text_secondary),
+    );
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(bound_label)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        )
+        .child(var_right)
+}
+
+fn color_swatch_row<F>(
+    row_key: &'static str,
+    swatch_key_prefix: &'static str,
+    enabled: bool,
+    t: DirectionCTheme,
+    on_pick: F,
+) -> El
+where
+    F: Fn(&mut ShellState, &mut Tx, ColorRgba) + Clone + 'static,
+{
+    let mut swatches = row()
+        .key(row_key)
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_end()
+        .gap(6.0);
+    for (swatch_name, swatch_color) in shape_swatch_palette() {
+        let mut swatch_el = el()
+            .key(format!("{swatch_key_prefix}-{swatch_name}"))
+            .role("button")
+            .label(format_hex_rgba(swatch_color))
+            .focusable(enabled)
+            .size(16.0, 16.0)
+            .fill(doc_color_to_rune(swatch_color))
+            .border(
+                1.0,
+                if enabled {
+                    t.border_strong
+                } else {
+                    t.border_subtle
+                },
+            );
+        if enabled {
+            let pick = on_pick.clone();
+            swatch_el = swatch_el.on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                pick(s, tx, swatch_color);
+            });
+        }
+        swatches = swatches.child(swatch_el);
+    }
+    swatches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,5 +2132,15 @@ mod tests {
             Some(Command::UpdateClip { opacity, .. }) => assert_eq!(*opacity, Some(0.0)),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn subpixel_stroke_width_formats_accurately_and_decrements_monotonically() {
+        assert_eq!(format_stroke_width_px(0.5), "0.5 px");
+        assert_eq!(format_stroke_width_px(2.5), "2.5 px");
+        assert_eq!(format_stroke_width_px(3.0), "3 px");
+        let dec = decrement_stroke_width_px(0.5);
+        assert!(dec > 0.0 && dec <= 0.5, "decrement must never increase sub-pixel width: {dec}");
+        assert!((decrement_stroke_width_px(3.0) - 2.0).abs() < 1e-6);
     }
 }

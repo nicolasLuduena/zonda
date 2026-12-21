@@ -49,6 +49,24 @@ pub enum DaemonError {
     #[error("invalid media tool request: {reason}")]
     InvalidMediaToolRequest { reason: &'static str },
 
+    #[error("invalid secret store request: {reason}")]
+    InvalidSecretRequest { reason: &'static str },
+
+    #[error("missing referenced secret `{reference}`")]
+    MissingSecretReference { reference: String },
+
+    #[error("media job `{job_id}` not found")]
+    MediaJobNotFound { job_id: String },
+
+    #[error("too many active media jobs (limit {limit})")]
+    TooManyActiveMediaJobs { limit: usize },
+
+    #[error("too many concurrent inpaint cache mask decodes in flight (limit {limit})")]
+    CacheMaskDecodeBusy { limit: usize },
+
+    #[error("media job was cancelled")]
+    MediaJobCancelled,
+
     #[error("invalid social copy guide request: {reason}")]
     InvalidCopyGuideRequest { reason: &'static str },
 

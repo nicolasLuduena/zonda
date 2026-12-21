@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,8 +12,8 @@ use rune::{
 };
 use rune_update::machine::View as UpdaterView;
 use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
-use zonda_doc::{EvaluatedScene, Page, TextStyle as DocTextStyle, Transform2D};
-use zonda_proto::TranscriptCutMode;
+use zonda_doc::{EvaluatedScene, Page, ShapeFill, TextStyle as DocTextStyle, Transform2D};
+use zonda_proto::{ShapeStrokeUpdate, TranscriptCutMode};
 use zonda_render::GuideOverlayConfig;
 use zonda_time::Ticks;
 
@@ -41,8 +41,8 @@ use crate::chat_view::{
     view_global_permission_banner,
 };
 use crate::copy_doc_editor::{
-    CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, is_copy_doc_save_shortcut,
-    resolve_active_deliverable_id, view_copy_doc_editor_pane,
+    CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, build_copy_doc_audio_synth_request,
+    is_copy_doc_save_shortcut, resolve_active_deliverable_id, view_copy_doc_editor_pane,
 };
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
@@ -61,13 +61,24 @@ use crate::export::{
     display_export_path, reveal_export_path_in_os, validate_reveal_export_path,
     view_export_drawer_with_overlays, view_export_trigger_button,
 };
+use crate::external_mcp::{
+    ExternalMcpDrawerState, ExternalMcpServerEntry, ExternalMcpTransport, ExternalMcpTransportKind,
+};
+use crate::external_mcp_view::{is_external_mcp_shortcut, view_external_mcp_drawer};
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::inpaint_mask::{
+    InpaintMaskOverlayError, InpaintMaskOverlayState, append_inpaint_mask_overlay_children,
+};
 use crate::inspector_view::{
     build_inspector_clip_opacity_tx, build_inspector_layer_opacity_tx,
-    build_inspector_text_font_size_tx, build_inspector_transform_tx, view_inspector_pane,
+    build_inspector_matte_segment_request, build_inspector_shape_corner_radius_tx,
+    build_inspector_shape_fill_tx, build_inspector_shape_stroke_tx,
+    build_inspector_text_font_size_tx,
+    build_inspector_transform_tx, view_inspector_pane,
 };
 use crate::layers::{
-    LayerReorderDirection, LayerTreeActionError, LayersPanelState,
+    LayerReorderDirection, LayerTreeActionError, LayersPanelState, QuickShapePreset,
+    build_insert_shape_layer_transaction, build_insert_timed_shape_transaction,
     build_reorder_layer_transaction, build_toggle_layer_lock_transaction,
     build_toggle_layer_visibility_transaction, localize_layer_tree_action_error,
 };
@@ -76,17 +87,23 @@ use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
+use crate::image_gen::{ImageGenDrawerState, view_image_gen_drawer_with_overlays};
 use crate::media::{SmartMediaPanelState, media_kind_label_key, validate_media_input_path};
 use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
-    PaletteAction, PaletteMatch, PaletteState, build_palette_items_with_snapshots,
-    format_shortcut_display,
+    PALETTE_CMD_REMOVE_BACKGROUND_ID, PaletteAction, PaletteMatch, PaletteState,
+    build_palette_items_for_workspace, format_shortcut_display,
 };
 use crate::palette_view::{PaletteHost, view_command_palette_overlay};
 use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
+use crate::providers::{
+    MediaJobsState, ProvidersDrawerState, view_media_jobs_top_indicator,
+    view_providers_drawer_with_overlays,
+};
+use crate::video_gen::{VideoGenDrawerState, view_video_gen_drawer_with_overlays};
 use crate::safe_zones::{
     ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
     view_safe_zone_indicator, view_safe_zone_toggle_button_with_overlays,
@@ -174,6 +191,7 @@ pub struct LaunchConfig {
     pub check_agents: bool,
     pub media_import_path: Option<PathBuf>,
     pub media_relink_path: Option<PathBuf>,
+    pub open_external_mcp: bool,
 }
 
 impl LaunchConfig {
@@ -322,6 +340,11 @@ impl LaunchConfig {
                         continue;
                     }
                 }
+                "--open-external-mcp" => {
+                    cfg.open_external_mcp = true;
+                    i += 1;
+                    continue;
+                }
                 _ => {}
             }
             i += 1;
@@ -368,6 +391,8 @@ pub(crate) struct ShellState {
     pending_select_copy_doc_id: Option<String>,
     pending_copy_notice: Option<PendingCopyNotice>,
     copy_doc_tx_in_flight: bool,
+    next_audio_synth_request_id: u64,
+    pub(crate) pending_audio_synth: Option<(u64, PathBuf)>,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
@@ -390,6 +415,31 @@ pub(crate) struct ShellState {
     pub(crate) time_travel_label_input: TextEdit,
     export_drawer: ExportDrawerState,
     export_starts_pending: usize,
+    pub(crate) external_mcp: ExternalMcpDrawerState,
+    pub(crate) external_mcp_name_input: TextEdit,
+    pub(crate) external_mcp_endpoint_input: TextEdit,
+    pub(crate) external_mcp_args_input: TextEdit,
+    pub(crate) external_mcp_secret_key_input: TextEdit,
+    pub(crate) external_mcp_secret_value_input: TextEdit,
+    pub(crate) providers_drawer: ProvidersDrawerState,
+    pub(crate) providers_key_edit: TextEdit,
+    pub(crate) providers_value_edit: TextEdit,
+    pub(crate) image_gen_drawer: ImageGenDrawerState,
+    pub(crate) media_tools_pending_projects: VecDeque<Option<PathBuf>>,
+    pub(crate) image_gen_prompt_edit: TextEdit,
+    pub(crate) image_gen_negative_edit: TextEdit,
+    pub(crate) video_gen_drawer: VideoGenDrawerState,
+    pub(crate) video_gen_prompt_edit: TextEdit,
+    pub(crate) video_gen_aspect_edit: TextEdit,
+    pub(crate) video_gen_duration_edit: TextEdit,
+    pub(crate) video_gen_seed_edit: TextEdit,
+    pub(crate) video_gen_ref_image_edit: TextEdit,
+    pub(crate) video_gen_end_frame_edit: TextEdit,
+    pub(crate) video_gen_track_edit: TextEdit,
+    pub(crate) media_jobs: MediaJobsState,
+    pub(crate) inpaint_mask: InpaintMaskOverlayState,
+    pub(crate) inpaint_prompt_edit: TextEdit,
+    matte_start_in_flight: bool,
     next_untitled_index: u32,
     error_banner: Option<String>,
     pub(crate) headless: bool,
@@ -616,6 +666,8 @@ impl ShellState {
             pending_select_copy_doc_id: None,
             pending_copy_notice: None,
             copy_doc_tx_in_flight: false,
+            next_audio_synth_request_id: 1,
+            pending_audio_synth: None,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
@@ -638,6 +690,31 @@ impl ShellState {
             time_travel_label_input: TextEdit::default(),
             export_drawer: ExportDrawerState::new(),
             export_starts_pending: 0,
+            external_mcp: ExternalMcpDrawerState::new(),
+            external_mcp_name_input: TextEdit::default(),
+            external_mcp_endpoint_input: TextEdit::default(),
+            external_mcp_args_input: TextEdit::default(),
+            external_mcp_secret_key_input: TextEdit::default(),
+            external_mcp_secret_value_input: TextEdit::default().secure(),
+            providers_drawer: ProvidersDrawerState::new(),
+            providers_key_edit: TextEdit::default(),
+            providers_value_edit: TextEdit::default().secure(),
+            image_gen_drawer: ImageGenDrawerState::new(),
+            media_tools_pending_projects: VecDeque::new(),
+            image_gen_prompt_edit: TextEdit::default(),
+            image_gen_negative_edit: TextEdit::default(),
+            video_gen_drawer: VideoGenDrawerState::new(),
+            video_gen_prompt_edit: TextEdit::default(),
+            video_gen_aspect_edit: TextEdit::default(),
+            video_gen_duration_edit: TextEdit::default(),
+            video_gen_seed_edit: TextEdit::default(),
+            video_gen_ref_image_edit: TextEdit::default(),
+            video_gen_end_frame_edit: TextEdit::default(),
+            video_gen_track_edit: TextEdit::default(),
+            media_jobs: MediaJobsState::new(),
+            inpaint_mask: InpaintMaskOverlayState::new(),
+            inpaint_prompt_edit: TextEdit::default(),
+            matte_start_in_flight: false,
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -716,6 +793,9 @@ impl ShellState {
         state.refresh_active_canvas();
         state.sync_copy_doc_editor(true);
         state.refresh_video_live_hud();
+        if config.open_external_mcp {
+            state.open_external_mcp_drawer();
+        }
         state
     }
 
@@ -902,6 +982,7 @@ impl ShellState {
                 self.pending_transcript_cut = None;
                 self.transcript_undo_pending = false;
                 self.copy_doc_tx_in_flight = false;
+                self.pending_audio_synth = None;
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -921,6 +1002,16 @@ impl ShellState {
                     self.pending_copy_notice = None;
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
+                    self.media_jobs.clear_for_project_switch();
+                    self.cancel_inpaint_mask_overlay();
+                    self.matte_start_in_flight = false;
+                    self.image_gen_drawer.clear_for_project_switch();
+                    self.image_gen_prompt_edit = TextEdit::default();
+                    self.image_gen_negative_edit = TextEdit::default();
+                    self.video_gen_drawer.clear_for_project_switch();
+                    self.video_gen_ref_image_edit = TextEdit::default();
+                    self.video_gen_end_frame_edit = TextEdit::default();
+                    self.video_gen_track_edit = TextEdit::default();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -959,8 +1050,28 @@ impl ShellState {
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
+                if self.external_mcp.is_open() {
+                    self.external_mcp.set_busy(true);
+                    self.bridge
+                        .send_async(BridgeCommand::FetchExternalMcpServers);
+                }
+                self.bridge.send_async(BridgeCommand::ListSecrets);
+                if self.active_mirror.is_some() {
+                    self.bridge.send_async(BridgeCommand::ListMediaJobs);
+                }
+                if new_dir.is_some() {
+                    self.request_media_tools_refresh();
+                }
             }
             BridgeEvent::Disconnected { reason } => {
+                self.image_gen_drawer.clear_for_project_switch();
+                self.image_gen_prompt_edit = TextEdit::default();
+                self.image_gen_negative_edit = TextEdit::default();
+                self.video_gen_drawer.clear_for_project_switch();
+                self.video_gen_ref_image_edit = TextEdit::default();
+                self.video_gen_end_frame_edit = TextEdit::default();
+                self.video_gen_track_edit = TextEdit::default();
+                self.media_tools_pending_projects.clear();
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 self.chat_pending_attachments.clear();
@@ -982,6 +1093,8 @@ impl ShellState {
                 self.skills_panel.reset_for_disconnect();
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                self.media_jobs.clear_for_project_switch();
+                self.matte_start_in_flight = false;
                 self.media_requests_in_flight = 0;
                 self.media_pending_import_path = None;
                 self.media_pending_relink_path = None;
@@ -991,7 +1104,10 @@ impl ShellState {
                 self.pending_select_copy_doc_id = None;
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
+                self.pending_audio_synth = None;
                 self.restore_in_flight = false;
+                self.external_mcp.set_busy(false);
+                self.external_mcp_secret_value_input = TextEdit::default().secure();
                 self.force_sync_copy_doc_draft_from_input();
             }
             BridgeEvent::ProjectsUpdated {
@@ -1041,6 +1157,27 @@ impl ShellState {
                 if project_changed {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
+                    self.media_jobs.clear_for_project_switch();
+                    self.cancel_inpaint_mask_overlay();
+                    self.matte_start_in_flight = false;
+                    self.image_gen_drawer.clear_for_project_switch();
+                    self.image_gen_prompt_edit = TextEdit::default();
+                    self.image_gen_negative_edit = TextEdit::default();
+                    self.video_gen_drawer.clear_for_project_switch();
+                    self.video_gen_ref_image_edit = TextEdit::default();
+                    self.video_gen_end_frame_edit = TextEdit::default();
+                    self.video_gen_track_edit = TextEdit::default();
+                    if self.active_mirror.is_some()
+                        && matches!(self.status, DaemonStatus::Connected { .. })
+                    {
+                        self.request_media_tools_refresh();
+                    }
+                    if (self.providers_drawer.is_open() || self.video_gen_drawer.is_open())
+                        && self.active_mirror.is_some()
+                        && matches!(self.status, DaemonStatus::Connected { .. })
+                    {
+                        self.bridge.send_async(BridgeCommand::ListMediaJobs);
+                    }
                     if self.export_drawer.is_open()
                         && let Some(mirror) = &self.active_mirror
                     {
@@ -1066,6 +1203,7 @@ impl ShellState {
                     self.pending_select_copy_doc_id = None;
                     self.pending_copy_notice = None;
                     self.copy_doc_tx_in_flight = false;
+                    self.pending_audio_synth = None;
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
@@ -1146,6 +1284,9 @@ impl ShellState {
                         .finish_reload_catalog(project_dir.as_deref(), None);
                 }
                 self.error_banner = None;
+                if matches!(self.status, DaemonStatus::Connected { .. }) {
+                    self.request_media_tools_refresh();
+                }
             }
             BridgeEvent::SkillsLoaded {
                 project_dir,
@@ -1400,6 +1541,177 @@ impl ShellState {
                         self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
                     }
                     self.export_drawer.upsert_job(job);
+                }
+                return;
+            }
+            BridgeEvent::SecretsLoaded { secrets } => {
+                self.providers_drawer.set_secrets(secrets);
+                return;
+            }
+            BridgeEvent::SecretSaved { key, secrets } => {
+                self.providers_drawer.set_secrets(secrets);
+                self.providers_drawer.set_error_message(None);
+                let mut args = FluentArgs::new();
+                args.set("key", key);
+                let notice = self
+                    .catalog
+                    .lookup_args("providers-key-saved-notice", &args);
+                self.providers_drawer.set_status_message(Some(notice));
+                return;
+            }
+            BridgeEvent::SecretDeleted {
+                key,
+                deleted: _,
+                secrets,
+            } => {
+                self.providers_drawer.set_secrets(secrets);
+                self.providers_drawer.set_error_message(None);
+                let mut args = FluentArgs::new();
+                args.set("key", key);
+                let notice = self
+                    .catalog
+                    .lookup_args("providers-key-deleted-notice", &args);
+                self.providers_drawer.set_status_message(Some(notice));
+                return;
+            }
+            BridgeEvent::MediaJobsLoaded { jobs } => {
+                if let Some(active_dir) = self.active_mirror.as_ref().map(|m| m.project_dir()) {
+                    let has_foreign = jobs.iter().any(|j| Path::new(&j.project_dir) != active_dir);
+                    if !has_foreign {
+                        self.media_jobs.replace_jobs(jobs);
+                    }
+                }
+                return;
+            }
+            BridgeEvent::MediaJobUpdated { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    if job.tool_kind == "matte_segment" {
+                        self.matte_start_in_flight = false;
+                    }
+                    self.media_jobs.upsert_job(job);
+                }
+                return;
+            }
+            BridgeEvent::AudioSynthCompleted {
+                mirror,
+                ws_live,
+                command_registry,
+                result,
+                request_id,
+            } => {
+                let is_active_project = self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| m.project_dir() == mirror.project_dir());
+                if !is_active_project {
+                    return;
+                }
+                let matches_pending = self.pending_audio_synth.as_ref().is_some_and(
+                    |(pending_id, pending_dir)| {
+                        request_id == Some(*pending_id)
+                            && pending_dir.as_path() == mirror.project_dir()
+                    },
+                );
+                let apply_ui_completion = request_id.is_none() || matches_pending;
+                if matches_pending {
+                    self.pending_audio_synth = None;
+                }
+                let should_update_mirror = self
+                    .active_mirror
+                    .as_ref()
+                    .is_none_or(|cur| mirror.revision() >= cur.revision());
+                if should_update_mirror {
+                    self.active_mirror = Some(mirror);
+                    self.ws_live = ws_live;
+                    self.command_registry = command_registry;
+                }
+                if apply_ui_completion {
+                    self.error_banner = None;
+                    self.copy_doc_editor.set_error_message(None);
+                    let mut args = FluentArgs::new();
+                    args.set("path", result.relative_path);
+                    let notice = self
+                        .catalog
+                        .lookup_args("audio-synth-completed-notice", &args);
+                    self.copy_doc_editor.set_status_notice(Some(notice));
+                }
+                self.bridge.send_async(BridgeCommand::ListMediaJobs);
+            }
+            BridgeEvent::AudioSynthFailed {
+                project_dir,
+                request_id,
+                reason,
+            } => {
+                let matches_pending = self.pending_audio_synth.as_ref().is_some_and(
+                    |(pending_id, pending_dir)| {
+                        *pending_id == request_id
+                            && pending_dir.as_path() == project_dir.as_path()
+                            && self
+                                .active_mirror
+                                .as_ref()
+                                .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                    },
+                );
+                if matches_pending {
+                    self.pending_audio_synth = None;
+                    let localized_reason = localize_client_error_reason(&self.catalog, &reason);
+                    let mut args = FluentArgs::new();
+                    args.set("reason", localized_reason);
+                    let msg = self.catalog.lookup_args("audio-synth-failed-notice", &args);
+                    self.copy_doc_editor.set_status_notice(None);
+                    self.copy_doc_editor.set_error_message(Some(msg.clone()));
+                    self.error_banner = Some(msg);
+                }
+                return;
+            }
+            BridgeEvent::MediaToolsLoaded { tools } => {
+                let current_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let is_stale = self
+                    .media_tools_pending_projects
+                    .pop_front()
+                    .is_some_and(|expected_dir| expected_dir != current_dir);
+                if !is_stale {
+                    self.image_gen_drawer.set_tools(tools);
+                    if self.palette.is_open() {
+                        self.refresh_palette_items();
+                    }
+                }
+                return;
+            }
+            BridgeEvent::ImageGenStarted { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    self.media_jobs.upsert_job(job);
+                    self.image_gen_drawer.set_error_message(None);
+                    let notice = self.catalog.lookup("image-gen-started-notice");
+                    self.image_gen_drawer.set_status_message(Some(notice));
+                }
+                return;
+            }
+            BridgeEvent::VideoGenStarted { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    let mut args = FluentArgs::new();
+                    args.set("jobId", job.job_id.clone());
+                    let notice = self
+                        .catalog
+                        .lookup_args("video-gen-started-notice", &args);
+                    self.video_gen_drawer.set_error_message(None);
+                    self.video_gen_drawer.set_status_message(Some(notice));
+                    self.media_jobs.upsert_job(job);
                 }
                 return;
             }
@@ -1705,6 +2017,39 @@ impl ShellState {
                 };
                 self.smart_media_panel.set_notice(Some(notice));
             }
+            BridgeEvent::ExternalMcpServersLoaded { servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+            }
+            BridgeEvent::ExternalMcpServerUpserted { server, servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", server.name);
+                let notice = self.catalog.lookup_args("external-mcp-notice-saved", &args);
+                self.external_mcp.set_notice(Some(notice));
+                self.clear_external_mcp_form_inputs();
+            }
+            BridgeEvent::ExternalMcpServerToggled { server, servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", server.name);
+                let notice = self
+                    .catalog
+                    .lookup_args("external-mcp-notice-toggled", &args);
+                self.external_mcp.set_notice(Some(notice));
+            }
+            BridgeEvent::ExternalMcpServerDeleted { deleted, servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", deleted);
+                let notice = self
+                    .catalog
+                    .lookup_args("external-mcp-notice-removed", &args);
+                self.external_mcp.set_notice(Some(notice));
+            }
             BridgeEvent::ActionError { kind, reason } => {
                 if kind == BridgeActionErrorKind::ExportJob {
                     self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
@@ -1799,6 +2144,19 @@ impl ShellState {
                         .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
                     return;
                 }
+                if kind == BridgeActionErrorKind::ListMediaTools {
+                    let current_dir = self
+                        .active_mirror
+                        .as_ref()
+                        .map(|m| m.project_dir().to_path_buf());
+                    let is_stale = self
+                        .media_tools_pending_projects
+                        .pop_front()
+                        .is_some_and(|expected_dir| expected_dir != current_dir);
+                    if is_stale {
+                        return;
+                    }
+                }
                 let key = match kind {
                     BridgeActionErrorKind::CreateProject => "switcher-create-failed",
                     BridgeActionErrorKind::OpenProject => "switcher-open-failed",
@@ -1822,10 +2180,40 @@ impl ShellState {
                     BridgeActionErrorKind::ImportMedia => "media-import-failed",
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
+                    BridgeActionErrorKind::ExternalMcp => "external-mcp-action-failed",
+                    BridgeActionErrorKind::Secrets => "providers-secrets-failed",
+                    BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools => {
+                        "media-jobs-action-failed"
+                    }
                 };
                 let msg = self.catalog.lookup_args(key, &args);
+                if matches!(kind, BridgeActionErrorKind::MediaJob) {
+                    self.matte_start_in_flight = false;
+                }
+                if kind == BridgeActionErrorKind::Secrets
+                    || (kind == BridgeActionErrorKind::MediaJob && self.providers_drawer.is_open())
+                {
+                    self.providers_drawer.set_status_message(None);
+                    self.providers_drawer.set_error_message(Some(msg.clone()));
+                }
+                if kind == BridgeActionErrorKind::MediaJob && self.video_gen_drawer.is_open() {
+                    self.video_gen_drawer.set_status_message(None);
+                    self.video_gen_drawer.set_error_message(Some(msg.clone()));
+                }
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools
+                ) && self.image_gen_drawer.is_open()
+                {
+                    self.image_gen_drawer.set_status_message(None);
+                    self.image_gen_drawer.set_error_message(Some(msg.clone()));
+                }
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
+                if kind == BridgeActionErrorKind::ExternalMcp {
+                    self.external_mcp.set_notice(None);
+                    self.external_mcp.set_error(Some(msg.clone()));
+                }
                 if matches!(
                     kind,
                     BridgeActionErrorKind::ImportMedia
@@ -1906,6 +2294,7 @@ impl ShellState {
             self.active_static_canvas = None;
             self.base_static_scene = None;
             self.canvas_manipulation.clear_selection();
+            self.cancel_inpaint_mask_overlay();
             self.pending_layer_preview = None;
             self.layout.selection_mut().selected_layer_id = None;
             self.video_playback = None;
@@ -1997,12 +2386,15 @@ impl ShellState {
             self.layers_panel
                 .reconcile_with_project(proj, self.selected_composition_id.as_deref());
             self.transcript_panel.reconcile_with_view(None, 0);
+            self.reconcile_inpaint_mask_overlay();
             self.refresh_active_safe_zone_preset();
             return;
         }
         self.active_static_canvas = None;
         self.base_static_scene = None;
         self.canvas_manipulation.clear_selection();
+        self.inpaint_mask.cancel();
+        self.inpaint_prompt_edit.clear();
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
 
@@ -2260,6 +2652,7 @@ impl ShellState {
         self.selected_timeline_clip = None;
         self.reset_canvas_viewport();
         self.canvas_manipulation.clear_selection();
+        self.cancel_inpaint_mask_overlay();
         self.pending_layer_preview = None;
         self.pending_select_copy_doc_id = None;
         self.pending_copy_notice = None;
@@ -2371,9 +2764,16 @@ impl ShellState {
     }
 
     pub(crate) fn select_layer_from_tree(&mut self, page_id: String, layer_id: String) {
+        if self.inpaint_mask.is_active()
+            && (self.inpaint_mask.target_page_id() != Some(page_id.as_str())
+                || self.inpaint_mask.target_layer_id() != Some(layer_id.as_str()))
+        {
+            self.cancel_inpaint_mask_overlay();
+        }
         if self.selected_page_id.as_deref() != Some(page_id.as_str()) {
             self.selected_page_id = Some(page_id);
             self.canvas_manipulation.clear_selection();
+            self.cancel_inpaint_mask_overlay();
             self.pending_layer_preview = None;
             self.layout.selection_mut().selected_layer_id = None;
             self.refresh_active_canvas();
@@ -2693,6 +3093,7 @@ impl ShellState {
     fn select_slide_page(&mut self, page_id: String) {
         self.selected_page_id = Some(page_id);
         self.canvas_manipulation.clear_selection();
+        self.cancel_inpaint_mask_overlay();
         self.pending_layer_preview = None;
         self.layout.selection_mut().selected_layer_id = None;
         self.reset_canvas_viewport();
@@ -2829,6 +3230,98 @@ impl ShellState {
         }
     }
 
+    pub(crate) fn trigger_inspector_shape_fill(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        fill: ShapeFill,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-shape-fill");
+        if let Some(tx) =
+            build_inspector_shape_fill_tx(&comp_id, &page_id, &layer_id, fill, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_inspector_shape_stroke(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        stroke: ShapeStrokeUpdate,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-shape-stroke");
+        if let Some(tx) =
+            build_inspector_shape_stroke_tx(&comp_id, &page_id, &layer_id, stroke, tx_label)
+        {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_inspector_shape_corner_radius(
+        &mut self,
+        comp_id: String,
+        page_id: String,
+        layer_id: String,
+        corner_radius: f32,
+    ) {
+        let tx_label = self.catalog.lookup("inspector-tx-shape-corner-radius");
+        if let Some(tx) = build_inspector_shape_corner_radius_tx(
+            &comp_id,
+            &page_id,
+            &layer_id,
+            corner_radius,
+            tx_label,
+        ) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+        }
+    }
+
+    pub(crate) fn trigger_insert_shape_layer(&mut self, preset: QuickShapePreset) {
+        let layer_name = self.catalog.lookup(preset.title_key());
+        let tx_label = self.catalog.lookup("layers-tx-insert-shape");
+        if let Some((project, active, page)) = self.active_static_page() {
+            let comp_id = active.composition_id.clone();
+            let page_id = page.id.clone();
+            match build_insert_shape_layer_transaction(
+                project, &comp_id, &page_id, preset, layer_name, tx_label,
+            ) {
+                Ok(tx) => {
+                    self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                }
+                Err(err) => {
+                    self.error_banner =
+                        Some(localize_layer_tree_action_error(&self.catalog, &err));
+                }
+            }
+            return;
+        }
+        let Some(comp_id) = self.active_composition_id() else {
+            return;
+        };
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let playhead = self.video_hud_cache.playhead.unwrap_or(Ticks::ZERO);
+        match build_insert_timed_shape_transaction(
+            mirror.project(),
+            &comp_id,
+            preset,
+            playhead,
+            layer_name,
+            tx_label,
+        ) {
+            Ok(tx) => {
+                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            }
+            Err(err) => {
+                self.error_banner = Some(localize_layer_tree_action_error(&self.catalog, &err));
+            }
+        }
+    }
+
     fn set_static_viewport_rect(&mut self, rect: [f32; 4]) -> bool {
         if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let changed = self
@@ -2907,6 +3400,10 @@ impl ShellState {
             let [sx, sy, _, _] = self.static_viewport_rect.unwrap_or([0.0, 0.0, d.w, d.h]);
             self.static_viewport_rect = Some([sx, sy, d.w, d.h]);
         }
+        if self.inpaint_mask.is_active() {
+            self.handle_inpaint_mask_drag(d);
+            return;
+        }
         match d.phase {
             Phase::Down => {
                 if self.pending_layer_preview.is_some() {
@@ -2968,6 +3465,132 @@ impl ShellState {
             }
             Phase::Up => {
                 self.finish_canvas_drag([d.dx, d.dy], d.cancelled());
+            }
+        }
+    }
+
+    pub(crate) fn enter_inpaint_mask_overlay(&mut self) {
+        let Some(sel_id) = self.selected_static_layer_id().map(str::to_string) else {
+            self.error_banner = Some(
+                self.catalog
+                    .lookup(InpaintMaskOverlayError::NoSelectedLayer.message_key()),
+            );
+            return;
+        };
+        let Some((proj, active, page)) = resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        ) else {
+            self.error_banner = Some(
+                self.catalog
+                    .lookup(InpaintMaskOverlayError::NoSelectedLayer.message_key()),
+            );
+            return;
+        };
+        let comp_id = active.composition_id.clone();
+        let page_id = page.id.clone();
+        match self
+            .inpaint_mask
+            .enter_for_selected_layer(proj, &comp_id, &page_id, &sel_id)
+        {
+            Ok(()) => {
+                self.inpaint_prompt_edit.clear();
+                self.error_banner = None;
+                let _ = self.canvas_manipulation.cancel_drag();
+            }
+            Err(err) => {
+                self.error_banner = Some(self.catalog.lookup(err.message_key()));
+            }
+        }
+    }
+
+    pub(crate) fn cancel_inpaint_mask_overlay(&mut self) {
+        self.inpaint_mask.cancel();
+        self.inpaint_prompt_edit.clear();
+    }
+
+    fn reconcile_inpaint_mask_overlay(&mut self) {
+        if !self.inpaint_mask.is_active() {
+            return;
+        }
+        let still_valid = resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        )
+        .is_some_and(|(_, active, page)| {
+            self.inpaint_mask.target_composition_id() == Some(active.composition_id.as_str())
+                && self.inpaint_mask.target_page_id() == Some(page.id.as_str())
+                && self.inpaint_mask.target_layer_id().is_some_and(|tid| {
+                    page.layers.iter().any(|l| {
+                        l.id == tid
+                            && l.visible
+                            && !l.locked
+                            && matches!(l.content, zonda_doc::LayerKind::Image { .. })
+                    })
+                })
+        });
+        if !still_valid {
+            self.cancel_inpaint_mask_overlay();
+        }
+    }
+
+    pub(crate) fn submit_inpaint_mask_edit(&mut self, use_prompt: bool) {
+        self.inpaint_mask
+            .set_prompt(self.inpaint_prompt_edit.text.clone());
+        let built = if use_prompt {
+            self.inpaint_mask.build_fill_request(None)
+        } else {
+            self.inpaint_mask.build_erase_request(None)
+        };
+        match built {
+            Ok(request) => {
+                self.cancel_inpaint_mask_overlay();
+                self.error_banner = None;
+                self.dispatch_bridge_command(BridgeCommand::StartInpaintEdit { request });
+            }
+            Err(err) => {
+                self.error_banner = Some(self.catalog.lookup(err.message_key()));
+            }
+        }
+    }
+
+    fn handle_inpaint_mask_drag(&mut self, d: &Drag) {
+        let Some(vp) = self.static_viewport_transform() else {
+            return;
+        };
+        let local_pt = match d.phase {
+            Phase::Down => [d.start_x, d.start_y],
+            Phase::Move | Phase::Up => [d.start_x + d.dx, d.start_y + d.dy],
+        };
+        let Some(canvas_pt) = vp.slot_local_to_canvas(local_pt) else {
+            return;
+        };
+        let uv = {
+            let Some((proj, active, page)) = resolve_active_static_page(
+                self.active_mirror.as_ref(),
+                self.active_static_canvas.as_ref(),
+                self.layout.selection().selected_deliverable_id.as_deref(),
+            ) else {
+                return;
+            };
+            self.inpaint_mask
+                .canvas_point_to_layer_uv(proj, &active.composition_id, &page.id, canvas_pt)
+        };
+        let Some(uv) = uv else {
+            return;
+        };
+        match d.phase {
+            Phase::Down => self.inpaint_mask.begin_drag(uv),
+            Phase::Move => self.inpaint_mask.update_drag(uv),
+            Phase::Up => {
+                if d.cancelled() {
+                    self.inpaint_mask.set_tool(self.inpaint_mask.tool());
+                } else {
+                    self.inpaint_mask.update_drag(uv);
+                    self.inpaint_mask.end_drag();
+                }
             }
         }
     }
@@ -3366,6 +3989,18 @@ impl ShellState {
         if self.time_travel.is_open() {
             self.time_travel.close();
         }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
         let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
@@ -3388,6 +4023,368 @@ impl ShellState {
         }
     }
 
+    pub(crate) fn open_providers_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
+        self.providers_drawer.set_status_message(None);
+        self.providers_drawer.set_error_message(None);
+        self.providers_drawer.open();
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.bridge.send_async(BridgeCommand::ListSecrets);
+            if self.active_mirror.is_some() {
+                self.bridge.send_async(BridgeCommand::ListMediaJobs);
+            }
+        }
+    }
+
+    pub(crate) fn close_providers_drawer(&mut self) {
+        self.providers_drawer.close();
+        self.providers_value_edit = TextEdit::default().secure();
+    }
+
+    pub(crate) fn toggle_providers_drawer(&mut self) {
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        } else {
+            self.open_providers_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_save_provider_secret(&mut self) {
+        self.providers_drawer
+            .set_key_input(self.providers_key_edit.text.clone());
+        self.providers_drawer
+            .set_value_input(self.providers_value_edit.text.clone());
+        self.providers_value_edit = TextEdit::default().secure();
+        match self.providers_drawer.take_pending_secret() {
+            Ok((key, value)) => {
+                self.providers_key_edit = TextEdit::default();
+                self.providers_drawer.set_error_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::SetSecret { key, value });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.providers_drawer.set_status_message(None);
+                self.providers_drawer.set_error_message(Some(msg));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_delete_provider_secret(&mut self, key: String) {
+        self.providers_drawer.set_error_message(None);
+        self.bridge.send_async(BridgeCommand::DeleteSecret { key });
+    }
+
+    pub(crate) fn trigger_cancel_media_job(&mut self, job_id: String) {
+        self.providers_drawer.set_error_message(None);
+        self.video_gen_drawer.set_error_message(None);
+        self.bridge
+            .send_async(BridgeCommand::CancelMediaJob { job_id });
+    }
+
+    pub(crate) fn has_matte_segment_tool(&self) -> bool {
+        self.command_registry.as_ref().is_some_and(|reg| {
+            reg.commands
+                .iter()
+                .any(|c| c.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && c.enabled)
+        })
+    }
+
+    pub(crate) fn has_active_matte_segment_job(&self) -> bool {
+        self.matte_start_in_flight
+            || self
+                .media_jobs
+                .active_jobs()
+                .iter()
+                .any(|job| job.tool_kind == "matte_segment")
+    }
+
+    pub(crate) fn trigger_start_matte_segment(&mut self, request: zonda_proto::MatteSegmentRequest) {
+        if self.has_active_matte_segment_job() {
+            self.error_banner = Some(self.catalog.lookup("matte-segment-running-hint"));
+            return;
+        }
+        self.error_banner = None;
+        self.matte_start_in_flight = true;
+        self.bridge
+            .send_async(BridgeCommand::StartMatteSegmentJob { request });
+    }
+
+    fn trigger_remove_background_for_selected_layer(&mut self) {
+        if !self.has_matte_segment_tool() {
+            self.error_banner = Some(self.catalog.lookup("matte-segment-setup-hint"));
+            return;
+        }
+        if self.has_active_matte_segment_job() {
+            self.error_banner = Some(self.catalog.lookup("matte-segment-running-hint"));
+            return;
+        }
+        let target_result = self.selected_static_layer_id().and_then(|sel_id| {
+            let (_, active, page) = self.active_static_page_ref()?;
+            let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+            if !matches!(layer.content, zonda_doc::LayerKind::Image { .. }) {
+                return None;
+            }
+            if layer.locked {
+                return Some(Err("inspector-layer-locked-hint"));
+            }
+            build_inspector_matte_segment_request(
+                &active.composition_id,
+                &page.id,
+                layer,
+                zonda_proto::MatteApplyMode::ReplaceLayerAsset,
+                None,
+            )
+            .map(Ok)
+        });
+        match target_result {
+            Some(Ok(request)) => self.trigger_start_matte_segment(request),
+            Some(Err(hint_key)) => {
+                self.error_banner = Some(self.catalog.lookup(hint_key));
+            }
+            None => {
+                self.error_banner = Some(self.catalog.lookup("matte-segment-select-image-hint"));
+            }
+        }
+    }
+
+    fn request_media_tools_refresh(&mut self) {
+        let project_dir = self
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
+        self.media_tools_pending_projects.push_back(project_dir);
+        self.bridge.send_async(BridgeCommand::ListMediaTools);
+    }
+
+    pub(crate) fn open_image_gen_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
+        self.image_gen_drawer.set_status_message(None);
+        self.image_gen_drawer.set_error_message(None);
+        self.image_gen_drawer.open();
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.request_media_tools_refresh();
+        }
+    }
+
+    pub(crate) fn close_image_gen_drawer(&mut self) {
+        self.image_gen_drawer.close();
+    }
+
+    pub(crate) fn toggle_image_gen_drawer(&mut self) {
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        } else {
+            self.open_image_gen_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_start_image_gen(&mut self) {
+        self.image_gen_drawer
+            .set_prompt_input(self.image_gen_prompt_edit.text.clone());
+        self.image_gen_drawer
+            .set_negative_prompt_input(self.image_gen_negative_edit.text.clone());
+
+        let active_placement = self.active_image_gen_placement();
+        match self.image_gen_drawer.build_request(active_placement) {
+            Ok(request) => {
+                self.image_gen_drawer.set_error_message(None);
+                self.image_gen_drawer.set_status_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::StartImageGen { request });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.image_gen_drawer.set_status_message(None);
+                self.image_gen_drawer.set_error_message(Some(msg));
+            }
+        }
+    }
+
+    fn active_image_gen_placement(&self) -> Option<zonda_proto::ImageGenPlacement> {
+        let mirror = self.active_mirror.as_ref()?;
+        let project = mirror.project();
+        let deliverable_id = self
+            .layout
+            .selection()
+            .selected_deliverable_id
+            .clone()
+            .or_else(|| project.deliverables.keys().next().cloned())?;
+        let deliv = project.deliverables.get(&deliverable_id)?;
+        let comp = project.compositions.get(&deliv.composition_id)?;
+        let zonda_doc::CompositionKind::Static { pages } = &comp.body else {
+            return None;
+        };
+        let page_index = self
+            .selected_page_id
+            .as_deref()
+            .and_then(|pid| pages.iter().position(|p| p.id == pid))
+            .unwrap_or(0);
+        Some(zonda_proto::ImageGenPlacement {
+            deliverable_id,
+            page_index,
+            layer_name: None,
+        })
+    }
+
+    pub(crate) fn has_configured_video_gen_trigger(&self) -> bool {
+        self.plugins_catalog
+            .as_ref()
+            .is_some_and(|cat| cat.has_custom_video_gen_tool)
+            || self.providers_drawer.has_secret("VIDEO_GEN_API_KEY")
+            || self
+                .media_jobs
+                .jobs()
+                .iter()
+                .any(|j| j.tool_kind == "video_gen")
+    }
+
+    pub(crate) fn open_video_gen_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
+        let mut resolved_timed: Option<(String, bool, Ticks)> = None;
+        if let Some(mirror) = self.active_mirror.as_ref() {
+            let project = mirror.project();
+            let sel_deliv = self.layout.selection().selected_deliverable_id.clone();
+            if let Some(did) = sel_deliv
+                && let Some(deliv) = project.deliverables.get(&did)
+                && let Some(comp) = project.compositions.get(&deliv.composition_id)
+                && matches!(comp.body, zonda_doc::CompositionKind::Timed { .. })
+            {
+                let playhead = self
+                    .video_playback
+                    .as_ref()
+                    .map(|video| video.playhead())
+                    .unwrap_or(Ticks::ZERO);
+                resolved_timed = Some((did, true, playhead));
+            } else if let Some((did, _)) = project.deliverables.iter().find(|(_, deliv)| {
+                project
+                    .compositions
+                    .get(&deliv.composition_id)
+                    .is_some_and(|comp| {
+                        matches!(comp.body, zonda_doc::CompositionKind::Timed { .. })
+                    })
+            }) {
+                resolved_timed = Some((did.clone(), false, Ticks::ZERO));
+            }
+        }
+        match resolved_timed {
+            Some((did, place_default, start_ticks)) => {
+                self.video_gen_drawer.set_deliverable_id(Some(did));
+                self.video_gen_drawer.set_place_on_timeline(place_default);
+                self.video_gen_drawer.set_timeline_start_ticks(start_ticks);
+            }
+            None => {
+                self.video_gen_drawer.set_deliverable_id(None);
+                self.video_gen_drawer.set_place_on_timeline(false);
+                self.video_gen_drawer.set_timeline_start_ticks(Ticks::ZERO);
+            }
+        }
+        self.video_gen_drawer.set_error_message(None);
+        self.video_gen_drawer.open();
+        if self.active_mirror.is_some() && matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.bridge.send_async(BridgeCommand::ListMediaJobs);
+        }
+    }
+
+    pub(crate) fn close_video_gen_drawer(&mut self) {
+        self.video_gen_drawer.close();
+    }
+
+    pub(crate) fn toggle_video_gen_drawer(&mut self) {
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        } else {
+            self.open_video_gen_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_start_video_gen(&mut self) {
+        self.video_gen_drawer
+            .set_prompt(self.video_gen_prompt_edit.text.clone());
+        self.video_gen_drawer
+            .set_aspect_ratio(self.video_gen_aspect_edit.text.clone());
+        self.video_gen_drawer
+            .set_duration_secs_input(self.video_gen_duration_edit.text.clone());
+        self.video_gen_drawer
+            .set_seed_input(self.video_gen_seed_edit.text.clone());
+        let opt_trimmed = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        self.video_gen_drawer
+            .set_reference_image_asset_id(opt_trimmed(&self.video_gen_ref_image_edit.text));
+        self.video_gen_drawer
+            .set_end_frame_asset_id(opt_trimmed(&self.video_gen_end_frame_edit.text));
+        self.video_gen_drawer
+            .set_track_id(opt_trimmed(&self.video_gen_track_edit.text));
+        match self.video_gen_drawer.build_request() {
+            Ok(request) => {
+                self.video_gen_drawer.set_error_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::StartVideoGen { request });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.video_gen_drawer.set_status_message(None);
+                self.video_gen_drawer.set_error_message(Some(msg));
+            }
+        }
+    }
     fn trigger_start_planned_exports(&mut self) {
         let Some(mirror) = &self.active_mirror else {
             return;
@@ -3451,13 +4448,22 @@ impl ShellState {
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        build_palette_items_with_snapshots(
+        let mut items = build_palette_items_for_workspace(
             &self.catalog,
             self.command_registry.as_ref(),
             &self.recent_projects,
             active_dir,
             self.time_travel.snapshots(),
-        )
+            self.image_gen_drawer.has_configured_tools(),
+        );
+        if !self.palette_input.text.trim().is_empty()
+            && !items
+                .iter()
+                .any(|item| item.action == PaletteAction::OpenExternalMcpSettings)
+        {
+            items.push(crate::palette::external_mcp_palette_item(&self.catalog));
+        }
+        items
     }
 
     fn refresh_palette_items(&mut self) {
@@ -3467,18 +4473,35 @@ impl ShellState {
 
     fn sync_palette_query(&mut self) -> bool {
         if self.palette.is_open() && self.palette_input.text != self.palette.query() {
+            let was_empty = self.palette.query().trim().is_empty();
+            let now_empty = self.palette_input.text.trim().is_empty();
+            if was_empty != now_empty {
+                self.refresh_palette_items();
+            }
             self.palette.set_query(&self.palette_input.text);
             return true;
         }
         false
     }
 
-    fn open_palette(&mut self, tx: &mut Tx) {
+    fn open_palette_state(&mut self) {
         if self.export_drawer.is_open() {
             self.close_export_drawer();
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3495,6 +4518,10 @@ impl ShellState {
         self.palette_input = TextEdit::default();
         let items = self.build_current_palette_items();
         self.palette.open(items);
+    }
+
+    fn open_palette(&mut self, tx: &mut Tx) {
+        self.open_palette_state();
         tx.focus(PALETTE_INPUT_KEY, false);
     }
 
@@ -3697,6 +4724,18 @@ impl ShellState {
         if self.export_drawer.is_open() {
             self.close_export_drawer();
         }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
         self.time_travel.open();
         self.time_travel.set_notice(None);
         self.time_travel.set_error(None);
@@ -3719,6 +4758,224 @@ impl ShellState {
         } else {
             self.open_time_travel_drawer(false, Some(tx));
         }
+    }
+
+    fn dispatch_external_mcp_command(&mut self, cmd: BridgeCommand) {
+        self.external_mcp.set_busy(true);
+        if self.headless {
+            if let Some(ev) = self.bridge.send_blocking(cmd, HEADLESS_ACTION_TIMEOUT) {
+                self.apply_bridge_event(ev);
+            } else {
+                self.external_mcp.set_busy(false);
+            }
+        } else {
+            self.bridge.send_async(cmd);
+        }
+    }
+
+    pub(crate) fn open_external_mcp_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
+        self.external_mcp.open();
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.dispatch_external_mcp_command(BridgeCommand::FetchExternalMcpServers);
+        }
+    }
+
+    pub(crate) fn close_external_mcp_drawer(&mut self) {
+        self.external_mcp.close();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+    }
+
+    pub(crate) fn toggle_external_mcp_drawer(&mut self) {
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        } else {
+            self.open_external_mcp_drawer();
+        }
+    }
+
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.palette.is_open() || self.has_open_drawer()
+    }
+
+    fn clear_external_mcp_form_inputs(&mut self) {
+        self.external_mcp_name_input = TextEdit::default();
+        self.external_mcp_endpoint_input = TextEdit::default();
+        self.external_mcp_args_input = TextEdit::default();
+        self.external_mcp_secret_key_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+        self.external_mcp.set_allow_insecure_loopback(false);
+    }
+
+    pub(crate) fn begin_edit_external_mcp_server(&mut self, entry: &ExternalMcpServerEntry) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.external_mcp
+            .set_allow_insecure_loopback(entry.allow_insecure_loopback);
+        self.external_mcp_name_input = TextEdit::default();
+        self.external_mcp_name_input.text = entry.name.clone();
+        self.external_mcp_endpoint_input = TextEdit::default();
+        self.external_mcp_args_input = TextEdit::default();
+        self.external_mcp_secret_key_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+
+        match &entry.transport {
+            ExternalMcpTransport::Http { url, headers } => {
+                self.external_mcp
+                    .set_transport_kind(ExternalMcpTransportKind::Http);
+                self.external_mcp_endpoint_input.text = url.clone();
+                if let Some(first_key) = headers.keys().next() {
+                    self.external_mcp_secret_key_input.text = first_key.clone();
+                }
+            }
+            ExternalMcpTransport::Stdio { command, args, env } => {
+                self.external_mcp
+                    .set_transport_kind(ExternalMcpTransportKind::Stdio);
+                self.external_mcp_endpoint_input.text = command.clone();
+                self.external_mcp_args_input.text = args.join(" ");
+                if let Some(first_key) = env.keys().next() {
+                    self.external_mcp_secret_key_input.text = first_key.clone();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn trigger_upsert_external_mcp_server(&mut self) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        let name = self.external_mcp_name_input.text.trim().to_string();
+        let endpoint = self.external_mcp_endpoint_input.text.trim().to_string();
+        let secret_key = self.external_mcp_secret_key_input.text.trim().to_string();
+        if !self.external_mcp_secret_value_input.text.is_empty() && secret_key.is_empty() {
+            self.external_mcp.set_notice(None);
+            self.external_mcp.set_error(Some(
+                self.catalog.lookup("external-mcp-err-secret-key-required"),
+            ));
+            return;
+        }
+
+        let existing_server = self
+            .external_mcp
+            .servers()
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&name));
+        let existing_key_on_same_transport = existing_server.is_some_and(|srv| {
+            match (self.external_mcp.transport_kind(), &srv.transport) {
+                (ExternalMcpTransportKind::Http, ExternalMcpTransport::Http { headers, .. }) => {
+                    headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(&secret_key))
+                }
+                (ExternalMcpTransportKind::Stdio, ExternalMcpTransport::Stdio { env, .. }) => {
+                    env.contains_key(&secret_key)
+                }
+                _ => false,
+            }
+        });
+        if !secret_key.is_empty()
+            && self.external_mcp_secret_value_input.text.is_empty()
+            && !existing_key_on_same_transport
+        {
+            self.external_mcp.set_notice(None);
+            self.external_mcp.set_error(Some(
+                self.catalog
+                    .lookup("external-mcp-err-secret-value-required"),
+            ));
+            return;
+        }
+
+        let existing_enabled = existing_server.is_none_or(|s| s.enabled);
+        let preserve_existing_secrets = existing_server.is_some();
+
+        let secret_value = std::mem::take(&mut self.external_mcp_secret_value_input.text);
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+
+        let transport = match self.external_mcp.transport_kind() {
+            ExternalMcpTransportKind::Http => {
+                let mut headers = std::collections::BTreeMap::new();
+                if !secret_key.is_empty() && !secret_value.is_empty() {
+                    headers.insert(secret_key, secret_value);
+                }
+                ExternalMcpTransport::Http {
+                    url: endpoint,
+                    headers,
+                }
+            }
+            ExternalMcpTransportKind::Stdio => {
+                let args: Vec<String> = self
+                    .external_mcp_args_input
+                    .text
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                let mut env = std::collections::BTreeMap::new();
+                if !secret_key.is_empty() && !secret_value.is_empty() {
+                    env.insert(secret_key, secret_value);
+                }
+                ExternalMcpTransport::Stdio {
+                    command: endpoint,
+                    args,
+                    env,
+                }
+            }
+        };
+
+        let server = ExternalMcpServerEntry {
+            name,
+            enabled: existing_enabled,
+            transport,
+            allow_insecure_loopback: self.external_mcp.allow_insecure_loopback(),
+        };
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.dispatch_external_mcp_command(BridgeCommand::UpsertExternalMcpServer {
+            server,
+            preserve_existing_secrets,
+        });
+    }
+
+    pub(crate) fn trigger_toggle_external_mcp_server(&mut self, name: String, enabled: bool) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.dispatch_external_mcp_command(BridgeCommand::ToggleExternalMcpServer {
+            name,
+            enabled,
+        });
+    }
+
+    pub(crate) fn trigger_delete_external_mcp_server(&mut self, name: String) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.dispatch_external_mcp_command(BridgeCommand::DeleteExternalMcpServer { name });
     }
 
     pub(crate) fn trigger_create_time_travel_checkpoint(&mut self) {
@@ -3984,6 +5241,59 @@ impl ShellState {
         self.trigger_redo_action();
     }
 
+    pub(crate) fn is_audio_synth_in_flight(&self) -> bool {
+        self.pending_audio_synth.is_some()
+    }
+
+    pub(crate) fn trigger_generate_voiceover(&mut self) {
+        if self.pending_audio_synth.is_some() {
+            return;
+        }
+        self.force_sync_copy_doc_draft_from_input();
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let project_dir = mirror.project_dir().to_path_buf();
+        let default_tool_id = self
+            .social_copy_catalog
+            .as_ref()
+            .and_then(|c| c.audio_synth_tool_ids().first())
+            .map(String::as_str);
+        let fallback_locale = self.catalog.active_locale().to_string();
+        match build_copy_doc_audio_synth_request(
+            mirror.project(),
+            &self.copy_doc_editor,
+            &fallback_locale,
+            default_tool_id,
+            None,
+            None,
+        ) {
+            Ok(request) => {
+                self.error_banner = None;
+                self.copy_doc_editor.set_error_message(None);
+                self.copy_doc_editor.set_status_notice(None);
+                let request_id = self.next_audio_synth_request_id;
+                self.next_audio_synth_request_id =
+                    self.next_audio_synth_request_id.wrapping_add(1).max(1);
+                self.pending_audio_synth = Some((request_id, project_dir.clone()));
+                self.bridge.send_async(BridgeCommand::AudioSynthTracked {
+                    project_dir,
+                    request_id,
+                    request,
+                });
+            }
+            Err(err_key) => {
+                let localized_reason = self.localize_copy_doc_error(&err_key);
+                let mut args = FluentArgs::new();
+                args.set("reason", localized_reason);
+                let msg = self.catalog.lookup_args("audio-synth-failed-notice", &args);
+                self.copy_doc_editor.set_status_notice(None);
+                self.copy_doc_editor.set_error_message(Some(msg.clone()));
+                self.error_banner = Some(msg);
+            }
+        }
+    }
+
     pub(crate) fn trigger_create_copy_doc(&mut self) {
         if self.copy_doc_tx_in_flight {
             return;
@@ -4063,10 +5373,17 @@ impl ShellState {
         });
     }
 
+    pub(crate) fn has_open_drawer(&self) -> bool {
+        self.time_travel.is_open()
+            || self.export_drawer.is_open()
+            || self.external_mcp.is_open()
+            || self.providers_drawer.is_open()
+            || self.image_gen_drawer.is_open()
+            || self.video_gen_drawer.is_open()
+    }
+
     pub(crate) fn handle_global_copy_doc_save_shortcut(&mut self, ev: &KeyEvent) -> bool {
-        if !self.palette.is_open()
-            && !self.time_travel.is_open()
-            && !self.export_drawer.is_open()
+        if !self.has_blocking_modal()
             && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
             && is_copy_doc_save_shortcut(ev)
         {
@@ -4092,7 +5409,12 @@ impl ShellState {
             self.toggle_export_drawer();
             return true;
         }
-        if is_copy_doc_save_shortcut(ev) {
+        if is_external_mcp_shortcut(ev) {
+            tx.instant();
+            self.toggle_external_mcp_drawer();
+            return true;
+        }
+        if !self.has_blocking_modal() && is_copy_doc_save_shortcut(ev) {
             tx.instant();
             self.trigger_save_copy_doc();
             return true;
@@ -4171,6 +5493,30 @@ impl ShellState {
                 if self.active_mirror.is_some() {
                     self.toggle_safe_zones();
                 }
+            }
+            PaletteAction::OpenExternalMcpSettings => {
+                self.open_external_mcp_drawer();
+            }
+            PaletteAction::InsertShape { preset } => {
+                self.trigger_insert_shape_layer(preset);
+            }
+            PaletteAction::OpenProviders => {
+                self.open_providers_drawer();
+            }
+            PaletteAction::OpenImageGen => {
+                self.open_image_gen_drawer();
+            }
+            PaletteAction::GenerateVideo => {
+                self.open_video_gen_drawer();
+            }
+            PaletteAction::RemoveBackground => {
+                self.trigger_remove_background_for_selected_layer();
+            }
+            PaletteAction::GenerateVoiceover => {
+                self.trigger_generate_voiceover();
+            }
+            PaletteAction::EnterInpaintMaskOverlay => {
+                self.enter_inpaint_mask_overlay();
             }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();
@@ -4286,75 +5632,195 @@ fn is_export_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("e")))
 }
 
+fn is_providers_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('k')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("k")))
+}
+
+fn is_image_gen_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('g')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("g")))
+}
+
+fn is_video_gen_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('v')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("v")))
+}
+
+fn is_inpaint_mask_overlay_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('m')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("m")))
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    handle_non_palette_key(s, ev, Some(tx))
+}
+
+fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut Tx>) -> bool {
+    macro_rules! instant_tx {
+        () => {
+            if let Some(t) = tx.as_deref_mut() {
+                t.instant();
+            }
+        };
+    }
+
+    // Close any open right-side drawer on Escape before background find/canvas controls.
+    if !s.palette.is_open() && matches!(&ev.key, Key::Escape) {
+        if s.external_mcp.is_open() {
+            instant_tx!();
+            s.close_external_mcp_drawer();
+            return true;
+        }
+        if s.video_gen_drawer.is_open() {
+            instant_tx!();
+            s.close_video_gen_drawer();
+            return true;
+        }
+        if s.image_gen_drawer.is_open() {
+            instant_tx!();
+            s.close_image_gen_drawer();
+            return true;
+        }
+        if s.providers_drawer.is_open() {
+            instant_tx!();
+            s.close_providers_drawer();
+            return true;
+        }
+        if s.export_drawer.is_open() {
+            instant_tx!();
+            s.close_export_drawer();
+            return true;
+        }
+        if s.time_travel.is_open() {
+            instant_tx!();
+            s.time_travel.close();
+            return true;
+        }
+    }
+    if !s.has_blocking_modal()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
-        tx.instant();
+        instant_tx!();
         s.transcript_close_find();
         return true;
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
         && !ev.mods.shift
         && (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
         && matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("f"))
     {
-        tx.instant();
+        instant_tx!();
         s.transcript_find_open = true;
         s.transcript_find_active_match = None;
         return true;
     }
     if !s.palette.is_open() && is_time_travel_shortcut(ev) && s.active_mirror.is_some() {
-        tx.instant();
-        s.toggle_time_travel_drawer(tx);
+        if let Some(t) = tx.as_deref_mut() {
+            t.instant();
+            s.toggle_time_travel_drawer(t);
+        } else if s.time_travel.is_open() {
+            s.time_travel.close();
+        } else {
+            s.open_time_travel_drawer(false, None);
+        }
         return true;
     }
-    if !s.palette.is_open() && s.time_travel.is_open() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.time_travel.close();
+    if !s.palette.is_open() && is_providers_shortcut(ev) {
+        instant_tx!();
+        s.toggle_providers_drawer();
         return true;
     }
-    if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.close_export_drawer();
+    if !s.palette.is_open() && is_image_gen_shortcut(ev) {
+        instant_tx!();
+        s.toggle_image_gen_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_video_gen_shortcut(ev) && s.active_mirror.is_some() {
+        instant_tx!();
+        s.toggle_video_gen_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_external_mcp_shortcut(ev) {
+        instant_tx!();
+        s.toggle_external_mcp_drawer();
         return true;
     }
     if !s.palette.is_open() && is_export_shortcut(ev) {
-        tx.instant();
+        instant_tx!();
         s.toggle_export_drawer();
         return true;
     }
-    if !s.palette.is_open() && s.canvas_manipulation.is_dragging() && matches!(&ev.key, Key::Escape)
+    if !s.palette.is_open()
+        && !s.has_open_drawer()
+        && s.inpaint_mask.is_active()
+        && matches!(&ev.key, Key::Escape)
     {
-        tx.instant();
+        instant_tx!();
+        s.cancel_inpaint_mask_overlay();
+        return true;
+    }
+    if !s.palette.is_open()
+        && !s.has_open_drawer()
+        && is_inpaint_mask_overlay_shortcut(ev)
+    {
+        instant_tx!();
+        if s.inpaint_mask.is_active() {
+            s.cancel_inpaint_mask_overlay();
+        } else {
+            s.enter_inpaint_mask_overlay();
+        }
+        return true;
+    }
+    if !s.palette.is_open()
+        && !s.has_open_drawer()
+        && s.canvas_manipulation.is_dragging()
+        && matches!(&ev.key, Key::Escape)
+    {
+        instant_tx!();
         let _ = s.canvas_manipulation.cancel_drag();
         s.restore_committed_canvas_scene();
         return true;
     }
-    if !s.palette.is_open() && s.dragging_splitter.is_some() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
+    if !s.palette.is_open()
+        && !s.has_open_drawer()
+        && s.dragging_splitter.is_some()
+        && matches!(&ev.key, Key::Escape)
+    {
+        instant_tx!();
         s.dragging_splitter = None;
         return true;
     }
     if s.handle_global_copy_doc_save_shortcut(ev) {
-        tx.instant();
+        instant_tx!();
         return true;
     }
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
-    if !s.palette.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -4363,7 +5829,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         };
         if s.is_daemon_command_enabled(command_id) {
-            tx.instant();
+            instant_tx!();
             match cmd {
                 BridgeCommand::Undo => s.trigger_undo_action(),
                 BridgeCommand::Redo => s.trigger_redo_action(),
@@ -4372,9 +5838,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && !s.chat_composer_ui.has_open_popover()
         && (s.active_static_canvas.is_some() || s.video_playback.is_some())
     {
@@ -4393,17 +5857,17 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             };
             match zoom_key {
                 Some('=' | '+') => {
-                    tx.instant();
+                    instant_tx!();
                     s.zoom_canvas_by(1.25);
                     return true;
                 }
                 Some('-' | '_') => {
-                    tx.instant();
+                    instant_tx!();
                     s.zoom_canvas_by(0.8);
                     return true;
                 }
                 Some('0') => {
-                    tx.instant();
+                    instant_tx!();
                     s.reset_canvas_viewport();
                     return true;
                 }
@@ -4420,15 +5884,13 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 _ => None,
             };
             if let Some([dx, dy]) = delta {
-                tx.instant();
+                instant_tx!();
                 s.pan_canvas_by(dx, dy);
                 return true;
             }
         }
     }
-    if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+    if !s.has_blocking_modal()
         && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd
@@ -4437,7 +5899,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.logo
         && matches!(&ev.key, Key::Text(text) if text == " ")
     {
-        tx.instant();
+        instant_tx!();
         s.toggle_video_playback();
         return true;
     }
@@ -5449,6 +6911,9 @@ fn view_top_bar(s: &ShellState) -> El {
         .gap(12.0);
     if let Some(updater_chip) = view_updater_chip(s) {
         right_group = right_group.child(updater_chip);
+    }
+    if let Some(media_jobs_chip) = view_media_jobs_top_indicator(s) {
+        right_group = right_group.child(media_jobs_chip);
     }
     let right_group = right_group
         .child(status_chip)
@@ -6540,7 +8005,19 @@ fn view_static_gpu_viewport(
         }
     }
 
-    if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
+    if s.inpaint_mask.is_active()
+        && let Some((proj, active_canvas, page)) = s.active_static_page()
+        && let Some(vp) = s.static_viewport_transform()
+    {
+        viewport_layer = append_inpaint_mask_overlay_children(
+            viewport_layer,
+            s,
+            proj,
+            &active_canvas.composition_id,
+            &page.id,
+            &vp,
+        );
+    } else if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
         && let Some((proj, _, page)) = s.active_static_page()
         && let Some(vp) = s.static_viewport_transform()
         && let Some(overlay) = compute_selected_layer_overlay_with_size(
@@ -7289,7 +8766,7 @@ fn view_video_transport_dock(
             )
     };
 
-    let edit_actions_row = row()
+    let mut edit_actions_row = row()
         .key("timeline-edit-actions")
         .w_full()
         .min_w(0.0)
@@ -7344,6 +8821,16 @@ fn view_video_transport_dock(
             true,
             ShellState::trigger_timeline_ripple_delete,
         ));
+    if s.has_configured_video_gen_trigger() {
+        edit_actions_row = edit_actions_row.child(make_edit_btn(
+            "btn-timeline-generate-video",
+            "video-gen-trigger-button",
+            "video-gen-trigger-button",
+            true,
+            false,
+            ShellState::open_video_gen_drawer,
+        ));
+    }
 
     let playhead_track = el()
         .key("video-playhead-track")
@@ -8064,6 +9551,22 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             },
         };
         let _ = view_export_drawer_with_overlays(&vm, cb, &s.kit, &mut overlays);
+    }
+
+    if s.external_mcp.is_open() {
+        let _ = view_external_mcp_drawer(s, &mut overlays);
+    }
+
+    if s.providers_drawer.is_open() {
+        view_providers_drawer_with_overlays(s, &s.kit, &mut overlays);
+    }
+
+    if s.image_gen_drawer.is_open() {
+        view_image_gen_drawer_with_overlays(s, &s.kit, &mut overlays);
+    }
+
+    if s.video_gen_drawer.is_open() {
+        view_video_gen_drawer_with_overlays(s, &s.kit, &mut overlays);
     }
 
     if s.palette.is_open() {
@@ -9789,5 +11292,1310 @@ mod tests {
             reason: "offline".to_string(),
         });
         assert!(!state.copy_doc_tx_in_flight);
+    }
+
+    #[test]
+    fn external_mcp_edit_preserves_existing_secrets_case_insensitive_enabled_and_loopback() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".to_string(), "[REDACTED]".to_string());
+        headers.insert("X-Team-Id".to_string(), "[REDACTED]".to_string());
+        let existing = ExternalMcpServerEntry {
+            name: "Figma".to_string(),
+            enabled: false,
+            transport: ExternalMcpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers,
+            },
+            allow_insecure_loopback: true,
+        };
+        state.external_mcp.open();
+        state.external_mcp.set_servers(vec![existing.clone()]);
+
+        // 1. Begin edit populates form inputs and loopback toggle, leaving secret value blank.
+        state.begin_edit_external_mcp_server(&existing);
+        assert_eq!(state.external_mcp_name_input.text, "Figma");
+        assert_eq!(
+            state.external_mcp_endpoint_input.text,
+            "https://mcp.figma.example/v1"
+        );
+        assert_eq!(state.external_mcp_secret_key_input.text, "Authorization");
+        assert!(state.external_mcp_secret_value_input.text.is_empty());
+        assert!(state.external_mcp.allow_insecure_loopback());
+
+        // 2. Submitting with lowercase name + updated URL + blank secret value preserves disabled
+        //    state, loopback toggle, and avoids sending an empty secret overwrite.
+        state.external_mcp_name_input.text = "figma".to_string();
+        state.external_mcp_endpoint_input.text = "http://127.0.0.1:9001/mcp".to_string();
+        state.trigger_upsert_external_mcp_server();
+
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            BridgeCommand::UpsertExternalMcpServer {
+                server,
+                preserve_existing_secrets,
+            } => {
+                assert!(*preserve_existing_secrets);
+                assert_eq!(server.name, "figma");
+                assert!(
+                    !server.enabled,
+                    "editing disabled server with different casing must preserve enabled=false"
+                );
+                assert!(server.allow_insecure_loopback);
+                match &server.transport {
+                    ExternalMcpTransport::Http { url, headers } => {
+                        assert_eq!(url, "http://127.0.0.1:9001/mcp");
+                        assert!(
+                            headers.is_empty(),
+                            "blank secret value on existing key must not send empty overwrite"
+                        );
+                    }
+                    other => panic!("expected Http transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected UpsertExternalMcpServer, got {other:?}"),
+        }
+        state.external_mcp.set_busy(false);
+
+        // 3. Changing key name on existing server with blank secret value is rejected.
+        state.external_mcp_secret_key_input.text = "X-New-Header".to_string();
+        state.external_mcp_secret_value_input.text.clear();
+        state.trigger_upsert_external_mcp_server();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.external_mcp.error(),
+            Some(
+                state
+                    .catalog
+                    .lookup("external-mcp-err-secret-value-required")
+                    .as_str()
+            )
+        );
+
+        // 4. Creating a brand-new server with non-empty key and blank value is rejected.
+        state.external_mcp_name_input.text = "NewServer".to_string();
+        state.external_mcp_secret_key_input.text = "Authorization".to_string();
+        state.external_mcp_secret_value_input.text.clear();
+        state.trigger_upsert_external_mcp_server();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.external_mcp.error(),
+            Some(
+                state
+                    .catalog
+                    .lookup("external-mcp-err-secret-value-required")
+                    .as_str()
+            )
+        );
+
+        // 5. Blank secret key with non-empty value shows error WITHOUT clearing secret value input.
+        state.external_mcp_secret_key_input.text.clear();
+        state.external_mcp_secret_value_input.text = "Bearer keep-me-typed".to_string();
+        state.trigger_upsert_external_mcp_server();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.external_mcp.error(),
+            Some(
+                state
+                    .catalog
+                    .lookup("external-mcp-err-secret-key-required")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            state.external_mcp_secret_value_input.text,
+            "Bearer keep-me-typed"
+        );
+
+        // 6. Toggling loopback off and supplying a key submits with preserve_existing_secrets=false
+        //    and clears the secret input after dispatch.
+        state.external_mcp.set_allow_insecure_loopback(false);
+        state.external_mcp_endpoint_input.text = "https://mcp.new.example/v1".to_string();
+        state.external_mcp_secret_key_input.text = "Authorization".to_string();
+        state.trigger_upsert_external_mcp_server();
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            BridgeCommand::UpsertExternalMcpServer {
+                server,
+                preserve_existing_secrets,
+            } => {
+                assert!(!*preserve_existing_secrets);
+                assert!(server.enabled);
+                assert!(!server.allow_insecure_loopback);
+                match &server.transport {
+                    ExternalMcpTransport::Http { headers, .. } => {
+                        assert_eq!(
+                            headers.get("Authorization").map(String::as_str),
+                            Some("Bearer keep-me-typed")
+                        );
+                    }
+                    other => panic!("expected Http transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected UpsertExternalMcpServer, got {other:?}"),
+        }
+        assert!(state.external_mcp_secret_value_input.text.is_empty());
+    }
+
+    #[test]
+    fn external_mcp_drawer_fetches_servers_on_initial_connect_and_reconnect() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // Disconnect first, then open drawer while disconnected.
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "booting".to_string(),
+        });
+        state.open_external_mcp_drawer();
+        assert!(state.external_mcp.is_open());
+        assert!(!state.external_mcp.is_busy());
+        assert!(rec.drain_commands().is_empty());
+
+        // Connecting while drawer is open must fetch External MCP servers.
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 12345,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.external_mcp.is_busy());
+        let cmds = rec.drain_commands();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, BridgeCommand::FetchExternalMcpServers)),
+            "expected FetchExternalMcpServers on Connected, got {cmds:?}"
+        );
+
+        // Loading completes busy state; disconnect + reconnect must fetch again.
+        state.apply_bridge_event(BridgeEvent::ExternalMcpServersLoaded {
+            servers: Vec::new(),
+        });
+        assert!(!state.external_mcp.is_busy());
+
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon restarted".to_string(),
+        });
+        assert!(state.external_mcp.is_open());
+        assert!(!state.external_mcp.is_busy());
+
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 43,
+            port: 12346,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.external_mcp.is_busy());
+        let reconnect_cmds = rec.drain_commands();
+        assert!(
+            reconnect_cmds
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::FetchExternalMcpServers)),
+            "expected FetchExternalMcpServers on reconnect, got {reconnect_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn drawers_and_palette_mutually_close_providers_drawer_and_clear_secret_edit() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // 1. Opening Export closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        state.providers_value_edit.text = "sk-unsent-secret-1".to_string();
+        assert!(state.providers_drawer.is_open());
+        state.open_export_drawer();
+        assert!(state.export_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 2. Opening Time Travel closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        assert!(!state.export_drawer.is_open());
+        state.providers_value_edit.text = "sk-unsent-secret-2".to_string();
+        state.open_time_travel_drawer(false, None);
+        assert!(state.time_travel.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 3. Opening Command Palette closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        assert!(!state.time_travel.is_open());
+        state.providers_value_edit.text = "sk-unsent-secret-3".to_string();
+        state.open_palette_state();
+        assert!(state.palette.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 4. Opening Providers drawer closes Command Palette.
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert!(!state.palette.is_open());
+    }
+
+    #[test]
+    fn video_gen_drawer_mutual_exclusion_and_project_switch_clearing() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // Opening Generate Video closes Export, Time Travel, Providers, Image Gen, and Command Palette.
+        state.open_export_drawer();
+        assert!(state.export_drawer.is_open());
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.export_drawer.is_open());
+
+        state.open_image_gen_drawer();
+        assert!(state.image_gen_drawer.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.image_gen_drawer.is_open());
+
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+
+        state.open_time_travel_drawer(false, None);
+        assert!(state.time_travel.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.time_travel.is_open());
+
+        state.open_palette_state();
+        assert!(state.palette.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.palette.is_open());
+
+        // Populate project-scoped fields before switching projects.
+        state.video_gen_drawer.set_tool_id(Some("custom.video".to_string()));
+        state.video_gen_drawer.set_deliverable_id(Some("deliv-old".to_string()));
+        state.video_gen_drawer.set_place_on_timeline(true);
+        state.video_gen_ref_image_edit.text = "media-ref".to_string();
+        state.video_gen_end_frame_edit.text = "media-end".to_string();
+        state.video_gen_track_edit.text = "track-v1".to_string();
+        let _ = rec.drain_commands();
+
+        let other_dir = PathBuf::from("/tmp/video-gen-switch-other");
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&other_dir, "Other")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+
+        assert_eq!(state.video_gen_drawer.tool_id(), None);
+        assert_eq!(state.video_gen_drawer.deliverable_id(), None);
+        assert!(!state.video_gen_drawer.place_on_timeline());
+        assert!(state.video_gen_ref_image_edit.text.is_empty());
+        assert!(state.video_gen_end_frame_edit.text.is_empty());
+        assert!(state.video_gen_track_edit.text.is_empty());
+
+        let cmds = rec.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, BridgeCommand::ListMediaJobs)),
+            "switching projects while video_gen_drawer is open must refresh media jobs"
+        );
+    }
+
+    #[test]
+    fn video_gen_trigger_visibility_and_list_secrets_on_connect() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // Default project with only built-in plugins and no saved secrets hides triggers.
+        assert!(!state.has_configured_video_gen_trigger());
+
+        // BridgeEvent::Connected dispatches ListSecrets so relaunched BYOK users see triggers.
+        let proj_dir = PathBuf::from("/tmp/video-gen-connect-proj");
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 9101,
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&proj_dir, "Connect Proj")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        let cmds = rec.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, BridgeCommand::ListSecrets)),
+            "BridgeEvent::Connected must fetch user secrets metadata asynchronously"
+        );
+
+        // Applying SecretsLoaded with VIDEO_GEN_API_KEY enables triggers without opening Providers.
+        state.apply_bridge_event(BridgeEvent::SecretsLoaded {
+            secrets: vec![crate::daemon::SecretMetadata {
+                key: "VIDEO_GEN_API_KEY".to_string(),
+                present: true,
+                masked_preview: crate::providers::MASKED_SECRET_DISPLAY.to_string(),
+                updated_at: "2026-12-21T00:00:00Z".to_string(),
+            }],
+        });
+        assert!(state.has_configured_video_gen_trigger());
+
+        // Clearing secrets hides triggers unless a custom non-built-in VideoGen tool is loaded.
+        state.apply_bridge_event(BridgeEvent::SecretsLoaded {
+            secrets: Vec::new(),
+        });
+        assert!(!state.has_configured_video_gen_trigger());
+
+        let custom_cat = BrandPresetsCatalog::from_plugins_json(&serde_json::json!({
+            "brand_kits": [],
+            "platform_presets": [],
+            "media_tools": [{
+                "source": "project_local",
+                "tool": { "kind": "video_gen" }
+            }],
+            "warnings": []
+        }))
+        .expect("parse custom catalog");
+        state.plugins_catalog = Some(custom_cat);
+        assert!(state.has_configured_video_gen_trigger());
+    }
+
+    #[test]
+    fn on_key_isolates_background_shortcuts_while_video_gen_or_providers_drawer_open() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.command_registry = Some(crate::daemon::CommandRegistryResponse {
+            schema_version: 1,
+            active_project: Some("/tmp/copy-doc-proj".to_string()),
+            commands: vec![crate::daemon::CommandDescriptor {
+                id: "edit.undo".to_string(),
+                title_key: "cmd-edit-undo".to_string(),
+                category_key: "cmd-category-edit".to_string(),
+                keywords: Vec::new(),
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: Vec::new(),
+            }],
+            projects: Vec::new(),
+        });
+        let initial_zoom = state.canvas_zoom;
+        let initial_pan = state.canvas_pan;
+
+        // Open transcript find + Copy Doc dirty draft behind Generate Video drawer.
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::Transcript;
+        state.transcript_find_open = true;
+        state.copy_doc_edit.text = "Dirty draft".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        state.open_video_gen_drawer();
+        let _ = rec.drain_commands();
+
+        let ctrl_mod = Mods {
+            ctrl: true,
+            cmd: true,
+            shift: false,
+            alt: false,
+            logo: false,
+        };
+        let alt_mod = Mods {
+            ctrl: false,
+            cmd: false,
+            shift: false,
+            alt: true,
+            logo: false,
+        };
+
+        // Mod+Z, Mod+F, Mod+=, Mod+-, Alt+Left, Space, Mod+S must all be blocked while drawer open.
+        for ev in [
+            KeyEvent {
+                key: Key::Text("z".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Text("f".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Text("=".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Text("-".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Left,
+                mods: alt_mod,
+            },
+            KeyEvent {
+                key: Key::Text(" ".to_string()),
+                mods: Mods::default(),
+            },
+        ] {
+            assert!(
+                !handle_non_palette_key(&mut state, &ev, None),
+                "background shortcut {ev:?} must not fire while video_gen_drawer is open"
+            );
+        }
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::CopyDoc;
+        let mod_s = KeyEvent {
+            key: Key::Text("s".to_string()),
+            mods: ctrl_mod,
+        };
+        assert!(!handle_non_palette_key(&mut state, &mod_s, None));
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(state.canvas_zoom, initial_zoom);
+        assert_eq!(state.canvas_pan, initial_pan);
+
+        // Escape closes Generate Video drawer FIRST without closing transcript_find_open behind it.
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(handle_non_palette_key(&mut state, &esc, None));
+        assert!(!state.video_gen_drawer.is_open());
+        assert!(
+            state.transcript_find_open,
+            "Escape with video_gen_drawer open must not close transcript_find_open behind it"
+        );
+
+        // Same Escape priority holds for providers_drawer.
+        state.open_providers_drawer();
+        assert!(handle_non_palette_key(&mut state, &esc, None));
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.transcript_find_open);
+
+        // Once all drawers are closed, Escape closes transcript_find_open.
+        assert!(handle_non_palette_key(&mut state, &esc, None));
+        assert!(!state.transcript_find_open);
+    }
+
+    #[test]
+    fn audio_synth_scoped_guard_survives_mirror_sync_blocks_stale_cross_project_and_unrelated_errors() {
+        let proj_a = PathBuf::from("/tmp/zonda-shell-unit-test");
+        let proj_b = PathBuf::from("/tmp/zonda-shell-unit-test-b");
+        let mirror_a = build_test_mirror(1, "Initial voiceover line", "Script", false);
+        let mirror_b = ReadOnlyMirror::from_parts_with_copy_docs(
+            proj_b.clone(),
+            1,
+            mirror_a.project().clone(),
+            BTreeMap::from([("docs/caption.md".to_string(), "Project B caption".to_string())]),
+        );
+        let (mut state, mut rec) = build_test_shell("es", mirror_a.clone());
+        let _ = rec.drain_commands();
+
+        // 1. Triggering Generate Voiceover allocates a scoped `(request_id, project_dir)` and
+        //    blocks immediate double-clicks.
+        state.trigger_generate_voiceover();
+        let (req_1, dir_1) = state
+            .pending_audio_synth
+            .clone()
+            .expect("pending_audio_synth must be set");
+        assert_eq!(dir_1, proj_a);
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            BridgeCommand::AudioSynthTracked {
+                project_dir,
+                request_id,
+                ..
+            } if *project_dir == proj_a && *request_id == req_1
+        ));
+        state.trigger_generate_voiceover();
+        assert!(
+            rec.drain_commands().is_empty(),
+            "second trigger while pending_audio_synth is set must be ignored"
+        );
+
+        // 2. Unrelated MirrorSynced and SnapshotRestored mid-synthesis must preserve the guard.
+        let mirror_a_rev2 = build_test_mirror(2, "Initial voiceover line", "Script", false);
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: mirror_a_rev2.clone(),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+            transcript_cut_request_id: None,
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_1, proj_a.clone())),
+            "unrelated MirrorSynced must not clear pending_audio_synth"
+        );
+        state.apply_bridge_event(BridgeEvent::SnapshotRestored {
+            mirror: mirror_a_rev2.clone(),
+            ws_live: true,
+            command_registry: None,
+            snapshot_id: "snap-1".to_string(),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_1, proj_a.clone())),
+            "SnapshotRestored must not clear pending_audio_synth"
+        );
+        state.trigger_generate_voiceover();
+        assert!(
+            rec.drain_commands().is_empty(),
+            "double-trigger must remain blocked after unrelated MirrorSynced/SnapshotRestored"
+        );
+
+        // 3. Unrelated MediaJob ActionError (e.g. ListMediaJobs/CancelMediaJob) must NOT clear
+        //    pending_audio_synth or overwrite the Copy Doc editor error banner.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "cancel failed".to_string(),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_1, proj_a.clone())),
+            "unrelated ActionError(MediaJob) must not clear pending_audio_synth"
+        );
+        assert!(
+            state.copy_doc_editor.error_message().is_none(),
+            "unrelated ActionError(MediaJob) must not overwrite Copy Doc editor error banner"
+        );
+
+        // 4. Scoped AudioSynthFailed for the matching request clears guard and localizes in ES.
+        state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+            project_dir: proj_a.clone(),
+            request_id: req_1,
+            reason: "provider timeout".to_string(),
+        });
+        assert!(state.pending_audio_synth.is_none());
+        let err = state
+            .copy_doc_editor
+            .error_message()
+            .expect("Copy Doc editor must receive scoped voiceover error");
+        assert!(
+            err.contains("Error al generar la locución") && err.contains("provider timeout"),
+            "expected Spanish audio-synth-failed-notice, got: {err}"
+        );
+
+        // 5. Switch to Project B, start a new voiceover request, and verify stale Project A
+        //    completion/failure (and stale request_id on Project B) do NOT clear Project B's guard
+        //    or leak into Project B's Copy Doc editor.
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_b.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        let _ = rec.drain_commands();
+        state.trigger_generate_voiceover();
+        let (req_2, dir_2) = state
+            .pending_audio_synth
+            .clone()
+            .expect("Project B pending_audio_synth must be set");
+        assert_eq!(dir_2, proj_b);
+        assert_ne!(req_2, req_1);
+
+        let dummy_result = zonda_proto::AudioSynthResult {
+            job_id: "job-stale-1".to_string(),
+            tool_id: "mock.tts".to_string(),
+            asset_id: "media-stale-1".to_string(),
+            relative_path: "assets/generated/stale.wav".to_string(),
+            duration_ticks: zonda_time::Ticks::from_millis(400).expect("400ms"),
+            deliverable_id: None,
+            composition_id: None,
+            track_id: None,
+            clip_id: None,
+        };
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_a_rev2,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result.clone(),
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_2, proj_b.clone())),
+            "stale cross-project AudioSynthCompleted must not clear Project B guard"
+        );
+        assert!(state.copy_doc_editor.status_notice().is_none());
+
+        state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+            project_dir: proj_a.clone(),
+            request_id: req_1,
+            reason: "stale proj-a failure".to_string(),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_2, proj_b.clone())),
+            "stale cross-project AudioSynthFailed must not clear Project B guard"
+        );
+        assert!(state.copy_doc_editor.error_message().is_none());
+
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_b.clone(),
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result.clone(),
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_2, proj_b.clone())),
+            "mismatched request_id on active project must not clear newer pending_audio_synth"
+        );
+        assert!(state.copy_doc_editor.status_notice().is_none());
+
+        // Matching completion clears guard and shows localized status notice.
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_b,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result,
+            request_id: Some(req_2),
+        });
+        assert!(state.pending_audio_synth.is_none());
+        assert!(state.copy_doc_editor.status_notice().is_some());
+
+        // 6. Pre-validation error with no active Copy Doc stays 100% Spanish (zero hardcoded English).
+        state.copy_doc_editor.clear_for_project_switch();
+        state.trigger_generate_voiceover();
+        assert!(state.pending_audio_synth.is_none());
+        let no_doc_err = state
+            .copy_doc_editor
+            .error_message()
+            .expect("Copy Doc editor error when no doc active");
+        assert!(
+            no_doc_err.contains("Error al generar la locución")
+                && !no_doc_err.contains("no active"),
+            "Spanish locale must never leak English error copy, got: {no_doc_err}"
+        );
+    }
+
+    #[test]
+    fn matte_segment_start_in_flight_deduplicates_and_clears_across_lifecycle_events() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let project_dir = mirror.project_dir().to_string_lossy().into_owned();
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // 1. Without a configured matte_segment tool, palette action surfaces setup hint and sends nothing.
+        assert!(!state.has_matte_segment_tool());
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(state.catalog.lookup("matte-segment-setup-hint").as_str())
+        );
+
+        // 2. Starting a matte job marks `matte_start_in_flight` and blocks a duplicate trigger.
+        let req = zonda_proto::MatteSegmentRequest {
+            asset_id: Some("img-1".to_string()),
+            layer_id: Some("layer-1".to_string()),
+            composition_id: Some("comp-social".to_string()),
+            page_id: Some("page-1".to_string()),
+            tool_id: None,
+            apply_mode: zonda_proto::MatteApplyMode::ReplaceLayerAsset,
+            foreground_hint: None,
+        };
+        assert!(!state.has_active_matte_segment_job());
+        state.trigger_start_matte_segment(req.clone());
+        assert!(state.has_active_matte_segment_job());
+        assert_eq!(rec.drain_commands().len(), 1);
+
+        state.trigger_start_matte_segment(req.clone());
+        assert!(
+            rec.drain_commands().is_empty(),
+            "duplicate start must be ignored while matte_start_in_flight is set"
+        );
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(state.catalog.lookup("matte-segment-running-hint").as_str())
+        );
+
+        // 3. ActionError(MediaJob) clears the in-flight guard so the user can retry.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "daemon rejected".to_string(),
+        });
+        assert!(!state.has_active_matte_segment_job());
+
+        // 4. Receiving MediaJobUpdated for matte_segment hands off from in-flight to tracked job state.
+        state.trigger_start_matte_segment(req);
+        assert!(state.matte_start_in_flight);
+        assert_eq!(rec.drain_commands().len(), 1);
+
+        state.apply_bridge_event(BridgeEvent::MediaJobUpdated {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "job-matte-1".to_string(),
+                project_dir: project_dir.clone(),
+                tool_id: "user.rembg".to_string(),
+                tool_kind: "matte_segment".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Running { progress: 0.5 },
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:01Z".to_string(),
+            },
+        });
+        assert!(!state.matte_start_in_flight);
+        assert!(
+            state.has_active_matte_segment_job(),
+            "running matte_segment job keeps active guard true"
+        );
+
+        // 5. Completing the job clears the active guard.
+        state.apply_bridge_event(BridgeEvent::MediaJobUpdated {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "job-matte-1".to_string(),
+                project_dir,
+                tool_id: "user.rembg".to_string(),
+                tool_kind: "matte_segment".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Succeeded {
+                    asset_id: "cutout-1".to_string(),
+                    relative_path: "assets/cutout-1.png".to_string(),
+                },
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:02Z".to_string(),
+            },
+        });
+        assert!(!state.has_active_matte_segment_job());
+
+        // 6. Disconnect clears both `matte_start_in_flight` and stale `media_jobs`, and reconnect
+        // requests a fresh `ListMediaJobs` sync when an active project is present.
+        state.media_jobs.upsert_job(crate::daemon::MediaJobRecord {
+            job_id: "job-matte-stale".to_string(),
+            project_dir: state
+                .active_mirror
+                .as_ref()
+                .expect("mirror")
+                .project_dir()
+                .to_string_lossy()
+                .into_owned(),
+            tool_id: "user.rembg".to_string(),
+            tool_kind: "matte_segment".to_string(),
+            backend_kind: "subprocess".to_string(),
+            state: crate::daemon::MediaJobState::Running { progress: 0.25 },
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:01Z".to_string(),
+        });
+        state.matte_start_in_flight = true;
+        assert!(state.has_active_matte_segment_job());
+
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "offline".to_string(),
+        });
+        assert!(!state.matte_start_in_flight);
+        assert!(state.media_jobs.jobs().is_empty());
+        assert!(
+            !state.has_active_matte_segment_job(),
+            "disconnect must clear stale Running media jobs so Remove Background is not stuck"
+        );
+
+        let _ = rec.drain_commands();
+        let reconnect_mirror = build_test_mirror(2, "Initial", "Script", false);
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 7777,
+            recent_projects: Vec::new(),
+            active_mirror: Some(reconnect_mirror),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        let reconnect_cmds = rec.drain_commands();
+        assert!(
+            reconnect_cmds
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::ListMediaJobs)),
+            "reconnecting with an active project must refresh media_jobs via ListMediaJobs"
+        );
+    }
+
+    #[test]
+    fn audio_synth_aba_project_switch_advances_mirror_without_stale_notice_and_localizes_disconnect() {
+        let proj_a = PathBuf::from("/tmp/zonda-shell-unit-test");
+        let proj_b = PathBuf::from("/tmp/zonda-shell-unit-test-b");
+        let mirror_a_rev1 = build_test_mirror(1, "Project A script", "Script", false);
+        let mirror_a_rev2 = build_test_mirror(2, "Project A script", "Script", false);
+        let mirror_b = ReadOnlyMirror::from_parts_with_copy_docs(
+            proj_b.clone(),
+            1,
+            mirror_a_rev1.project().clone(),
+            BTreeMap::from([("docs/caption.md".to_string(), "Project B script".to_string())]),
+        );
+
+        let (mut state, mut rec) = build_test_shell("es", mirror_a_rev1.clone());
+        let _ = rec.drain_commands();
+
+        // Start voiceover req_1 on Project A (rev 1).
+        state.trigger_generate_voiceover();
+        let (req_1, _) = state
+            .pending_audio_synth
+            .clone()
+            .expect("req_1 must be pending on Project A");
+        let _ = rec.drain_commands();
+
+        // Switch A -> B (clears pending_audio_synth), then B -> A (rev 1, pending_audio_synth still None).
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_b),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.pending_audio_synth.is_none());
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_a_rev1.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::revision),
+            Some(1)
+        );
+        let _ = rec.drain_commands();
+
+        // req_1 finishes on Project A (rev 1 -> 2) after the A -> B -> A round-trip.
+        let dummy_result = zonda_proto::AudioSynthResult {
+            job_id: "job-aba-1".to_string(),
+            tool_id: "mock.tts".to_string(),
+            asset_id: "media-aba-1".to_string(),
+            relative_path: "assets/generated/aba.wav".to_string(),
+            duration_ticks: zonda_time::Ticks::from_millis(400).expect("400ms"),
+            deliverable_id: None,
+            composition_id: None,
+            track_id: None,
+            clip_id: None,
+        };
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_a_rev2,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result.clone(),
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::revision),
+            Some(2),
+            "A -> B -> A AudioSynthCompleted must advance active_mirror to rev 2"
+        );
+        assert!(
+            state.copy_doc_editor.status_notice().is_none(),
+            "A -> B -> A stale request_id must not fire a stale completion notice"
+        );
+        assert!(
+            rec.drain_commands()
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::ListMediaJobs)),
+            "A -> B -> A completion must still refresh ListMediaJobs"
+        );
+
+        // An older mirror revision arriving out-of-order must never regress active_mirror.
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_a_rev1,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result,
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::revision),
+            Some(2),
+            "older AudioSynthCompleted revision must not regress active_mirror"
+        );
+
+        // Disconnected and no-active-project DaemonError::MirrorApply Display strings both localize
+        // cleanly into Spanish with zero raw Display prefix or raw Fluent key leak.
+        for (sentinel, expected_es) in [
+            ("skills-err-disconnected", "Zonda no está conectado"),
+            (
+                "time-travel-err-no-active-project",
+                "No hay ningún proyecto activo",
+            ),
+        ] {
+            state.trigger_generate_voiceover();
+            let (req_id, _) = state
+                .pending_audio_synth
+                .clone()
+                .expect("voiceover request must be pending");
+            let formatted_err = crate::daemon::DaemonError::MirrorApply {
+                reason: sentinel.to_string(),
+            }
+            .to_string();
+            state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+                project_dir: proj_a.clone(),
+                request_id: req_id,
+                reason: formatted_err,
+            });
+            let err = state
+                .copy_doc_editor
+                .error_message()
+                .expect("localized AudioSynthFailed error");
+            assert!(
+                err.contains(expected_es)
+                    && !err.contains("mirror diff application error")
+                    && !err.contains(sentinel),
+                "MirrorApply sentinel `{sentinel}` must localize cleanly in ES, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_remove_background_surfaces_localized_hints_for_locked_non_image_or_missing_selection()
+    {
+        let mut proj = Project::new("Matte Palette Test", "en").expect("project");
+        proj.media.insert(
+            "img-1".to_string(),
+            zonda_doc::SmartMedia {
+                id: "img-1".to_string(),
+                kind: zonda_doc::MediaKind::Image,
+                storage: zonda_doc::MediaStorage::CopiedAsset,
+                asset_path: "assets/photo.png".to_string(),
+                sha256: "a".repeat(64),
+                size_bytes: 128,
+                width: 64,
+                height: 64,
+                duration: None,
+            },
+        );
+        proj.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Canvas".to_string(),
+                body: zonda_doc::CompositionKind::Static {
+                    pages: vec![zonda_doc::Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 640,
+                        height: 360,
+                        background: zonda_doc::ColorRgba::from_u8(20, 20, 20, 255),
+                        layers: vec![
+                            zonda_doc::Layer {
+                                id: "layer-text".to_string(),
+                                name: "Title".to_string(),
+                                visible: true,
+                                locked: false,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                                content: zonda_doc::LayerKind::Text {
+                                    text: "Hello".to_string(),
+                                    language: "en".to_string(),
+                                    style: zonda_doc::TextStyle {
+                                        font_family: "sans-serif".to_string(),
+                                        font_size: 24.0,
+                                        font_weight: 600,
+                                        color: zonda_doc::ColorRgba::from_u8(255, 255, 255, 255),
+                                        alignment: zonda_doc::TextAlignment::Left,
+                                        max_width: None,
+                                    },
+                                },
+                            },
+                            zonda_doc::Layer {
+                                id: "layer-locked-img".to_string(),
+                                name: "Locked Photo".to_string(),
+                                visible: true,
+                                locked: true,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                                content: zonda_doc::LayerKind::Image {
+                                    media_id: "img-1".to_string(),
+                                },
+                            },
+                            zonda_doc::Layer {
+                                id: "layer-open-img".to_string(),
+                                name: "Unlocked Photo".to_string(),
+                                visible: true,
+                                locked: false,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                                content: zonda_doc::LayerKind::Image {
+                                    media_id: "img-1".to_string(),
+                                },
+                            },
+                        ],
+                    }],
+                },
+            },
+        );
+        proj.deliverables.insert(
+            "deliv-1".to_string(),
+            Deliverable {
+                id: "deliv-1".to_string(),
+                name: "Post".to_string(),
+                composition_id: "comp-1".to_string(),
+                format: ExportFormat::Png,
+                width: 640,
+                height: 360,
+                copy_docs: Vec::new(),
+            },
+        );
+
+        let mirror = ReadOnlyMirror::from_parts(PathBuf::from("/tmp/zonda-matte-palette"), 1, proj);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.command_registry = Some(crate::daemon::CommandRegistryResponse {
+            schema_version: 1,
+            active_project: Some("/tmp/zonda-matte-palette".to_string()),
+            commands: vec![crate::daemon::CommandDescriptor {
+                id: PALETTE_CMD_REMOVE_BACKGROUND_ID.to_string(),
+                title_key: "cmd-layer-remove-background-title".to_string(),
+                category_key: "cmd-category-layer".to_string(),
+                keywords: Vec::new(),
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: Vec::new(),
+            }],
+            projects: Vec::new(),
+        });
+        state.refresh_active_canvas();
+
+        // 1. No layer selected -> localized select-image hint banner (and no command sent).
+        state.layout.selection_mut().selected_layer_id = None;
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(
+                state
+                    .catalog
+                    .lookup("matte-segment-select-image-hint")
+                    .as_str()
+            )
+        );
+        assert_ne!(
+            state.catalog.lookup_exact_locale("en", "matte-segment-select-image-hint"),
+            state.catalog.lookup_exact_locale("es", "matte-segment-select-image-hint")
+        );
+
+        // 2. Non-image (Text) layer selected -> localized select-image hint banner.
+        state.layout.selection_mut().selected_layer_id = Some("layer-text".to_string());
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(
+                state
+                    .catalog
+                    .lookup("matte-segment-select-image-hint")
+                    .as_str()
+            )
+        );
+
+        // 3. Locked Image layer selected -> localized locked-layer hint banner.
+        state.layout.selection_mut().selected_layer_id = Some("layer-locked-img".to_string());
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(state.catalog.lookup("inspector-layer-locked-hint").as_str())
+        );
+
+        // 4. Unlocked Image layer selected -> dispatches StartMatteSegmentJob & clears banner.
+        state.layout.selection_mut().selected_layer_id = Some("layer-open-img".to_string());
+        state.trigger_remove_background_for_selected_layer();
+        assert_eq!(state.error_banner, None);
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], BridgeCommand::StartMatteSegmentJob { .. }));
+    }
+
+    #[test]
+    fn image_gen_errors_do_not_leak_into_providers_drawer_and_clear_on_switch_or_disconnect() {
+        let mirror = build_test_mirror(1, "Alpha", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // 1. A MediaJob error while Generate Image drawer is open must NOT leak into Providers & Keys.
+        state.open_image_gen_drawer();
+        assert!(state.image_gen_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "tool rejected prompt".to_string(),
+        });
+        assert!(state.image_gen_drawer.error_message().is_some());
+        assert_eq!(
+            state.providers_drawer.error_message(),
+            None,
+            "MediaJob failure while Generate Image is open must not leak into Providers & Keys"
+        );
+
+        // Switching to Providers & Keys clears any stale banners cleanly.
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert_eq!(state.providers_drawer.error_message(), None);
+
+        // 2. Disconnecting wipes Generate Image drawer tools, drafts, and banners.
+        state.open_image_gen_drawer();
+        state.image_gen_drawer.set_tools(vec![crate::daemon::MediaToolSummary {
+            id: "mock.img".to_string(),
+            name: "Mock Image".to_string(),
+            kind: "image_gen".to_string(),
+            backend_kind: "subprocess".to_string(),
+        }]);
+        state.image_gen_prompt_edit.text = "draft prompt".to_string();
+        state.image_gen_negative_edit.text = "draft negative".to_string();
+        state.image_gen_drawer.set_status_message(Some("Started".to_string()));
+        state.image_gen_drawer.set_error_message(Some("Error".to_string()));
+
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon stopped".to_string(),
+        });
+        assert!(!state.image_gen_drawer.has_configured_tools());
+        assert!(state.image_gen_prompt_edit.text.is_empty());
+        assert!(state.image_gen_negative_edit.text.is_empty());
+        assert_eq!(state.image_gen_drawer.status_message(), None);
+        assert_eq!(state.image_gen_drawer.error_message(), None);
+
+        // 3. Stale `ImageGenStarted` and stale `MediaToolsLoaded` for a previous project must be ignored.
+        let mirror_b = build_test_mirror(2, "Beta", "Script", false);
+        let beta_dir = mirror_b.project_dir().to_path_buf();
+        let (mut state2, _rec2) = build_test_shell("en", mirror_b);
+        state2.open_image_gen_drawer();
+        state2.image_gen_prompt_edit.text = "alpha draft".to_string();
+        state2.image_gen_negative_edit.text = "alpha neg".to_string();
+
+        // Simulate a pending ListMediaTools issued while project Alpha was active (replacing the
+        // refresh queued by open_image_gen_drawer above).
+        state2.media_tools_pending_projects.clear();
+        state2
+            .media_tools_pending_projects
+            .push_back(Some(PathBuf::from("/tmp/old-project-alpha")));
+        state2.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "stale.alpha.tool".to_string(),
+                name: "Stale Alpha Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert!(
+            !state2.image_gen_drawer.has_configured_tools(),
+            "stale MediaToolsLoaded for an older project must not overwrite active project tools"
+        );
+
+        // Matching project MediaToolsLoaded applies cleanly.
+        state2
+            .media_tools_pending_projects
+            .push_back(Some(beta_dir.clone()));
+        state2.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "beta.tool".to_string(),
+                name: "Beta Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert_eq!(state2.image_gen_drawer.selected_tool_id(), Some("beta.tool"));
+
+        // Stale ImageGenStarted for an older project must neither record the job nor show a banner.
+        state2.apply_bridge_event(BridgeEvent::ImageGenStarted {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "media-job-stale".to_string(),
+                project_dir: "/tmp/old-project-alpha".to_string(),
+                tool_id: "stale.alpha.tool".to_string(),
+                tool_kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Queued,
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:00Z".to_string(),
+            },
+        });
+        assert_eq!(state2.image_gen_drawer.status_message(), None);
+
+        // Connected event switching to a different project clears Generate Image drawer & edits.
+        state2.apply_bridge_event(BridgeEvent::Connected {
+            pid: 1,
+            port: 0,
+            ws_live: true,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(!state2.image_gen_drawer.has_configured_tools());
+        assert!(state2.image_gen_prompt_edit.text.is_empty());
+        assert!(state2.image_gen_negative_edit.text.is_empty());
+
+        // 4. A failed `ListMediaTools` for Project A must pop its FIFO entry (and suppress stale
+        //    banners) so Project B's subsequent `MediaToolsLoaded` is NOT dropped.
+        let mirror_c = build_test_mirror(3, "Gamma", "Script", false);
+        let gamma_dir = mirror_c.project_dir().to_path_buf();
+        let (mut state3, _rec3) = build_test_shell("en", mirror_c);
+        state3.open_image_gen_drawer();
+        state3.media_tools_pending_projects.clear();
+        state3
+            .media_tools_pending_projects
+            .push_back(Some(PathBuf::from("/tmp/old-project-a")));
+        state3
+            .media_tools_pending_projects
+            .push_back(Some(gamma_dir));
+
+        state3.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::ListMediaTools,
+            reason: "project A plugin scan failed".to_string(),
+        });
+        assert_eq!(
+            state3.image_gen_drawer.error_message(),
+            None,
+            "stale ListMediaTools error from Project A must be suppressed on Project B"
+        );
+        assert_eq!(
+            state3.error_banner, None,
+            "stale ListMediaTools error from Project A must not set global error_banner on Project B"
+        );
+
+        state3.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "gamma.tool".to_string(),
+                name: "Gamma Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert_eq!(
+            state3.image_gen_drawer.selected_tool_id(),
+            Some("gamma.tool"),
+            "Project B's MediaToolsLoaded must apply cleanly after Project A's ListMediaTools error popped"
+        );
     }
 }

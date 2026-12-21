@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zonda_acp::{
     ActiveWorkspaceContext, AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences,
-    ChatThreadSummary, FallbackPermissionPolicy, PermissionRequest, PromptCapabilities,
-    SessionConfigState,
+    ChatThreadSummary, ExternalMcpServer, FallbackPermissionPolicy, PermissionRequest,
+    PromptCapabilities, RedactedExternalMcpServer, SessionConfigState,
 };
 use zonda_doc::{
     ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
@@ -18,8 +20,15 @@ use zonda_plugin::{
     ResolvedPlatformPreset, ResolvedShaderEffect, ResolvedSkill, ShaderFilterTarget,
     SkillStateScope,
 };
-use zonda_proto::{DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan};
+use zonda_proto::{
+    AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, InpaintEditRequest,
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode,
+    TranscriptCutSpan, VideoGenRequest, VideoGenResult,
+};
 use zonda_time::{Ticks, TimeRange};
+
+use crate::media_job::MediaJobRecord;
+use crate::secrets::SecretMetadata;
 
 /// Health probe response returned by `GET /v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +443,11 @@ pub enum WsServerMessage {
         sequence: u64,
         job: ExportJobRecord,
     },
+    MediaJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: MediaJobRecord,
+    },
     /// Requests connected UI clients to switch their active Project to `project_dir`.
     SwitchProjectRequested {
         project_dir: String,
@@ -485,6 +499,11 @@ enum WsServerMessageWire {
         project_dir: String,
         sequence: u64,
         job: ExportJobRecord,
+    },
+    MediaJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: MediaJobRecord,
     },
     SwitchProjectRequested {
         project_dir: String,
@@ -565,6 +584,15 @@ impl<'de> Deserialize<'de> for WsServerMessage {
                 sequence,
                 job,
             } => Ok(Self::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            }),
+            WsServerMessageWire::MediaJobEvent {
+                project_dir,
+                sequence,
+                job,
+            } => Ok(Self::MediaJobEvent {
                 project_dir,
                 sequence,
                 job,
@@ -1026,6 +1054,260 @@ pub struct TranscriptCutResponse {
     pub transcript: TranscriptAsset,
     pub removed_ranges: Vec<TimeRange>,
     pub remaining_word_count: u32,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
+}
+
+/// Response returned by `GET /v1/external-mcp` (all header and env values redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpListResponse {
+    pub servers: Vec<RedactedExternalMcpServer>,
+}
+
+/// Request payload for `POST /v1/external-mcp/upsert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpUpsertRequest {
+    pub server: ExternalMcpServer,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub preserve_existing_secrets: bool,
+}
+
+/// Request payload for `POST /v1/external-mcp/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpToggleRequest {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/external-mcp/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpDeleteRequest {
+    pub name: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/external-mcp/upsert` and `POST /v1/external-mcp/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpServerResponse {
+    pub server: RedactedExternalMcpServer,
+    pub servers: Vec<RedactedExternalMcpServer>,
+}
+
+/// Response returned by `POST /v1/external-mcp/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpDeleteResponse {
+    pub deleted: String,
+    pub servers: Vec<RedactedExternalMcpServer>,
+}
+
+/// Response returned by `GET /v1/secrets` (masked metadata only, never raw secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsListResponse {
+    pub secrets: Vec<SecretMetadata>,
+}
+
+/// Request payload for `POST /v1/secrets/set`. Redacts `value` in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSecretRequest {
+    pub key: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+impl fmt::Debug for SetSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetSecretRequest")
+            .field("key", &self.key)
+            .field("value", &"[REDACTED]")
+            .field("config_dir", &self.config_dir)
+            .finish()
+    }
+}
+
+/// Response returned by `POST /v1/secrets/set` (masked metadata only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSecretResponse {
+    pub secret: SecretMetadata,
+    pub secrets: Vec<SecretMetadata>,
+}
+
+/// Request payload identifying a named user secret (`POST /v1/secrets/check`, `POST /v1/secrets/delete`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretKeyRequest {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/secrets/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPresenceResponse {
+    pub key: String,
+    pub present: bool,
+}
+
+/// Response returned by `POST /v1/secrets/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSecretResponse {
+    pub key: String,
+    pub deleted: bool,
+    pub secrets: Vec<SecretMetadata>,
+}
+
+/// Request payload for `POST /v1/media-jobs/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobStartRequest {
+    pub project_dir: String,
+    pub tool_id: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/media-jobs/video-gen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoGenStartRequest {
+    pub project_dir: String,
+    #[serde(flatten)]
+    pub request: VideoGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/media-jobs/image-gen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageGenJobStartRequest {
+    pub project_dir: String,
+    pub request: ImageGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/media-jobs/inpaint`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InpaintMediaJobRequest {
+    pub project_dir: String,
+    pub request: InpaintEditRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload identifying a tracked Media Job (`POST /v1/media-jobs/get`, `POST /v1/media-jobs/cancel`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobRefRequest {
+    pub project_dir: String,
+    pub job_id: String,
+}
+
+/// Response returned by `POST /v1/media-jobs/start`, `POST /v1/media-jobs/video-gen`, and `POST /v1/media-jobs/get`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobResponse {
+    pub project_dir: String,
+    pub job: MediaJobRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_result: Option<VideoGenResult>,
+}
+
+/// Response returned by `POST /v1/media-jobs/list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobListResponse {
+    pub project_dir: String,
+    pub jobs: Vec<MediaJobRecord>,
+}
+
+/// Response returned by `POST /v1/media-jobs/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobCancelResponse {
+    pub project_dir: String,
+    pub job_id: String,
+    pub cancelled: bool,
+    pub job: MediaJobRecord,
+}
+
+/// Request payload for `POST /v1/media-jobs/matte-segment`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatteSegmentJobStartRequest {
+    pub project_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_hint: Option<MatteForegroundHint>,
+    #[serde(default)]
+    pub apply_mode: MatteApplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+impl MatteSegmentJobStartRequest {
+    /// Converts this daemon request into its protocol [`MatteSegmentRequest`].
+    pub fn to_proto_request(&self) -> MatteSegmentRequest {
+        MatteSegmentRequest {
+            asset_id: self.asset_id.clone(),
+            composition_id: self.composition_id.clone(),
+            page_id: self.page_id.clone(),
+            layer_id: self.layer_id.clone(),
+            tool_id: self.tool_id.clone(),
+            foreground_hint: self.foreground_hint,
+            apply_mode: self.apply_mode,
+        }
+    }
+}
+
+/// Request payload for `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthDaemonRequest {
+    pub project_dir: String,
+    pub request: AudioSynthRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthResponse {
+    pub project_dir: String,
+    pub result: AudioSynthResult,
     pub base_revision: u64,
     pub revision: u64,
     pub diff: DocumentDiff,

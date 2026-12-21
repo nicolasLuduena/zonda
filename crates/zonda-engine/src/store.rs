@@ -614,7 +614,21 @@ fn preload_transcripts_for_redo(
             DiffOp::TranscriptRegistered { transcript } => {
                 registered_assets.insert(transcript.id.clone(), transcript.clone());
             }
-            DiffOp::TranscriptCutApplied { transcript_id, .. } => {
+            DiffOp::TranscriptCutApplied {
+                composition_id: _,
+                transcript_id,
+                removed_ranges: _,
+                transcript_removed_ranges: _,
+                old_timeline_duration: _,
+                new_timeline_duration: _,
+                track_deltas: _,
+                audio_track_deltas: _,
+                timed_shape_transitions: _,
+                old_transcript_asset: _,
+                new_transcript_asset: _,
+                removed_words: _,
+                reverted: _,
+            } => {
                 cut_ids.insert(transcript_id.clone());
             }
             _ => {}

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::external_mcp::SecretRefKind;
+
 /// Structured errors for `zonda-acp` transport, profile validation, and `.zonda/chats/` persistence.
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
@@ -8,6 +10,27 @@ pub enum AcpError {
         field: &'static str,
         reason: &'static str,
     },
+
+    #[error("invalid External MCP Server field `{field}`: {reason}")]
+    InvalidExternalMcp {
+        field: &'static str,
+        reason: String,
+    },
+
+    #[error("External MCP Server count ({actual}) exceeds maximum allowed ({max})")]
+    TooManyExternalMcpServers { actual: usize, max: usize },
+
+    #[error(
+        "External MCP Server `{server_name}` references missing {kind} secret `{key}`"
+    )]
+    MissingExternalMcpSecret {
+        server_name: String,
+        kind: SecretRefKind,
+        key: String,
+    },
+
+    #[error("External MCP Server `{name}` not found")]
+    ExternalMcpNotFound { name: String },
 
     #[error("invalid ACP session context field `{field}`: {reason}")]
     InvalidContext {

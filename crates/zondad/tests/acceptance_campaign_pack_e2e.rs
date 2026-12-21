@@ -329,6 +329,7 @@ fn write_mock_whisper_manifest(project_dir: &Path, mock_whisper: &Path) {
         max_output_bytes: 1024 * 1024,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     };
     fs::write(
         manifest_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),

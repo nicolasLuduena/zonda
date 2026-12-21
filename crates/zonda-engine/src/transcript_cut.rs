@@ -6,8 +6,9 @@ use zonda_doc::{
 };
 use zonda_proto::{
     AudioTrackClipsDelta, DiffOp, IndexedAudioClip, IndexedClip, MAX_TRANSCRIPT_CUT_SPANS,
-    TrackClipsDelta, TranscriptCutMode, TranscriptCutSpan, apply_audio_track_clips_delta,
-    apply_track_clips_delta, apply_transcript_words_delta, collapse_tick_across_removed_ranges,
+    TimedShapeTransition, TrackClipsDelta, TranscriptCutMode, TranscriptCutSpan,
+    apply_audio_track_clips_delta, apply_timed_shape_transitions, apply_track_clips_delta,
+    apply_transcript_words_delta, collapse_tick_across_removed_ranges,
     expand_tick_across_removed_ranges,
 };
 use zonda_time::{Ticks, TimeRange};
@@ -15,7 +16,8 @@ use zonda_time::{Ticks, TimeRange};
 use crate::error::EngineError;
 use crate::timeline::{
     SourceBoundsCheck, compute_ripple_deleted_audio_clips_for_range,
-    compute_ripple_deleted_clips_for_range, find_timeline_mut, validate_clip_source_bounds,
+    compute_ripple_deleted_clips_for_range, compute_ripple_timed_shape_transitions,
+    find_timeline_mut, validate_clip_source_bounds,
 };
 
 /// Compiled exact `zonda-time` removal plan derived from a [`TranscriptDocument`] and
@@ -826,7 +828,15 @@ pub(crate) fn apply_transcript_cut(
         computed_audio_tracks.push((audio_idx, working_clips, delta));
     }
 
-    // All tracks, audio tracks, and transcript remapping validated cleanly; commit staged mutations.
+    let (next_timed_shapes, timed_shape_transitions) = compute_ripple_timed_shape_transitions(
+        project.timed_shapes(&composition_id),
+        &plan.timeline_removed_ranges,
+    )?;
+    for shape in &next_timed_shapes {
+        let _ = shape.validate(new_timeline_duration, &project.variables)?;
+    }
+
+    // All tracks, audio tracks, timed shapes, and transcript remapping validated cleanly; commit staged mutations.
     let mut track_deltas = Vec::with_capacity(computed_tracks.len());
     {
         let timeline = find_timeline_mut(project, &composition_id)?;
@@ -863,6 +873,16 @@ pub(crate) fn apply_transcript_cut(
         }
     }
 
+    if !timed_shape_transitions.is_empty() {
+        if next_timed_shapes.is_empty() {
+            let _ = project.timed_shapes.remove(&composition_id);
+        } else {
+            project
+                .timed_shapes
+                .insert(composition_id.clone(), next_timed_shapes);
+        }
+    }
+
     project
         .transcripts
         .insert(transcript_id.clone(), new_transcript_asset.clone());
@@ -878,6 +898,7 @@ pub(crate) fn apply_transcript_cut(
             new_timeline_duration,
             track_deltas: track_deltas.clone(),
             audio_track_deltas: audio_track_deltas.clone(),
+            timed_shape_transitions: timed_shape_transitions.clone(),
             old_transcript_asset: Box::new(old_transcript_asset.clone()),
             new_transcript_asset: Box::new(new_transcript_asset.clone()),
             removed_words: removed_words.clone(),
@@ -892,6 +913,7 @@ pub(crate) fn apply_transcript_cut(
             new_timeline_duration: old_timeline_duration,
             track_deltas,
             audio_track_deltas,
+            timed_shape_transitions,
             old_transcript_asset: Box::new(new_transcript_asset),
             new_transcript_asset: Box::new(old_transcript_asset),
             removed_words,
@@ -909,6 +931,7 @@ pub(crate) struct TranscriptCutReplay<'a> {
     pub new_timeline_duration: Ticks,
     pub track_deltas: &'a [TrackClipsDelta],
     pub audio_track_deltas: &'a [AudioTrackClipsDelta],
+    pub timed_shape_transitions: &'a [TimedShapeTransition],
     pub old_transcript_asset: &'a TranscriptAsset,
     pub new_transcript_asset: &'a TranscriptAsset,
     pub removed_words: &'a [TranscriptWord],
@@ -929,6 +952,7 @@ pub(crate) fn replay_transcript_cut_applied(
         new_timeline_duration,
         track_deltas,
         audio_track_deltas,
+        timed_shape_transitions,
         old_transcript_asset,
         new_transcript_asset,
         removed_words,
@@ -1056,6 +1080,23 @@ pub(crate) fn replay_transcript_cut_applied(
         }
     }
 
+    let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+        None
+    } else {
+        let next_shapes = apply_timed_shape_transitions(
+            project.timed_shapes(composition_id),
+            timed_shape_transitions,
+            reverted,
+        )
+        .map_err(|_| EngineError::CorruptHistory {
+            reason: "timed shapes diverged from undo history during TranscriptCutApplied replay",
+        })?;
+        for shape in &next_shapes {
+            let _ = shape.validate(new_timeline_duration, &project.variables)?;
+        }
+        Some(next_shapes)
+    };
+
     // Apply all validated mutations atomically.
     {
         let timeline =
@@ -1090,6 +1131,16 @@ pub(crate) fn replay_transcript_cut_applied(
                         reason: "cannot replay TranscriptCutApplied: audio track not found",
                     })?;
             audio_track.clips = next_clips;
+        }
+    }
+
+    if let Some(next_shapes) = staged_timed_shapes {
+        if next_shapes.is_empty() {
+            let _ = project.timed_shapes.remove(composition_id);
+        } else {
+            project
+                .timed_shapes
+                .insert(composition_id.to_string(), next_shapes);
         }
     }
 

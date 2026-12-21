@@ -270,6 +270,7 @@ fn eval_triple(project: &Project, t: Ticks) -> (Option<Ticks>, Option<Ticks>, Op
             EvaluatedLayer::Text(txt) => caption_text = Some(txt.text),
             EvaluatedLayer::Image(_)
             | EvaluatedLayer::Caption(_)
+            | EvaluatedLayer::Shape(_)
             | EvaluatedLayer::Filtered(_)
             | EvaluatedLayer::Transition(_) => {}
         }

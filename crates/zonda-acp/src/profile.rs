@@ -285,7 +285,10 @@ pub struct McpServerConfig {
 }
 
 /// MCP transport variants accepted in ACP `session/new`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its `Debug` implementation redacts HTTP header values and stdio environment values so resolved
+/// credentials never leak into diagnostic logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpTransport {
     Http {
@@ -300,6 +303,34 @@ pub enum McpTransport {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+}
+
+impl fmt::Debug for McpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http { url, headers } => {
+                let redacted: BTreeMap<&str, &str> = headers
+                    .keys()
+                    .map(|k| (k.as_str(), crate::external_mcp::REDACTED_VALUE))
+                    .collect();
+                f.debug_struct("Http")
+                    .field("url", url)
+                    .field("headers", &redacted)
+                    .finish()
+            }
+            Self::Stdio { command, args, env } => {
+                let redacted: BTreeMap<&str, &str> = env
+                    .keys()
+                    .map(|k| (k.as_str(), crate::external_mcp::REDACTED_VALUE))
+                    .collect();
+                f.debug_struct("Stdio")
+                    .field("command", command)
+                    .field("args", args)
+                    .field("env", &redacted)
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Wire-level ACP `HttpHeader` object (`{"name", "value"}`) used inside `McpServer::Http.headers`.
@@ -345,13 +376,15 @@ mod acp_http_headers {
     {
         let list = Vec::<HeaderOwned>::deserialize(deserializer)?;
         let mut map = BTreeMap::new();
+        let mut seen_lower = std::collections::BTreeSet::new();
         for header in list {
-            if map.insert(header.name.clone(), header.value).is_some() {
+            if !seen_lower.insert(header.name.to_ascii_lowercase()) {
                 return Err(D::Error::custom(format!(
                     "duplicate HTTP header `{}` in MCP server config",
                     header.name
                 )));
             }
+            map.insert(header.name, header.value);
         }
         Ok(map)
     }

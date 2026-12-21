@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene,
-    EvaluatedTextLayer, EvaluatedVideoLayer, EvaluatedVisualSource, MAX_CANVAS_DIMENSION,
-    MAX_CAPTION_SCALE, MAX_CAPTION_WORDS_PER_LINE, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE,
-    MAX_FONT_WEIGHT, MAX_TEXT_LAYER_BYTES, MIN_CAPTION_SCALE, MIN_FONT_SIZE, MIN_FONT_WEIGHT,
-    TextStyle, Transform2D, validate_bcp47_language_tag, validate_identifier,
+    EvaluatedShapeLayer, EvaluatedTextLayer, EvaluatedVideoLayer, EvaluatedVisualSource,
+    MAX_CANVAS_DIMENSION, MAX_CAPTION_SCALE, MAX_CAPTION_WORDS_PER_LINE, MAX_FONT_FAMILY_BYTES,
+    MAX_FONT_SIZE, MAX_FONT_WEIGHT, MAX_TEXT_LAYER_BYTES, MIN_CAPTION_SCALE, MIN_FONT_SIZE,
+    MIN_FONT_WEIGHT, ShapeGeometry, TextStyle, Transform2D, validate_bcp47_language_tag,
+    validate_identifier,
 };
 
 use crate::error::ProtoError;
@@ -628,6 +629,9 @@ fn evaluate_layers_layout_diagnostics(
             EvaluatedLayer::Caption(cap) => {
                 evaluate_caption_layer(cap, &mut ctx, None)?;
             }
+            EvaluatedLayer::Shape(shp) => {
+                evaluate_shape_layer(shp, &mut ctx)?;
+            }
             EvaluatedLayer::Filtered(filtered) => {
                 evaluate_visual_source(&filtered.source, &mut ctx, None)?;
             }
@@ -791,7 +795,44 @@ fn evaluate_visual_source(
         EvaluatedVisualSource::Video(vid) => evaluate_video_layer(vid, ctx),
         EvaluatedVisualSource::Text(txt) => evaluate_text_layer(txt, ctx, transition_group),
         EvaluatedVisualSource::Caption(cap) => evaluate_caption_layer(cap, ctx, transition_group),
+        EvaluatedVisualSource::Shape(shp) => evaluate_shape_layer(shp, ctx),
     }
+}
+
+fn evaluate_shape_layer(
+    shp: &EvaluatedShapeLayer,
+    ctx: &mut DiagnosticsEvalContext<'_, '_>,
+) -> Result<(), ProtoError> {
+    if !is_visible_opacity(shp.opacity)? {
+        return Ok(());
+    }
+    validate_diag_layer_id(&shp.layer_id, "shape_layer.layer_id")?;
+    shp.shape.geometry.validate().map_err(|_| ProtoError::InvalidField {
+        field: "shape_layer.geometry",
+        reason: "shape geometry must be finite, positive, and within canvas bounds",
+    })?;
+    let natural_size = match shp.shape.geometry {
+        ShapeGeometry::Rect {
+            width,
+            height,
+            corner_radius: _,
+        }
+        | ShapeGeometry::Ellipse { width, height } => [width, height],
+        ShapeGeometry::Line { x2, y2 } => {
+            let stroke_w = shp
+                .shape
+                .stroke
+                .as_ref()
+                .map(|s| s.width)
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(1.0);
+            [x2.abs().max(stroke_w), y2.abs().max(stroke_w)]
+        }
+    };
+    let aabb = compute_layer_aabb(natural_size, shp.transform)?;
+    push_out_of_bounds(&shp.layer_id, aabb, ctx);
+    push_foreground_safe_zone(&shp.layer_id, aabb, ctx);
+    Ok(())
 }
 
 fn evaluate_image_layer(

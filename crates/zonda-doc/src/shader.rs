@@ -15,6 +15,7 @@ use crate::eval::{EvaluatedImageLayer, EvaluatedTextLayer, EvaluatedVideoLayer};
 use crate::media::{ASSETS_DIR_NAME, sha256_bytes};
 use crate::paths::{validate_no_traversal, verify_existing_child_within_root};
 use crate::project::Project;
+use crate::shape::EvaluatedShapeLayer;
 
 /// Namespaced key under `Project.ext` storing validated runtime `.wgsl` shader assets,
 /// per-Layer/per-Clip filter bindings, and clip-to-clip transition bindings.
@@ -1040,6 +1041,7 @@ pub enum EvaluatedVisualSource {
     Video(EvaluatedVideoLayer),
     Text(EvaluatedTextLayer),
     Caption(EvaluatedCaptionLayer),
+    Shape(EvaluatedShapeLayer),
 }
 
 /// Pure evaluated runtime `.wgsl` shader pass carrying its validated source and packed `p0..p3`

@@ -110,6 +110,7 @@ fn mirror_apply_diff_ops_rejects_divergent_timeline_diff_ops() {
             new_clips: Vec::new(),
         }],
         audio_track_transitions: Vec::new(),
+        timed_shape_transitions: Vec::new(),
     };
     assert!(apply_diff_ops(&mut p, &[bad_ripple]).is_err());
 
@@ -192,6 +193,7 @@ fn mirror_apply_diff_ops_syncs_and_guards_audio_track_ripple_transitions() {
             old_clips: Vec::new(), // divergent!
             new_clips: Vec::new(),
         }],
+        timed_shape_transitions: Vec::new(),
     };
     assert!(apply_diff_ops(&mut p, &[bad_audio_ripple]).is_err());
     assert_eq!(p.to_json_pretty().expect("unchanged"), before_json);
@@ -210,6 +212,7 @@ fn mirror_apply_diff_ops_syncs_and_guards_audio_track_ripple_transitions() {
             old_clips: vec![old_audio_clip.clone()],
             new_clips: vec![shifted_audio_clip.clone()],
         }],
+        timed_shape_transitions: Vec::new(),
     };
     apply_diff_ops(&mut p, &[fwd]).expect("apply fwd");
     assert_eq!(p.audio_tracks("comp")[0].clips[0].timeline_in, Ticks::ZERO);
@@ -227,6 +230,7 @@ fn mirror_apply_diff_ops_syncs_and_guards_audio_track_ripple_transitions() {
             old_clips: vec![shifted_audio_clip],
             new_clips: vec![old_audio_clip],
         }],
+        timed_shape_transitions: Vec::new(),
     };
     apply_diff_ops(&mut p, &[inv]).expect("apply inv");
     assert_eq!(p.to_json_pretty().expect("restored"), before_json);
