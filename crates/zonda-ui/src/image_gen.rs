@@ -1,6 +1,9 @@
 use rune::{El, ScrollSpec, Spring, Tx, col, el, row, text};
 use rune_kit_core::{CalloutVariant, ControlSize, Kit, ScrollBar, TextInput};
-use zonda_proto::{ImageGenPlacement, ImageGenRequest, MAX_IMAGE_GEN_PROMPT_BYTES};
+use zonda_proto::{
+    ImageGenPlacement, ImageGenRequest, MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES,
+    MAX_IMAGE_GEN_PROMPT_BYTES,
+};
 
 use crate::daemon::MediaToolSummary;
 use crate::i18n::I18nCatalog;
@@ -178,6 +181,9 @@ impl ImageGenDrawerState {
         }
 
         let neg_trimmed = self.negative_prompt_input.trim();
+        if neg_trimmed.len() > MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES || neg_trimmed.contains('\0') {
+            return Err("image-gen-err-negative-prompt-too-long");
+        }
         let negative_prompt = if neg_trimmed.is_empty() {
             None
         } else {
@@ -338,7 +344,7 @@ pub(crate) fn view_image_gen_drawer_with_overlays(
         let place_label = catalog.lookup("image-gen-place-on-page-label");
         let submit_label = catalog.lookup("image-gen-submit-button");
 
-        let mut tool_row = row()
+        let mut tool_list = col()
             .key("image-gen-tools-row")
             .w_full()
             .min_w(0.0)
@@ -358,8 +364,9 @@ pub(crate) fn view_image_gen_drawer_with_overlays(
             })
             .build(kit)
             .key(format!("image-gen-tool-{}", tool.id))
-            .shrink();
-            tool_row = tool_row.child(btn);
+            .w_full()
+            .min_w(0.0);
+            tool_list = tool_list.child(btn);
         }
 
         let prompt_input = TextInput::new(&s.image_gen_prompt_edit)
@@ -465,7 +472,7 @@ pub(crate) fn view_image_gen_drawer_with_overlays(
                     .font(DirectionCTheme::sans(11.0, 600.0))
                     .color(t.text_secondary),
             )
-            .child(tool_row)
+            .child(tool_list)
             .child(
                 text(prompt_label)
                     .font(DirectionCTheme::sans(11.0, 600.0))
@@ -571,5 +578,31 @@ mod tests {
         drawer.set_tools(Vec::new());
         assert_eq!(drawer.selected_tool_id(), None);
         assert!(!drawer.has_configured_tools());
+    }
+
+    #[test]
+    fn negative_prompt_overflow_returns_dedicated_localized_key() {
+        let mut drawer = ImageGenDrawerState::new();
+        drawer.set_tools(vec![MediaToolSummary {
+            id: "tool.a".to_string(),
+            name: "Tool A".to_string(),
+            kind: "image_gen".to_string(),
+            backend_kind: "subprocess".to_string(),
+        }]);
+        drawer.set_prompt_input("clean studio lighting".to_string());
+        drawer.set_negative_prompt_input("x".repeat(MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES + 1));
+        assert_eq!(
+            drawer.build_request(None),
+            Err("image-gen-err-negative-prompt-too-long")
+        );
+
+        let catalog = I18nCatalog::bundled().expect("bundled catalog");
+        let en = catalog
+            .lookup_exact_locale("en", "image-gen-err-negative-prompt-too-long")
+            .expect("en key");
+        let es = catalog
+            .lookup_exact_locale("es", "image-gen-err-negative-prompt-too-long")
+            .expect("es key");
+        assert_ne!(en, es);
     }
 }

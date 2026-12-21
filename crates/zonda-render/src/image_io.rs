@@ -5,7 +5,7 @@ use std::path::Path;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
-use image::{ColorType, ImageEncoder, ImageReader, Limits};
+use image::{ColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 use zonda_doc::{MAX_CANVAS_DIMENSION, MAX_COPY_IMPORT_BYTES};
 
 use crate::error::RenderError;
@@ -194,6 +194,57 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     decode_image_bytes_bounded(bytes)
 }
 
+/// Validates and fully decodes bounded raster bytes strictly as PNG, JPEG, or WebP with pre-decode
+/// dimension and allocation limits, returning `(width, height, canonical_extension)`.
+///
+/// Full pixel decoding guarantees that malformed bitstreams (for example header-only JPEGs without
+/// scan data, truncated WebP payloads, or PNGs with corrupt IDAT chunks) are rejected before import.
+pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str), RenderError> {
+    if bytes.is_empty() {
+        return Err(RenderError::ImageDecode {
+            message: "raster image payload is empty".to_string(),
+        });
+    }
+    if (bytes.len() as u64) > MAX_COPY_IMPORT_BYTES {
+        return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
+            actual: bytes.len() as u64,
+            max: MAX_COPY_IMPORT_BYTES,
+        }));
+    }
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| RenderError::ImageDecode {
+            message: err.to_string(),
+        })?;
+    let canonical_ext = match reader.format() {
+        Some(ImageFormat::Png) => "png",
+        Some(ImageFormat::Jpeg) => "jpg",
+        Some(ImageFormat::WebP) => "webp",
+        _ => {
+            return Err(RenderError::ImageDecode {
+                message: "raster image must be a valid PNG, JPEG, or WebP".to_string(),
+            });
+        }
+    };
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CANVAS_DIMENSION);
+    limits.max_image_height = Some(MAX_CANVAS_DIMENSION);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+
+    let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
+        message: err.to_string(),
+    })?;
+    let width = decoded.width();
+    let height = decoded.height();
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+    Ok((width, height, canonical_ext))
+}
+
 /// Reads and decodes a bounded image file (`<= 25 MiB`) from disk into straight RGBA8 pixels.
 pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, RenderError> {
     let file = File::open(path).map_err(|source| RenderError::Io {
@@ -374,5 +425,40 @@ mod tests {
         .expect("valid buffer");
         let rgb = rgba8_to_rgb8_over_white(&img).expect("flatten");
         assert_eq!(rgb, vec![255, 255, 255, 100, 50, 200]);
+    }
+
+    #[test]
+    fn validate_raster_image_bytes_accepts_png_jpg_webp_and_rejects_corrupt_or_bmp() {
+        let img = RgbaImageBuffer::new(
+            4,
+            4,
+            vec![
+                200, 40, 20, 255, 10, 200, 30, 255, 20, 30, 200, 255, 255, 255, 255, 255, 10, 20,
+                30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255, 130, 140, 150, 255,
+                160, 170, 180, 255, 190, 200, 210, 255, 220, 230, 240, 255, 250, 240, 230, 255,
+                220, 210, 200, 255, 190, 180, 170, 255, 160, 150, 140, 255,
+            ],
+        )
+        .expect("valid 4x4 buffer");
+
+        let png = encode_png_bytes(&img).expect("png");
+        assert_eq!(validate_raster_image_bytes(&png).expect("ok png"), (4, 4, "png"));
+
+        let jpg = encode_jpg_bytes(&img, DEFAULT_JPG_QUALITY).expect("jpg");
+        assert_eq!(validate_raster_image_bytes(&jpg).expect("ok jpg"), (4, 4, "jpg"));
+
+        let webp = encode_webp_bytes(&img).expect("webp");
+        assert_eq!(validate_raster_image_bytes(&webp).expect("ok webp"), (4, 4, "webp"));
+
+        // Scanless JPEG and empty payloads must fail full decode.
+        let scanless_jpg = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9];
+        assert!(validate_raster_image_bytes(&scanless_jpg).is_err());
+        assert!(validate_raster_image_bytes(&[]).is_err());
+
+        // BMP is unsupported by image_gen raster validation.
+        let mut bmp = vec![0u8; 54];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        assert!(validate_raster_image_bytes(&bmp).is_err());
     }
 }

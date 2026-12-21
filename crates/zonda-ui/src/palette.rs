@@ -80,6 +80,27 @@ pub fn build_palette_items_with_snapshots(
     active_project_dir: Option<&Path>,
     snapshots: &[TimeTravelSnapshot],
 ) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(
+        catalog,
+        registry,
+        recent_projects,
+        active_project_dir,
+        snapshots,
+        false,
+    )
+}
+
+/// Merges `zondad`'s advertised command registry, searchable Projects, Time Travel Snapshots, and
+/// local BCP-47 UI actions into localized Command Palette entries, adapting the Generate Image
+/// subtitle to whether at least one `image_gen` Media Tool is configured.
+pub fn build_palette_items_for_workspace(
+    catalog: &I18nCatalog,
+    registry: Option<&CommandRegistryResponse>,
+    recent_projects: &[RegistryEntry],
+    active_project_dir: Option<&Path>,
+    snapshots: &[TimeTravelSnapshot],
+    has_image_gen_tools: bool,
+) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let active_dir_str = active_project_dir.map(|p| p.to_string_lossy().into_owned());
 
@@ -490,11 +511,16 @@ pub fn build_palette_items_with_snapshots(
             enabled: registry.is_some(),
             action: PaletteAction::OpenProviders,
         });
+        let image_gen_subtitle_key = if has_image_gen_tools {
+            "image-gen-palette-subtitle-ready"
+        } else {
+            "image-gen-palette-subtitle-setup"
+        };
         items.push(PaletteItem {
             id: PALETTE_CMD_GENERATE_IMAGE_ID.to_string(),
             title: catalog.lookup("image-gen-open-button"),
             category: catalog.lookup("cmd-category-plugins"),
-            subtitle: Some(catalog.lookup("image-gen-palette-subtitle-ready")),
+            subtitle: Some(catalog.lookup(image_gen_subtitle_key)),
             shortcut: Some(format_shortcut_display("Mod+Shift+G")),
             keywords: vec![
                 "generate".to_string(),

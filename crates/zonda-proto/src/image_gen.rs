@@ -17,6 +17,9 @@ pub const MAX_IMAGE_GEN_REFERENCE_ASSETS: usize = 8;
 /// Maximum ASCII byte length allowed for an `image_gen` aspect ratio specifier (for example `"16:9"`).
 pub const MAX_IMAGE_GEN_ASPECT_RATIO_BYTES: usize = 32;
 
+/// Maximum UTF-8 byte length allowed for an optional placed layer name.
+pub const MAX_IMAGE_GEN_LAYER_NAME_BYTES: usize = 256;
+
 const MAX_TOOL_ID_BYTES: usize = 128;
 
 /// Optional target Deliverable Page where a generated image is placed as an undoable Image Layer.
@@ -49,6 +52,18 @@ impl ImageGenPlacement {
         }
         if let Some(name) = layer_name {
             validate_label(name, "placement.layer_name")?;
+            if name.len() > MAX_IMAGE_GEN_LAYER_NAME_BYTES {
+                return Err(ProtoError::InvalidField {
+                    field: "placement.layer_name",
+                    reason: "layer_name exceeds MAX_IMAGE_GEN_LAYER_NAME_BYTES",
+                });
+            }
+            if name.chars().any(char::is_control) {
+                return Err(ProtoError::InvalidField {
+                    field: "placement.layer_name",
+                    reason: "layer_name cannot contain control characters",
+                });
+            }
         }
         Ok(())
     }
@@ -276,4 +291,33 @@ fn validate_aspect_ratio(ratio: &str) -> Result<(), ProtoError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_layer_name_enforces_byte_bound_and_rejects_control_chars() {
+        let valid = ImageGenPlacement {
+            deliverable_id: "deliv-1".to_string(),
+            page_index: 0,
+            layer_name: Some("a".repeat(MAX_IMAGE_GEN_LAYER_NAME_BYTES)),
+        };
+        assert!(valid.validate().is_ok());
+
+        let too_long = ImageGenPlacement {
+            deliverable_id: "deliv-1".to_string(),
+            page_index: 0,
+            layer_name: Some("a".repeat(MAX_IMAGE_GEN_LAYER_NAME_BYTES + 1)),
+        };
+        assert!(too_long.validate().is_err());
+
+        let with_ctrl = ImageGenPlacement {
+            deliverable_id: "deliv-1".to_string(),
+            page_index: 0,
+            layer_name: Some("Hero\nInjected".to_string()),
+        };
+        assert!(with_ctrl.validate().is_err());
+    }
 }

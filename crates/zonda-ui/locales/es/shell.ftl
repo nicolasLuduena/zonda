@@ -784,6 +784,7 @@ image-gen-open-providers-button = Abrir Proveedores y Claves
 image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
 image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
 image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
+image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
 image-gen-err-no-tool = Configura una herramienta image_gen antes de generar una imagen.
 image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
 image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves

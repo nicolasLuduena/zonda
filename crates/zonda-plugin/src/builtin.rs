@@ -337,6 +337,8 @@ pub fn starter_image_gen_local_manifest() -> MediaToolManifest {
                 "{width}".to_string(),
                 "--height".to_string(),
                 "{height}".to_string(),
+                "--aspect-ratio".to_string(),
+                "{aspect_ratio}".to_string(),
                 "--seed".to_string(),
                 "{seed}".to_string(),
                 "--output".to_string(),

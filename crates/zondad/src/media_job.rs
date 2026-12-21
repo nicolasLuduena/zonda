@@ -28,10 +28,10 @@ use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    CompositionKind, DocError, INTERNALS_DIR_NAME, Layer, LayerKind, MAX_COPY_IMPORT_BYTES,
-    MediaKind, MediaStorage, PROJECT_FILE_NAME, SmartMedia, Transform2D, probe_image_file,
-    resolve_smart_media_path, validate_identifier, validate_json_depth, validate_label,
-    validate_no_traversal,
+    CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer, LayerKind,
+    MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME, Page, Project, SmartMedia,
+    Transform2D, resolve_smart_media_path, validate_identifier, validate_json_depth,
+    validate_label, validate_no_traversal,
 };
 use zonda_media::{ImportOptions, smart_media_import};
 use zonda_plugin::{
@@ -45,6 +45,7 @@ use zonda_plugin::{
 use zonda_proto::{
     Command as ProtoCommand, ImageGenPlacement, ImageGenRequest, ImageGenResult, Transaction,
 };
+use zonda_render::validate_raster_image_bytes;
 
 use crate::error::DaemonError;
 use crate::media_tool::ensure_checked_subdir;
@@ -257,12 +258,14 @@ impl MediaJobManager {
             state,
             canonical_dir,
             cfg_dir,
-            tool,
-            params.clone(),
-            params,
-            input_media_path,
-            None,
-            None,
+            MediaJobExecutionSpec {
+                tool,
+                template_params: params.clone(),
+                provenance_params: params,
+                input_media_path,
+                placement: None,
+                turn_context: None,
+            },
         )?;
         Ok(resp)
     }
@@ -300,27 +303,23 @@ impl MediaJobManager {
             state,
             canonical_dir,
             cfg_dir,
-            tool,
-            template_params,
-            provenance_params,
-            input_media_path,
-            options.placement,
-            options.turn_context,
+            MediaJobExecutionSpec {
+                tool,
+                template_params,
+                provenance_params,
+                input_media_path,
+                placement: options.placement,
+                turn_context: options.turn_context,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_job_internal(
         &self,
         state: AppState,
         canonical_dir: PathBuf,
         cfg_dir: PathBuf,
-        tool: MediaToolManifest,
-        template_params: BTreeMap<String, Value>,
-        provenance_params: BTreeMap<String, Value>,
-        input_media_path: Option<PathBuf>,
-        placement: Option<ImageGenPlacement>,
-        turn_context: Option<TurnSnapshotContext>,
+        spec: MediaJobExecutionSpec,
     ) -> Result<
         (
             MediaJobResponse,
@@ -329,7 +328,7 @@ impl MediaJobManager {
         DaemonError,
     > {
         let http_policy = state.http_policy;
-        tool.validate_with_policy(http_policy)?;
+        spec.tool.validate_with_policy(http_policy)?;
 
         let permit = Arc::clone(&self.worker_permits)
             .try_acquire_owned()
@@ -344,9 +343,9 @@ impl MediaJobManager {
         let record = MediaJobRecord {
             job_id: job_id.clone(),
             project_dir: project_dir_str.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
-            backend_kind: tool.backend_kind(),
+            tool_id: spec.tool.id.clone(),
+            tool_kind: spec.tool.kind,
+            backend_kind: spec.tool.backend_kind(),
             state: MediaJobState::Queued,
             created_at: now.clone(),
             updated_at: now,
@@ -382,17 +381,7 @@ impl MediaJobManager {
                     job_id: job_id_bg,
                     cancel_rx,
                 };
-                run_media_job_worker(
-                    ctx,
-                    tool,
-                    template_params,
-                    provenance_params,
-                    input_media_path,
-                    placement,
-                    turn_context,
-                    completion_tx,
-                )
-                .await;
+                run_media_job_worker(ctx, spec, completion_tx).await;
             });
 
             store.insert_job(
@@ -635,15 +624,18 @@ impl Drop for TempArtifactGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_media_job_worker(
-    ctx: MediaJobRunContext,
+struct MediaJobExecutionSpec {
     tool: MediaToolManifest,
     template_params: BTreeMap<String, Value>,
     provenance_params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
     placement: Option<ImageGenPlacement>,
     turn_context: Option<TurnSnapshotContext>,
+}
+
+async fn run_media_job_worker(
+    ctx: MediaJobRunContext,
+    spec: MediaJobExecutionSpec,
     completion_tx: oneshot::Sender<Result<ImageGenResult, DaemonError>>,
 ) {
     if ctx.is_cancelled() {
@@ -674,7 +666,7 @@ async fn run_media_job_worker(
         return;
     }
 
-    let backend = tool.effective_backend();
+    let backend = spec.tool.effective_backend();
     let backend_kind = backend.kind();
     let max_artifact_bytes = match &backend {
         MediaToolBackend::Subprocess(cfg) => cfg.max_output_bytes,
@@ -684,10 +676,10 @@ async fn run_media_job_worker(
         MediaToolBackend::Subprocess(cfg) => {
             execute_subprocess_job(
                 &ctx,
-                &tool.id,
+                &spec.tool.id,
                 &cfg,
-                &template_params,
-                input_media_path.as_deref(),
+                &spec.template_params,
+                spec.input_media_path.as_deref(),
                 &secret_store,
                 &mut redactions,
             )
@@ -697,7 +689,7 @@ async fn run_media_job_worker(
             execute_http_async_job(
                 &ctx,
                 &cfg,
-                &template_params,
+                &spec.template_params,
                 &secret_store,
                 &mut redactions,
             )
@@ -742,14 +734,11 @@ async fn run_media_job_worker(
 
     match import_and_commit_generated_artifact(
         &ctx,
-        &tool,
+        &spec,
         backend_kind,
         max_artifact_bytes,
-        &provenance_params,
         &redactions,
         artifact_guard.path(),
-        placement.as_ref(),
-        turn_context.as_ref(),
     )
     .await
     {
@@ -1289,9 +1278,49 @@ fn build_image_gen_param_maps(
     (template_params, provenance_params)
 }
 
-/// Validates that an `image_gen` output file is a regular non-symlink file within byte limits,
-/// has valid PNG, JPEG, or WebP magic bytes, and has raster dimensions within
-/// `1..=MAX_CANVAS_DIMENSION`. Returns `(width, height, canonical_raster_ext)`.
+/// Resolves and validates a target Deliverable and static Page for an `image_gen` placement.
+pub(crate) fn resolve_image_gen_placement<'a>(
+    project: &'a Project,
+    target: &ImageGenPlacement,
+) -> Result<(&'a Deliverable, &'a Page), DaemonError> {
+    let deliverable = project
+        .deliverables
+        .get(&target.deliverable_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "deliverable",
+                id: target.deliverable_id.clone(),
+            })
+        })?;
+    let comp = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let page = match &comp.body {
+        CompositionKind::Static { pages } => {
+            pages
+                .get(target.page_index)
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "placement page_index is out of bounds for target Deliverable",
+                })?
+        }
+        CompositionKind::Timed { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "image_gen placement requires a static Deliverable Composition",
+            });
+        }
+    };
+    Ok((deliverable, page))
+}
+
+/// Validates that an `image_gen` output file is a regular non-symlink file within byte limits
+/// and fully decodes as a PNG, JPEG, or WebP raster image within `1..=MAX_CANVAS_DIMENSION` and
+/// bounded decoder memory limits. Returns `(width, height, canonical_raster_ext)`.
 fn validate_image_gen_raster_file(
     path: &Path,
     max_artifact_bytes: usize,
@@ -1323,40 +1352,35 @@ fn validate_image_gen_raster_file(
         });
     }
 
-    let mut file = File::open(path).map_err(|source| DaemonError::Io {
+    let file = File::open(path).map_err(|source| DaemonError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut magic = [0u8; 16];
-    let n = file.read(&mut magic).map_err(|source| DaemonError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    drop(file);
-
-    let header = magic.get(..n).unwrap_or(&[]);
-    let canonical_ext = if header.len() >= 8 && header.get(..8) == Some(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if header.len() >= 3 && header.get(..3) == Some(&[0xFF, 0xD8, 0xFF]) {
-        "jpg"
-    } else if header.len() >= 12
-        && header.get(..4) == Some(b"RIFF")
-        && header.get(8..12) == Some(b"WEBP")
-    {
-        "webp"
-    } else {
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(sym_meta.len())
+            .unwrap_or(0)
+            .min(effective_limit as usize),
+    );
+    file.take(effective_limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.is_empty() {
         return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "image_gen output is not a supported raster image (PNG, JPG, or WebP)",
+            reason: "image_gen output file is empty",
         });
-    };
-
-    let (width, height, probed_bytes, _) = probe_image_file(path)?;
-    if probed_bytes > effective_limit {
+    }
+    if (bytes.len() as u64) > effective_limit {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "image_gen output exceeds maximum allowed byte size",
         });
     }
-    Ok((width, height, canonical_ext))
+
+    validate_raster_image_bytes(&bytes).map_err(|_| DaemonError::InvalidMediaToolRequest {
+        reason: "image_gen output is not a valid decodable raster image (PNG, JPG, or WebP) within dimension and memory limits",
+    })
 }
 
 fn allocate_unique_generated_layer_id(asset_id: &str, existing_layers: &[Layer]) -> String {
@@ -1376,18 +1400,19 @@ fn allocate_unique_generated_layer_id(asset_id: &str, existing_layers: &[Layer])
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn import_and_commit_generated_artifact(
     ctx: &MediaJobRunContext,
-    tool: &MediaToolManifest,
+    spec: &MediaJobExecutionSpec,
     backend_kind: MediaToolBackendKind,
     max_artifact_bytes: usize,
-    params: &BTreeMap<String, Value>,
     redactions: &[String],
     temp_artifact_path: &Path,
-    placement: Option<&ImageGenPlacement>,
-    turn_context: Option<&TurnSnapshotContext>,
 ) -> Result<ImageGenResult, DaemonError> {
+    let tool = &spec.tool;
+    let params = &spec.provenance_params;
+    let placement = spec.placement.as_ref();
+    let turn_context = spec.turn_context.as_ref();
+
     let validated_raster_ext = match tool.kind {
         MediaToolKind::ImageGen => {
             let path_for_check = temp_artifact_path.to_path_buf();
@@ -1510,38 +1535,7 @@ async fn import_and_commit_generated_artifact(
         ];
 
         let placed_meta = if let Some(target) = placement {
-            let deliverable = project
-                .deliverables
-                .get(&target.deliverable_id)
-                .ok_or_else(|| {
-                    DaemonError::Doc(DocError::MissingReference {
-                        kind: "deliverable",
-                        id: target.deliverable_id.clone(),
-                    })
-                })?;
-            let comp = project
-                .compositions
-                .get(&deliverable.composition_id)
-                .ok_or_else(|| {
-                    DaemonError::Doc(DocError::MissingReference {
-                        kind: "composition",
-                        id: deliverable.composition_id.clone(),
-                    })
-                })?;
-            let page = match &comp.body {
-                CompositionKind::Static { pages } => {
-                    pages.get(target.page_index).ok_or(
-                        DaemonError::InvalidMediaToolRequest {
-                            reason: "placement page_index is out of bounds for target Deliverable",
-                        },
-                    )?
-                }
-                CompositionKind::Timed { .. } => {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "image_gen placement requires a static Deliverable Composition",
-                    });
-                }
-            };
+            let (deliverable, page) = resolve_image_gen_placement(project, target)?;
 
             let layer_id = allocate_unique_generated_layer_id(&imported.id, &page.layers);
             let layer_name = match target.layer_name.as_deref() {
@@ -1852,6 +1846,17 @@ fn push_bounded_argv_chunk(
     Ok(())
 }
 
+fn standalone_param_placeholder(raw: &str) -> Option<&str> {
+    if raw.starts_with("${") {
+        return None;
+    }
+    let key = raw.strip_prefix('{')?.strip_suffix('}')?;
+    if key.is_empty() || key.contains('{') || key.contains('}') {
+        return None;
+    }
+    Some(key)
+}
+
 fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
@@ -1866,7 +1871,22 @@ fn render_general_subprocess_argv(
     let output_prefix = output_path.with_extension("");
     let mut total_budget = MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES;
     let mut rendered = Vec::with_capacity(template.len());
-    for entry in template {
+    let mut idx = 0usize;
+    while let Some(entry) = template.get(idx) {
+        if entry.starts_with('-')
+            && let Some(next_entry) = template.get(idx + 1)
+            && let Some(param_name) = standalone_param_placeholder(next_entry)
+            && !matches!(
+                param_name,
+                "output_path" | "output_prefix" | "input_path" | "media_path"
+            )
+            && !params.contains_key(param_name)
+        {
+            idx += 2;
+            continue;
+        }
+        idx += 1;
+
         if entry.contains("${secret:") || entry.contains("${env:") {
             return Err(DaemonError::InvalidMediaToolRequest {
                 reason: "${secret:...} and ${env:...} references are forbidden in subprocess args_template; pass them via backend.env",
@@ -2046,10 +2066,7 @@ fn render_body_template_inner(
         }
         Value::String(s) => {
             // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
-            if !s.starts_with("${")
-                && let Some(param_name) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
-                && !param_name.contains('{')
-                && !param_name.contains('}')
+            if let Some(param_name) = standalone_param_placeholder(s)
                 && let Some(val) = params.get(param_name)
             {
                 account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
@@ -2132,6 +2149,12 @@ fn render_body_template_inner(
             consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
+                if let Value::String(raw_val) = v
+                    && let Some(param_name) = standalone_param_placeholder(raw_val)
+                    && !params.contains_key(param_name)
+                {
+                    continue;
+                }
                 consume_byte_budget(
                     budget,
                     json_escaped_str_len(k).saturating_add(4),
@@ -3631,48 +3654,95 @@ mod tests {
     }
 
     #[test]
-    fn validate_image_gen_raster_file_accepts_png_jpg_webp_and_rejects_gif_bmp_svg_and_oversized() {
+    fn validate_image_gen_raster_file_accepts_png_jpg_webp_and_rejects_corrupt_and_unsupported() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
 
-        // 1. Minimal valid JPEG (SOI + SOF0 16x12 + EOI).
+        let mut pixels = Vec::with_capacity(16 * 12 * 4);
+        for y in 0..12u8 {
+            for x in 0..16u8 {
+                pixels.extend_from_slice(&[x * 16, y * 20, 128, 255]);
+            }
+        }
+        let img = zonda_render::RgbaImageBuffer::new(16, 12, pixels).expect("valid buffer");
+
+        // 1. Real encoded PNG passes full pixel decode.
+        let png_path = tmp.path().join("sample.png");
+        let png_bytes = zonda_render::encode_png_bytes(&img).expect("encode png");
+        fs::write(&png_path, &png_bytes).expect("write png");
+        let (pw, ph, pext) =
+            validate_image_gen_raster_file(&png_path, 64 * 1024).expect("valid png must pass");
+        assert_eq!((pw, ph, pext), (16, 12, "png"));
+
+        // 2. Real encoded JPEG passes full pixel decode.
         let jpg_path = tmp.path().join("sample.jpg");
-        let jpg_bytes: Vec<u8> = vec![
+        let jpg_bytes =
+            zonda_render::encode_jpg_bytes(&img, zonda_render::DEFAULT_JPG_QUALITY).expect("jpg");
+        fs::write(&jpg_path, &jpg_bytes).expect("write jpg");
+        let (jw, jh, jext) =
+            validate_image_gen_raster_file(&jpg_path, 64 * 1024).expect("valid jpeg must pass");
+        assert_eq!((jw, jh, jext), (16, 12, "jpg"));
+
+        // 3. Real encoded WebP passes full pixel decode.
+        let webp_path = tmp.path().join("sample.webp");
+        let webp_bytes = zonda_render::encode_webp_bytes(&img).expect("encode webp");
+        fs::write(&webp_path, &webp_bytes).expect("write webp");
+        let (ww, wh, wext) =
+            validate_image_gen_raster_file(&webp_path, 64 * 1024).expect("valid webp must pass");
+        assert_eq!((ww, wh, wext), (16, 12, "webp"));
+
+        // 4. Header-only scanless JPEG, bitstream-less WebP, and corrupt-IDAT PNG are REJECTED.
+        let scanless_jpg_path = tmp.path().join("scanless.jpg");
+        let scanless_jpg: Vec<u8> = vec![
             0xFF, 0xD8, // SOI
             0xFF, 0xC0, 0x00, 0x0B, // SOF0, len=11
             0x08, // 8-bit precision
             0x00, 0x0C, // height = 12
             0x00, 0x10, // width = 16
             0x01, 0x01, 0x11, 0x00, // 1 component
-            0xFF, 0xD9, // EOI
+            0xFF, 0xD9, // EOI without SOS/scan data
         ];
-        fs::write(&jpg_path, &jpg_bytes).expect("write jpg");
-        let (jw, jh, jext) =
-            validate_image_gen_raster_file(&jpg_path, 4096).expect("valid jpeg must pass");
-        assert_eq!((jw, jh, jext), (16, 12, "jpg"));
+        fs::write(&scanless_jpg_path, &scanless_jpg).expect("write scanless jpg");
+        assert!(
+            validate_image_gen_raster_file(&scanless_jpg_path, 64 * 1024).is_err(),
+            "scanless JPEG without scan data must be rejected by full decode"
+        );
 
-        // 2. Minimal valid WebP (RIFF WEBP VP8X 20x10).
-        let webp_path = tmp.path().join("sample.webp");
-        let mut webp = Vec::new();
-        webp.extend_from_slice(b"RIFF");
-        webp.extend_from_slice(&22u32.to_le_bytes());
-        webp.extend_from_slice(b"WEBP");
-        webp.extend_from_slice(b"VP8X");
-        webp.extend_from_slice(&10u32.to_le_bytes());
-        webp.extend_from_slice(&[0u8; 4]); // flags
-        webp.extend_from_slice(&[19, 0, 0]); // width - 1 = 19 -> 20
-        webp.extend_from_slice(&[9, 0, 0]); // height - 1 = 9 -> 10
-        fs::write(&webp_path, &webp).expect("write webp");
-        let (ww, wh, wext) =
-            validate_image_gen_raster_file(&webp_path, 4096).expect("valid webp must pass");
-        assert_eq!((ww, wh, wext), (20, 10, "webp"));
+        let header_only_webp_path = tmp.path().join("header_only.webp");
+        let mut header_only_webp = Vec::new();
+        header_only_webp.extend_from_slice(b"RIFF");
+        header_only_webp.extend_from_slice(&22u32.to_le_bytes());
+        header_only_webp.extend_from_slice(b"WEBP");
+        header_only_webp.extend_from_slice(b"VP8X");
+        header_only_webp.extend_from_slice(&10u32.to_le_bytes());
+        header_only_webp.extend_from_slice(&[0u8; 4]);
+        header_only_webp.extend_from_slice(&[19, 0, 0]);
+        header_only_webp.extend_from_slice(&[9, 0, 0]);
+        fs::write(&header_only_webp_path, &header_only_webp).expect("write header-only webp");
+        assert!(
+            validate_image_gen_raster_file(&header_only_webp_path, 64 * 1024).is_err(),
+            "bitstream-less WebP VP8X must be rejected by full decode"
+        );
 
-        // 3. Oversized byte ceiling rejected.
+        let corrupt_png_path = tmp.path().join("corrupt.png");
+        let mut corrupt_png = png_bytes.clone();
+        // Flip bytes inside IDAT payload / CRC after the 33-byte PNG signature + IHDR chunk.
+        if corrupt_png.len() > 48 {
+            corrupt_png[44] ^= 0xFF;
+            corrupt_png[45] ^= 0xAA;
+        }
+        fs::write(&corrupt_png_path, &corrupt_png).expect("write corrupt png");
+        assert!(
+            validate_image_gen_raster_file(&corrupt_png_path, 64 * 1024).is_err(),
+            "PNG with corrupt IDAT must be rejected by full decode"
+        );
+
+        // 5. Oversized byte ceiling rejected.
         assert!(
             validate_image_gen_raster_file(&webp_path, 4).is_err(),
             "file exceeding max_artifact_bytes must fail"
         );
 
-        // 4. GIF, BMP, SVG, and empty files are strictly rejected for image_gen.
+        // 6. GIF, BMP, SVG, and empty files are strictly rejected for image_gen.
         let gif_path = tmp.path().join("bad.gif");
         fs::write(&gif_path, b"GIF89a\x04\x00\x04\x00\x00\x00\x00").expect("write gif");
         assert!(validate_image_gen_raster_file(&gif_path, 4096).is_err());
@@ -3694,5 +3764,126 @@ mod tests {
         let empty_path = tmp.path().join("empty.png");
         fs::write(&empty_path, b"").expect("write empty");
         assert!(validate_image_gen_raster_file(&empty_path, 4096).is_err());
+    }
+
+    #[test]
+    fn optional_unset_placeholders_are_omitted_for_starter_image_gen_templates() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let secret_store = UserSecretStore::load_from_config_dir(tmp.path()).expect("store");
+        let mut redactions = Vec::new();
+
+        let minimal_req = ImageGenRequest {
+            tool_id: None,
+            prompt: "editorial ceramic vase".to_string(),
+            negative_prompt: None,
+            width: None,
+            height: None,
+            aspect_ratio: None,
+            seed: None,
+            reference_asset_ids: Vec::new(),
+            placement: None,
+        };
+        let (min_params, _) = build_image_gen_param_maps(&minimal_req, &[]);
+
+        // 1. BYOK HTTP starter template omits unset optional keys instead of sending `""`.
+        let byok = zonda_plugin::starter_image_gen_byok_manifest();
+        let MediaToolBackend::HttpAsync(http_cfg) = byok.effective_backend() else {
+            panic!("expected HttpAsync backend");
+        };
+        let rendered_min_body = render_body_template(
+            &http_cfg.submit.body_template,
+            &min_params,
+            &secret_store,
+            &mut redactions,
+        )
+        .expect("render minimal BYOK body");
+        assert_eq!(
+            rendered_min_body,
+            serde_json::json!({ "prompt": "editorial ceramic vase" }),
+            "unset optional fields must be omitted from JSON submit body"
+        );
+
+        // 2. Local CLI starter template omits unset `--flag {param}` pairs cleanly.
+        let local = zonda_plugin::starter_image_gen_local_manifest();
+        let MediaToolBackend::Subprocess(sub_cfg) = local.effective_backend() else {
+            panic!("expected Subprocess backend");
+        };
+        let out_path = tmp.path().join("out.png");
+        let rendered_min_argv =
+            render_general_subprocess_argv(&sub_cfg.args_template, &min_params, None, &out_path)
+                .expect("render minimal local argv");
+        let min_strings: Vec<String> = rendered_min_argv
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            min_strings,
+            vec![
+                "--prompt".to_string(),
+                "editorial ceramic vase".to_string(),
+                "--output".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ],
+            "unset optional CLI flags must be omitted instead of passing empty strings"
+        );
+
+        // 3. When optional parameters ARE provided, both templates preserve typed values and flags.
+        let full_req = ImageGenRequest {
+            tool_id: None,
+            prompt: "editorial ceramic vase".to_string(),
+            negative_prompt: Some("blurry".to_string()),
+            width: Some(1024),
+            height: Some(768),
+            aspect_ratio: Some("4:3".to_string()),
+            seed: Some(42),
+            reference_asset_ids: Vec::new(),
+            placement: None,
+        };
+        let (full_params, _) = build_image_gen_param_maps(&full_req, &[]);
+        let rendered_full_body = render_body_template(
+            &http_cfg.submit.body_template,
+            &full_params,
+            &secret_store,
+            &mut redactions,
+        )
+        .expect("render full BYOK body");
+        assert_eq!(
+            rendered_full_body,
+            serde_json::json!({
+                "prompt": "editorial ceramic vase",
+                "negative_prompt": "blurry",
+                "width": 1024,
+                "height": 768,
+                "aspect_ratio": "4:3",
+                "seed": 42
+            })
+        );
+
+        let rendered_full_argv =
+            render_general_subprocess_argv(&sub_cfg.args_template, &full_params, None, &out_path)
+                .expect("render full local argv");
+        let full_strings: Vec<String> = rendered_full_argv
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            full_strings,
+            vec![
+                "--prompt".to_string(),
+                "editorial ceramic vase".to_string(),
+                "--negative-prompt".to_string(),
+                "blurry".to_string(),
+                "--width".to_string(),
+                "1024".to_string(),
+                "--height".to_string(),
+                "768".to_string(),
+                "--aspect-ratio".to_string(),
+                "4:3".to_string(),
+                "--seed".to_string(),
+                "42".to_string(),
+                "--output".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ]
+        );
     }
 }

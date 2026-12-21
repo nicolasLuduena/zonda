@@ -21,7 +21,7 @@ use zonda_acp::{
     ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits, TurnSnapshotContext,
 };
 use zonda_doc::{
-    ASSETS_DIR_NAME, CompositionKind, DocError, INTERNALS_DIR_NAME, MediaStorage,
+    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage,
     PROJECT_FILE_NAME, ParseLimits, SmartMedia, inspect_missing_media, load_project_dir,
     load_project_dir_with_limits, read_bounded_file, read_copy_docs, resolve_smart_media_path,
     sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_identifier,
@@ -54,7 +54,9 @@ use crate::discovery::{
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
-use crate::media_job::{ImageGenJobOptions, MediaJobManager, resolve_optional_input_media};
+use crate::media_job::{
+    ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_optional_input_media,
+};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
@@ -2657,6 +2659,7 @@ pub(crate) async fn start_image_gen_job_for_state(
 ) -> Result<
     (
         MediaJobResponse,
+        PathBuf,
         oneshot::Receiver<Result<ImageGenResult, DaemonError>>,
         u64,
     ),
@@ -2751,45 +2754,14 @@ pub(crate) async fn start_image_gen_job_for_state(
         }
 
         if let Some(target) = &req.request.placement {
-            let deliverable = project
-                .deliverables
-                .get(&target.deliverable_id)
-                .ok_or_else(|| {
-                    DaemonError::Doc(DocError::MissingReference {
-                        kind: "deliverable",
-                        id: target.deliverable_id.clone(),
-                    })
-                })?;
-            let comp = project
-                .compositions
-                .get(&deliverable.composition_id)
-                .ok_or_else(|| {
-                    DaemonError::Doc(DocError::MissingReference {
-                        kind: "composition",
-                        id: deliverable.composition_id.clone(),
-                    })
-                })?;
-            match &comp.body {
-                CompositionKind::Static { pages } => {
-                    if target.page_index >= pages.len() {
-                        return Err(DaemonError::InvalidMediaToolRequest {
-                            reason: "placement page_index is out of bounds for target Deliverable",
-                        });
-                    }
-                }
-                CompositionKind::Timed { .. } => {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "image_gen placement requires a static Deliverable Composition",
-                    });
-                }
-            }
+            let _ = resolve_image_gen_placement(project, target)?;
         }
         refs
     };
 
     let (resp, completion_rx) = state.media_jobs.start_image_gen_job(
         state.clone(),
-        canonical_dir,
+        canonical_dir.clone(),
         cfg_dir,
         resolved_tool,
         &req.request,
@@ -2800,7 +2772,7 @@ pub(crate) async fn start_image_gen_job_for_state(
         },
     )?;
 
-    Ok((resp, completion_rx, tool_timeout_ms))
+    Ok((resp, canonical_dir, completion_rx, tool_timeout_ms))
 }
 
 pub(crate) async fn run_image_gen_for_state(
@@ -2815,7 +2787,7 @@ pub(crate) async fn run_image_gen_for_state(
         request,
         config_dir,
     };
-    let (_resp, completion_rx, tool_timeout_ms) =
+    let (resp, canonical_dir, completion_rx, tool_timeout_ms) =
         start_image_gen_job_for_state(state, &start_req, turn_context).await?;
     let wait_budget = Duration::from_millis(tool_timeout_ms.saturating_add(30_000));
     match tokio::time::timeout(wait_budget, completion_rx).await {
@@ -2823,12 +2795,17 @@ pub(crate) async fn run_image_gen_for_state(
         Ok(Err(_)) => Err(DaemonError::Transport {
             reason: "image_gen worker exited before reporting completion".to_string(),
         }),
-        Err(_) => Err(DaemonError::Transport {
-            reason: format!(
-                "image_gen job timed out after {} ms",
-                wait_budget.as_millis()
-            ),
-        }),
+        Err(_) => {
+            let _ = state
+                .media_jobs
+                .cancel_job(&canonical_dir, resp.job.job_id.as_str(), &state.ws_tx);
+            Err(DaemonError::Transport {
+                reason: format!(
+                    "image_gen job timed out after {} ms",
+                    wait_budget.as_millis()
+                ),
+            })
+        }
     }
 }
 
@@ -2837,7 +2814,7 @@ async fn handle_image_gen_job_start(
     body: Body,
 ) -> Result<Json<MediaJobResponse>, ApiError> {
     let req: ImageGenJobStartRequest = read_bounded_body_json(body).await?;
-    let (resp, _completion_rx, _timeout_ms) =
+    let (resp, _canonical_dir, _completion_rx, _timeout_ms) =
         start_image_gen_job_for_state(&state, &req, None).await?;
     Ok(Json(resp))
 }

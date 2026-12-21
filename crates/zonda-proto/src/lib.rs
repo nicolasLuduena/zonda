@@ -32,8 +32,8 @@ pub use diff::{
 pub use error::ProtoError;
 pub use image_gen::{
     ImageGenPlacement, ImageGenRequest, ImageGenResult, MAX_IMAGE_GEN_ASPECT_RATIO_BYTES,
-    MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES, MAX_IMAGE_GEN_PROMPT_BYTES,
-    MAX_IMAGE_GEN_REFERENCE_ASSETS,
+    MAX_IMAGE_GEN_LAYER_NAME_BYTES, MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES,
+    MAX_IMAGE_GEN_PROMPT_BYTES, MAX_IMAGE_GEN_REFERENCE_ASSETS,
 };
 pub use schema::command_json_schema;
 pub use transcript_delta::{

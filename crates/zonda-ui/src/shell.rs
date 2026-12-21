@@ -76,7 +76,7 @@ use crate::image_gen::{ImageGenDrawerState, view_image_gen_drawer_with_overlays}
 use crate::media::{SmartMediaPanelState, media_kind_label_key, validate_media_input_path};
 use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
-    PaletteAction, PaletteMatch, PaletteState, build_palette_items_with_snapshots,
+    PaletteAction, PaletteMatch, PaletteState, build_palette_items_for_workspace,
     format_shortcut_display,
 };
 use crate::palette_view::{PaletteHost, view_command_palette_overlay};
@@ -1490,6 +1490,9 @@ impl ShellState {
             }
             BridgeEvent::MediaToolsLoaded { tools } => {
                 self.image_gen_drawer.set_tools(tools);
+                if self.palette.is_open() {
+                    self.refresh_palette_items();
+                }
                 return;
             }
             BridgeEvent::ImageGenStarted { job } => {
@@ -3717,12 +3720,13 @@ impl ShellState {
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        build_palette_items_with_snapshots(
+        build_palette_items_for_workspace(
             &self.catalog,
             self.command_registry.as_ref(),
             &self.recent_projects,
             active_dir,
             self.time_travel.snapshots(),
+            self.image_gen_drawer.has_configured_tools(),
         )
     }
 
@@ -4599,6 +4603,8 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.providers_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
@@ -4609,6 +4615,8 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.providers_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
         && !ev.mods.shift

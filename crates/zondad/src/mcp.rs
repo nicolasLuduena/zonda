@@ -1672,6 +1672,33 @@ fn parse_transcribe_args(
     })
 }
 
+fn parse_image_gen_args(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<ImageGenRequest, McpCallFailure> {
+    reject_unknown_arg_keys(
+        args_obj,
+        &[
+            "tool_id",
+            "prompt",
+            "negative_prompt",
+            "width",
+            "height",
+            "aspect_ratio",
+            "seed",
+            "reference_asset_ids",
+            "placement",
+        ],
+    )?;
+    let request: ImageGenRequest = serde_json::from_value(Value::Object(args_obj.clone()))
+        .map_err(|err| {
+            McpCallFailure::ToolError(format!("invalid generate_image arguments: {err}"))
+        })?;
+    request
+        .validate()
+        .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+    Ok(request)
+}
+
 fn parse_create_brand_kit_args(
     args_obj: &serde_json::Map<String, Value>,
 ) -> Result<CreateBrandKitHostRequest, McpCallFailure> {
@@ -1952,6 +1979,22 @@ async fn dispatch_mcp_tool_call(
                     .await
                     .map(McpToolPayload::Structured)
                     .map_err(|e| McpCallFailure::ToolError(e.to_string()));
+            }
+            if media_tool_name == "image_gen" {
+                let Value::Object(nested) = &tool_args else {
+                    return Err(McpCallFailure::ToolError(
+                        "image_gen args must be a JSON object".to_string(),
+                    ));
+                };
+                let request = parse_image_gen_args(nested)?;
+                let turn_ctx = active_turn_context_for(state, auth).await;
+                let result = host
+                    .generate_image(&project_dir, request, turn_ctx)
+                    .await
+                    .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+                return serde_json::to_value(result)
+                    .map(McpToolPayload::Structured)
+                    .map_err(|err| McpCallFailure::ToolError(err.to_string()));
             }
             host.run_media_tool(&project_dir, media_tool_name, tool_args)
                 .await
@@ -2388,13 +2431,7 @@ async fn dispatch_mcp_tool_call(
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let mut req_obj = args_obj.clone();
             let _ = req_obj.remove("project_dir");
-            let request: ImageGenRequest = serde_json::from_value(Value::Object(req_obj))
-                .map_err(|err| {
-                    McpCallFailure::ToolError(format!("invalid generate_image arguments: {err}"))
-                })?;
-            request
-                .validate()
-                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let request = parse_image_gen_args(&req_obj)?;
             let turn_ctx = active_turn_context_for(state, auth).await;
             let result = host
                 .generate_image(&project_dir, request, turn_ctx)
