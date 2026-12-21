@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{AudioClip, Clip, CompositionKind, Layer, LayerProperty, Project, VariableId};
@@ -218,7 +218,7 @@ fn diff_maps<V: PartialEq>(
 }
 
 type LayerBindingMap<'a> = BTreeMap<LayerProperty, &'a VariableId>;
-type LayerOccurrences<'a> = BTreeMap<(String, String), (usize, &'a Layer, LayerBindingMap<'a>)>;
+type LayerOccurrences<'a> = BTreeMap<(String, String), (&'a Layer, LayerBindingMap<'a>)>;
 
 fn collect_layers<'a>(project: &'a Project) -> BTreeMap<String, LayerOccurrences<'a>> {
     let mut bindings_by_target: BTreeMap<(&'a str, &'a str, &'a str), LayerBindingMap<'a>> =
@@ -240,15 +240,14 @@ fn collect_layers<'a>(project: &'a Project) -> BTreeMap<String, LayerOccurrences
         match &comp.body {
             CompositionKind::Static { pages } => {
                 for page in pages {
-                    for (z_index, layer) in page.layers.iter().enumerate() {
+                    for layer in &page.layers {
                         let bindings = bindings_by_target
                             .get(&(comp_id.as_str(), page.id.as_str(), layer.id.as_str()))
                             .cloned()
                             .unwrap_or_default();
-                        out.entry(layer.id.clone()).or_default().insert(
-                            (comp_id.clone(), page.id.clone()),
-                            (z_index, layer, bindings),
-                        );
+                        out.entry(layer.id.clone())
+                            .or_default()
+                            .insert((comp_id.clone(), page.id.clone()), (layer, bindings));
                     }
                 }
             }
@@ -256,6 +255,55 @@ fn collect_layers<'a>(project: &'a Project) -> BTreeMap<String, LayerOccurrences
         }
     }
     out
+}
+
+/// Identifies surviving layers whose relative z-order on the same `(composition_id, page_id)`
+/// changed (e.g. via `Command::ReorderLayer`), without false-positively flagging untouched
+/// siblings when another layer is added or removed at a lower z-index.
+fn collect_reordered_layer_ids(before: &Project, after: &Project) -> BTreeSet<String> {
+    let mut reordered = BTreeSet::new();
+    for (comp_id, before_comp) in &before.compositions {
+        let (
+            CompositionKind::Static {
+                pages: before_pages,
+            },
+            Some(CompositionKind::Static { pages: after_pages }),
+        ) = (
+            &before_comp.body,
+            after.compositions.get(comp_id).map(|c| &c.body),
+        )
+        else {
+            continue;
+        };
+        for before_page in before_pages {
+            let Some(after_page) = after_pages.iter().find(|p| p.id == before_page.id) else {
+                continue;
+            };
+            let before_ids: BTreeSet<&str> =
+                before_page.layers.iter().map(|l| l.id.as_str()).collect();
+            let after_ids: BTreeSet<&str> =
+                after_page.layers.iter().map(|l| l.id.as_str()).collect();
+            let surviving_before: Vec<&str> = before_page
+                .layers
+                .iter()
+                .map(|l| l.id.as_str())
+                .filter(|id| after_ids.contains(id))
+                .collect();
+            let surviving_after: Vec<&str> = after_page
+                .layers
+                .iter()
+                .map(|l| l.id.as_str())
+                .filter(|id| before_ids.contains(id))
+                .collect();
+            for (b_id, a_id) in surviving_before.iter().zip(surviving_after.iter()) {
+                if b_id != a_id {
+                    reordered.insert((*b_id).to_string());
+                    reordered.insert((*a_id).to_string());
+                }
+            }
+        }
+    }
+    reordered
 }
 
 type ClipOccurrences<'a> = BTreeMap<(String, String), ClipEntry<'a>>;
@@ -312,7 +360,13 @@ pub fn compute_turn_diff_summary(
     after_copy_docs: &BTreeMap<String, String>,
 ) -> TurnDiffSummary {
     let deliverables = diff_maps(&before_project.deliverables, &after_project.deliverables);
-    let layers = diff_maps(&collect_layers(before_project), &collect_layers(after_project));
+    let mut layers = diff_maps(&collect_layers(before_project), &collect_layers(after_project));
+    let reordered_layers = collect_reordered_layer_ids(before_project, after_project);
+    if !reordered_layers.is_empty() {
+        let mut modified: BTreeSet<String> = layers.modified.into_iter().collect();
+        modified.extend(reordered_layers);
+        layers.modified = modified.into_iter().collect();
+    }
     let clips = diff_maps(&collect_clips(before_project), &collect_clips(after_project));
     let variables = diff_variables(before_project, after_project);
     let copy_docs = diff_maps(before_copy_docs, after_copy_docs);
