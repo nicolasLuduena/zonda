@@ -243,8 +243,8 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
         });
     }
 
-    let reader = bounded_image_reader(bytes)?;
-    let canonical_ext = match reader.format() {
+    let header_reader = bounded_image_reader(bytes)?;
+    let canonical_ext = match header_reader.format() {
         Some(ImageFormat::Png) => "png",
         Some(ImageFormat::Jpeg) => "jpg",
         Some(ImageFormat::WebP) => "webp",
@@ -254,7 +254,14 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
             });
         }
     };
+    let (hdr_w, hdr_h) = header_reader
+        .into_dimensions()
+        .map_err(|err| RenderError::ImageDecode {
+            message: err.to_string(),
+        })?;
+    validate_decoded_rgba_dimensions(hdr_w, hdr_h)?;
 
+    let reader = bounded_image_reader(bytes)?;
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
         message: err.to_string(),
     })?;
@@ -307,12 +314,19 @@ pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, 
 }
 
 fn decode_image_bytes_bounded(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
+    let (hdr_w, hdr_h) = bounded_image_reader(bytes)?
+        .into_dimensions()
+        .map_err(|err| RenderError::ImageDecode {
+            message: err.to_string(),
+        })?;
+    validate_decoded_rgba_dimensions(hdr_w, hdr_h)?;
+
     let reader = bounded_image_reader(bytes)?;
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
         message: err.to_string(),
     })?;
     validate_decoded_rgba_dimensions(decoded.width(), decoded.height())?;
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
     RgbaImageBuffer::new(width, height, rgba.into_raw())
 }
@@ -463,5 +477,79 @@ mod tests {
         bmp[0] = b'B';
         bmp[1] = b'M';
         assert!(validate_raster_image_bytes(&bmp).is_err());
+    }
+
+    #[test]
+    fn pre_decode_rgba_dimension_cap_accepts_8192_and_rejects_over_cap_grayscale_png_before_decode() {
+        assert!(validate_decoded_rgba_dimensions(8192, 8192).is_ok());
+        assert!(matches!(
+            validate_decoded_rgba_dimensions(8193, 8193),
+            Err(RenderError::InvalidDimensions {
+                width: 8193,
+                height: 8193
+            })
+        ));
+        assert!(matches!(
+            validate_decoded_rgba_dimensions(16384, 16384),
+            Err(RenderError::InvalidDimensions {
+                width: 16384,
+                height: 16384
+            })
+        ));
+
+        // Build a compact 16384x16384 Luma8 (grayscale) PNG header with valid IHDR CRC and no IDAT
+        // scanlines: pre-decode dimension enforcement MUST return `InvalidDimensions` immediately
+        // before attempting pixel allocation or IDAT decoding.
+        fn png_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut ihdr_type_and_data = Vec::with_capacity(17);
+        ihdr_type_and_data.extend_from_slice(b"IHDR");
+        ihdr_type_and_data.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr_type_and_data.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr_type_and_data.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale (Luma8)
+        let crc = png_crc32(&ihdr_type_and_data);
+
+        let mut giant_luma_png = Vec::new();
+        giant_luma_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        giant_luma_png.extend_from_slice(&13u32.to_be_bytes());
+        giant_luma_png.extend_from_slice(&ihdr_type_and_data);
+        giant_luma_png.extend_from_slice(&crc.to_be_bytes());
+        // Empty IDAT chunk (with valid CRC) lets `png` finish header parsing without any scanlines
+        // so `into_dimensions()` yields (16384, 16384) and our pre-decode cap rejects it cleanly.
+        let idat_crc = png_crc32(b"IDAT");
+        giant_luma_png.extend_from_slice(&0u32.to_be_bytes());
+        giant_luma_png.extend_from_slice(b"IDAT");
+        giant_luma_png.extend_from_slice(&idat_crc.to_be_bytes());
+
+        assert!(
+            matches!(
+                validate_raster_image_bytes(&giant_luma_png),
+                Err(RenderError::InvalidDimensions {
+                    width: 16384,
+                    height: 16384
+                })
+            ),
+            "validate_raster_image_bytes must reject 16384x16384 grayscale PNG before pixel decode"
+        );
+        assert!(
+            matches!(
+                decode_image_bytes(&giant_luma_png),
+                Err(RenderError::InvalidDimensions {
+                    width: 16384,
+                    height: 16384
+                })
+            ),
+            "decode_image_bytes must reject 16384x16384 grayscale PNG before pixel decode"
+        );
     }
 }

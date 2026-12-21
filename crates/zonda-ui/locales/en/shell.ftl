@@ -786,6 +786,6 @@ image-gen-err-empty-prompt = Enter a prompt before generating an image.
 image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
 image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
 image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
-image-gen-err-no-tool = Configure an image_gen Media Tool before generating an image.
+image-gen-err-no-tool = Configure an image generator before generating an image.
 image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
 image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys

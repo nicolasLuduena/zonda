@@ -1924,6 +1924,19 @@ impl ShellState {
                         .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
                     return;
                 }
+                if kind == BridgeActionErrorKind::ListMediaTools {
+                    let current_dir = self
+                        .active_mirror
+                        .as_ref()
+                        .map(|m| m.project_dir().to_path_buf());
+                    let is_stale = self
+                        .media_tools_pending_projects
+                        .pop_front()
+                        .is_some_and(|expected_dir| expected_dir != current_dir);
+                    if is_stale {
+                        return;
+                    }
+                }
                 let key = match kind {
                     BridgeActionErrorKind::CreateProject => "switcher-create-failed",
                     BridgeActionErrorKind::OpenProject => "switcher-open-failed",
@@ -1948,7 +1961,9 @@ impl ShellState {
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
                     BridgeActionErrorKind::Secrets => "providers-secrets-failed",
-                    BridgeActionErrorKind::MediaJob => "media-jobs-action-failed",
+                    BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools => {
+                        "media-jobs-action-failed"
+                    }
                 };
                 let msg = self.catalog.lookup_args(key, &args);
                 if kind == BridgeActionErrorKind::Secrets
@@ -1957,7 +1972,11 @@ impl ShellState {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
                 }
-                if kind == BridgeActionErrorKind::MediaJob && self.image_gen_drawer.is_open() {
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools
+                ) && self.image_gen_drawer.is_open()
+                {
                     self.image_gen_drawer.set_status_message(None);
                     self.image_gen_drawer.set_error_message(Some(msg.clone()));
                 }
@@ -4383,6 +4402,7 @@ impl ShellState {
         if !self.palette.is_open()
             && !self.time_travel.is_open()
             && !self.export_drawer.is_open()
+            && !self.image_gen_drawer.is_open()
             && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
             && is_copy_doc_save_shortcut(ev)
         {
@@ -4719,6 +4739,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Undo/Redo through `zondad` when enabled in the command registry.
     if !s.palette.is_open()
         && !s.export_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -4739,6 +4760,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && !s.chat_composer_ui.has_open_popover()
         && (s.active_static_canvas.is_some() || s.video_playback.is_some())
     {
@@ -4782,6 +4804,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd
@@ -10180,5 +10203,47 @@ mod tests {
         assert!(!state2.image_gen_drawer.has_configured_tools());
         assert!(state2.image_gen_prompt_edit.text.is_empty());
         assert!(state2.image_gen_negative_edit.text.is_empty());
+
+        // 4. A failed `ListMediaTools` for Project A must pop its FIFO entry (and suppress stale
+        //    banners) so Project B's subsequent `MediaToolsLoaded` is NOT dropped.
+        let mirror_c = build_test_mirror(3, "Gamma", "Script", false);
+        let gamma_dir = mirror_c.project_dir().to_path_buf();
+        let (mut state3, _rec3) = build_test_shell("en", mirror_c);
+        state3.open_image_gen_drawer();
+        state3.media_tools_pending_projects.clear();
+        state3
+            .media_tools_pending_projects
+            .push_back(Some(PathBuf::from("/tmp/old-project-a")));
+        state3
+            .media_tools_pending_projects
+            .push_back(Some(gamma_dir));
+
+        state3.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::ListMediaTools,
+            reason: "project A plugin scan failed".to_string(),
+        });
+        assert_eq!(
+            state3.image_gen_drawer.error_message(),
+            None,
+            "stale ListMediaTools error from Project A must be suppressed on Project B"
+        );
+        assert_eq!(
+            state3.error_banner, None,
+            "stale ListMediaTools error from Project A must not set global error_banner on Project B"
+        );
+
+        state3.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "gamma.tool".to_string(),
+                name: "Gamma Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert_eq!(
+            state3.image_gen_drawer.selected_tool_id(),
+            Some("gamma.tool"),
+            "Project B's MediaToolsLoaded must apply cleanly after Project A's ListMediaTools error popped"
+        );
     }
 }

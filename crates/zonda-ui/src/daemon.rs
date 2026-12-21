@@ -5209,6 +5209,7 @@ pub enum BridgeActionErrorKind {
     ConsolidateMedia,
     Secrets,
     MediaJob,
+    ListMediaTools,
 }
 
 struct BridgeRequest {
@@ -7483,9 +7484,12 @@ async fn handle_bridge_command(
                 .await
             {
                 Ok(tools) => (BridgeEvent::MediaToolsLoaded { tools }, None),
-                Err(err) => {
-                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
-                }
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::ListMediaTools,
+                    err,
+                ),
             }
         }
         BridgeCommand::StartImageGen { request } => {
