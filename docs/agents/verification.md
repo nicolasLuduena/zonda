@@ -114,6 +114,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-plugin/tests/acceptance_image_gen_plugin.rs`
 - `crates/zondad/tests/acceptance_image_gen_e2e.rs`
 - `crates/zonda-ui/tests/acceptance_image_gen_ui.rs`
+- `crates/zonda-proto/tests/acceptance_matte_segment_proto.rs`
+- `crates/zonda-plugin/tests/acceptance_matte_segment_plugin.rs`
+- `crates/zondad/tests/acceptance_matte_segment.rs`
+- `crates/zonda-ui/tests/acceptance_matte_segment_ui.rs`
 
 ## Threat model and adversarial checks
 

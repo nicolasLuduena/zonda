@@ -767,6 +767,17 @@ media-job-progress-percent = { $percent }%
 media-job-active-indicator = Trabajos Multimedia ({ $count })
 media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
 
+# AI Background Removal & Cutout (matte_segment)
+cmd-category-layer = Capa
+cmd-layer-remove-background-title = Quitar fondo
+inspector-remove-background-button = Quitar fondo
+matte-segment-setup-hint = Configura un complemento Media Tool matte_segment para habilitar la eliminación de fondo.
+matte-segment-running-hint = Quitando el fondo…
+matte-segment-select-image-hint = Selecciona una capa de imagen para quitar su fondo.
+matte-segment-replace-layer-label = Reemplazar activo de capa
+matte-segment-add-layer-above-label = Agregar recorte encima
+matte-segment-import-only-label = Solo importar recorte
+
 # Generación de imágenes IA (image_gen), botón en Medios y Paleta de comandos
 image-gen-open-button = Generar imagen
 image-gen-drawer-title = Generar imagen

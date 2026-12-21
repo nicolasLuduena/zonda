@@ -25,14 +25,14 @@ use zonda_acp::{
     MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
-    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
-    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
-    RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
-    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
-    zonda_mcp_tool_descriptors,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT,
+    MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MatteSegmentRequest,
+    MatteSegmentResult, OpenProjectHostRequest, RelinkMediaHostRequest, RenderFrameRequest,
+    RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest, SwitchProjectHostRequest,
+    TranscribeMediaHostRequest, TurnSnapshotContext, zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene, INTERNALS_DIR_NAME,
@@ -55,10 +55,11 @@ use zonda_render::{
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
-use crate::protocol::MediaJobStartRequest;
+use crate::protocol::{MatteSegmentJobStartRequest, MediaJobStartRequest};
 use crate::security::RequestAuth;
 use crate::server::{
-    ApiError, AppState, read_bounded_body_json, run_image_gen_for_state, start_media_job_for_state,
+    ApiError, AppState, read_bounded_body_json, run_image_gen_for_state,
+    start_matte_segment_job_for_state, start_media_job_for_state,
 };
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
@@ -1043,6 +1044,38 @@ impl AgentHost for DaemonAgentHost {
             run_image_gen_for_state(&self.state, project_dir, request, turn_context, None)
                 .await
                 .map_err(map_daemon_error)
+        })
+    }
+
+    fn matte_segment<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: MatteSegmentRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, MatteSegmentResult> {
+        Box::pin(async move {
+            request.validate().map_err(|err| AcpError::HostRejected {
+                reason: err.to_string(),
+            })?;
+            let daemon_req = MatteSegmentJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                asset_id: request.asset_id,
+                composition_id: request.composition_id,
+                page_id: request.page_id,
+                layer_id: request.layer_id,
+                tool_id: request.tool_id,
+                foreground_hint: request.foreground_hint,
+                apply_mode: request.apply_mode,
+                config_dir: None,
+            };
+            let (_started, completion_rx) =
+                start_matte_segment_job_for_state(&self.state, &daemon_req, turn_context)
+                    .await
+                    .map_err(map_daemon_error)?;
+            let outcome = completion_rx.await.map_err(|_| AcpError::HostRejected {
+                reason: "matte_segment worker terminated before returning a result".to_string(),
+            })?;
+            outcome.map_err(map_daemon_error)
         })
     }
 
@@ -2426,6 +2459,38 @@ async fn dispatch_mcp_tool_call(
                 .map(McpToolPayload::Structured)
                 .map_err(|err| McpCallFailure::ToolError(err.to_string()))
         }
+        MCP_TOOL_MATTE_SEGMENT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "asset_id",
+                    "composition_id",
+                    "page_id",
+                    "layer_id",
+                    "tool_id",
+                    "foreground_hint",
+                    "apply_mode",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut stripped = args_obj.clone();
+            let _ = stripped.remove("project_dir");
+            let req: MatteSegmentRequest = serde_json::from_value(Value::Object(stripped))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid matte_segment arguments: {err}"))
+                })?;
+            req.validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .matte_segment(&project_dir, req, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let structured = serde_json::to_value(result)
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            Ok(McpToolPayload::Structured(structured))
+        }
         MCP_TOOL_UNDO => {
             reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
@@ -2965,7 +3030,7 @@ fn build_qa_png_filename(
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode_base64_standard(input: &[u8]) -> String {
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     let (chunks, rem) = input.as_chunks::<3>();
     for &[a, b, c] in chunks {

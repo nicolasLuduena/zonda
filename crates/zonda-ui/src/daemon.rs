@@ -1216,6 +1216,34 @@ struct MediaJobRefBody {
     job_id: String,
 }
 
+#[derive(Debug, Serialize)]
+struct MatteSegmentJobStartBody {
+    project_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    composition_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    foreground_hint: Option<zonda_proto::MatteForegroundHint>,
+    apply_mode: zonda_proto::MatteApplyMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobResponseEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MediaJobListEnvelope {
@@ -2216,6 +2244,40 @@ impl DaemonConnection {
         };
         let env: MediaJobCancelEnvelope = self
             .request_json(Method::POST, "/v1/media-jobs/cancel", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Starts a tracked asynchronous `matte_segment` background removal Media Job
+    /// (`POST /v1/media-jobs/matte-segment`).
+    pub async fn start_matte_segment_job(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::MatteSegmentRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        request
+            .validate()
+            .map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+        let body = MatteSegmentJobStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            asset_id: request.asset_id.clone(),
+            composition_id: request.composition_id.clone(),
+            page_id: request.page_id.clone(),
+            layer_id: request.layer_id.clone(),
+            tool_id: request.tool_id.clone(),
+            foreground_hint: request.foreground_hint,
+            apply_mode: request.apply_mode,
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobResponseEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/matte-segment", &body)
             .await?;
         Ok(env.job)
     }
@@ -4982,6 +5044,9 @@ pub enum BridgeCommand {
     CancelMediaJob {
         job_id: String,
     },
+    StartMatteSegmentJob {
+        request: zonda_proto::MatteSegmentRequest,
+    },
     ListMediaTools,
     StartImageGen {
         request: zonda_proto::ImageGenRequest,
@@ -7469,6 +7534,38 @@ async fn handle_bridge_command(
                 );
             };
             match c.cancel_media_job(&project_dir, &job_id).await {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartMatteSegmentJob { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            if let Err(err) = request.validate() {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: err.to_string(),
+                    },
+                    None,
+                );
+            }
+            match c
+                .start_matte_segment_job(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
                 Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)

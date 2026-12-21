@@ -21,7 +21,8 @@ use zonda_plugin::{
     SkillStateScope,
 };
 use zonda_proto::{
-    DocumentDiff, ImageGenRequest, Transaction, TranscriptCutMode, TranscriptCutSpan,
+    DocumentDiff, ImageGenRequest, MatteApplyMode, MatteForegroundHint, MatteSegmentRequest,
+    Transaction, TranscriptCutMode, TranscriptCutSpan,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -1174,4 +1175,42 @@ pub struct MediaJobCancelResponse {
     pub job_id: String,
     pub cancelled: bool,
     pub job: MediaJobRecord,
+}
+
+/// Request payload for `POST /v1/media-jobs/matte-segment`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatteSegmentJobStartRequest {
+    pub project_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_hint: Option<MatteForegroundHint>,
+    #[serde(default)]
+    pub apply_mode: MatteApplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+impl MatteSegmentJobStartRequest {
+    /// Converts this daemon request into its protocol [`MatteSegmentRequest`].
+    pub fn to_proto_request(&self) -> MatteSegmentRequest {
+        MatteSegmentRequest {
+            asset_id: self.asset_id.clone(),
+            composition_id: self.composition_id.clone(),
+            page_id: self.page_id.clone(),
+            layer_id: self.layer_id.clone(),
+            tool_id: self.tool_id.clone(),
+            foreground_hint: self.foreground_hint,
+            apply_mode: self.apply_mode,
+        }
+    }
 }

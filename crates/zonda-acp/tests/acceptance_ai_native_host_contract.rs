@@ -30,11 +30,12 @@ use zonda_acp::{
     MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
-    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
-    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT,
+    MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MatteApplyMode,
+    MatteSegmentRequest, McpToolDescriptor, OpenProjectHostRequest,
     RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderedSessionContext,
     RestoreSnapshotHostRequest, SessionContextInput, SwitchProjectHostRequest,
     TranscribeMediaHostRequest, TurnSnapshotContext, ZONDA_MCP_TOOL_NAMES,
@@ -693,6 +694,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_MEDIA_JOB_STATUS,
             MCP_TOOL_MEDIA_JOB_CANCEL,
             MCP_TOOL_GENERATE_IMAGE,
+            MCP_TOOL_MATTE_SEGMENT,
         ]
     );
 
@@ -728,14 +730,15 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "media_job_status",
         "media_job_cancel",
         "generate_image",
+        "matte_segment",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 39);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 40);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 39);
+    assert_eq!(descriptors.len(), 40);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -793,6 +796,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("media_job_status", &[]),
         ("media_job_cancel", &["job_id"]),
         ("generate_image", &["prompt"]),
+        ("matte_segment", &[]),
     ];
 
     for desc in &descriptors {
@@ -1037,6 +1041,18 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
                 "seed",
                 "reference_asset_ids",
                 "placement",
+            ],
+        ),
+        (
+            "matte_segment",
+            &[
+                "asset_id",
+                "composition_id",
+                "page_id",
+                "layer_id",
+                "tool_id",
+                "foreground_hint",
+                "apply_mode",
             ],
         ),
     ];
@@ -1824,6 +1840,27 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert!(
         matches!(img_err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
         "unexpected default generate_image error: {img_err:?}"
+    );
+
+    let matte_err = minimal
+        .matte_segment(
+            dir,
+            MatteSegmentRequest {
+                asset_id: Some("media-1".to_string()),
+                composition_id: None,
+                page_id: None,
+                layer_id: None,
+                tool_id: None,
+                foreground_hint: None,
+                apply_mode: MatteApplyMode::ImportOnly,
+            },
+            None,
+        )
+        .await
+        .expect_err("default matte_segment must fail closed");
+    assert!(
+        matches!(matte_err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
+        "unexpected default matte_segment error: {matte_err:?}"
     );
 }
 

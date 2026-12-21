@@ -20,7 +20,7 @@ pub use error::RenderError;
 pub use image_io::{
     DEFAULT_JPG_QUALITY, ParityMetrics, RgbaImageBuffer, compare_rgba_images, decode_image_bytes,
     decode_png_bytes, encode_jpg_bytes, encode_png_bytes, encode_webp_bytes,
-    validate_raster_image_bytes,
+    validate_raster_image_bytes, validate_rgba_png_file,
 };
 pub use offscreen::{ExportReport, OffscreenGpu};
 pub use pdf::{PdfInspection, PdfPageInfo, encode_pdf_bytes, inspect_pdf_bytes};

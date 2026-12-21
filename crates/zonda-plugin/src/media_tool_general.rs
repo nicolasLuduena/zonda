@@ -45,6 +45,9 @@ pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
 /// Current schema version for [`MediaProvenanceExt`].
 pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 
+/// Canonical `sanitized_params` key linking a derived cutout/edited asset back to its source asset ID.
+pub const MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY: &str = "source_asset_id";
+
 /// Supported raster file extensions for `MediaToolKind::ImageGen` outputs.
 pub const IMAGE_GEN_SUPPORTED_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
@@ -410,6 +413,13 @@ pub struct MediaProvenanceEntry {
 }
 
 impl MediaProvenanceEntry {
+    /// Returns the recorded `source_asset_id` string from `sanitized_params` when present.
+    pub fn source_asset_id(&self) -> Option<&str> {
+        self.sanitized_params
+            .get(MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY)
+            .and_then(Value::as_str)
+    }
+
     pub fn validate(&self) -> Result<(), PluginError> {
         validate_identifier(&self.asset_id, "media_provenance.asset_id")?;
         if self.relative_path.trim().is_empty() || self.relative_path.contains('\0') {

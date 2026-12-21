@@ -19,6 +19,9 @@ pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
 /// Command Palette item ID for opening the Generate Image (`image_gen`) drawer.
 pub const PALETTE_CMD_GENERATE_IMAGE_ID: &str = "media.generate_image";
 
+/// Command Palette item ID for running `matte_segment` background removal on the selected Image Layer.
+pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: &str = "layer.remove_background";
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -36,6 +39,7 @@ pub enum PaletteAction {
     ToggleSafeZones,
     OpenProviders,
     OpenImageGen,
+    RemoveBackground,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -178,6 +182,12 @@ pub fn build_palette_items_for_workspace(
                 continue;
             }
 
+            if desc.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && !has_active_project {
+                // Workspace-scoped layer action: omitted in the empty-workspace palette when
+                // connected to zondad with no active Project.
+                continue;
+            }
+
             let action = match desc.id.as_str() {
                 "project.create" => PaletteAction::CreateProject {
                     suggested_name: None,
@@ -188,6 +198,7 @@ pub fn build_palette_items_for_workspace(
                 "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
                 PALETTE_CMD_RELOAD_PLUGINS_ID => PaletteAction::ReloadPlugins,
                 PALETTE_CMD_TOGGLE_SAFE_ZONES_ID => PaletteAction::ToggleSafeZones,
+                PALETTE_CMD_REMOVE_BACKGROUND_ID => PaletteAction::RemoveBackground,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
                 },
@@ -196,12 +207,17 @@ pub fn build_palette_items_for_workspace(
             let title = catalog.lookup(&desc.title_key);
             let category = catalog.lookup(&desc.category_key);
             let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
+            let subtitle = if desc.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && !desc.enabled {
+                Some(catalog.lookup("matte-segment-setup-hint"))
+            } else {
+                None
+            };
 
             items.push(PaletteItem {
                 id: desc.id.clone(),
                 title,
                 category,
-                subtitle: None,
+                subtitle,
                 shortcut,
                 keywords: desc.keywords.clone(),
                 enabled: desc.enabled,
@@ -302,6 +318,24 @@ pub fn build_palette_items_for_workspace(
             ],
             enabled: false,
             action: PaletteAction::ReloadPlugins,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_REMOVE_BACKGROUND_ID.to_string(),
+            title: catalog.lookup("cmd-layer-remove-background-title"),
+            category: catalog.lookup("cmd-category-layer"),
+            subtitle: Some(catalog.lookup("matte-segment-setup-hint")),
+            shortcut: None,
+            keywords: vec![
+                "remove".to_string(),
+                "background".to_string(),
+                "cutout".to_string(),
+                "matte".to_string(),
+                "quitar".to_string(),
+                "fondo".to_string(),
+                "recorte".to_string(),
+            ],
+            enabled: false,
+            action: PaletteAction::RemoveBackground,
         });
     }
 
