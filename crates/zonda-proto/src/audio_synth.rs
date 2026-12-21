@@ -216,7 +216,11 @@ fn validate_voice_id(voice_id: &str) -> Result<(), ProtoError> {
             reason: "voice_id cannot contain NUL or control characters",
         });
     }
-    if voice_id.contains('/') || voice_id.contains('\\') || voice_id.contains("..") {
+    if voice_id == "."
+        || voice_id.contains('/')
+        || voice_id.contains('\\')
+        || voice_id.contains("..")
+    {
         return Err(ProtoError::InvalidField {
             field: "audio_synth.voice_id",
             reason: "voice_id cannot contain path separators or traversal segments",
@@ -313,5 +317,31 @@ impl AudioSynthResult {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_id_rejects_single_dot_and_template_refs() {
+        for bad in [".", "..", "a/b", "${secret:tts_key}"] {
+            let req = AudioSynthRequest {
+                text: Some("Hello world".to_string()),
+                copy_doc_path: None,
+                language: "en".to_string(),
+                tool_id: None,
+                voice_id: Some(bad.to_string()),
+                speed: None,
+                deliverable_id: None,
+                track_id: None,
+                timeline_start_ticks: None,
+            };
+            assert!(
+                req.validate().is_err(),
+                "voice_id `{bad}` must be rejected"
+            );
+        }
     }
 }

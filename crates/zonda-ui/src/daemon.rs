@@ -7567,7 +7567,7 @@ fn spawn_audio_synth_task(
         let outcome = match (conn, project_dir.as_deref()) {
             (Some(c), Some(dir)) => c.audio_synth(dir, &request, Some(&config_dir)).await,
             (None, _) => Err(DaemonError::MirrorApply {
-                reason: "zondad is not connected".to_string(),
+                reason: "skills-err-disconnected".to_string(),
             }),
             (_, None) => Err(DaemonError::MirrorApply {
                 reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
@@ -7636,7 +7636,7 @@ async fn finalize_audio_synth_task(
                 let ev = scope_audio_synth_error(
                     BridgeEvent::ActionError {
                         kind: BridgeActionErrorKind::MediaJob,
-                        reason: "zondad is not connected".to_string(),
+                        reason: "skills-err-disconnected".to_string(),
                     },
                     Some(project_dir.as_path()),
                     tracked_id,

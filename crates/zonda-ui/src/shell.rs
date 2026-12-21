@@ -1489,28 +1489,35 @@ impl ShellState {
                 if !is_active_project {
                     return;
                 }
-                if let Some(req_id) = request_id {
-                    let matches_pending = self.pending_audio_synth.as_ref().is_some_and(
-                        |(pending_id, pending_dir)| {
-                            *pending_id == req_id && pending_dir.as_path() == mirror.project_dir()
-                        },
-                    );
-                    if !matches_pending {
-                        return;
-                    }
+                let matches_pending = self.pending_audio_synth.as_ref().is_some_and(
+                    |(pending_id, pending_dir)| {
+                        request_id == Some(*pending_id)
+                            && pending_dir.as_path() == mirror.project_dir()
+                    },
+                );
+                let apply_ui_completion = request_id.is_none() || matches_pending;
+                if matches_pending {
                     self.pending_audio_synth = None;
                 }
-                self.active_mirror = Some(mirror);
+                let should_update_mirror = self
+                    .active_mirror
+                    .as_ref()
+                    .is_none_or(|cur| mirror.revision() >= cur.revision());
+                if should_update_mirror {
+                    self.active_mirror = Some(mirror);
+                }
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
-                self.error_banner = None;
-                self.copy_doc_editor.set_error_message(None);
-                let mut args = FluentArgs::new();
-                args.set("path", result.relative_path);
-                let notice = self
-                    .catalog
-                    .lookup_args("audio-synth-completed-notice", &args);
-                self.copy_doc_editor.set_status_notice(Some(notice));
+                if apply_ui_completion {
+                    self.error_banner = None;
+                    self.copy_doc_editor.set_error_message(None);
+                    let mut args = FluentArgs::new();
+                    args.set("path", result.relative_path);
+                    let notice = self
+                        .catalog
+                        .lookup_args("audio-synth-completed-notice", &args);
+                    self.copy_doc_editor.set_status_notice(Some(notice));
+                }
                 self.bridge.send_async(BridgeCommand::ListMediaJobs);
             }
             BridgeEvent::AudioSynthFailed {
@@ -10189,6 +10196,128 @@ mod tests {
             no_doc_err.contains("Error al generar la locución")
                 && !no_doc_err.contains("no active"),
             "Spanish locale must never leak English error copy, got: {no_doc_err}"
+        );
+    }
+
+    #[test]
+    fn audio_synth_aba_project_switch_advances_mirror_without_stale_notice_and_localizes_disconnect() {
+        let proj_a = PathBuf::from("/tmp/zonda-shell-unit-test");
+        let proj_b = PathBuf::from("/tmp/zonda-shell-unit-test-b");
+        let mirror_a_rev1 = build_test_mirror(1, "Project A script", "Script", false);
+        let mirror_a_rev2 = build_test_mirror(2, "Project A script", "Script", false);
+        let mirror_b = ReadOnlyMirror::from_parts_with_copy_docs(
+            proj_b.clone(),
+            1,
+            mirror_a_rev1.project().clone(),
+            BTreeMap::from([("docs/caption.md".to_string(), "Project B script".to_string())]),
+        );
+
+        let (mut state, mut rec) = build_test_shell("es", mirror_a_rev1.clone());
+        let _ = rec.drain_commands();
+
+        // Start voiceover req_1 on Project A (rev 1).
+        state.trigger_generate_voiceover();
+        let (req_1, _) = state
+            .pending_audio_synth
+            .clone()
+            .expect("req_1 must be pending on Project A");
+        let _ = rec.drain_commands();
+
+        // Switch A -> B (clears pending_audio_synth), then B -> A (rev 1, pending_audio_synth still None).
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_b),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.pending_audio_synth.is_none());
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_a_rev1.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::revision),
+            Some(1)
+        );
+        let _ = rec.drain_commands();
+
+        // req_1 finishes on Project A (rev 1 -> 2) after the A -> B -> A round-trip.
+        let dummy_result = zonda_proto::AudioSynthResult {
+            job_id: "job-aba-1".to_string(),
+            tool_id: "mock.tts".to_string(),
+            asset_id: "media-aba-1".to_string(),
+            relative_path: "assets/generated/aba.wav".to_string(),
+            duration_ticks: zonda_time::Ticks::from_millis(400).expect("400ms"),
+            deliverable_id: None,
+            composition_id: None,
+            track_id: None,
+            clip_id: None,
+        };
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_a_rev2,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result.clone(),
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::revision),
+            Some(2),
+            "A -> B -> A AudioSynthCompleted must advance active_mirror to rev 2"
+        );
+        assert!(
+            state.copy_doc_editor.status_notice().is_none(),
+            "A -> B -> A stale request_id must not fire a stale completion notice"
+        );
+        assert!(
+            rec.drain_commands()
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::ListMediaJobs)),
+            "A -> B -> A completion must still refresh ListMediaJobs"
+        );
+
+        // An older mirror revision arriving out-of-order must never regress active_mirror.
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_a_rev1,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result,
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::revision),
+            Some(2),
+            "older AudioSynthCompleted revision must not regress active_mirror"
+        );
+
+        // Disconnected AudioSynthFailed localizes cleanly into Spanish with zero English leak.
+        state.trigger_generate_voiceover();
+        let (req_2, _) = state
+            .pending_audio_synth
+            .clone()
+            .expect("req_2 must be pending");
+        state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+            project_dir: proj_a,
+            request_id: req_2,
+            reason: "skills-err-disconnected".to_string(),
+        });
+        let err = state
+            .copy_doc_editor
+            .error_message()
+            .expect("localized disconnect error");
+        assert!(
+            err.contains("Zonda no está conectado") && !err.contains("skills-err-disconnected"),
+            "disconnect reason must localize via Fluent in ES, got: {err}"
         );
     }
 }

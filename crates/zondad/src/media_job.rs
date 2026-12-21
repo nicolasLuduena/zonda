@@ -1085,6 +1085,7 @@ async fn execute_http_async_job(
             validate_url_path_voice_id(params.get("voice_id").and_then(Value::as_str))?;
         let expanded = cfg.submit.url.replace("{voice_id}", &encoded_voice);
         validate_http_endpoint_url(&expanded, http_policy)?;
+        validate_no_dot_url_path_segments(&expanded)?;
         expanded
     } else {
         cfg.submit.url.clone()
@@ -3050,7 +3051,8 @@ fn validate_url_path_voice_id(raw_voice: Option<&str>) -> Result<String, DaemonE
             });
         }
     };
-    if voice.len() > zonda_proto::MAX_AUDIO_SYNTH_VOICE_ID_BYTES
+    if voice == "."
+        || voice.len() > zonda_proto::MAX_AUDIO_SYNTH_VOICE_ID_BYTES
         || voice.contains("..")
         || voice.contains("${")
         || voice.bytes().any(|b| {
@@ -3073,6 +3075,28 @@ fn validate_url_path_voice_id(raw_voice: Option<&str>) -> Result<String, DaemonE
         }
     }
     Ok(encoded)
+}
+
+fn validate_no_dot_url_path_segments(url: &str) -> Result<(), DaemonError> {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    if let Some((_, path_and_query)) = after_scheme.split_once('/') {
+        let path_only = path_and_query
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        if path_only
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
+        {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "expanded HttpAsync submit.url cannot contain dot path segments",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn build_audio_synth_provenance_params(
@@ -4024,6 +4048,7 @@ mod tests {
         ));
 
         for bad in [
+            ".",
             "..",
             "a..b",
             "a/b",
@@ -4055,6 +4080,10 @@ mod tests {
             validate_url_path_voice_id(Some("provider:voice+v2")).expect("encoded"),
             "provider%3Avoice%2Bv2"
         );
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/tts/.").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/./tts").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/../tts").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice.v2").is_ok());
     }
 
     #[test]
