@@ -1069,7 +1069,12 @@ pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, St
         .or_else(|| val.as_object());
     if let Some(obj) = map_obj {
         for (k, v) in obj {
-            if let Some(s) = v.as_str() {
+            // Support both flat string fixtures and `UserSecretStore`'s
+            // `{"value": "...", "updated_at": "..."}` entries.
+            if let Some(s) = v
+                .as_str()
+                .or_else(|| v.get("value").and_then(serde_json::Value::as_str))
+            {
                 out.insert(k.clone(), s.to_string());
             }
         }
@@ -2345,5 +2350,28 @@ mod tests {
                 "expected `{expected}` to be collected after multibyte UTF-8 prefix: {secrets:?}"
             );
         }
+    }
+
+    #[test]
+    fn load_optional_user_secret_store_reads_daemon_entry_objects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret_file = dir.path().join(USER_SECRET_STORE_FILE_NAME);
+        fs::write(
+            &secret_file,
+            r#"{"schema_version":1,"secrets":{"FIGMA_TOKEN":{"value":"fig-live-token","updated_at":"2026-12-21T00:00:00Z"},"LEGACY":"plain-val"}}"#,
+        )
+        .expect("write secrets.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let loaded = load_optional_user_secret_store(dir.path());
+        assert_eq!(
+            loaded.get("FIGMA_TOKEN").map(String::as_str),
+            Some("fig-live-token")
+        );
+        assert_eq!(loaded.get("LEGACY").map(String::as_str), Some("plain-val"));
     }
 }
