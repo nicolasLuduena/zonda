@@ -1,4 +1,4 @@
-//! Frozen acceptance tests for Issue #173 (ADR-0005): declarative Media Tool endpoint URLs must
+//! Frozen acceptance tests for Issue #173: declarative Media Tool endpoint URLs must
 //! never carry raw credentials in path segments (nor query parameters), and `${secret:...}` /
 //! `${env:...}` references are rejected anywhere in submit/poll URLs because they are only ever
 //! resolved in headers, body templates, and subprocess env. Ordinary provider URLs, the
@@ -172,6 +172,8 @@ fn raw_credentials_in_endpoint_url_path_segments_are_rejected_for_submit_and_pol
         "https://api.example.com/v1/ghp_FAKE0000FAKE0000FAKE0000FAKE0000FAKE/run",
         // `name=credential` inside a segment.
         "https://api.example.com/v1/token=sk-live-FAKE0000FAKE0000FAKE/generate",
+        // A complete credential glued to a preceding word (`bot<token>` style APIs).
+        "https://api.example.com/v1/botsk-live-FAKE0000FAKE0000FAKE/generate",
         // Alongside a harmless query string or the poll placeholder.
         "https://api.example.com/sk-live-FAKE0000FAKE0000FAKE/generate?format=png",
         "https://api.example.com/sk-live-FAKE0000FAKE0000FAKE/jobs/{job_id}",
@@ -201,6 +203,22 @@ fn raw_credentials_in_endpoint_url_query_stay_rejected() {
         "https://api.example.com/v1/generate?q=sk-live-FAKE0000FAKE0000FAKE",
         "https://api.example.com/v1/generate?api_key=FAKE0000FAKE0000",
         "https://api.example.com/v1/jobs/{job_id}?token=FAKE0000FAKE0000",
+    ]);
+}
+
+#[test]
+fn raw_credentials_as_bare_query_parameter_or_parameter_name_are_rejected() {
+    assert_all_rejected(&[
+        // Bare parameter without `=`, alone and after a harmless parameter.
+        "https://api.example.com/v1/generate?sk-live-FAKE0000FAKE0000FAKE",
+        "https://api.example.com/v1/generate?format=png&sk-live-FAKE0000FAKE0000FAKE",
+        "https://api.example.com/v1/jobs/{job_id}?r8_FAKE0000FAKE0000FAKE0000",
+        // Parameter name, with a value and with an empty one.
+        "https://api.example.com/v1/generate?ghp_FAKE0000FAKE0000FAKE0000FAKE0000FAKE=1",
+        "https://api.example.com/v1/generate?sk-live-FAKE0000FAKE0000FAKE=",
+        // Percent-encoded in the same positions.
+        "https://api.example.com/v1/generate?%73k-live-FAKE0000FAKE0000FAKE",
+        "https://api.example.com/v1/generate?sk%2Dlive-FAKE0000FAKE0000FAKE=1",
     ]);
 }
 

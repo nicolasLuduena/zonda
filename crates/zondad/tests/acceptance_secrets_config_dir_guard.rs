@@ -1,4 +1,4 @@
-//! Frozen acceptance tests for Issue #173 (ADR-0005): the User Secret Store never lives inside a
+//! Frozen acceptance tests for Issue #173: the User Secret Store never lives inside a
 //! Project folder and never loosens or tightens a directory it did not create.
 //!
 //! - `/v1/secrets`, `/v1/secrets/set`, `/v1/secrets/check`, and `/v1/secrets/delete` reject every
