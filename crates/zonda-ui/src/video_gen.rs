@@ -1,24 +1,21 @@
 use rune::{El, ScrollSpec, Spring, Tx, col, el, row, text};
-use rune_kit_core::{CalloutVariant, ControlSize, Kit, Progress, ScrollBar, TextInput};
+use rune_kit_core::{CalloutVariant, ControlSize, Kit, ScrollBar, TextInput};
 use zonda_proto::{
     MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES, MIN_VIDEO_GEN_DURATION_SECS,
     VideoGenRequest, validate_aspect_ratio,
 };
 use zonda_time::Ticks;
 
-use crate::brand_presets::sanitize_key_segment;
-use crate::daemon::MediaJobState;
 use crate::i18n::FluentArgs;
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
     zonda_scroll_bar_style,
 };
-use crate::providers::{media_job_progress_percent, media_job_state_key};
+use crate::providers::view_media_job_card;
 use crate::shell::ShellState;
 use crate::theme::DirectionCTheme;
 
 const DRAWER_WIDTH: f32 = 440.0;
-const PROGRESS_TRACK_W: f32 = 360.0;
 
 /// UI state for the localized **Generate Video** (`video_gen`) right-side drawer.
 ///
@@ -193,6 +190,8 @@ impl VideoGenDrawerState {
     }
 
     pub fn clear_for_project_switch(&mut self) {
+        self.tool_id = None;
+        self.place_on_timeline = false;
         self.deliverable_id = None;
         self.track_id = None;
         self.reference_image_asset_id = None;
@@ -209,7 +208,7 @@ impl VideoGenDrawerState {
         if trimmed_prompt.is_empty() {
             return Err("video-gen-err-empty-prompt");
         }
-        if self.prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES || self.prompt.contains('\0') {
+        if trimmed_prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES || trimmed_prompt.contains('\0') {
             return Err("video-gen-err-prompt-too-long");
         }
 
@@ -250,8 +249,11 @@ impl VideoGenDrawerState {
             if self.timeline_start_ticks < Ticks::ZERO {
                 return Err("video-gen-err-negative-start-ticks");
             }
+            let Some(deliv_id) = self.deliverable_id.clone() else {
+                return Err("video-gen-err-no-timed-deliverable");
+            };
             (
-                self.deliverable_id.clone(),
+                Some(deliv_id),
                 self.track_id.clone(),
                 Some(self.timeline_start_ticks),
             )
@@ -272,7 +274,7 @@ impl VideoGenDrawerState {
             timeline_start_ticks,
         };
         if req.validate().is_err() {
-            return Err("video-gen-err-empty-prompt");
+            return Err("video-gen-err-invalid-field");
         }
         Ok(req)
     }
@@ -298,6 +300,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
     let aspect_label = catalog.lookup("video-gen-aspect-ratio-label");
     let duration_label = catalog.lookup("video-gen-duration-label");
     let seed_label = catalog.lookup("video-gen-seed-label");
+    let ref_image_label = catalog.lookup("video-gen-reference-image-label");
+    let end_frame_label = catalog.lookup("video-gen-end-frame-label");
+    let track_id_label = catalog.lookup("video-gen-track-id-label");
     let place_label = catalog.lookup("video-gen-place-on-timeline-label");
     let submit_label = catalog.lookup("video-gen-submit-button");
     let jobs_heading = catalog.lookup("video-gen-jobs-heading");
@@ -384,6 +389,42 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .w_full()
         .min_w(0.0);
 
+    let ref_image_field = TextInput::new(&s.video_gen_ref_image_edit)
+        .label(ref_image_label.clone())
+        .placeholder("media-ref".to_string())
+        .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
+        .height(30.0)
+        .width(None)
+        .on_edit(|s: &mut ShellState| &mut s.video_gen_ref_image_edit)
+        .build(kit)
+        .key("video-gen-ref-image-input")
+        .w_full()
+        .min_w(0.0);
+
+    let end_frame_field = TextInput::new(&s.video_gen_end_frame_edit)
+        .label(end_frame_label.clone())
+        .placeholder("media-end".to_string())
+        .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
+        .height(30.0)
+        .width(None)
+        .on_edit(|s: &mut ShellState| &mut s.video_gen_end_frame_edit)
+        .build(kit)
+        .key("video-gen-end-frame-input")
+        .w_full()
+        .min_w(0.0);
+
+    let track_field = TextInput::new(&s.video_gen_track_edit)
+        .label(track_id_label.clone())
+        .placeholder("track-v1".to_string())
+        .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
+        .height(30.0)
+        .width(None)
+        .on_edit(|s: &mut ShellState| &mut s.video_gen_track_edit)
+        .build(kit)
+        .key("video-gen-track-input")
+        .w_full()
+        .min_w(0.0);
+
     let place_toggle_btn = if s.video_gen_drawer.place_on_timeline() {
         zonda_button_primary(place_label, kit)
     } else {
@@ -393,6 +434,12 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
     .on_press(|s: &mut ShellState, tx: &mut Tx| {
         tx.instant();
         let next = !s.video_gen_drawer.place_on_timeline();
+        if next && s.video_gen_drawer.deliverable_id().is_none() {
+            let msg = s.catalog.lookup("video-gen-err-no-timed-deliverable");
+            s.video_gen_drawer.set_error_message(Some(msg));
+            return;
+        }
+        s.video_gen_drawer.set_error_message(None);
         s.video_gen_drawer.set_place_on_timeline(next);
     })
     .build(kit)
@@ -487,8 +534,65 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                         .child(seed_field),
                 ),
         )
-        .child(place_toggle_btn)
-        .child(submit_btn);
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(ref_image_label)
+                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .color(t.text_muted),
+                        )
+                        .child(ref_image_field),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(end_frame_label)
+                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .color(t.text_muted),
+                        )
+                        .child(end_frame_field),
+                ),
+        )
+        .child(place_toggle_btn);
+
+    let form_col = if s.video_gen_drawer.place_on_timeline() {
+        let mut ticks_args = FluentArgs::new();
+        ticks_args.set("ticks", s.video_gen_drawer.timeline_start_ticks().as_i64());
+        let start_label = catalog.lookup_args("video-gen-timeline-start-label", &ticks_args);
+        form_col
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(
+                        text(track_id_label)
+                            .font(DirectionCTheme::sans(10.5, 500.0))
+                            .color(t.text_muted),
+                    )
+                    .child(track_field),
+            )
+            .child(
+                text(start_label)
+                    .key("video-gen-timeline-start-ticks")
+                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .color(t.text_secondary),
+            )
+    } else {
+        form_col
+    }
+    .child(submit_btn);
 
     body = body.child(form_col);
 
@@ -526,89 +630,14 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
             .min_w(0.0)
             .gap(12.0);
         for job in video_jobs {
-            let state_text = catalog.lookup(media_job_state_key(&job.state));
-            let pct = media_job_progress_percent(&job.state);
-            let mut pct_args = FluentArgs::new();
-            pct_args.set("percent", i64::from(pct));
-            let pct_label = catalog.lookup_args("media-job-progress-percent", &pct_args);
-            let job_id_for_cancel = job.job_id.clone();
-            let row_key = format!("video-gen-job-row-{}", sanitize_key_segment(&job.job_id));
-            let bar_key = format!("video-gen-job-bar-{}", sanitize_key_segment(&job.job_id));
-            let state_color = match job.state {
-                MediaJobState::Succeeded { .. } => t.status_ok,
-                MediaJobState::Failed { .. } => t.status_error,
-                MediaJobState::Cancelled => t.text_secondary,
-                MediaJobState::Queued | MediaJobState::Running { .. } => t.accent_amber,
-            };
-
-            let top_row = row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(job.tool_id.clone())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(11.5, 600.0))
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(state_text)
-                        .font(DirectionCTheme::sans(11.0, 600.0))
-                        .color(state_color),
-                );
-
-            let mut progress_row = row()
-                .w_full()
-                .min_w(0.0)
-                .h(24.0)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(pct_label)
-                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                        .color(t.text_secondary),
-                );
-
-            if !job.state.is_terminal() {
-                let cancel_key = format!(
-                    "btn-video-gen-cancel-{}",
-                    sanitize_key_segment(&job.job_id)
-                );
-                progress_row = progress_row.child(
-                    zonda_button_quiet(cancel_label.clone(), kit)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                            tx.instant();
-                            s.trigger_cancel_media_job(job_id_for_cancel.clone());
-                        })
-                        .build(kit)
-                        .key(cancel_key),
-                );
-            }
-
-            let job_card = col()
-                .key(row_key)
-                .w_full()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(top_row)
-                .child(progress_row)
-                .child(
-                    Progress::new(Some(f32::from(pct) / 100.0))
-                        .height(5.0)
-                        .color(state_color)
-                        .track_color(t.bg_input)
-                        .build(kit)
-                        .key(bar_key)
-                        .w(PROGRESS_TRACK_W),
-                );
-
-            jobs_col = jobs_col.child(job_card);
+            jobs_col = jobs_col.child(view_media_job_card(
+                job,
+                "video-gen-job",
+                &cancel_label,
+                catalog,
+                &t,
+                kit,
+            ));
         }
         jobs_section = jobs_section.child(jobs_col);
     }
@@ -661,4 +690,38 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .child(drawer);
 
     overlays.push(backdrop);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_state_prevents_stale_placement_and_reports_specific_field_errors() {
+        let mut drawer = VideoGenDrawerState::new();
+        drawer.set_prompt("A cinematic coastal sunrise".to_string());
+        drawer.set_place_on_timeline(true);
+        assert_eq!(
+            drawer.build_request(),
+            Err("video-gen-err-no-timed-deliverable")
+        );
+
+        drawer.set_deliverable_id(Some("deliv-video".to_string()));
+        drawer.set_track_id(Some("invalid/track".to_string()));
+        assert_eq!(drawer.build_request(), Err("video-gen-err-invalid-field"));
+
+        drawer.set_track_id(Some("track-v1".to_string()));
+        drawer.set_tool_id(Some("custom.video".to_string()));
+        drawer.set_prompt(format!("{}   \n", "a".repeat(MAX_VIDEO_GEN_PROMPT_BYTES)));
+        let req = drawer
+            .build_request()
+            .expect("4096-byte trimmed prompt with trailing whitespace must succeed");
+        assert_eq!(req.prompt.len(), MAX_VIDEO_GEN_PROMPT_BYTES);
+
+        drawer.clear_for_project_switch();
+        assert!(!drawer.place_on_timeline());
+        assert_eq!(drawer.tool_id(), None);
+        assert_eq!(drawer.deliverable_id(), None);
+        assert_eq!(drawer.track_id(), None);
+    }
 }

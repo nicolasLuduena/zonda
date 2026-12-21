@@ -504,7 +504,6 @@ pub fn build_palette_items_with_snapshots(
                 "video_gen".to_string(),
                 "timeline".to_string(),
                 "generar".to_string(),
-                "video".to_string(),
                 "ia".to_string(),
             ],
             enabled: registry.is_some(),

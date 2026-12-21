@@ -252,77 +252,15 @@ impl MediaJobManager {
         let http_policy = state.http_policy;
         tool.validate_with_policy(http_policy)?;
 
-        let permit = Arc::clone(&self.worker_permits)
-            .try_acquire_owned()
-            .map_err(|_| DaemonError::TooManyActiveMediaJobs {
-                limit: MAX_ACTIVE_MEDIA_JOBS,
-            })?;
-
-        let now = now_rfc3339();
-        let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-        let job_num = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let job_id = MediaJobId(format!("media-job-{job_num}"));
-        let record = MediaJobRecord {
-            job_id: job_id.clone(),
-            project_dir: project_dir_str.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
-            backend_kind: tool.backend_kind(),
-            state: MediaJobState::Queued,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let params = req.params.clone();
-
-        let store_bg = Arc::clone(&self.store);
-        let ws_seq_bg = Arc::clone(&self.ws_sequence);
-        let ws_tx_bg = state.ws_tx.clone();
-        let ws_tx_initial = state.ws_tx.clone();
-        let dir_bg = canonical_dir.clone();
-        let job_id_bg = job_id;
-
-        {
-            let mut store = lock_store(&self.store);
-            if store.active_job_count() >= MAX_ACTIVE_MEDIA_JOBS {
-                return Err(DaemonError::TooManyActiveMediaJobs {
-                    limit: MAX_ACTIVE_MEDIA_JOBS,
-                });
-            }
-
-            let handle = tokio::spawn(async move {
-                let _permit = permit;
-                let ctx = MediaJobRunContext {
-                    state,
-                    store: store_bg,
-                    ws_tx: ws_tx_bg,
-                    ws_sequence: ws_seq_bg,
-                    canonical_dir: dir_bg,
-                    cfg_dir,
-                    job_id: job_id_bg,
-                    cancel_rx,
-                };
-                run_media_job_worker(ctx, tool, params, input_media_path, None).await;
-            });
-
-            store.insert_job(
-                canonical_dir,
-                TrackedMediaJobEntry {
-                    record: record.clone(),
-                    video_result: None,
-                    cancel_tx,
-                    task_handle: Some(handle),
-                },
-            );
-            emit_media_job_ws(&ws_tx_initial, &self.ws_sequence, &record);
-        }
-
-        Ok(MediaJobResponse {
-            project_dir: project_dir_str,
-            job: record,
-            video_result: None,
-        })
+        self.spawn_tracked_job(
+            state,
+            canonical_dir,
+            cfg_dir,
+            tool,
+            req.params.clone(),
+            input_media_path,
+            None,
+        )
     }
 
     /// Validates a typed `video_gen` Media Job start request, registers a `Queued` job,
@@ -343,27 +281,6 @@ impl MediaJobManager {
         let http_policy = state.http_policy;
         validate_video_gen_manifest(&tool, http_policy)?;
         request.validate()?;
-
-        let permit = Arc::clone(&self.worker_permits)
-            .try_acquire_owned()
-            .map_err(|_| DaemonError::TooManyActiveMediaJobs {
-                limit: MAX_ACTIVE_MEDIA_JOBS,
-            })?;
-
-        let now = now_rfc3339();
-        let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-        let job_num = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let job_id = MediaJobId(format!("media-job-{job_num}"));
-        let record = MediaJobRecord {
-            job_id: job_id.clone(),
-            project_dir: project_dir_str.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
-            backend_kind: tool.backend_kind(),
-            state: MediaJobState::Queued,
-            created_at: now.clone(),
-            updated_at: now,
-        };
 
         // Build template parameters for HttpAsync body_template & Subprocess args_template.
         let mut params: BTreeMap<String, Value> = BTreeMap::new();
@@ -418,6 +335,49 @@ impl MediaJobManager {
             turn_context,
         };
 
+        self.spawn_tracked_job(
+            state,
+            canonical_dir,
+            cfg_dir,
+            tool,
+            params,
+            reference_image_path,
+            Some(video_opts),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_tracked_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        input_media_path: Option<PathBuf>,
+        video_gen_opts: Option<VideoGenJobOptions>,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        let permit = Arc::clone(&self.worker_permits)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::TooManyActiveMediaJobs {
+                limit: MAX_ACTIVE_MEDIA_JOBS,
+            })?;
+
+        let now = now_rfc3339();
+        let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+        let job_num = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let job_id = MediaJobId(format!("media-job-{job_num}"));
+        let record = MediaJobRecord {
+            job_id: job_id.clone(),
+            project_dir: project_dir_str.clone(),
+            tool_id: tool.id.clone(),
+            tool_kind: tool.kind,
+            backend_kind: tool.backend_kind(),
+            state: MediaJobState::Queued,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let store_bg = Arc::clone(&self.store);
         let ws_seq_bg = Arc::clone(&self.ws_sequence);
@@ -446,14 +406,7 @@ impl MediaJobManager {
                     job_id: job_id_bg,
                     cancel_rx,
                 };
-                run_media_job_worker(
-                    ctx,
-                    tool,
-                    params,
-                    reference_image_path,
-                    Some(video_opts),
-                )
-                .await;
+                run_media_job_worker(ctx, tool, params, input_media_path, video_gen_opts).await;
             });
 
             store.insert_job(
@@ -1311,8 +1264,9 @@ async fn import_and_commit_generated_artifact(
         return Ok(ImportCommitOutcome::Cancelled);
     }
 
-    // For `video_gen`, probe video + audio streams strictly BEFORE touching `<project>/assets/`.
-    let probed_video = if video_gen_opts.is_some() {
+    // For `video_gen` (both typed `/v1/media-jobs/video-gen` and generic `/v1/media-jobs/start`),
+    // probe video + audio streams strictly BEFORE touching `<project>/assets/`.
+    let probed_video = if video_gen_opts.is_some() || tool.kind == MediaToolKind::VideoGen {
         let probe_path = temp_artifact_path.to_path_buf();
         let probed = tokio::task::spawn_blocking(move || -> Result<ProbedVideoArtifact, DaemonError> {
             let vp = probe_video(&probe_path).map_err(DaemonError::Media)?;
@@ -1450,14 +1404,14 @@ async fn import_and_commit_generated_artifact(
             },
         ];
 
+        if tool.kind == MediaToolKind::VideoGen && imported.kind != MediaKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen artifact did not import as a Video Smart Media asset",
+            });
+        }
+
         let video_result = if let (Some(opts), Some(probed)) = (video_gen_opts, probed_video.as_ref())
         {
-            if imported.kind != MediaKind::Video {
-                return Err(DaemonError::InvalidMediaToolRequest {
-                    reason: "video_gen artifact did not import as a Video Smart Media asset",
-                });
-            }
-
             let (clip_id, audio_clip_id) = if let Some(deliv_id) =
                 opts.request.deliverable_id.as_deref()
             {
@@ -1468,6 +1422,7 @@ async fn import_and_commit_generated_artifact(
                     opts.request.timeline_start_ticks.unwrap_or(Ticks::ZERO),
                     &imported.id,
                     &opts.request.prompt,
+                    redactions,
                     probed.duration_ticks,
                     probed.has_audio,
                 )?;
@@ -1539,6 +1494,7 @@ fn build_video_gen_placement_commands(
     start_ticks: Ticks,
     media_id: &str,
     prompt: &str,
+    redactions: &[String],
     duration_ticks: Ticks,
     has_audio: bool,
 ) -> Result<(Vec<ProtoCommand>, String, Option<String>), DaemonError> {
@@ -1576,7 +1532,7 @@ fn build_video_gen_placement_commands(
         });
     }
 
-    let clip_name = sanitize_generated_clip_name(prompt, media_id);
+    let clip_name = sanitize_generated_clip_name(prompt, redactions, media_id);
     let video_clip_id = allocate_unique_video_clip_id(timeline, media_id);
     let video_clip = Clip {
         id: video_clip_id.clone(),
@@ -1699,8 +1655,12 @@ fn audio_track_intersects_range(track: &AudioTrack, range: TimeRange) -> bool {
         .any(|c| c.timeline_range().is_ok_and(|r| r.intersects(range)))
 }
 
-fn sanitize_generated_clip_name(prompt: &str, fallback_id: &str) -> String {
-    let cleaned: String = prompt
+fn sanitize_generated_clip_name(prompt: &str, redactions: &[String], fallback_id: &str) -> String {
+    if prompt.contains("${secret:") || prompt.contains("${env:") {
+        return fallback_id.to_string();
+    }
+    let redacted = redact_secrets_in_text(prompt, redactions);
+    let cleaned: String = redacted
         .chars()
         .filter(|c| !c.is_control())
         .take(48)
@@ -3857,5 +3817,31 @@ mod tests {
             !empty_dir.join(INTERNALS_DIR_NAME).exists(),
             ".zonda must not be created when zonda.json is missing"
         );
+    }
+
+    #[test]
+    fn sanitize_generated_clip_name_redacts_secrets_and_secret_refs() {
+        let redactions = vec!["sk-super-secret-token-999".to_string()];
+        let from_raw = sanitize_generated_clip_name(
+            "Orbit shot using sk-super-secret-token-999 now",
+            &redactions,
+            "media-fallback",
+        );
+        assert!(!from_raw.contains("sk-super-secret-token-999"));
+        assert!(from_raw.contains("[REDACTED]"));
+
+        let from_secret_ref = sanitize_generated_clip_name(
+            "Use ${secret:VIDEO_GEN_API_KEY} please",
+            &redactions,
+            "media-fallback",
+        );
+        assert_eq!(from_secret_ref, "media-fallback");
+
+        let from_env_ref = sanitize_generated_clip_name(
+            "Use ${env:RUNWAY_KEY} please",
+            &redactions,
+            "media-fallback",
+        );
+        assert_eq!(from_env_ref, "media-fallback");
     }
 }

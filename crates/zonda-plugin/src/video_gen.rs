@@ -22,6 +22,33 @@ pub const VIDEO_GEN_PLACEHOLDERS: [&str; 7] = [
 /// Allowed video container output extensions for `MediaToolKind::VideoGen` manifests.
 pub const ALLOWED_VIDEO_OUTPUT_EXTENSIONS: [&str; 3] = ["mp4", "mov", "webm"];
 
+/// Validates `video_gen` manifest templates, static dimensions/durations/aspect ratios,
+/// and binary artifact output format. Called from [`MediaToolManifest::validate_with_policy`]
+/// for all `MediaToolKind::VideoGen` manifests.
+pub(crate) fn validate_video_gen_common_rules(
+    manifest: &MediaToolManifest,
+) -> Result<(), PluginError> {
+    if manifest.output_format != MediaToolOutputFormat::BinaryArtifact {
+        return Err(PluginError::InvalidField {
+            field: "media_tool.output_format",
+            reason: "video_gen manifest must declare output_format `binary_artifact`",
+        });
+    }
+
+    match manifest.effective_backend() {
+        MediaToolBackend::HttpAsync(cfg) => {
+            validate_video_body_template(&cfg.submit.body_template, 0)?;
+        }
+        MediaToolBackend::Subprocess(cfg) => {
+            for arg in &cfg.args_template {
+                validate_video_placeholders_in_str(arg, "media_tool.backend.args_template")?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates a declarative `MediaToolKind::VideoGen` manifest against `policy`, enforcing
 /// binary artifact output, allowed video container extensions (`mp4`/`mov`/`webm`), known
 /// video generation placeholders, and bounded static dimensions/durations/aspect ratios.
@@ -37,12 +64,7 @@ pub fn validate_video_gen_manifest(
             reason: "video_gen manifest must declare kind `video_gen`",
         });
     }
-    if manifest.output_format != MediaToolOutputFormat::BinaryArtifact {
-        return Err(PluginError::InvalidField {
-            field: "media_tool.output_format",
-            reason: "video_gen manifest must declare output_format `binary_artifact`",
-        });
-    }
+    validate_video_gen_common_rules(manifest)?;
 
     match manifest.effective_backend() {
         MediaToolBackend::HttpAsync(cfg) => {
@@ -50,15 +72,15 @@ pub fn validate_video_gen_manifest(
                 &cfg.result.output_extension,
                 "media_tool.backend.result.output_extension",
             )?;
-            validate_video_body_template(&cfg.submit.body_template, 0)?;
         }
         MediaToolBackend::Subprocess(cfg) => {
-            if let Some(ext) = cfg.output_extension.as_deref() {
-                validate_video_output_extension(ext, "media_tool.backend.output_extension")?;
-            }
-            for arg in &cfg.args_template {
-                validate_video_placeholders_in_str(arg, "media_tool.backend.args_template")?;
-            }
+            let Some(ext) = cfg.output_extension.as_deref() else {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend.output_extension",
+                    reason: "video_gen subprocess backend must declare output_extension (mp4, mov, or webm)",
+                });
+            };
+            validate_video_output_extension(ext, "media_tool.backend.output_extension")?;
         }
     }
 
@@ -83,6 +105,12 @@ fn validate_video_output_extension(ext: &str, field: &'static str) -> Result<(),
 fn validate_video_placeholders_in_str(s: &str, field: &'static str) -> Result<(), PluginError> {
     let mut rest = s;
     while let Some(open_idx) = rest.find('{') {
+        if rest.get(..open_idx).is_some_and(|prefix| prefix.contains('}')) {
+            return Err(PluginError::InvalidField {
+                field,
+                reason: "unmatched closing brace in video_gen template",
+            });
+        }
         let is_dollar_ref = open_idx > 0 && rest.as_bytes().get(open_idx - 1) == Some(&b'$');
         let after_open = rest.get(open_idx + 1..).unwrap_or("");
         let Some(close_rel) = after_open.find('}') else {
@@ -161,10 +189,9 @@ fn validate_static_video_dimension(value: &Value) -> Result<(), PluginError> {
             }
             Ok(())
         }
-        Value::String(s) if s.contains('{') => Ok(()),
         _ => Err(PluginError::InvalidField {
             field: "media_tool.backend.submit.body_template",
-            reason: "video_gen width/height must be a positive bounded integer or placeholder",
+            reason: "video_gen static width/height must be a positive bounded integer",
         }),
     }
 }
@@ -188,24 +215,137 @@ fn validate_static_video_duration(value: &Value) -> Result<(), PluginError> {
             }
             Ok(())
         }
-        Value::String(s) if s.contains('{') => Ok(()),
+        Value::String(s) if s == "{duration_secs}" => Ok(()),
         _ => Err(PluginError::InvalidField {
             field: "media_tool.backend.submit.body_template",
-            reason: "video_gen duration_secs must be an integer within 1..=60 or placeholder",
+            reason: "video_gen duration_secs must be an integer within 1..=60 or `{duration_secs}`",
         }),
     }
 }
 
 fn validate_static_video_aspect_ratio(value: &Value) -> Result<(), PluginError> {
     match value {
-        Value::String(s) if s.contains('{') => Ok(()),
+        Value::String(s) if s == "{aspect_ratio}" => Ok(()),
         Value::String(s) => validate_aspect_ratio(s).map_err(|_| PluginError::InvalidField {
             field: "media_tool.backend.submit.body_template",
             reason: "video_gen static aspect_ratio must use valid W:H format",
         }),
         _ => Err(PluginError::InvalidField {
             field: "media_tool.backend.submit.body_template",
-            reason: "video_gen aspect_ratio must be a W:H string or placeholder",
+            reason: "video_gen aspect_ratio must be a W:H string or `{aspect_ratio}`",
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::manifest::PLUGIN_MANIFEST_SCHEMA_VERSION;
+    use crate::media_tool_general::{
+        HttpAsyncBackendConfig, HttpMethod, HttpResultSpec, HttpSubmitSpec, SubprocessBackendConfig,
+    };
+
+    fn http_video_manifest(body_template: Value) -> MediaToolManifest {
+        MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "test.video.http".to_string(),
+            name: "Test Video HTTP".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+                submit: HttpSubmitSpec {
+                    url: "https://api.example.com/v1/videos".to_string(),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template,
+                    job_id_path: None,
+                },
+                poll: None,
+                result: HttpResultSpec {
+                    result_url_path: Some("url".to_string()),
+                    result_base64_path: None,
+                    output_extension: "mp4".to_string(),
+                },
+                timeout_ms: 30_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 10 * 1024 * 1024,
+            })),
+        }
+    }
+
+    #[test]
+    fn rejects_stray_closing_brace_before_placeholder_and_static_bound_bypasses() {
+        // Stray leading `}` before `{prompt}` must be rejected.
+        let stray = http_video_manifest(json!({ "prompt": "x } {prompt}" }));
+        assert!(validate_video_gen_manifest(&stray, HttpEndpointPolicy::strict()).is_err());
+        assert!(stray.validate_with_policy(HttpEndpointPolicy::strict()).is_err());
+
+        // Static dimension/duration/aspect_ratio bypasses via interpolated strings must fail.
+        for bad_body in [
+            json!({ "prompt": "{prompt}", "width": "999999 {prompt}" }),
+            json!({ "prompt": "{prompt}", "height": "${env:EVIL}" }),
+            json!({ "prompt": "{prompt}", "duration_secs": "0 {prompt}" }),
+            json!({ "prompt": "{prompt}", "duration_secs": "${env:EVIL}" }),
+            json!({ "prompt": "{prompt}", "aspect_ratio": "0:0 {prompt}" }),
+            json!({ "prompt": "{prompt}", "aspect_ratio": "${env:EVIL}" }),
+        ] {
+            let m = http_video_manifest(bad_body);
+            assert!(
+                validate_video_gen_manifest(&m, HttpEndpointPolicy::strict()).is_err(),
+                "expected invalid static field to fail"
+            );
+            assert!(
+                m.validate_with_policy(HttpEndpointPolicy::strict()).is_err(),
+                "expected validate_with_policy to enforce video_gen template bounds"
+            );
+        }
+
+        // Exact placeholders for duration_secs and aspect_ratio must still pass.
+        let valid = http_video_manifest(json!({
+            "prompt": "{prompt}",
+            "width": 1280,
+            "height": 720,
+            "duration_secs": "{duration_secs}",
+            "aspect_ratio": "{aspect_ratio}"
+        }));
+        assert!(validate_video_gen_manifest(&valid, HttpEndpointPolicy::strict()).is_ok());
+    }
+
+    #[test]
+    fn subprocess_video_gen_requires_explicit_video_output_extension() {
+        let missing_ext = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "test.video.sub".to_string(),
+            name: "Test Video Subprocess".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::Subprocess(SubprocessBackendConfig {
+                binary: "mock-video-cli".to_string(),
+                args_template: vec!["--out".to_string(), "{output_path}".to_string()],
+                env: BTreeMap::new(),
+                timeout_ms: 30_000,
+                max_output_bytes: 1024 * 1024,
+                output_extension: None,
+            })),
+        };
+        assert!(validate_video_gen_manifest(&missing_ext, HttpEndpointPolicy::strict()).is_err());
     }
 }

@@ -207,6 +207,10 @@ impl MediaToolManifest {
             }
         }
 
+        if *kind == MediaToolKind::VideoGen {
+            crate::video_gen::validate_video_gen_common_rules(self)?;
+        }
+
         Ok(())
     }
 

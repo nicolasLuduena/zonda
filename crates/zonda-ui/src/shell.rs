@@ -399,6 +399,9 @@ pub(crate) struct ShellState {
     pub(crate) video_gen_aspect_edit: TextEdit,
     pub(crate) video_gen_duration_edit: TextEdit,
     pub(crate) video_gen_seed_edit: TextEdit,
+    pub(crate) video_gen_ref_image_edit: TextEdit,
+    pub(crate) video_gen_end_frame_edit: TextEdit,
+    pub(crate) video_gen_track_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
     next_untitled_index: u32,
     error_banner: Option<String>,
@@ -656,6 +659,9 @@ impl ShellState {
             video_gen_aspect_edit: TextEdit::default(),
             video_gen_duration_edit: TextEdit::default(),
             video_gen_seed_edit: TextEdit::default(),
+            video_gen_ref_image_edit: TextEdit::default(),
+            video_gen_end_frame_edit: TextEdit::default(),
+            video_gen_track_edit: TextEdit::default(),
             media_jobs: MediaJobsState::new(),
             next_untitled_index: 1,
             error_banner: None,
@@ -942,6 +948,9 @@ impl ShellState {
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
                     self.video_gen_drawer.clear_for_project_switch();
+                    self.video_gen_ref_image_edit = TextEdit::default();
+                    self.video_gen_end_frame_edit = TextEdit::default();
+                    self.video_gen_track_edit = TextEdit::default();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -1064,7 +1073,10 @@ impl ShellState {
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
                     self.video_gen_drawer.clear_for_project_switch();
-                    if self.providers_drawer.is_open()
+                    self.video_gen_ref_image_edit = TextEdit::default();
+                    self.video_gen_end_frame_edit = TextEdit::default();
+                    self.video_gen_track_edit = TextEdit::default();
+                    if (self.providers_drawer.is_open() || self.video_gen_drawer.is_open())
                         && self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
                     {
@@ -3567,6 +3579,18 @@ impl ShellState {
             .send_async(BridgeCommand::CancelMediaJob { job_id });
     }
 
+    pub(crate) fn has_configured_video_gen_trigger(&self) -> bool {
+        self.plugins_catalog
+            .as_ref()
+            .is_some_and(|cat| cat.has_custom_video_gen_tool)
+            || self.providers_drawer.has_secret("VIDEO_GEN_API_KEY")
+            || self
+                .media_jobs
+                .jobs()
+                .iter()
+                .any(|j| j.tool_kind == "video_gen")
+    }
+
     pub(crate) fn open_video_gen_drawer(&mut self) {
         if self.palette.is_open() {
             self.close_palette();
@@ -3580,17 +3604,45 @@ impl ShellState {
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
+        let mut resolved_timed: Option<(String, bool, Ticks)> = None;
         if let Some(mirror) = self.active_mirror.as_ref() {
+            let project = mirror.project();
             let sel_deliv = self.layout.selection().selected_deliverable_id.clone();
-            if let Some(ref did) = sel_deliv
-                && let Some(deliv) = mirror.project().deliverables.get(did)
-                && let Some(comp) = mirror.project().compositions.get(&deliv.composition_id)
+            if let Some(did) = sel_deliv
+                && let Some(deliv) = project.deliverables.get(&did)
+                && let Some(comp) = project.compositions.get(&deliv.composition_id)
                 && matches!(comp.body, zonda_doc::CompositionKind::Timed { .. })
             {
-                self.video_gen_drawer.set_deliverable_id(Some(did.clone()));
-                self.video_gen_drawer.set_place_on_timeline(true);
+                let playhead = self
+                    .video_playback
+                    .as_ref()
+                    .map(|video| video.playhead())
+                    .unwrap_or(Ticks::ZERO);
+                resolved_timed = Some((did, true, playhead));
+            } else if let Some((did, _)) = project.deliverables.iter().find(|(_, deliv)| {
+                project
+                    .compositions
+                    .get(&deliv.composition_id)
+                    .is_some_and(|comp| {
+                        matches!(comp.body, zonda_doc::CompositionKind::Timed { .. })
+                    })
+            }) {
+                resolved_timed = Some((did.clone(), false, Ticks::ZERO));
             }
         }
+        match resolved_timed {
+            Some((did, place_default, start_ticks)) => {
+                self.video_gen_drawer.set_deliverable_id(Some(did));
+                self.video_gen_drawer.set_place_on_timeline(place_default);
+                self.video_gen_drawer.set_timeline_start_ticks(start_ticks);
+            }
+            None => {
+                self.video_gen_drawer.set_deliverable_id(None);
+                self.video_gen_drawer.set_place_on_timeline(false);
+                self.video_gen_drawer.set_timeline_start_ticks(Ticks::ZERO);
+            }
+        }
+        self.video_gen_drawer.set_error_message(None);
         self.video_gen_drawer.open();
         if self.active_mirror.is_some() && matches!(self.status, DaemonStatus::Connected { .. }) {
             self.bridge.send_async(BridgeCommand::ListMediaJobs);
@@ -3618,6 +3670,20 @@ impl ShellState {
             .set_duration_secs_input(self.video_gen_duration_edit.text.clone());
         self.video_gen_drawer
             .set_seed_input(self.video_gen_seed_edit.text.clone());
+        let opt_trimmed = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        self.video_gen_drawer
+            .set_reference_image_asset_id(opt_trimmed(&self.video_gen_ref_image_edit.text));
+        self.video_gen_drawer
+            .set_end_frame_asset_id(opt_trimmed(&self.video_gen_end_frame_edit.text));
+        self.video_gen_drawer
+            .set_track_id(opt_trimmed(&self.video_gen_track_edit.text));
         match self.video_gen_drawer.build_request() {
             Ok(request) => {
                 self.video_gen_drawer.set_error_message(None);
@@ -7495,7 +7561,7 @@ fn view_video_transport_dock(
             )
     };
 
-    let edit_actions_row = row()
+    let mut edit_actions_row = row()
         .key("timeline-edit-actions")
         .w_full()
         .min_w(0.0)
@@ -7550,6 +7616,16 @@ fn view_video_transport_dock(
             true,
             ShellState::trigger_timeline_ripple_delete,
         ));
+    if s.has_configured_video_gen_trigger() {
+        edit_actions_row = edit_actions_row.child(make_edit_btn(
+            "btn-timeline-generate-video",
+            "video-gen-trigger-button",
+            "video-gen-trigger-button",
+            true,
+            false,
+            ShellState::open_video_gen_drawer,
+        ));
+    }
 
     let playhead_track = el()
         .key("video-playhead-track")

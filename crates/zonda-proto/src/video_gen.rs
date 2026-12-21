@@ -205,12 +205,12 @@ impl VideoGenResult {
 
         if relative_path.trim().is_empty()
             || relative_path.contains('\0')
+            || relative_path.contains('\\')
             || relative_path.starts_with('/')
-            || relative_path.starts_with('\\')
         {
             return Err(ProtoError::InvalidField {
                 field: "video_gen_result.relative_path",
-                reason: "relative_path must be a non-empty project-relative path",
+                reason: "relative_path must be a non-empty project-relative POSIX path",
             });
         }
         let path = Path::new(relative_path);
@@ -276,5 +276,24 @@ mod tests {
 
         assert!(validate_aspect_ratio(&format!("{}:9", MAX_CANVAS_DIMENSION + 1)).is_err());
         assert!(validate_aspect_ratio("16:9").is_ok());
+
+        for bad_path in ["assets\\..\\escape.mp4", "assets\\clip.mp4"] {
+            let res = VideoGenResult {
+                job_id: "media-job-1".to_string(),
+                asset_id: "vid-1".to_string(),
+                relative_path: bad_path.to_string(),
+                duration_ticks: Ticks::new(705_600_000),
+                width: 640,
+                height: 360,
+                frame_rate: FrameRate::new(24, 1).expect("24fps"),
+                has_audio: true,
+                clip_id: None,
+                audio_clip_id: None,
+            };
+            assert!(
+                res.validate().is_err(),
+                "backslash path `{bad_path}` must be rejected"
+            );
+        }
     }
 }

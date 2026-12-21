@@ -2691,13 +2691,14 @@ pub(crate) async fn start_video_gen_for_state(
             .into_iter()
             .filter(|t| t.tool.kind == MediaToolKind::VideoGen)
             .collect();
-        // Prefer user-configured Global/ProjectLocal tools over the unconfigured built-in starter.
+        // Prefer higher-precedence PluginSource (ProjectLocal > Global > BuiltIn), then
+        // user-configured custom tools over the unconfigured built-in starter.
         video_tools.sort_by_key(|t| {
-            if t.tool.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID {
-                1u8
-            } else {
-                0u8
-            }
+            (
+                std::cmp::Reverse(t.source),
+                u8::from(t.tool.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID),
+                t.tool.id.clone(),
+            )
         });
         video_tools
             .first()

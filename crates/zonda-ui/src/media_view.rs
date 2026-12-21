@@ -251,9 +251,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
         .child(import_row)
         .child(btn_import);
 
-    let show_video_gen_trigger = s.providers_drawer.has_secret("VIDEO_GEN_API_KEY")
-        || s.media_jobs.jobs().iter().any(|j| j.tool_kind == "video_gen");
-    if show_video_gen_trigger {
+    if s.has_configured_video_gen_trigger() {
         let gen_video_label = s.catalog.lookup("video-gen-trigger-button");
         let btn_generate_video = ellipsize_button(
             zonda_button_quiet(gen_video_label.clone(), &s.kit)
