@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -1497,6 +1498,32 @@ impl DaemonConnection {
         target: SnapshotRenderTarget,
         snapshot_id: &str,
     ) -> Result<(u32, u32, Vec<u8>), DaemonError> {
+        self.render_snapshot_frame_rgba_checked(
+            project_dir,
+            deliverable_id,
+            target,
+            snapshot_id,
+            None,
+        )
+        .await
+    }
+
+    async fn render_snapshot_frame_rgba_checked(
+        &self,
+        project_dir: &Path,
+        deliverable_id: &str,
+        target: SnapshotRenderTarget,
+        snapshot_id: &str,
+        cancel: Option<SnapshotRenderCancelGuard>,
+    ) -> Result<(u32, u32, Vec<u8>), DaemonError> {
+        if cancel
+            .as_ref()
+            .is_some_and(SnapshotRenderCancelGuard::is_cancelled)
+        {
+            return Err(DaemonError::MirrorApply {
+                reason: "snapshot render superseded".to_string(),
+            });
+        }
         validate_no_traversal(project_dir)?;
         if let Some(err_key) = crate::time_travel::snapshot_id_error_key(snapshot_id) {
             return Err(DaemonError::MirrorApply {
@@ -1513,6 +1540,14 @@ impl DaemonConnection {
         let resp: RenderFrameHttpResponse = self
             .request_json(Method::POST, "/v1/projects/render-frame", &body)
             .await?;
+        if cancel
+            .as_ref()
+            .is_some_and(SnapshotRenderCancelGuard::is_cancelled)
+        {
+            return Err(DaemonError::MirrorApply {
+                reason: "snapshot render superseded before decode".to_string(),
+            });
+        }
         let preview_ref = crate::chat::RenderFramePreviewRef {
             relative_path: Some(resp.relative_path),
             output_path: None,
@@ -1527,6 +1562,14 @@ impl DaemonConnection {
         let expected_width = resp.width;
         let expected_height = resp.height;
         tokio::task::spawn_blocking(move || {
+            if cancel
+                .as_ref()
+                .is_some_and(SnapshotRenderCancelGuard::is_cancelled)
+            {
+                return Err(DaemonError::MirrorApply {
+                    reason: "snapshot render superseded before decode".to_string(),
+                });
+            }
             let safe_path =
                 crate::chat::resolve_safe_preview_path(&project_dir_owned, &preview_ref).map_err(
                     |err| DaemonError::MirrorApply {
@@ -5099,6 +5142,7 @@ impl DaemonBridge {
                     let mut ws_stream: Option<WsEventStream> = None;
                     let mut recent_local_tx_echoes: VecDeque<LocalTxEcho> =
                         VecDeque::with_capacity(MAX_LOCAL_TX_ECHOES);
+                    let mut snapshot_render_limiter = SnapshotRenderLimiter::new();
 
                     if let Some(c) = conn.as_ref() {
                         let mut recent_projects = c
@@ -5246,6 +5290,7 @@ impl DaemonBridge {
                                 } = req.cmd
                                 {
                                     spawn_render_snapshot_frame_task(
+                                        &mut snapshot_render_limiter,
                                         conn.clone(),
                                         active_mirror
                                             .as_ref()
@@ -5259,6 +5304,9 @@ impl DaemonBridge {
                                     );
                                     continue;
                                 }
+                                let prev_project_dir = active_mirror
+                                    .as_ref()
+                                    .map(|m| m.project_dir().to_path_buf());
                                 let (response_ev, transport_lost) = handle_bridge_command(
                                     &mut conn,
                                     &paths,
@@ -5268,6 +5316,12 @@ impl DaemonBridge {
                                     &mut recent_local_tx_echoes,
                                 )
                                 .await;
+                                let next_project_dir = active_mirror
+                                    .as_ref()
+                                    .map(|m| m.project_dir().to_path_buf());
+                                if transport_lost.is_some() || prev_project_dir != next_project_dir {
+                                    snapshot_render_limiter.abort_all();
+                                }
                                 if let Some(disconnected_reason) = transport_lost {
                                     push_event(
                                         &inbox_bg,
@@ -6413,54 +6467,18 @@ async fn handle_bridge_command(
             snapshot_id,
             deliverable_id,
             target,
-        } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::SnapshotFrameRenderFailed {
-                        project_dir: PathBuf::new(),
-                        snapshot_id,
-                        deliverable_id,
-                        target,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
-            match c
-                .render_snapshot_frame_rgba(&project_dir, &deliverable_id, target, &snapshot_id)
-                .await
-            {
-                Ok((width, height, rgba)) => (
-                    BridgeEvent::SnapshotFrameRendered {
-                        project_dir,
-                        snapshot_id,
-                        deliverable_id,
-                        target,
-                        width,
-                        height,
-                        rgba,
-                    },
-                    None,
-                ),
-                Err(err) => {
-                    let (reason, transport_lost) =
-                        record_transport_disconnect(conn, ws_stream, &err);
-                    (
-                        BridgeEvent::SnapshotFrameRenderFailed {
-                            project_dir,
-                            snapshot_id,
-                            deliverable_id,
-                            target,
-                            reason,
-                        },
-                        transport_lost,
-                    )
-                }
-            }
-        }
+        } => (
+            run_render_snapshot_frame_task(
+                Some(c),
+                active_mirror.as_ref().map(|m| m.project_dir().to_path_buf()),
+                snapshot_id,
+                deliverable_id,
+                target,
+                None,
+            )
+            .await,
+            None,
+        ),
         BridgeCommand::UndoChatTurn {
             thread_id,
             turn_id,
@@ -7532,21 +7550,139 @@ enum ChatAgentTask {
     Install,
 }
 
+const MAX_CONCURRENT_SNAPSHOT_RENDERS: usize = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotRenderScope {
+    project_dir: Option<PathBuf>,
+    deliverable_id: String,
+    target: SnapshotRenderTarget,
+}
+
+#[derive(Clone)]
+struct SnapshotRenderCancelGuard {
+    cancelled: Arc<AtomicBool>,
+    generation: u64,
+    latest_generation: Arc<AtomicU64>,
+}
+
+impl SnapshotRenderCancelGuard {
+    fn is_cancelled(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        let head = self.latest_generation.load(Ordering::Acquire);
+        head.saturating_sub(self.generation) >= MAX_CONCURRENT_SNAPSHOT_RENDERS as u64
+    }
+}
+
+struct ActiveSnapshotRender {
+    scope: SnapshotRenderScope,
+    snapshot_id: String,
+    cancelled: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveSnapshotRender {
+    fn cancel_and_abort(self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.handle.abort();
+    }
+}
+
+/// Bounds concurrent `RenderSnapshotFrame` tasks to at most one Before + After pair (2 permits),
+/// cancelling and aborting superseded tasks whenever the target changes or >2 requests arrive.
+struct SnapshotRenderLimiter {
+    semaphore: Arc<Semaphore>,
+    latest_generation: Arc<AtomicU64>,
+    active: VecDeque<ActiveSnapshotRender>,
+}
+
+impl SnapshotRenderLimiter {
+    fn new() -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOT_RENDERS)),
+            latest_generation: Arc::new(AtomicU64::new(0)),
+            active: VecDeque::with_capacity(MAX_CONCURRENT_SNAPSHOT_RENDERS),
+        }
+    }
+
+    fn prepare_slot(
+        &mut self,
+        scope: &SnapshotRenderScope,
+        snapshot_id: &str,
+    ) -> (Arc<Semaphore>, SnapshotRenderCancelGuard, Arc<AtomicBool>) {
+        // Reap finished handles first.
+        self.active.retain(|entry| !entry.handle.is_finished());
+
+        // Abort any in-flight render targeting a different project/deliverable/page/tick (now
+        // stale) or duplicating the exact same snapshot_id.
+        let mut kept = VecDeque::with_capacity(self.active.len());
+        while let Some(entry) = self.active.pop_front() {
+            if &entry.scope != scope || entry.snapshot_id == snapshot_id {
+                entry.cancel_and_abort();
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.active = kept;
+
+        // Enforce hard cap of `MAX_CONCURRENT_SNAPSHOT_RENDERS` (2) tracked tasks.
+        while self.active.len() >= MAX_CONCURRENT_SNAPSHOT_RENDERS {
+            if let Some(evicted) = self.active.pop_front() {
+                evicted.cancel_and_abort();
+            }
+        }
+
+        let generation = self.latest_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = SnapshotRenderCancelGuard {
+            cancelled: Arc::clone(&cancelled),
+            generation,
+            latest_generation: Arc::clone(&self.latest_generation),
+        };
+        (Arc::clone(&self.semaphore), guard, cancelled)
+    }
+
+    fn track(
+        &mut self,
+        scope: SnapshotRenderScope,
+        snapshot_id: String,
+        cancelled: Arc<AtomicBool>,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        self.active.push_back(ActiveSnapshotRender {
+            scope,
+            snapshot_id,
+            cancelled,
+            handle,
+        });
+    }
+
+    fn abort_all(&mut self) {
+        let _ = self
+            .latest_generation
+            .fetch_add(MAX_CONCURRENT_SNAPSHOT_RENDERS as u64, Ordering::AcqRel);
+        while let Some(entry) = self.active.pop_front() {
+            entry.cancel_and_abort();
+        }
+    }
+}
+
 /// Validates the 24-byte PNG signature and IHDR dimensions against both the reported dimensions
 /// and safe preview bounds BEFORE invoking RGBA decompression so oversized PNGs cannot allocate
-/// unbounded pixel buffers.
+/// unbounded pixel buffers. Opens with `O_NOFOLLOW` on Unix to prevent symlink TOCTOU.
 fn decode_validated_snapshot_png(
     safe_path: &Path,
     expected_width: u32,
     expected_height: u32,
 ) -> Result<(u32, u32, Vec<u8>), DaemonError> {
-    let png_bytes = read_bounded_file(
-        safe_path,
-        ParseLimits {
-            max_bytes: 16 * 1024 * 1024,
-            max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
-        },
-    )?;
+    let png_bytes =
+        crate::chat::read_bounded_regular_file_nofollow(safe_path, 16 * 1024 * 1024).map_err(
+            |err| DaemonError::MirrorApply {
+                reason: format!("failed to read snapshot PNG `{}`: {err}", safe_path.display()),
+            },
+        )?;
     let (ihdr_width, ihdr_height) =
         crate::chat::validate_png_ihdr_bounds(&png_bytes).map_err(|err| {
             DaemonError::MirrorApply {
@@ -7574,10 +7710,12 @@ fn decode_validated_snapshot_png(
     Ok((decoded.width, decoded.height, decoded.pixels))
 }
 
-/// Renders and decodes a historical snapshot frame on its own task so Compare mode never blocks
-/// the `DaemonBridge` command queue or WebSocket stream.
+/// Renders and decodes a historical snapshot frame on a bounded background task (at most 2 in
+/// flight for a Before + After pair) so Compare mode never blocks the `DaemonBridge` command queue
+/// or WebSocket stream and drops superseded renders cleanly.
 #[allow(clippy::too_many_arguments)]
 fn spawn_render_snapshot_frame_task(
+    limiter: &mut SnapshotRenderLimiter,
     conn: Option<DaemonConnection>,
     project_dir: Option<PathBuf>,
     snapshot_id: String,
@@ -7587,15 +7725,32 @@ fn spawn_render_snapshot_frame_task(
     waker: SharedWaker,
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
 ) {
-    tokio::spawn(async move {
+    let scope = SnapshotRenderScope {
+        project_dir: project_dir.clone(),
+        deliverable_id: deliverable_id.clone(),
+        target,
+    };
+    let (semaphore, cancel_guard, cancelled) = limiter.prepare_slot(&scope, &snapshot_id);
+    let snapshot_id_key = snapshot_id.clone();
+    let handle = tokio::spawn(async move {
+        let Ok(_permit) = semaphore.acquire_owned().await else {
+            return;
+        };
+        if cancel_guard.is_cancelled() {
+            return;
+        }
         let ev = run_render_snapshot_frame_task(
             conn.as_ref(),
             project_dir,
             snapshot_id,
             deliverable_id,
             target,
+            Some(cancel_guard.clone()),
         )
         .await;
+        if cancel_guard.is_cancelled() {
+            return;
+        }
         match reply {
             Some(reply_tx) => {
                 if let Err(
@@ -7608,6 +7763,7 @@ fn spawn_render_snapshot_frame_task(
             None => push_event(&inbox, &waker, ev),
         }
     });
+    limiter.track(scope, snapshot_id_key, cancelled, handle);
 }
 
 async fn run_render_snapshot_frame_task(
@@ -7616,6 +7772,7 @@ async fn run_render_snapshot_frame_task(
     snapshot_id: String,
     deliverable_id: String,
     target: SnapshotRenderTarget,
+    cancel: Option<SnapshotRenderCancelGuard>,
 ) -> BridgeEvent {
     let Some(c) = conn else {
         return BridgeEvent::SnapshotFrameRenderFailed {
@@ -7636,7 +7793,13 @@ async fn run_render_snapshot_frame_task(
         };
     };
     match c
-        .render_snapshot_frame_rgba(&project_dir, &deliverable_id, target, &snapshot_id)
+        .render_snapshot_frame_rgba_checked(
+            &project_dir,
+            &deliverable_id,
+            target,
+            &snapshot_id,
+            cancel,
+        )
         .await
     {
         Ok((width, height, rgba)) => BridgeEvent::SnapshotFrameRendered {
@@ -8478,5 +8641,113 @@ mod tests {
             decode_validated_snapshot_png(&valid_path, 2, 2).expect("matching 2x2 png must decode");
         assert_eq!((w, h), (2, 2));
         assert_eq!(rgba.len(), 2 * 2 * 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_validated_snapshot_png_and_resolve_preview_reject_intra_cache_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let qa_dir = tmp.path().join(".zonda").join("cache").join("qa");
+        fs::create_dir_all(&qa_dir).expect("create qa dir");
+
+        let valid_2x2 = zonda_render::encode_png_bytes(
+            &zonda_render::RgbaImageBuffer::new(2, 2, [10, 20, 30, 255].repeat(4))
+                .expect("2x2 rgba"),
+        )
+        .expect("encode 2x2 png");
+        let sibling_path = qa_dir.join("real-target.png");
+        fs::write(&sibling_path, &valid_2x2).expect("write sibling png");
+
+        let symlink_path = qa_dir.join("symlink-snap.png");
+        symlink(&sibling_path, &symlink_path).expect("create intra-cache symlink");
+
+        // Direct `decode_validated_snapshot_png` must reject via `O_NOFOLLOW`.
+        assert!(
+            decode_validated_snapshot_png(&symlink_path, 2, 2).is_err(),
+            "decode_validated_snapshot_png must reject intra-cache symlinks via O_NOFOLLOW"
+        );
+
+        // `resolve_safe_preview_path` must also reject the intra-cache symlink before canonicalizing.
+        let preview_ref = crate::chat::RenderFramePreviewRef {
+            relative_path: Some(".zonda/cache/qa/symlink-snap.png".to_string()),
+            output_path: None,
+            deliverable_id: Some("deliv-1".to_string()),
+            composition_id: None,
+            width: Some(2),
+            height: Some(2),
+            mime_type: Some("image/png".to_string()),
+            sha256: None,
+        };
+        assert!(
+            crate::chat::resolve_safe_preview_path(tmp.path(), &preview_ref).is_err(),
+            "resolve_safe_preview_path must reject intra-cache symlinks"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_render_limiter_bounds_concurrency_to_two_and_cancels_superseded_renders() {
+        let mut limiter = SnapshotRenderLimiter::new();
+        let scope_p0 = SnapshotRenderScope {
+            project_dir: Some(PathBuf::from("/tmp/zonda-limiter-proj")),
+            deliverable_id: "deliv-1".to_string(),
+            target: SnapshotRenderTarget::Page { page_index: 0 },
+        };
+        let scope_p1 = SnapshotRenderScope {
+            project_dir: Some(PathBuf::from("/tmp/zonda-limiter-proj")),
+            deliverable_id: "deliv-1".to_string(),
+            target: SnapshotRenderTarget::Page { page_index: 1 },
+        };
+
+        // 1. A Before + After pair for the same target shares the 2 permits without cancelling each other.
+        let (sem1, guard1, cancel1) = limiter.prepare_slot(&scope_p0, "snap-000001");
+        let permit1 = sem1
+            .clone()
+            .try_acquire_owned()
+            .expect("first permit available");
+        let h1 = tokio::spawn(async move {
+            let _p = permit1;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        limiter.track(scope_p0.clone(), "snap-000001".to_string(), cancel1, h1);
+
+        let (sem2, guard2, cancel2) = limiter.prepare_slot(&scope_p0, "snap-000002");
+        let permit2 = sem2
+            .clone()
+            .try_acquire_owned()
+            .expect("second permit available for After snapshot");
+        assert!(
+            sem2.try_acquire_owned().is_err(),
+            "semaphore must cap concurrent snapshot renders at 2"
+        );
+        assert!(!guard1.is_cancelled());
+        assert!(!guard2.is_cancelled());
+        let h2 = tokio::spawn(async move {
+            let _p = permit2;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        limiter.track(scope_p0.clone(), "snap-000002".to_string(), cancel2, h2);
+
+        // 2. Switching target to Page 1 immediately cancels & aborts BOTH Page 0 tasks so their
+        //    permits are released and neither decodes stale PNGs.
+        let (sem3, guard3, cancel3) = limiter.prepare_slot(&scope_p1, "snap-000001");
+        assert!(
+            guard1.is_cancelled() && guard2.is_cancelled(),
+            "superseded Page 0 tasks must have their cancel guards tripped"
+        );
+        assert!(!guard3.is_cancelled());
+
+        let permit3 = tokio::time::timeout(Duration::from_secs(2), sem3.acquire_owned())
+            .await
+            .expect("aborted Page 0 tasks must release semaphore permits promptly")
+            .expect("semaphore open");
+        let h3 = tokio::spawn(async move {
+            let _p = permit3;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        limiter.track(scope_p1, "snap-000001".to_string(), cancel3, h3);
+        limiter.abort_all();
+        assert!(guard3.is_cancelled());
     }
 }

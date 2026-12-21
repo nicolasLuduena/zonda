@@ -1078,19 +1078,16 @@ impl AgentHost for DaemonAgentHost {
                 let candidate = qa_dir.join(cached_file_name);
                 // Reject symlinks (including intra-cache symlinks) before trusting a cached file;
                 // treat them as a cache miss so the subsequent atomic temp+rename replaces the
-                // symlink itself without touching its target.
-                let is_regular_non_symlink = fs::symlink_metadata(&candidate).is_ok_and(|meta| {
-                    !meta.file_type().is_symlink() && meta.file_type().is_file()
-                });
-                if is_regular_non_symlink
-                    && let Ok(Some(canonical_cached)) =
-                        verify_existing_child_within_root(&qa_dir, cached_file_name)
-                    && canonical_cached.is_file()
+                // symlink itself without touching its target. `load_validated_cached_png` also
+                // opens `candidate` with `O_NOFOLLOW` on Unix to close any TOCTOU window.
+                if let Ok(Some(canonical_cached)) =
+                    verify_existing_child_within_root(&qa_dir, cached_file_name)
+                    && canonical_cached == candidate
                 {
-                    let canonical_cached_bg = canonical_cached.clone();
+                    let candidate_bg = candidate.clone();
                     let cached_hit = tokio::task::spawn_blocking(move || {
                         load_validated_cached_png(
-                            &canonical_cached_bg,
+                            &candidate_bg,
                             expected_width,
                             expected_height,
                         )
@@ -1284,6 +1281,9 @@ impl EvaluatedRenderTarget {
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IHDR_TAG: &[u8; 4] = b"IHDR";
 const PNG_MIN_HEADER_BYTES: usize = 24;
+const MAX_CACHED_SNAPSHOT_PNG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_SNAPSHOT_DIMENSION: u32 = 8_192;
+const MAX_CACHED_SNAPSHOT_PIXELS: u64 = 33_554_432;
 
 /// Parses PNG signature and IHDR width/height from the first 24 bytes BEFORE full RGBA
 /// decompression so oversized/mismatched PNGs (e.g., an 8192×8192 bomb) never allocate pixel RAM.
@@ -1303,25 +1303,53 @@ fn parse_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+/// Opens a regular file without following symlinks (`O_NOFOLLOW` on Unix), verifies `fstat`
+/// `is_file()` on the open descriptor, and reads at most `max_bytes` directly from that FD.
+fn read_bounded_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn load_validated_cached_png(
     path: &Path,
     expected_width: u32,
     expected_height: u32,
 ) -> Option<(usize, String, Option<String>)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let png_bytes = read_bounded_file(
-        path,
-        ParseLimits {
-            max_bytes: 16 * 1024 * 1024,
-            max_depth: 16,
-        },
-    )
-    .ok()?;
+    let png_bytes = read_bounded_regular_file_nofollow(path, MAX_CACHED_SNAPSHOT_PNG_BYTES)?;
     let (ihdr_width, ihdr_height) = parse_png_ihdr_dimensions(&png_bytes)?;
-    if ihdr_width != expected_width || ihdr_height != expected_height {
+    let ihdr_pixels = u64::from(ihdr_width).saturating_mul(u64::from(ihdr_height));
+    if ihdr_width > MAX_CACHED_SNAPSHOT_DIMENSION
+        || ihdr_height > MAX_CACHED_SNAPSHOT_DIMENSION
+        || ihdr_pixels > MAX_CACHED_SNAPSHOT_PIXELS
+        || ihdr_width != expected_width
+        || ihdr_height != expected_height
+    {
         return None;
     }
     let decoded = decode_png_bytes(&png_bytes).ok()?;
@@ -3495,10 +3523,15 @@ mod tests {
         let cached_path = qa_dir.join(&file_name);
         fs::write(&cached_path, &bomb_png).expect("write 8192x8192 png");
 
-        // Pre-decode IHDR check must reject immediately without decoding 256 MiB RGBA.
+        // Pre-decode IHDR check must reject immediately without decoding 256 MiB RGBA, even if
+        // expected dimensions also claim 8192×8192 (exceeding `MAX_CACHED_SNAPSHOT_PIXELS`).
         assert!(
             load_validated_cached_png(&cached_path, 64, 48).is_none(),
             "load_validated_cached_png must reject 8192x8192 PNG via IHDR before decoding"
+        );
+        assert!(
+            load_validated_cached_png(&cached_path, 8_192, 8_192).is_none(),
+            "load_validated_cached_png must enforce MAX_CACHED_SNAPSHOT_PIXELS before decoding"
         );
 
         let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));

@@ -3481,7 +3481,10 @@ impl ShellState {
         let Some((deliverable_id, target)) = self.active_compare_render_target() else {
             self.turn_compare_before_pixels = None;
             self.turn_compare_after_pixels = None;
-            self.turn_compare.set_loading(false);
+            let mut args = FluentArgs::new();
+            args.set("reason", self.catalog.lookup("deliverables-active-none"));
+            let msg = self.catalog.lookup_args("viewport-compare-error", &args);
+            self.turn_compare.set_error(Some(msg));
             return;
         };
         let needs_after = self.turn_compare_needs_after_snapshot(&link);
@@ -3525,18 +3528,32 @@ impl ShellState {
 
         self.turn_compare.set_loading(true);
         if need_before_fetch {
-            self.bridge.send_async(BridgeCommand::RenderSnapshotFrame {
+            let cmd = BridgeCommand::RenderSnapshotFrame {
                 snapshot_id: link.pre_snapshot_id,
                 deliverable_id: deliverable_id.clone(),
                 target,
-            });
+            };
+            if self.headless {
+                if let Some(ev) = self.bridge.send_blocking(cmd, HEADLESS_ACTION_TIMEOUT) {
+                    self.apply_bridge_event(ev);
+                }
+            } else {
+                self.bridge.send_async(cmd);
+            }
         }
         if need_after_fetch {
-            self.bridge.send_async(BridgeCommand::RenderSnapshotFrame {
+            let cmd = BridgeCommand::RenderSnapshotFrame {
                 snapshot_id: link.post_snapshot_id,
                 deliverable_id,
                 target,
-            });
+            };
+            if self.headless {
+                if let Some(ev) = self.bridge.send_blocking(cmd, HEADLESS_ACTION_TIMEOUT) {
+                    self.apply_bridge_event(ev);
+                }
+            } else {
+                self.bridge.send_async(cmd);
+            }
         }
     }
 
@@ -7254,6 +7271,23 @@ fn view_turn_compare_bar(s: &ShellState) -> El {
         .child(right)
 }
 
+fn should_render_compare_split_divider(
+    s: &ShellState,
+    vp_opt: Option<CanvasViewportTransform>,
+) -> bool {
+    let Some(session) = s.turn_compare.active() else {
+        return false;
+    };
+    if session.mode != CompareViewMode::SplitWipe {
+        return false;
+    }
+    let Some(vp) = vp_opt else {
+        return false;
+    };
+    let layout = compute_compare_overlay_layout(&vp, session.mode, session.split_position);
+    layout.canvas_rect[3] > 0.5 && s.resolved_turn_compare_pixels().is_some()
+}
+
 /// Non-destructive Before/After visual comparison overlay layered directly over the live GPU
 /// viewport, strictly clipped to `slot_rect` and aligned with canvas zoom/pan.
 fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransform>) -> El {
@@ -7271,18 +7305,16 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
 
     let needs_after_snapshot = s.turn_compare_needs_after_snapshot(&session.snapshot_link);
 
-    let (slot_w, maybe_layout) = match vp_opt {
-        Some(vp) => (
-            vp.slot_rect[2],
-            Some((
-                vp.slot_rect,
-                compute_compare_overlay_layout(&vp, session.mode, session.split_position),
-            )),
-        ),
-        None => (360.0, None),
-    };
+    let maybe_layout = vp_opt.map(|vp| {
+        (
+            vp.slot_rect,
+            compute_compare_overlay_layout(&vp, session.mode, session.split_position),
+        )
+    });
 
-    if let Some((slot_rect, layout)) = maybe_layout {
+    if let Some((slot_rect, layout)) = maybe_layout
+        && let Some((before_pixels, after_pixels)) = s.resolved_turn_compare_pixels()
+    {
         let local_cx = layout.canvas_rect[0] - slot_rect[0];
         let local_cy = layout.canvas_rect[1] - slot_rect[1];
         let cw = layout.canvas_rect[2];
@@ -7296,44 +7328,42 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
         let aw = layout.after_clip_rect[2];
         let ah = layout.after_clip_rect[3];
 
-        if let Some((before_pixels, after_pixels)) = s.resolved_turn_compare_pixels() {
-            if bw > 0.5 && cw > 0.5 && ch > 0.5 {
-                overlay = overlay.child(
-                    el().key("viewport-compare-before-clip")
-                        .absolute(local_bx, local_by)
-                        .size(bw, bh)
-                        .clip_rounded(0.0)
-                        .child(
-                            el().key("viewport-compare-before-image")
-                                .absolute(local_cx - local_bx, local_cy - local_by)
-                                .size(cw, ch)
-                                .pixels_fit(before_pixels, SurfaceFit::Fill),
-                        ),
-                );
-            }
-
-            if needs_after_snapshot
-                && aw > 0.5
-                && cw > 0.5
-                && ch > 0.5
-                && let Some(pixels) = after_pixels
-            {
-                overlay = overlay.child(
-                    el().key("viewport-compare-after-clip")
-                        .absolute(local_ax, local_ay)
-                        .size(aw, ah)
-                        .clip_rounded(0.0)
-                        .child(
-                            el().key("viewport-compare-after-image")
-                                .absolute(local_cx - local_ax, local_cy - local_ay)
-                                .size(cw, ch)
-                                .pixels_fit(pixels, SurfaceFit::Fill),
-                        ),
-                );
-            }
+        if bw > 0.5 && cw > 0.5 && ch > 0.5 {
+            overlay = overlay.child(
+                el().key("viewport-compare-before-clip")
+                    .absolute(local_bx, local_by)
+                    .size(bw, bh)
+                    .clip_rounded(0.0)
+                    .child(
+                        el().key("viewport-compare-before-image")
+                            .absolute(local_cx - local_bx, local_cy - local_by)
+                            .size(cw, ch)
+                            .pixels_fit(before_pixels, SurfaceFit::Fill),
+                    ),
+            );
         }
 
-        if session.mode == CompareViewMode::SplitWipe && ch > 0.5 {
+        if needs_after_snapshot
+            && aw > 0.5
+            && cw > 0.5
+            && ch > 0.5
+            && let Some(pixels) = after_pixels
+        {
+            overlay = overlay.child(
+                el().key("viewport-compare-after-clip")
+                    .absolute(local_ax, local_ay)
+                    .size(aw, ah)
+                    .clip_rounded(0.0)
+                    .child(
+                        el().key("viewport-compare-after-image")
+                            .absolute(local_cx - local_ax, local_cy - local_ay)
+                            .size(cw, ch)
+                            .pixels_fit(pixels, SurfaceFit::Fill),
+                    ),
+            );
+        }
+
+        if should_render_compare_split_divider(s, vp_opt) {
             let local_div_x = layout.divider_x - slot_rect[0];
             let divider_line = el().w(2.0).h_full().fill(t.accent_amber);
             overlay = overlay.child(
@@ -7351,17 +7381,6 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
                     .child(divider_line),
             );
         }
-    } else if session.mode == CompareViewMode::SplitWipe {
-        overlay = overlay.child(
-            el().key(VIEWPORT_COMPARE_DIVIDER_KEY)
-                .role("separator")
-                .label(s.catalog.lookup("viewport-compare-split"))
-                .cursor(Cursor::ResizeColumn)
-                .absolute((slot_w * session.split_position) - 8.0, 0.0)
-                .size(16.0, 120.0)
-                .center()
-                .child(el().w(2.0).h_full().fill(t.accent_amber)),
-        );
     }
 
     overlay
@@ -11129,6 +11148,85 @@ mod tests {
             SnapshotRenderTarget::Tick {
                 ticks: expected_tick,
             }
+        );
+    }
+
+    #[test]
+    fn orphaned_composition_compare_sets_localized_error_and_hides_split_divider() {
+        let mut project =
+            Project::new("Orphan Compare Error", "2026-12-20T00:00:00Z").expect("proj");
+        project.compositions.insert(
+            "comp-orphan".to_string(),
+            Composition {
+                id: "comp-orphan".to_string(),
+                name: "Orphan".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "p1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: ColorRgba::from_u8(10, 20, 30, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        let proj_dir = PathBuf::from("/tmp/zonda-orphan-compare-error");
+        let vp = CanvasViewportTransform::new(
+            [0.0, 0.0, 400.0, 300.0],
+            64,
+            64,
+            1.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            1.0,
+        )
+        .expect("vp");
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        };
+
+        let mut err_by_locale = Vec::new();
+        for locale in ["en", "es"] {
+            let mirror = ReadOnlyMirror::from_parts(proj_dir.clone(), 2, project.clone());
+            let (mut state, mut rec) = build_test_shell(locale, mirror);
+            state.refresh_active_canvas();
+            let _ = rec.drain_commands();
+
+            assert_eq!(state.active_compare_render_target(), None);
+            state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+
+            let cmds = rec.drain_commands();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, BridgeCommand::RenderSnapshotFrame { .. })),
+                "orphaned Composition must not dispatch RenderSnapshotFrame"
+            );
+            let session = state.turn_compare.active().expect("active compare session");
+            assert!(!session.loading, "orphaned Compare must stop loading");
+            let err = session
+                .error
+                .as_deref()
+                .expect("orphaned Compare must record a localized viewport-compare-error");
+            assert!(!err.is_empty() && !err.contains("viewport-compare-error"));
+            assert!(
+                state.resolved_turn_compare_pixels().is_none(),
+                "orphaned Compare must have no active compare pixels"
+            );
+            assert!(
+                !should_render_compare_split_divider(&state, Some(vp)),
+                "split divider must NEVER render without resolved Before/After pixels"
+            );
+            err_by_locale.push(err.to_string());
+        }
+        assert_ne!(
+            err_by_locale[0], err_by_locale[1],
+            "missing-deliverable Compare error must localize between EN and ES"
         );
     }
 }

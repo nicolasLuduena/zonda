@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_no_traversal,
-    verify_existing_child_within_root,
+    DocError, INTERNALS_DIR_NAME, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_media::WakeupCallback;
 use zonda_proto::{TurnDiffSummary, TurnSnapshotLink};
@@ -1058,6 +1057,23 @@ pub fn resolve_safe_preview_path(
         });
     }
 
+    let candidate_meta = fs::symlink_metadata(&candidate_path).map_err(|source| {
+        ChatPreviewError::Io {
+            path: candidate_path.clone(),
+            source,
+        }
+    })?;
+    if candidate_meta.file_type().is_symlink() {
+        return Err(ChatPreviewError::InvalidPath {
+            reason: "preview path must not be a symlink",
+        });
+    }
+    if !candidate_meta.file_type().is_file() {
+        return Err(ChatPreviewError::NotAPngFile {
+            path: candidate_path,
+        });
+    }
+
     let canonical_file = fs::canonicalize(&candidate_path).map_err(|source| ChatPreviewError::Io {
         path: candidate_path.clone(),
         source,
@@ -1069,6 +1085,23 @@ pub fn resolve_safe_preview_path(
         });
     }
 
+    // Reject intra-cache symlinks at any intermediate directory component inside `.zonda/cache/`.
+    if let Ok(rel_in_cache) = candidate_path.strip_prefix(&canonical_cache) {
+        let mut cur = canonical_cache.clone();
+        for comp in rel_in_cache.components() {
+            cur.push(comp);
+            let meta = fs::symlink_metadata(&cur).map_err(|source| ChatPreviewError::Io {
+                path: cur.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(ChatPreviewError::InvalidPath {
+                    reason: "preview path inside cache must not traverse a symlink",
+                });
+            }
+        }
+    }
+
     if !canonical_file.is_file() || !has_png_extension(&canonical_file) {
         return Err(ChatPreviewError::NotAPngFile {
             path: canonical_file,
@@ -1076,6 +1109,57 @@ pub fn resolve_safe_preview_path(
     }
 
     Ok(canonical_file)
+}
+
+/// Opens a regular file without following symlinks (`O_NOFOLLOW` on Unix), validates `fstat`
+/// `is_file()` on the open descriptor, and reads at most `max_bytes` directly from that FD.
+pub(crate) fn read_bounded_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open symlink or non-regular file",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds max byte bound ({} > {max_bytes})", meta.len()),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds max byte bound (> {max_bytes})"),
+        ));
+    }
+    Ok(buf)
 }
 
 fn has_png_extension(path: &Path) -> bool {
@@ -1354,11 +1438,11 @@ fn decode_preview_job_inner(
     preview: &RenderFramePreviewRef,
 ) -> Result<(u32, u32, Arc<[u8]>), ChatPreviewError> {
     let canonical_file = resolve_safe_preview_path(project_dir, preview)?;
-    let limits = ParseLimits {
-        max_bytes: MAX_PREVIEW_PNG_BYTES,
-        max_depth: 1,
-    };
-    let bytes = read_bounded_file(&canonical_file, limits)?;
+    let bytes = read_bounded_regular_file_nofollow(&canonical_file, MAX_PREVIEW_PNG_BYTES)
+        .map_err(|source| ChatPreviewError::Io {
+            path: canonical_file.clone(),
+            source,
+        })?;
     let _ = validate_png_ihdr_bounds(&bytes)?;
     let decoded = decode_png_bytes(&bytes).map_err(|err| ChatPreviewError::Decode {
         reason: err.to_string(),
