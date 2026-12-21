@@ -19,6 +19,7 @@ use crate::manifest::{
 };
 use crate::media_tool_general::{
     HttpEndpointPolicy, MediaToolBackend, MediaToolBackendKind, SubprocessBackendConfig,
+    is_supported_audio_synth_extension,
 };
 
 /// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
@@ -207,8 +208,82 @@ impl MediaToolManifest {
             }
         }
 
-        if *kind == MediaToolKind::VideoGen {
-            crate::video_gen::validate_video_gen_common_rules(self)?;
+        match kind {
+            MediaToolKind::ImageGen => {
+                match output_format {
+                    MediaToolOutputFormat::BinaryArtifact => {}
+                    MediaToolOutputFormat::WhisperJson => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.output_format",
+                            reason: "image_gen media tools require binary_artifact output_format",
+                        });
+                    }
+                }
+                match backend {
+                    Some(MediaToolBackend::HttpAsync(cfg)) => {
+                        if !crate::media_tool_general::is_supported_image_gen_extension(
+                            &cfg.result.output_extension,
+                        ) {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.result.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !crate::media_tool_general::is_supported_image_gen_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    None => {}
+                }
+            }
+            MediaToolKind::AudioSynth => {
+                if *output_format != MediaToolOutputFormat::BinaryArtifact {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.output_format",
+                        reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
+                    });
+                }
+                match backend {
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !is_supported_audio_synth_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::HttpAsync(cfg))
+                        if !is_supported_audio_synth_extension(&cfg.result.output_extension) =>
+                    {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend.result.output_extension",
+                            reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
+                        });
+                    }
+                    Some(MediaToolBackend::HttpAsync(_)) => {}
+                    None => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend",
+                            reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
+                        });
+                    }
+                }
+            }
+            MediaToolKind::VideoGen => {
+                crate::video_gen::validate_video_gen_common_rules(self)?;
+            }
+            MediaToolKind::Transcribe
+            | MediaToolKind::MatteSegment
+            | MediaToolKind::InpaintEdit => {}
         }
 
         Ok(())
@@ -1289,4 +1364,58 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_synth_rejects_legacy_flat_manifest_without_explicit_backend() {
+        let flat_audio_synth = MediaToolManifest {
+            schema_version: crate::PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.tts.legacy-flat".to_string(),
+            name: "Flat AudioSynth".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            kind: MediaToolKind::AudioSynth,
+            binary: "piper-tts".to_string(),
+            args_template: vec!["{audio_path}".to_string(), "{output_path}".to_string()],
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: None,
+        };
+        let err = flat_audio_synth
+            .validate()
+            .expect_err("flat AudioSynth manifest with backend: None must be rejected");
+        assert!(matches!(
+            err,
+            PluginError::InvalidField {
+                field: "media_tool.backend",
+                ..
+            }
+        ));
+
+        // Legacy flat Transcribe manifests continue to validate cleanly.
+        let flat_transcribe = MediaToolManifest {
+            schema_version: crate::PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.whisper.legacy-flat".to_string(),
+            name: "Flat Whisper".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            kind: MediaToolKind::Transcribe,
+            binary: "whisper-cli".to_string(),
+            args_template: vec!["-f".to_string(), "{audio_path}".to_string()],
+            output_format: MediaToolOutputFormat::WhisperJson,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: None,
+        };
+        flat_transcribe
+            .validate()
+            .expect("legacy flat Transcribe manifest must remain valid");
+    }
 }

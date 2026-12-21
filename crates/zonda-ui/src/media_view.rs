@@ -251,6 +251,23 @@ pub(crate) fn view_smart_media_sidebar_panel(
         .child(import_row)
         .child(btn_import);
 
+    if s.image_gen_drawer.has_configured_tools() {
+        let gen_label = s.catalog.lookup("image-gen-open-button");
+        let btn_generate = ellipsize_button(
+            zonda_button_secondary(gen_label.clone(), &s.kit).control_size(ControlSize::Large),
+            gen_label,
+        )
+        .on_press(|s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.open_image_gen_drawer();
+        })
+        .build(&s.kit)
+        .key("btn-media-generate-image")
+        .w_full()
+        .min_w(0.0);
+        import_form = import_form.child(btn_generate);
+    }
+
     if s.has_configured_video_gen_trigger() {
         let gen_video_label = s.catalog.lookup("video-gen-trigger-button");
         let btn_generate_video = ellipsize_button(

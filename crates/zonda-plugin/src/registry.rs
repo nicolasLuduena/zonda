@@ -27,7 +27,7 @@ use crate::caption_style::{
 };
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
-use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
+use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolKind, MediaToolManifest};
 use crate::media_tool_general::HttpEndpointPolicy;
 use crate::shader_pack::{
     ApplyClipTransitionOptions, ApplyShaderFilterOptions, SHADER_PACK_MANIFEST_FILE_NAME,
@@ -362,12 +362,20 @@ impl PluginRegistry {
         self.brand_kits.get(id)
     }
 
-    /// Returns all active external-process Media Tools sorted deterministically by tool ID.
+    /// Returns all active Media Tools sorted deterministically by tool ID.
     pub fn media_tools(&self) -> Vec<&ResolvedMediaTool> {
         self.media_tools.values().collect()
     }
 
-    /// Looks up an active external-process Media Tool by ID.
+    /// Returns all active Media Tools matching `kind` sorted deterministically by tool ID.
+    pub fn media_tools_by_kind(&self, kind: MediaToolKind) -> Vec<&ResolvedMediaTool> {
+        self.media_tools
+            .values()
+            .filter(|resolved| resolved.tool.kind == kind)
+            .collect()
+    }
+
+    /// Looks up an active Media Tool by ID.
     pub fn media_tool(&self, id: &str) -> Option<&ResolvedMediaTool> {
         self.media_tools.get(id)
     }

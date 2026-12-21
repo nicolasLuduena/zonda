@@ -21,8 +21,9 @@ use zonda_plugin::{
     SkillStateScope,
 };
 use zonda_proto::{
-    DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan, VideoGenRequest,
-    VideoGenResult,
+    AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, MatteApplyMode,
+    MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode, TranscriptCutSpan,
+    VideoGenRequest, VideoGenResult,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -1144,6 +1145,16 @@ pub struct VideoGenStartRequest {
     pub config_dir: Option<String>,
 }
 
+/// Request payload for `POST /v1/media-jobs/image-gen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageGenJobStartRequest {
+    pub project_dir: String,
+    pub request: ImageGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
 /// Request payload identifying a tracked Media Job (`POST /v1/media-jobs/get`, `POST /v1/media-jobs/cancel`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1178,4 +1189,63 @@ pub struct MediaJobCancelResponse {
     pub job_id: String,
     pub cancelled: bool,
     pub job: MediaJobRecord,
+}
+
+/// Request payload for `POST /v1/media-jobs/matte-segment`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatteSegmentJobStartRequest {
+    pub project_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_hint: Option<MatteForegroundHint>,
+    #[serde(default)]
+    pub apply_mode: MatteApplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+impl MatteSegmentJobStartRequest {
+    /// Converts this daemon request into its protocol [`MatteSegmentRequest`].
+    pub fn to_proto_request(&self) -> MatteSegmentRequest {
+        MatteSegmentRequest {
+            asset_id: self.asset_id.clone(),
+            composition_id: self.composition_id.clone(),
+            page_id: self.page_id.clone(),
+            layer_id: self.layer_id.clone(),
+            tool_id: self.tool_id.clone(),
+            foreground_hint: self.foreground_hint,
+            apply_mode: self.apply_mode,
+        }
+    }
+}
+
+/// Request payload for `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthDaemonRequest {
+    pub project_dir: String,
+    pub request: AudioSynthRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthResponse {
+    pub project_dir: String,
+    pub result: AudioSynthResult,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }

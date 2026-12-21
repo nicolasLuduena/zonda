@@ -24,36 +24,41 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    AudioClip, AudioTrack, Clip, CompositionKind, DocError, INTERNALS_DIR_NAME, MediaKind,
-    MediaStorage, PROJECT_FILE_NAME, Project, SmartMedia, Track, TrackKind, Transform2D,
-    resolve_smart_media_path, validate_identifier, validate_json_depth, validate_no_traversal,
+    AudioClip, AudioTrack, Clip, CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer,
+    LayerKind, MAX_AUDIO_TRACKS, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME,
+    Page, Project, SmartMedia, Track, TrackKind, Transform2D, resolve_smart_media_path,
+    sha256_bytes, validate_identifier, validate_json_depth, validate_label, validate_no_traversal,
 };
+use zonda_engine::EngineError;
 use zonda_media::{ImportOptions, probe_audio, probe_video, smart_media_import};
 use zonda_plugin::{
     ALLOWED_VIDEO_OUTPUT_EXTENSIONS, HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod,
-    MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry,
-    MediaProvenanceExt, MediaToolBackend, MediaToolBackendKind, MediaToolKind, MediaToolManifest,
+    MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION,
+    MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY, MediaProvenanceEntry, MediaProvenanceExt,
+    MediaToolBackend, MediaToolBackendKind, MediaToolKind, MediaToolManifest,
     ParsedHttpEndpointUrl, SubprocessBackendConfig, is_forbidden_endpoint_ip,
-    is_sensitive_key_name, parse_validated_download_url, parse_validated_http_endpoint_url,
-    read_media_provenance_ext, validate_http_download_url, validate_http_endpoint_url,
-    validate_video_gen_manifest,
+    is_sensitive_key_name, is_supported_audio_synth_extension, parse_validated_download_url,
+    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_download_url,
+    validate_http_endpoint_url, validate_video_gen_manifest,
 };
 use zonda_proto::{
-    Command as ProtoCommand, MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES,
-    MIN_VIDEO_GEN_DURATION_SECS, Transaction, VideoGenRequest, VideoGenResult,
-    validate_aspect_ratio,
+    AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, ImageGenPlacement,
+    ImageGenRequest, ImageGenResult, MAX_AUDIO_SYNTH_TEXT_BYTES, MAX_VIDEO_GEN_DURATION_SECS,
+    MAX_VIDEO_GEN_PROMPT_BYTES, MIN_VIDEO_GEN_DURATION_SECS, MatteApplyMode, MatteSegmentResult,
+    Transaction, VideoGenRequest, VideoGenResult, validate_aspect_ratio,
 };
+use zonda_render::{validate_raster_image_bytes, validate_rgba_png_file};
 use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 
 use crate::error::DaemonError;
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
-    MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
-    WsServerMessage,
+    AudioSynthResponse, MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse,
+    MediaJobStartRequest, WsServerMessage,
 };
 use crate::secrets::{UserSecretStore, redact_secrets_in_text};
 use crate::server::{
@@ -70,19 +75,24 @@ const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_JSON_RESPONSE_DEPTH: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
-const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
+/// Bounded HTTP submit body budget when a declarative `HttpAsync` tool embeds an inline
+/// base64-encoded studio image (accommodates 25 MiB `MAX_COPY_IMPORT_BYTES` raw image -> ~33.4 MiB
+/// base64 plus JSON envelope headroom).
+const MAX_HTTP_MEDIA_BODY_BYTES: usize = 36 * 1024 * 1024;
+const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = zonda_proto::MAX_AUDIO_SYNTH_TEXT_BYTES + 4 * 1024;
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
-
-/// Host-managed filesystem path keys that callers may never supply directly via generic `params`.
-const HOST_MANAGED_PATH_PARAM_KEYS: [&str; 6] = [
-    "reference_image_path",
-    "end_frame_path",
-    "input_path",
-    "media_path",
+const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 9] = [
     "output_path",
     "output_prefix",
+    "input_path",
+    "media_path",
+    "input_image_path",
+    "reference_paths",
+    "text_file_path",
+    "reference_image_path",
+    "end_frame_path",
 ];
 
 /// Safe binary media output extensions permitted pre-execution on generic `/v1/media-jobs/start`.
@@ -94,91 +104,16 @@ const ALLOWED_GENERIC_MEDIA_OUTPUT_EXTENSIONS: [&str; 13] = [
     "mp4", "mov", "webm", "png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "ogg", "m4a", "aac",
 ];
 
-static TEMP_ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Typed identifier for a tracked asynchronous Media Job managed by `zondad`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MediaJobId(pub String);
-
-impl MediaJobId {
-    pub fn as_str(&self) -> &str {
-        &self.0
+fn validate_caller_media_job_params(params: &BTreeMap<String, Value>) -> Result<(), DaemonError> {
+    for key in params.keys() {
+        let lower = key.to_ascii_lowercase();
+        if RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&lower.as_str()) {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "caller params cannot supply reserved host path placeholder keys (output_path, output_prefix, input_path, media_path, input_image_path, reference_paths, text_file_path, reference_image_path, end_frame_path)",
+            });
+        }
     }
-}
-
-impl AsRef<str> for MediaJobId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for MediaJobId {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl fmt::Display for MediaJobId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Lifecycle state of a tracked asynchronous Media Job.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MediaJobState {
-    Queued,
-    Running {
-        progress: f32,
-    },
-    Succeeded {
-        asset_id: String,
-        relative_path: String,
-    },
-    Failed {
-        reason: String,
-    },
-    Cancelled,
-}
-
-impl MediaJobState {
-    pub const fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled
-        )
-    }
-}
-
-/// Tracked snapshot of a single asynchronous Media Job managed by `zondad`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MediaJobRecord {
-    pub job_id: MediaJobId,
-    pub project_dir: String,
-    pub tool_id: String,
-    pub tool_kind: MediaToolKind,
-    pub backend_kind: MediaToolBackendKind,
-    pub state: MediaJobState,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-struct TrackedMediaJobEntry {
-    record: MediaJobRecord,
-    video_result: Option<VideoGenResult>,
-    cancel_tx: watch::Sender<bool>,
-    task_handle: Option<JoinHandle<()>>,
-}
-
-pub(crate) struct VideoGenJobOptions {
-    pub(crate) request: VideoGenRequest,
-    pub(crate) reference_image_path: Option<PathBuf>,
-    pub(crate) end_frame_path: Option<PathBuf>,
-    pub(crate) provenance_params: BTreeMap<String, Value>,
-    pub(crate) turn_context: Option<TurnSnapshotContext>,
+    Ok(())
 }
 
 /// Validates a generic `/v1/media-jobs/start` (or MCP `run_media_tool("start_media_job")`)
@@ -188,16 +123,13 @@ pub(crate) fn validate_generic_start_request(
     req: &MediaJobStartRequest,
     http_policy: HttpEndpointPolicy,
 ) -> Result<(), DaemonError> {
-    tool.validate_with_policy(http_policy)?;
-
-    for key in req.params.keys() {
-        let lower = key.to_ascii_lowercase();
-        if HOST_MANAGED_PATH_PARAM_KEYS.contains(&lower.as_str()) {
-            return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "host-managed file path parameters cannot be supplied directly; pass asset IDs or use the typed video_gen endpoint",
-            });
-        }
+    if tool.kind == MediaToolKind::AudioSynth {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "AudioSynth Media Tools must be invoked via audio_synth rather than generic media-jobs/start",
+        });
     }
+    tool.validate_with_policy(http_policy)?;
+    validate_caller_media_job_params(&req.params)?;
 
     match tool.effective_backend() {
         MediaToolBackend::Subprocess(ref cfg) => {
@@ -300,6 +232,99 @@ fn validate_generic_video_gen_params(params: &BTreeMap<String, Value>) -> Result
     Ok(())
 }
 
+static TEMP_ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Typed identifier for a tracked asynchronous Media Job managed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MediaJobId(pub String);
+
+impl MediaJobId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for MediaJobId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for MediaJobId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for MediaJobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Lifecycle state of a tracked asynchronous Media Job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaJobState {
+    Queued,
+    Running {
+        progress: f32,
+    },
+    Succeeded {
+        asset_id: String,
+        relative_path: String,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+impl MediaJobState {
+    pub const fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled
+        )
+    }
+}
+
+/// Tracked snapshot of a single asynchronous Media Job managed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobRecord {
+    pub job_id: MediaJobId,
+    pub project_dir: String,
+    pub tool_id: String,
+    pub tool_kind: MediaToolKind,
+    pub backend_kind: MediaToolBackendKind,
+    pub state: MediaJobState,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+struct TrackedMediaJobEntry {
+    record: MediaJobRecord,
+    video_result: Option<VideoGenResult>,
+    cancel_tx: watch::Sender<bool>,
+    task_handle: Option<JoinHandle<()>>,
+}
+
+/// Host-resolved reference/end-frame paths for typed `video_gen` jobs.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolvedVideoRefPaths<'a> {
+    reference_image_path: Option<&'a Path>,
+    end_frame_path: Option<&'a Path>,
+}
+
+/// Additional execution context for typed `video_gen` Media Tool jobs.
+pub(crate) struct VideoGenJobOptions {
+    pub(crate) request: VideoGenRequest,
+    pub(crate) reference_image_path: Option<PathBuf>,
+    pub(crate) end_frame_path: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct MediaJobStore {
     by_project: BTreeMap<PathBuf, Vec<TrackedMediaJobEntry>>,
@@ -357,6 +382,14 @@ impl MediaJobStore {
     }
 }
 
+/// Additional execution context for typed `image_gen` Media Tool jobs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImageGenJobOptions {
+    pub placement: Option<ImageGenPlacement>,
+    pub reference_paths: Vec<PathBuf>,
+    pub turn_context: Option<TurnSnapshotContext>,
+}
+
 /// Manages asynchronous, tracked Media Tool jobs (`Subprocess` and `HttpAsync`) for `zondad`,
 /// streaming progress and terminal events over WebSocket and committing imported Smart Media
 /// plus sanitized provenance atomically through `zonda-engine`.
@@ -371,6 +404,37 @@ impl Default for MediaJobManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Validated parameters carried by a tracked asynchronous `audio_synth` Media Job.
+pub(crate) struct AudioSynthJobSpec {
+    pub(crate) request: AudioSynthRequest,
+    pub(crate) source_copy_doc_path: Option<String>,
+    pub(crate) turn_context: Option<TurnSnapshotContext>,
+}
+
+struct AudioSynthCompletion {
+    spec: AudioSynthJobSpec,
+    tx: oneshot::Sender<Result<AudioSynthResponse, DaemonError>>,
+}
+
+/// Target layer coordinates resolved for `matte_segment` layer-apply modes.
+#[derive(Debug, Clone)]
+pub(crate) struct MatteLayerTarget {
+    pub composition_id: String,
+    pub page_id: String,
+    pub layer_id: String,
+}
+
+/// Post-execution plan for a `matte_segment` Media Job: provenance linking, optional atomic
+/// layer mutation (`ReplaceLayerAsset` / `AddLayerAbove`), turn snapshot correlation, and
+/// completion notification for awaiting MCP callers.
+pub(crate) struct MatteSegmentJobPlan {
+    pub source_asset_id: String,
+    pub apply_mode: MatteApplyMode,
+    pub layer_target: Option<MatteLayerTarget>,
+    pub turn_context: Option<TurnSnapshotContext>,
+    pub completion_tx: Option<oneshot::Sender<Result<MatteSegmentResult, DaemonError>>>,
 }
 
 impl MediaJobManager {
@@ -394,18 +458,27 @@ impl MediaJobManager {
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
-        let http_policy = state.http_policy;
-        validate_generic_start_request(&tool, req, http_policy)?;
-
-        self.spawn_tracked_job(
+        validate_generic_start_request(&tool, req, state.http_policy)?;
+        let params = req.params.clone();
+        let (resp, _completion_rx) = self.start_job_internal(
             state,
             canonical_dir,
             cfg_dir,
-            tool,
-            req.params.clone(),
-            input_media_path,
-            None,
-        )
+            MediaJobExecutionSpec {
+                tool,
+                template_params: params.clone(),
+                provenance_params: params,
+                input_media_id: req.media_id.clone(),
+                input_media_path,
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: None,
+                audio_synth: None,
+                video_gen: None,
+                turn_context: None,
+            },
+        )?;
+        Ok(resp)
     }
 
     /// Validates a typed `video_gen` Media Job start request, registers a `Queued` job,
@@ -423,33 +496,22 @@ impl MediaJobManager {
         end_frame_path: Option<PathBuf>,
         turn_context: Option<TurnSnapshotContext>,
     ) -> Result<MediaJobResponse, DaemonError> {
-        let http_policy = state.http_policy;
-        validate_video_gen_manifest(&tool, http_policy)?;
+        validate_video_gen_manifest(&tool, state.http_policy)?;
         request.validate()?;
 
         // Build template parameters for HttpAsync body_template & Subprocess args_template.
-        let mut params: BTreeMap<String, Value> = BTreeMap::new();
-        params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
-        if let Some(ref p) = reference_image_path {
-            params.insert(
-                "reference_image_path".to_string(),
-                Value::String(p.to_string_lossy().into_owned()),
-            );
-        }
-        if let Some(ref p) = end_frame_path {
-            params.insert(
-                "end_frame_path".to_string(),
-                Value::String(p.to_string_lossy().into_owned()),
-            );
-        }
+        // Host-resolved reference paths are carried separately in `VideoGenJobOptions` so
+        // untrusted caller `params` can never supply reserved path placeholders.
+        let mut template_params: BTreeMap<String, Value> = BTreeMap::new();
+        template_params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
         if let Some(ref ar) = request.aspect_ratio {
-            params.insert("aspect_ratio".to_string(), Value::String(ar.clone()));
+            template_params.insert("aspect_ratio".to_string(), Value::String(ar.clone()));
         }
         if let Some(secs) = request.duration_secs {
-            params.insert("duration_secs".to_string(), Value::String(secs.to_string()));
+            template_params.insert("duration_secs".to_string(), Value::String(secs.to_string()));
         }
         if let Some(seed) = request.seed {
-            params.insert("seed".to_string(), Value::String(seed.to_string()));
+            template_params.insert("seed".to_string(), Value::String(seed.to_string()));
         }
 
         // Build portable, sanitized provenance parameters (asset IDs, never raw local paths).
@@ -474,36 +536,191 @@ impl MediaJobManager {
             provenance_params.insert("seed".to_string(), Value::Number(seed.into()));
         }
 
+        let input_media_path = reference_image_path.clone();
         let video_opts = VideoGenJobOptions {
             request,
-            reference_image_path: reference_image_path.clone(),
+            reference_image_path,
             end_frame_path,
-            provenance_params,
-            turn_context,
         };
 
-        self.spawn_tracked_job(
+        let (resp, _completion_rx) = self.start_job_internal(
             state,
             canonical_dir,
             cfg_dir,
-            tool,
-            params,
-            reference_image_path,
-            Some(video_opts),
-        )
+            MediaJobExecutionSpec {
+                tool,
+                template_params,
+                provenance_params,
+                input_media_id: None,
+                input_media_path,
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: None,
+                audio_synth: None,
+                video_gen: Some(video_opts),
+                turn_context,
+            },
+        )?;
+        Ok(resp)
     }
 
+    /// Starts a tracked asynchronous `audio_synth` Media Job and returns both its initial
+    /// [`MediaJobResponse`] and a one-shot completion receiver yielding [`AudioSynthResponse`].
     #[allow(clippy::too_many_arguments)]
-    fn spawn_tracked_job(
+    pub(crate) fn start_audio_synth_job(
         &self,
         state: AppState,
         canonical_dir: PathBuf,
         cfg_dir: PathBuf,
         tool: MediaToolManifest,
         params: BTreeMap<String, Value>,
-        input_media_path: Option<PathBuf>,
-        video_gen_opts: Option<VideoGenJobOptions>,
-    ) -> Result<MediaJobResponse, DaemonError> {
+        spec: AudioSynthJobSpec,
+    ) -> Result<
+        (
+            MediaJobResponse,
+            oneshot::Receiver<Result<AudioSynthResponse, DaemonError>>,
+        ),
+        DaemonError,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let turn_context = spec.turn_context.clone();
+        let (resp, _image_rx) = self.start_job_internal(
+            state,
+            canonical_dir,
+            cfg_dir,
+            MediaJobExecutionSpec {
+                tool,
+                template_params: params.clone(),
+                provenance_params: params,
+                input_media_id: None,
+                input_media_path: None,
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: None,
+                audio_synth: Some(AudioSynthCompletion { spec, tx }),
+                video_gen: None,
+                turn_context,
+            },
+        )?;
+        Ok((resp, rx))
+    }
+
+    /// Starts a tracked asynchronous `matte_segment` Media Job with RGBA PNG validation,
+    /// `source_asset_id` provenance, and optional atomic layer swap/placement, returning both the
+    /// initial [`MediaJobResponse`] and a completion receiver yielding [`MatteSegmentResult`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_matte_segment_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        source_asset_id: String,
+        input_media_path: PathBuf,
+        apply_mode: MatteApplyMode,
+        layer_target: Option<MatteLayerTarget>,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> Result<
+        (
+            MediaJobResponse,
+            oneshot::Receiver<Result<MatteSegmentResult, DaemonError>>,
+        ),
+        DaemonError,
+    > {
+        let (matte_tx, matte_rx) = oneshot::channel();
+        let plan = MatteSegmentJobPlan {
+            source_asset_id: source_asset_id.clone(),
+            apply_mode,
+            layer_target,
+            turn_context: turn_context.clone(),
+            completion_tx: Some(matte_tx),
+        };
+        let (resp, _image_rx) = self.start_job_internal(
+            state,
+            canonical_dir,
+            cfg_dir,
+            MediaJobExecutionSpec {
+                tool,
+                template_params: params.clone(),
+                provenance_params: params,
+                input_media_id: Some(source_asset_id),
+                input_media_path: Some(input_media_path),
+                reference_paths: Vec::new(),
+                placement: None,
+                matte_plan: Some(plan),
+                audio_synth: None,
+                video_gen: None,
+                turn_context,
+            },
+        )?;
+        Ok((resp, matte_rx))
+    }
+
+    /// Validates a typed `image_gen` request, registers a `Queued` job, broadcasts its initial
+    /// WebSocket event, and spawns the background worker with optional atomic Layer placement and
+    /// a completion receiver returning the structured [`ImageGenResult`].
+    pub(crate) fn start_image_gen_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        request: &ImageGenRequest,
+        options: ImageGenJobOptions,
+    ) -> Result<
+        (
+            MediaJobResponse,
+            oneshot::Receiver<Result<ImageGenResult, DaemonError>>,
+        ),
+        DaemonError,
+    > {
+        request.validate()?;
+        if tool.kind != MediaToolKind::ImageGen {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected Media Tool does not implement the image_gen capability",
+            });
+        }
+
+        let (template_params, provenance_params) = build_image_gen_param_maps(request);
+        let input_media_path = options.reference_paths.first().cloned();
+
+        self.start_job_internal(
+            state,
+            canonical_dir,
+            cfg_dir,
+            MediaJobExecutionSpec {
+                tool,
+                template_params,
+                provenance_params,
+                input_media_id: None,
+                input_media_path,
+                reference_paths: options.reference_paths,
+                placement: options.placement,
+                matte_plan: None,
+                audio_synth: None,
+                video_gen: None,
+                turn_context: options.turn_context,
+            },
+        )
+    }
+
+    fn start_job_internal(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        spec: MediaJobExecutionSpec,
+    ) -> Result<
+        (
+            MediaJobResponse,
+            oneshot::Receiver<Result<ImageGenResult, DaemonError>>,
+        ),
+        DaemonError,
+    > {
+        let http_policy = state.http_policy;
+        spec.tool.validate_with_policy(http_policy)?;
+
         let permit = Arc::clone(&self.worker_permits)
             .try_acquire_owned()
             .map_err(|_| DaemonError::TooManyActiveMediaJobs {
@@ -517,15 +734,17 @@ impl MediaJobManager {
         let record = MediaJobRecord {
             job_id: job_id.clone(),
             project_dir: project_dir_str.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
-            backend_kind: tool.backend_kind(),
+            tool_id: spec.tool.id.clone(),
+            tool_kind: spec.tool.kind,
+            backend_kind: spec.tool.backend_kind(),
             state: MediaJobState::Queued,
             created_at: now.clone(),
             updated_at: now,
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (completion_tx, completion_rx) = oneshot::channel();
+
         let store_bg = Arc::clone(&self.store);
         let ws_seq_bg = Arc::clone(&self.ws_sequence);
         let ws_tx_bg = state.ws_tx.clone();
@@ -553,7 +772,7 @@ impl MediaJobManager {
                     job_id: job_id_bg,
                     cancel_rx,
                 };
-                run_media_job_worker(ctx, tool, params, input_media_path, video_gen_opts).await;
+                run_media_job_worker(ctx, spec, completion_tx).await;
             });
 
             store.insert_job(
@@ -568,11 +787,14 @@ impl MediaJobManager {
             emit_media_job_ws(&ws_tx_initial, &self.ws_sequence, &record);
         }
 
-        Ok(MediaJobResponse {
-            project_dir: project_dir_str,
-            job: record,
-            video_result: None,
-        })
+        Ok((
+            MediaJobResponse {
+                project_dir: project_dir_str,
+                job: record,
+                video_result: None,
+            },
+            completion_rx,
+        ))
     }
 
     /// Lists all tracked Media Jobs for `canonical_dir` in reverse chronological order (newest first).
@@ -777,8 +999,8 @@ impl MediaJobRunContext {
         if entry.record.state.is_terminal() {
             return;
         }
-        entry.video_result = video_result;
         entry.record.state = state;
+        entry.video_result = video_result;
         entry.record.updated_at = now_rfc3339();
         emit_media_job_ws(&self.ws_tx, &self.ws_sequence, &entry.record);
     }
@@ -805,76 +1027,216 @@ impl Drop for TempArtifactGuard {
     }
 }
 
+fn effective_max_artifact_bytes(tool_kind: MediaToolKind, configured_limit: usize) -> usize {
+    match tool_kind {
+        MediaToolKind::ImageGen | MediaToolKind::MatteSegment => {
+            configured_limit.min(MAX_COPY_IMPORT_BYTES as usize)
+        }
+        MediaToolKind::Transcribe
+        | MediaToolKind::AudioSynth
+        | MediaToolKind::VideoGen
+        | MediaToolKind::InpaintEdit => configured_limit,
+    }
+}
+
+/// Transitions the job to its terminal state in `MediaJobStore` (and emits WS event) BEFORE
+/// waking any awaiting MCP caller so subsequent `media_job_status` / `delete_project` calls
+/// always observe the terminal state consistently.
+#[allow(clippy::too_many_arguments)]
+fn finish_job_terminal_err(
+    ctx: &MediaJobRunContext,
+    matte_plan: &mut Option<MatteSegmentJobPlan>,
+    audio_synth: &mut Option<AudioSynthCompletion>,
+    completion_tx: oneshot::Sender<Result<ImageGenResult, DaemonError>>,
+    state: MediaJobState,
+    image_err: DaemonError,
+    matte_err: DaemonError,
+    audio_err: DaemonError,
+) {
+    ctx.finish_terminal(state);
+    if let Some(plan) = matte_plan.as_mut()
+        && let Some(tx) = plan.completion_tx.take()
+    {
+        let _ = tx.send(Err(matte_err));
+    }
+    if let Some(completion) = audio_synth.take() {
+        let _ = completion.tx.send(Err(audio_err));
+    }
+    let _ = completion_tx.send(Err(image_err));
+}
+
+struct MediaJobExecutionSpec {
+    tool: MediaToolManifest,
+    template_params: BTreeMap<String, Value>,
+    provenance_params: BTreeMap<String, Value>,
+    input_media_id: Option<String>,
+    input_media_path: Option<PathBuf>,
+    reference_paths: Vec<PathBuf>,
+    placement: Option<ImageGenPlacement>,
+    matte_plan: Option<MatteSegmentJobPlan>,
+    audio_synth: Option<AudioSynthCompletion>,
+    video_gen: Option<VideoGenJobOptions>,
+    turn_context: Option<TurnSnapshotContext>,
+}
+
+struct CommittedMediaArtifact {
+    image_gen: ImageGenResult,
+    matte: Option<MatteSegmentResult>,
+    video_gen: Option<VideoGenResult>,
+}
+
 async fn run_media_job_worker(
     ctx: MediaJobRunContext,
-    tool: MediaToolManifest,
-    params: BTreeMap<String, Value>,
-    input_media_path: Option<PathBuf>,
-    video_gen_opts: Option<VideoGenJobOptions>,
+    mut spec: MediaJobExecutionSpec,
+    completion_tx: oneshot::Sender<Result<ImageGenResult, DaemonError>>,
 ) {
+    let cancelled_matte_err = || DaemonError::Transport {
+        reason: "media job was cancelled".to_string(),
+    };
+    let cancelled_image_err = || DaemonError::InvalidMediaToolRequest {
+        reason: "media job was cancelled",
+    };
+    let cancelled_audio_err = || DaemonError::Transport {
+        reason: "audio_synth job was cancelled".to_string(),
+    };
+
     if ctx.is_cancelled() {
-        ctx.finish_terminal(MediaJobState::Cancelled);
+        finish_job_terminal_err(
+            &ctx,
+            &mut spec.matte_plan,
+            &mut spec.audio_synth,
+            completion_tx,
+            MediaJobState::Cancelled,
+            cancelled_image_err(),
+            cancelled_matte_err(),
+            cancelled_audio_err(),
+        );
         return;
     }
 
     let secret_store = match UserSecretStore::load_from_config_dir(&ctx.cfg_dir) {
         Ok(store) => store,
         Err(err) => {
-            ctx.finish_terminal(MediaJobState::Failed {
-                reason: err.to_string(),
-            });
+            let reason = err.to_string();
+            let audio_err = DaemonError::Transport {
+                reason: reason.clone(),
+            };
+            finish_job_terminal_err(
+                &ctx,
+                &mut spec.matte_plan,
+                &mut spec.audio_synth,
+                completion_tx,
+                MediaJobState::Failed {
+                    reason: reason.clone(),
+                },
+                DaemonError::Transport {
+                    reason: reason.clone(),
+                },
+                err,
+                audio_err,
+            );
             return;
         }
     };
     let mut redactions = secret_store.all_secret_values_for_redaction();
 
     if !ctx.set_running(0.0) {
-        ctx.finish_terminal(MediaJobState::Cancelled);
+        finish_job_terminal_err(
+            &ctx,
+            &mut spec.matte_plan,
+            &mut spec.audio_synth,
+            completion_tx,
+            MediaJobState::Cancelled,
+            cancelled_image_err(),
+            cancelled_matte_err(),
+            cancelled_audio_err(),
+        );
         return;
     }
 
-    let resolved_paths = ResolvedMediaPaths {
-        input_media_path: input_media_path.as_deref(),
-        reference_image_path: video_gen_opts
-            .as_ref()
-            .and_then(|o| o.reference_image_path.as_deref()),
-        end_frame_path: video_gen_opts
-            .as_ref()
-            .and_then(|o| o.end_frame_path.as_deref()),
-    };
-
-    let backend = tool.effective_backend();
+    let backend = spec.tool.effective_backend();
     let backend_kind = backend.kind();
+    let max_artifact_bytes = effective_max_artifact_bytes(
+        spec.tool.kind,
+        match &backend {
+            MediaToolBackend::Subprocess(cfg) => cfg.max_output_bytes,
+            MediaToolBackend::HttpAsync(cfg) => cfg.max_download_bytes,
+        },
+    );
+    let video_ref_paths = ResolvedVideoRefPaths {
+        reference_image_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.reference_image_path.as_deref()),
+        end_frame_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.end_frame_path.as_deref()),
+    };
     let exec_result = match backend {
-        MediaToolBackend::Subprocess(cfg) => {
-            execute_subprocess_job(
+        MediaToolBackend::Subprocess(mut cfg) => {
+            cfg.max_output_bytes = max_artifact_bytes;
+            execute_subprocess_job(&ctx, &spec, &cfg, &secret_store, &mut redactions).await
+        }
+        MediaToolBackend::HttpAsync(cfg) => {
+            execute_http_async_job(
                 &ctx,
-                &tool.id,
+                spec.tool.kind,
                 &cfg,
-                &params,
-                resolved_paths,
+                &spec.template_params,
+                spec.input_media_path.as_deref(),
+                video_ref_paths,
                 &secret_store,
                 &mut redactions,
             )
             .await
-        }
-        MediaToolBackend::HttpAsync(cfg) => {
-            execute_http_async_job(&ctx, &cfg, &params, &secret_store, &mut redactions).await
         }
     };
 
     let artifact_guard = match exec_result {
         Ok(ExecutionOutcome::Artifact(guard)) => guard,
         Ok(ExecutionOutcome::Cancelled) => {
-            ctx.finish_terminal(MediaJobState::Cancelled);
+            finish_job_terminal_err(
+                &ctx,
+                &mut spec.matte_plan,
+                &mut spec.audio_synth,
+                completion_tx,
+                MediaJobState::Cancelled,
+                cancelled_image_err(),
+                cancelled_matte_err(),
+                cancelled_audio_err(),
+            );
             return;
         }
         Err(err) => {
             if ctx.is_cancelled() {
-                ctx.finish_terminal(MediaJobState::Cancelled);
+                finish_job_terminal_err(
+                    &ctx,
+                    &mut spec.matte_plan,
+                    &mut spec.audio_synth,
+                    completion_tx,
+                    MediaJobState::Cancelled,
+                    cancelled_image_err(),
+                    cancelled_matte_err(),
+                    cancelled_audio_err(),
+                );
             } else {
                 let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
-                ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+                let audio_err = sanitize_audio_synth_error(err, sanitized.clone());
+                finish_job_terminal_err(
+                    &ctx,
+                    &mut spec.matte_plan,
+                    &mut spec.audio_synth,
+                    completion_tx,
+                    MediaJobState::Failed {
+                        reason: sanitized.clone(),
+                    },
+                    DaemonError::Transport {
+                        reason: sanitized.clone(),
+                    },
+                    DaemonError::Transport { reason: sanitized },
+                    audio_err,
+                );
             }
             return;
         }
@@ -882,73 +1244,147 @@ async fn run_media_job_worker(
 
     if ctx.is_cancelled() {
         drop(artifact_guard);
-        ctx.finish_terminal(MediaJobState::Cancelled);
+        finish_job_terminal_err(
+            &ctx,
+            &mut spec.matte_plan,
+            &mut spec.audio_synth,
+            completion_tx,
+            MediaJobState::Cancelled,
+            cancelled_image_err(),
+            cancelled_matte_err(),
+            cancelled_audio_err(),
+        );
         return;
+    }
+
+    if let Some(completion) = spec.audio_synth.take() {
+        match import_and_commit_audio_synth_artifact(
+            &ctx,
+            &spec.tool,
+            backend_kind,
+            &completion.spec,
+            &redactions,
+            artifact_guard.path(),
+        )
+        .await
+        {
+            Ok(resp) => {
+                drop(artifact_guard);
+                ctx.finish_terminal(MediaJobState::Succeeded {
+                    asset_id: resp.result.asset_id.clone(),
+                    relative_path: resp.result.relative_path.clone(),
+                });
+                let _ = completion.tx.send(Ok(resp));
+            }
+            Err(err) => {
+                drop(artifact_guard);
+                let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                ctx.finish_terminal(MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                });
+                let _ = completion
+                    .tx
+                    .send(Err(sanitize_audio_synth_error(err, sanitized)));
+            }
+        }
+        return;
+    }
+
+    // Fast-fail RGBA PNG validation (alpha channel + dimension + byte bounds + symlink/FIFO guard)
+    // before touching `<project>/assets/`. The imported asset file is also re-validated after copy
+    // to eliminate any subprocess TOCTOU race.
+    if spec.tool.kind == MediaToolKind::MatteSegment {
+        let validate_path = artifact_guard.path().to_path_buf();
+        let max_bytes_u64 = max_artifact_bytes as u64;
+        let validation_res = tokio::task::spawn_blocking(move || {
+            validate_rgba_png_file(&validate_path, max_bytes_u64)
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("RGBA PNG validation task failed: {err}"),
+        })
+        .and_then(|res| res.map_err(DaemonError::Render));
+
+        if let Err(err) = validation_res {
+            drop(artifact_guard);
+            let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+            finish_job_terminal_err(
+                &ctx,
+                &mut spec.matte_plan,
+                &mut spec.audio_synth,
+                completion_tx,
+                MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport { reason: sanitized },
+            );
+            return;
+        }
     }
 
     match import_and_commit_generated_artifact(
         &ctx,
-        &tool,
+        &spec,
         backend_kind,
-        &params,
+        max_artifact_bytes,
         &redactions,
         artifact_guard.path(),
-        video_gen_opts.as_ref(),
     )
     .await
     {
-        Ok(ImportCommitOutcome::Committed {
-            asset_id,
-            relative_path,
-            video_result,
-        }) => {
+        Ok(committed) => {
             drop(artifact_guard);
+            let asset_id = committed.image_gen.asset_id.clone();
+            let relative_path = committed.image_gen.relative_path.clone();
             ctx.finish_terminal_with_video_result(
                 MediaJobState::Succeeded {
                     asset_id,
                     relative_path,
                 },
-                video_result,
+                committed.video_gen,
             );
-        }
-        Ok(ImportCommitOutcome::Cancelled) => {
-            drop(artifact_guard);
-            ctx.finish_terminal(MediaJobState::Cancelled);
+            if let Some(matte_res) = committed.matte
+                && let Some(plan) = spec.matte_plan.as_mut()
+                && let Some(tx) = plan.completion_tx.take()
+            {
+                let _ = tx.send(Ok(matte_res));
+            }
+            let _ = completion_tx.send(Ok(committed.image_gen));
         }
         Err(err) => {
             drop(artifact_guard);
-            if ctx.is_cancelled() {
-                ctx.finish_terminal(MediaJobState::Cancelled);
-            } else {
-                let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
-                ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
-            }
+            let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+            finish_job_terminal_err(
+                &ctx,
+                &mut spec.matte_plan,
+                &mut spec.audio_synth,
+                completion_tx,
+                MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport {
+                    reason: sanitized.clone(),
+                },
+                DaemonError::Transport { reason: sanitized },
+            );
         }
     }
 }
 
-enum ImportCommitOutcome {
-    Committed {
-        asset_id: String,
-        relative_path: String,
-        video_result: Option<VideoGenResult>,
-    },
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct ResolvedMediaPaths<'a> {
-    input_media_path: Option<&'a Path>,
-    reference_image_path: Option<&'a Path>,
-    end_frame_path: Option<&'a Path>,
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn execute_subprocess_job(
     ctx: &MediaJobRunContext,
-    tool_id: &str,
+    spec: &MediaJobExecutionSpec,
     cfg: &SubprocessBackendConfig,
-    params: &BTreeMap<String, Value>,
-    resolved_paths: ResolvedMediaPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
@@ -956,17 +1392,100 @@ async fn execute_subprocess_job(
         return Ok(ExecutionOutcome::Cancelled);
     }
 
-    let ext = cfg.output_extension.as_deref().unwrap_or("bin");
+    let tool_id = spec.tool.id.as_str();
+    let tool_kind = spec.tool.kind;
+    let default_ext = match tool_kind {
+        MediaToolKind::AudioSynth => "wav",
+        MediaToolKind::MatteSegment => "png",
+        _ => "bin",
+    };
+    let ext = cfg.output_extension.as_deref().unwrap_or(default_ext);
     let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, ext)?;
     let uses_output_file = cfg
         .args_template
         .iter()
         .any(|a| a.contains("{output_path}") || a.contains("{output_prefix}"));
+    let uses_text_file = cfg
+        .args_template
+        .iter()
+        .any(|a| a.contains("{text_file_path}"));
 
-    let argv = render_general_subprocess_argv(
+    let text_file_guard = if uses_text_file {
+        let text_value = spec
+            .template_params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {text_file_path} but no text parameter was provided",
+            })?;
+        if text_value.len() > MAX_AUDIO_SYNTH_TEXT_BYTES || text_value.contains('\0') {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "text parameter for {text_file_path} exceeds bounds or contains NUL",
+            });
+        }
+        let guard = allocate_temp_artifact_path(&ctx.canonical_dir, "txt")?;
+        let text_owned = text_value.to_string();
+        let text_path = guard.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&text_path, text_owned.as_bytes()).map_err(|source| DaemonError::Io {
+                path: text_path,
+                source,
+            })
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("failed to write temporary text input file: {err}"),
+        })??;
+        Some(guard)
+    } else {
+        None
+    };
+
+    // For MatteSegment subprocesses, stage a read-only copy of the source image inside
+    // `.zonda/cache/media_jobs/` so even a buggy or hostile external binary can never mutate
+    // the user's live Smart Media asset on disk.
+    let staged_input_guard: Option<TempArtifactGuard> = if tool_kind == MediaToolKind::MatteSegment
+        && let Some(src_path) = spec.input_media_path.as_deref()
+    {
+        let src_ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("png");
+        let staged = allocate_temp_artifact_path(&ctx.canonical_dir, src_ext)?;
+        let src_owned = src_path.to_path_buf();
+        let dst_owned = staged.path().to_path_buf();
+        tokio::task::spawn_blocking(move || stage_readonly_input_copy(&src_owned, &dst_owned))
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("staging read-only input copy failed: {err}"),
+            })??;
+        Some(staged)
+    } else {
+        None
+    };
+    let effective_input_path = staged_input_guard
+        .as_ref()
+        .map(TempArtifactGuard::path)
+        .or(spec.input_media_path.as_deref());
+
+    let video_ref_paths = ResolvedVideoRefPaths {
+        reference_image_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.reference_image_path.as_deref()),
+        end_frame_path: spec
+            .video_gen
+            .as_ref()
+            .and_then(|v| v.end_frame_path.as_deref()),
+    };
+    let argv = render_general_subprocess_argv_with_video_refs(
         &cfg.args_template,
-        params,
-        resolved_paths,
+        &spec.template_params,
+        effective_input_path,
+        text_file_guard.as_ref().map(TempArtifactGuard::path),
+        &spec.reference_paths,
+        video_ref_paths,
         artifact_guard.path(),
     )?;
 
@@ -1194,27 +1713,118 @@ async fn execute_subprocess_job(
         })??;
     }
 
+    drop(text_file_guard);
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_http_async_job(
     ctx: &MediaJobRunContext,
+    tool_kind: MediaToolKind,
     cfg: &HttpAsyncBackendConfig,
     params: &BTreeMap<String, Value>,
+    input_media_path: Option<&Path>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
+    let mut env = HttpAsyncExecEnv {
+        canonical_dir: &ctx.canonical_dir,
+        http_policy: ctx.state.http_policy,
+        cancel_rx: ctx.cancel_watcher(),
+        on_progress: |p| ctx.set_running(p),
+    };
+    execute_http_async_job_with_env(
+        &mut env,
+        tool_kind,
+        cfg,
+        params,
+        input_media_path,
+        video_ref_paths,
+        secret_store,
+        redactions,
+    )
+    .await
+}
+
+struct HttpAsyncExecEnv<'a, F>
+where
+    F: FnMut(f32) -> bool,
+{
+    canonical_dir: &'a Path,
+    http_policy: HttpEndpointPolicy,
+    cancel_rx: watch::Receiver<bool>,
+    on_progress: F,
+}
+
+impl<F> HttpAsyncExecEnv<'_, F>
+where
+    F: FnMut(f32) -> bool,
+{
+    fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    fn cancel_watcher(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http_async_job_with_env<F>(
+    env: &mut HttpAsyncExecEnv<'_, F>,
+    tool_kind: MediaToolKind,
+    cfg: &HttpAsyncBackendConfig,
+    params: &BTreeMap<String, Value>,
+    input_media_path: Option<&Path>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+) -> Result<ExecutionOutcome, DaemonError>
+where
+    F: FnMut(f32) -> bool,
+{
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
-    let http_policy = ctx.state.http_policy;
+    let http_policy = env.http_policy;
+    let effective_max_download_bytes = effective_max_artifact_bytes(tool_kind, cfg.max_download_bytes);
+
+    let mut exec_params = params.clone();
+    let has_inline_image =
+        http_submit_requires_inline_image(cfg.submit.method, &cfg.submit.body_template);
+    let body_budget = if has_inline_image {
+        let input_path = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+            reason: "submit.body_template requires {input_image_base64} but no input image was provided",
+        })?;
+        let path_owned = input_path.to_path_buf();
+        let max_raw_bytes = MAX_COPY_IMPORT_BYTES as usize;
+        let encoded_b64 = tokio::task::spawn_blocking(move || {
+            read_and_encode_base64_readonly(&path_owned, max_raw_bytes)
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("input image base64 encoding task failed: {err}"),
+        })??;
+        exec_params.insert("input_image_base64".to_string(), Value::String(encoded_b64));
+        MAX_HTTP_MEDIA_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
 
     let submit_headers = resolve_headers(&cfg.submit.headers, secret_store, redactions)?;
-    let submit_body = render_body_template(&cfg.submit.body_template, params, secret_store, redactions)?;
     let submit_body_bytes = match cfg.submit.method {
         HttpMethod::Get => None,
         HttpMethod::Post | HttpMethod::Put => {
+            let submit_body = render_body_template_with_budget_and_video_refs(
+                &cfg.submit.body_template,
+                &exec_params,
+                video_ref_paths,
+                secret_store,
+                redactions,
+                body_budget,
+            )?;
             let encoded = serde_json::to_vec(&submit_body)
                 .map_err(|source| DaemonError::MalformedJson { source })?;
-            if encoded.len() > MAX_HTTP_BODY_BYTES {
+            if encoded.len() > body_budget {
                 return Err(DaemonError::InvalidMediaToolRequest {
                     reason: "rendered HTTP submit body exceeds maximum allowed byte size",
                 });
@@ -1223,12 +1833,23 @@ async fn execute_http_async_job(
         }
     };
 
-    if ctx.is_cancelled() {
+    let submit_url = if cfg.submit.url.contains("{voice_id}") {
+        let encoded_voice =
+            validate_url_path_voice_id(params.get("voice_id").and_then(Value::as_str))?;
+        let expanded = cfg.submit.url.replace("{voice_id}", &encoded_voice);
+        validate_http_endpoint_url(&expanded, http_policy)?;
+        validate_no_dot_url_path_segments(&expanded)?;
+        expanded
+    } else {
+        cfg.submit.url.clone()
+    };
+
+    if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
     let submit_bytes = match send_bounded_http_request(
-        &cfg.submit.url,
+        &submit_url,
         HttpUrlMode::ManifestEndpoint,
         cfg.submit.method,
         &submit_headers,
@@ -1236,7 +1857,7 @@ async fn execute_http_async_job(
         remaining_until(deadline)?,
         cfg.max_response_bytes,
         http_policy,
-        ctx.cancel_watcher(),
+        env.cancel_watcher(),
     )
     .await?
     {
@@ -1268,7 +1889,7 @@ async fn execute_http_async_job(
 
         let mut settled_json: Option<Value> = None;
         for attempt in 1..=poll_spec.max_attempts {
-            if ctx.is_cancelled() {
+            if env.is_cancelled() {
                 return Ok(ExecutionOutcome::Cancelled);
             }
             let poll_bytes = match send_bounded_http_request(
@@ -1280,7 +1901,7 @@ async fn execute_http_async_job(
                 remaining_until(deadline)?,
                 cfg.max_response_bytes,
                 http_policy,
-                ctx.cancel_watcher(),
+                env.cancel_watcher(),
             )
             .await?
             {
@@ -1297,7 +1918,7 @@ async fn execute_http_async_job(
                 } else {
                     raw_progress
                 };
-                if !ctx.set_running(normalized) {
+                if !(env.on_progress)(normalized) {
                     return Ok(ExecutionOutcome::Cancelled);
                 }
             }
@@ -1330,7 +1951,7 @@ async fn execute_http_async_job(
             }
 
             let sleep_dur = Duration::from_millis(poll_spec.interval_ms).min(remaining_until(deadline)?);
-            let mut cancel_rx = ctx.cancel_watcher();
+            let mut cancel_rx = env.cancel_watcher();
             tokio::select! {
                 biased;
                 () = wait_for_cancel(&mut cancel_rx) => {
@@ -1347,7 +1968,7 @@ async fn execute_http_async_job(
         submit_json
     };
 
-    if ctx.is_cancelled() {
+    if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
@@ -1362,9 +1983,9 @@ async fn execute_http_async_job(
             &[],
             None,
             remaining_until(deadline)?,
-            cfg.max_download_bytes,
+            effective_max_download_bytes,
             http_policy,
-            ctx.cancel_watcher(),
+            env.cancel_watcher(),
         )
         .await?
         {
@@ -1374,7 +1995,7 @@ async fn execute_http_async_job(
     } else if let Some(b64_path) = &cfg.result.result_base64_path
         && let Some(raw_b64) = extract_json_string(&final_json, b64_path)
     {
-        decode_base64_bounded(&raw_b64, cfg.max_download_bytes)?
+        decode_base64_bounded(&raw_b64, effective_max_download_bytes)?
     } else {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "provider result missing configured result_url_path / result_base64_path",
@@ -1387,11 +2008,11 @@ async fn execute_http_async_job(
         });
     }
 
-    if ctx.is_cancelled() {
+    if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
-    let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, &cfg.result.output_extension)?;
+    let artifact_guard = allocate_temp_artifact_path(env.canonical_dir, &cfg.result.output_extension)?;
     let out_path = artifact_guard.path().to_path_buf();
     tokio::task::spawn_blocking(move || {
         fs::write(&out_path, &artifact_bytes).map_err(|source| DaemonError::Io {
@@ -1407,6 +2028,261 @@ async fn execute_http_async_job(
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
+async fn import_generated_media_with_rollback(
+    canonical_dir: &Path,
+    temp_artifact_path: &Path,
+    asset_id: String,
+    asset_file_name: String,
+) -> Result<(SmartMedia, Option<PathBuf>), DaemonError> {
+    let existing_assets_before = snapshot_existing_asset_files(canonical_dir);
+    let dir_for_import = canonical_dir.to_path_buf();
+    let src_for_import = temp_artifact_path.to_path_buf();
+
+    let imported: SmartMedia = tokio::task::spawn_blocking(move || {
+        smart_media_import(
+            &dir_for_import,
+            &src_for_import,
+            &asset_id,
+            ImportOptions {
+                asset_file_name: Some(asset_file_name),
+                is_ai_generated: true,
+            },
+        )
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("Smart Media import task failed: {err}"),
+    })?
+    .map_err(DaemonError::Media)?;
+
+    let newly_created_asset = match imported.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            let candidate = canonical_dir.join(&imported.asset_path);
+            let existed = existing_assets_before.contains(&candidate)
+                || fs::canonicalize(&candidate)
+                    .ok()
+                    .is_some_and(|canon| existing_assets_before.contains(&canon));
+            if existed { None } else { Some(candidate) }
+        }
+        MediaStorage::PathReference => None,
+    };
+
+    Ok((imported, newly_created_asset))
+}
+
+fn build_provenance_ext_command(
+    project: &Project,
+    imported: &SmartMedia,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    sanitized_params: BTreeMap<String, Value>,
+) -> Result<ProtoCommand, DaemonError> {
+    let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
+        schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+        entries: BTreeMap::new(),
+    });
+    let entry = MediaProvenanceEntry {
+        asset_id: imported.id.clone(),
+        relative_path: imported.asset_path.clone(),
+        tool_id: tool.id.clone(),
+        tool_kind: tool.kind,
+        backend_kind,
+        created_at: now_rfc3339(),
+        sanitized_params,
+        asset_sha256: imported.sha256.clone(),
+    };
+    entry.validate()?;
+    provenance.entries.insert(imported.id.clone(), entry);
+    provenance.validate()?;
+    let prov_value = serde_json::to_value(&provenance)
+        .map_err(|source| DaemonError::MalformedJson { source })?;
+    Ok(ProtoCommand::SetProjectExt {
+        namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+        value: Some(prov_value),
+    })
+}
+
+fn build_image_gen_param_maps(
+    request: &ImageGenRequest,
+) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
+    let mut template_params = BTreeMap::new();
+    let mut provenance_params = BTreeMap::new();
+
+    template_params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
+    provenance_params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
+
+    if let Some(neg) = &request.negative_prompt {
+        template_params.insert("negative_prompt".to_string(), Value::String(neg.clone()));
+        provenance_params.insert("negative_prompt".to_string(), Value::String(neg.clone()));
+    }
+    if let (Some(w), Some(h)) = (request.width, request.height) {
+        template_params.insert("width".to_string(), Value::Number(w.into()));
+        template_params.insert("height".to_string(), Value::Number(h.into()));
+        provenance_params.insert("width".to_string(), Value::Number(w.into()));
+        provenance_params.insert("height".to_string(), Value::Number(h.into()));
+    }
+    if let Some(ratio) = &request.aspect_ratio {
+        template_params.insert("aspect_ratio".to_string(), Value::String(ratio.clone()));
+        provenance_params.insert("aspect_ratio".to_string(), Value::String(ratio.clone()));
+    }
+    if let Some(seed) = request.seed {
+        template_params.insert("seed".to_string(), Value::Number(seed.into()));
+        provenance_params.insert("seed".to_string(), Value::Number(seed.into()));
+    }
+    if !request.reference_asset_ids.is_empty() {
+        provenance_params.insert(
+            "reference_asset_ids".to_string(),
+            Value::Array(
+                request
+                    .reference_asset_ids
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    (template_params, provenance_params)
+}
+
+/// Resolves and validates a target Deliverable and static Page for an `image_gen` placement.
+pub(crate) fn resolve_image_gen_placement<'a>(
+    project: &'a Project,
+    target: &ImageGenPlacement,
+) -> Result<(&'a Deliverable, &'a Page), DaemonError> {
+    let deliverable = project
+        .deliverables
+        .get(&target.deliverable_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "deliverable",
+                id: target.deliverable_id.clone(),
+            })
+        })?;
+    let comp = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let page = match &comp.body {
+        CompositionKind::Static { pages } => {
+            pages
+                .get(target.page_index)
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "placement page_index is out of bounds for target Deliverable",
+                })?
+        }
+        CompositionKind::Timed { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "image_gen placement requires a static Deliverable Composition",
+            });
+        }
+    };
+    Ok((deliverable, page))
+}
+
+struct ValidatedImageGenRaster {
+    width: u32,
+    height: u32,
+    ext: &'static str,
+    sha256: String,
+}
+
+/// Validates that an `image_gen` output file is a regular non-symlink file within byte limits
+/// and fully decodes as a PNG, JPEG, or WebP raster image within `1..=MAX_CANVAS_DIMENSION` and
+/// bounded decoder memory limits. Returns verified dimensions, canonical extension, and SHA-256.
+fn validate_image_gen_raster_file(
+    path: &Path,
+    max_artifact_bytes: usize,
+) -> Result<ValidatedImageGenRaster, DaemonError> {
+    validate_no_traversal(path)?;
+    let sym_meta = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: path.to_path_buf(),
+        }));
+    }
+    if !sym_meta.is_file() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output must be a regular file",
+        });
+    }
+    let effective_limit = (max_artifact_bytes as u64).min(MAX_COPY_IMPORT_BYTES);
+    if sym_meta.len() == 0 {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output file is empty",
+        });
+    }
+    if sym_meta.len() > effective_limit {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output exceeds maximum allowed byte size",
+        });
+    }
+
+    let file = File::open(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(sym_meta.len())
+            .unwrap_or(0)
+            .min(effective_limit as usize),
+    );
+    file.take(effective_limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.is_empty() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output file is empty",
+        });
+    }
+    if (bytes.len() as u64) > effective_limit {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output exceeds maximum allowed byte size",
+        });
+    }
+
+    let (width, height, ext) =
+        validate_raster_image_bytes(&bytes).map_err(|_| DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output is not a valid decodable raster image (PNG, JPG, or WebP) within dimension and memory limits",
+        })?;
+    let sha256 = sha256_bytes(&bytes);
+    Ok(ValidatedImageGenRaster {
+        width,
+        height,
+        ext,
+        sha256,
+    })
+}
+
+fn allocate_unique_generated_layer_id(asset_id: &str, existing_layers: &[Layer]) -> String {
+    let base = format!("layer-{asset_id}");
+    if !existing_layers.iter().any(|l| l.id == base) {
+        return base;
+    }
+    for idx in 2u32..=10_000 {
+        let candidate = format!("layer-{asset_id}-{idx}");
+        if !existing_layers.iter().any(|l| l.id == candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "layer-{asset_id}-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 struct ProbedVideoArtifact {
     width: u32,
     height: u32,
@@ -1417,27 +2293,33 @@ struct ProbedVideoArtifact {
 
 async fn import_and_commit_generated_artifact(
     ctx: &MediaJobRunContext,
-    tool: &MediaToolManifest,
+    spec: &MediaJobExecutionSpec,
     backend_kind: MediaToolBackendKind,
-    params: &BTreeMap<String, Value>,
+    max_artifact_bytes: usize,
     redactions: &[String],
     temp_artifact_path: &Path,
-    video_gen_opts: Option<&VideoGenJobOptions>,
-) -> Result<ImportCommitOutcome, DaemonError> {
-    if ctx.is_cancelled() {
-        return Ok(ImportCommitOutcome::Cancelled);
-    }
+) -> Result<CommittedMediaArtifact, DaemonError> {
+    let tool = &spec.tool;
+    let params = &spec.provenance_params;
+    let input_media_id = spec.input_media_id.as_deref();
+    let placement = spec.placement.as_ref();
+    let matte_plan = spec.matte_plan.as_ref();
+    let video_gen_opts = spec.video_gen.as_ref();
+    let turn_context = spec
+        .turn_context
+        .as_ref()
+        .or_else(|| matte_plan.and_then(|p| p.turn_context.as_ref()));
 
     // For `video_gen` (both typed `/v1/media-jobs/video-gen` and generic `/v1/media-jobs/start`),
     // enforce the allowed video container extension and probe video + audio streams strictly
     // BEFORE touching `<project>/assets/`.
     let is_video_gen = video_gen_opts.is_some() || tool.kind == MediaToolKind::VideoGen;
-    let ext = temp_artifact_path
+    let raw_temp_ext = temp_artifact_path
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()));
     if is_video_gen {
-        let valid_video_ext = ext.is_some_and(|e| {
+        let valid_video_ext = raw_temp_ext.is_some_and(|e| {
             let lower = e.to_ascii_lowercase();
             ALLOWED_VIDEO_OUTPUT_EXTENSIONS
                 .iter()
@@ -1449,7 +2331,6 @@ async fn import_and_commit_generated_artifact(
             });
         }
     }
-    let ext = ext.unwrap_or("bin");
 
     let probed_video = if is_video_gen {
         let probe_path = temp_artifact_path.to_path_buf();
@@ -1488,9 +2369,24 @@ async fn import_and_commit_generated_artifact(
         None
     };
 
-    if ctx.is_cancelled() {
-        return Ok(ImportCommitOutcome::Cancelled);
-    }
+    let validated_raster = match tool.kind {
+        MediaToolKind::ImageGen => {
+            let path_for_check = temp_artifact_path.to_path_buf();
+            let validated = tokio::task::spawn_blocking(move || {
+                validate_image_gen_raster_file(&path_for_check, max_artifact_bytes)
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("image_gen raster validation task failed: {err}"),
+            })??;
+            Some(validated)
+        }
+        MediaToolKind::Transcribe
+        | MediaToolKind::MatteSegment
+        | MediaToolKind::AudioSynth
+        | MediaToolKind::VideoGen
+        | MediaToolKind::InpaintEdit => None,
+    };
 
     let raw_dir = ctx.canonical_dir.to_string_lossy();
     let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
@@ -1498,26 +2394,27 @@ async fn import_and_commit_generated_artifact(
     ctx.state
         .reload_session_and_notify(&canonical_dir, &mut session)?;
 
-    if ctx.is_cancelled() {
-        return Ok(ImportCommitOutcome::Cancelled);
-    }
-
     let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
+    let ext = if tool.kind == MediaToolKind::MatteSegment {
+        "png"
+    } else if let Some(validated) = validated_raster.as_ref() {
+        validated.ext
+    } else {
+        raw_temp_ext.unwrap_or("bin")
+    };
     let asset_file_name = format!("{asset_id}.{ext}");
 
     let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
     let dir_for_import = canonical_dir.clone();
     let src_for_import = temp_artifact_path.to_path_buf();
-    let id_for_import = asset_id.clone();
-    let file_name_for_import = asset_file_name.clone();
 
     let imported: SmartMedia = tokio::task::spawn_blocking(move || {
         smart_media_import(
             &dir_for_import,
             &src_for_import,
-            &id_for_import,
+            &asset_id,
             ImportOptions {
-                asset_file_name: Some(file_name_for_import),
+                asset_file_name: Some(asset_file_name),
                 is_ai_generated: true,
             },
         )
@@ -1540,107 +2437,232 @@ async fn import_and_commit_generated_artifact(
         MediaStorage::PathReference => None,
     };
 
-    if ctx.is_cancelled() {
-        if let Some(created) = newly_created_asset.as_deref() {
-            rollback_imported_asset_file(&canonical_dir, created);
+    // Re-validate the imported destination file under `<project>/assets/` before committing so
+    // any concurrent overwrite of `{output_path}` after initial validation cannot import non-RGBA bytes.
+    if tool.kind == MediaToolKind::MatteSegment {
+        let imported_disk = canonical_dir.join(&imported.asset_path);
+        let max_bytes_u64 = max_artifact_bytes as u64;
+        let recheck = tokio::task::spawn_blocking(move || {
+            validate_rgba_png_file(&imported_disk, max_bytes_u64)
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("RGBA PNG post-import validation task failed: {err}"),
+        })
+        .and_then(|res| res.map_err(DaemonError::Render));
+        if let Err(err) = recheck {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
         }
-        return Ok(ImportCommitOutcome::Cancelled);
     }
 
-    let build_tx = || -> Result<(Transaction, Option<VideoGenResult>), DaemonError> {
-        let project = session.engine.project();
-        let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
-            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
-            entries: BTreeMap::new(),
-        });
+    if let Some(validated) = &validated_raster {
+        if imported.kind != MediaKind::Image || imported.storage != MediaStorage::CopiedAsset {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "image_gen output must import as a copied image Smart Media asset",
+            });
+        }
+        if imported.sha256 != validated.sha256
+            || imported.width != validated.width
+            || imported.height != validated.height
+        {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "image_gen output changed between validation and Smart Media import",
+            });
+        }
+    }
 
-        let raw_prov_params = video_gen_opts
-            .map(|opts| &opts.provenance_params)
-            .unwrap_or(params);
-        let sanitized_params = sanitize_provenance_params(raw_prov_params, redactions);
-        let entry = MediaProvenanceEntry {
-            asset_id: imported.id.clone(),
-            relative_path: imported.asset_path.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
+    struct PlacedLayerMeta {
+        layer_id: String,
+        deliverable_id: String,
+        page_id: String,
+    }
+
+    type BuiltMediaArtifactTx = (
+        Transaction,
+        Option<PlacedLayerMeta>,
+        Option<MatteSegmentResult>,
+        Option<VideoGenResult>,
+    );
+
+    let build_tx = || -> Result<BuiltMediaArtifactTx, DaemonError> {
+        let project = session.engine.project();
+        if is_video_gen && imported.kind != MediaKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen artifact did not import as a Video Smart Media asset",
+            });
+        }
+        let mut sanitized_params = sanitize_provenance_params(params, redactions);
+        if matte_plan.is_some() {
+            // Structured `foreground_hint` is already persisted when present; drop the template-only
+            // serialized `hint_json` helper parameter from persisted provenance.
+            sanitized_params.remove("hint_json");
+        }
+        if let Some(source_id) = matte_plan
+            .map(|p| p.source_asset_id.as_str())
+            .or(input_media_id)
+        {
+            sanitized_params.insert(
+                MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY.to_string(),
+                Value::String(source_id.to_string()),
+            );
+        }
+        let prov_cmd = build_provenance_ext_command(
+            project,
+            &imported,
+            tool,
             backend_kind,
-            created_at: now_rfc3339(),
             sanitized_params,
-            asset_sha256: imported.sha256.clone(),
-        };
-        entry.validate()?;
-        provenance.entries.insert(imported.id.clone(), entry);
-        provenance.validate()?;
-        let prov_value = serde_json::to_value(&provenance)
-            .map_err(|source| DaemonError::MalformedJson { source })?;
+        )?;
 
         let mut commands = vec![
             ProtoCommand::AddSmartMedia {
                 media: imported.clone(),
             },
-            ProtoCommand::SetProjectExt {
-                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                value: Some(prov_value),
-            },
+            prov_cmd,
         ];
 
-        if tool.kind == MediaToolKind::VideoGen && imported.kind != MediaKind::Video {
-            return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "video_gen artifact did not import as a Video Smart Media asset",
-            });
-        }
+        let (tx_label, placed_meta, prevalidated_matte, prevalidated_video) =
+            if let Some(plan) = matte_plan {
+                let (label, extra_cmds, created_layer_id) =
+                    build_matte_apply_commands(project, plan, &imported.id, &tool.id)?;
+                commands.extend(extra_cmds);
+                // Validate MatteSegmentResult BEFORE committing so an invalid resolved identifier
+                // never leaves a committed document mutation behind on a Failed job.
+                let candidate_res = MatteSegmentResult {
+                    job_id: ctx.job_id.as_str().to_string(),
+                    tool_id: tool.id.clone(),
+                    source_asset_id: plan.source_asset_id.clone(),
+                    output_asset_id: imported.id.clone(),
+                    relative_path: imported.asset_path.clone(),
+                    width: imported.width,
+                    height: imported.height,
+                    sha256: imported.sha256.clone(),
+                    apply_mode: plan.apply_mode,
+                    composition_id: plan.layer_target.as_ref().map(|t| t.composition_id.clone()),
+                    page_id: plan.layer_target.as_ref().map(|t| t.page_id.clone()),
+                    target_layer_id: plan.layer_target.as_ref().map(|t| t.layer_id.clone()),
+                    created_layer_id,
+                    revision: None,
+                };
+                candidate_res.validate().map_err(DaemonError::Proto)?;
+                (label, None, Some(candidate_res), None)
+            } else if let (Some(opts), Some(probed)) = (video_gen_opts, probed_video.as_ref()) {
+                let (clip_id, audio_clip_id) =
+                    if let Some(deliv_id) = opts.request.deliverable_id.as_deref() {
+                        let (placement_cmds, v_clip_id, a_clip_id) =
+                            build_video_gen_placement_commands(
+                                project,
+                                deliv_id,
+                                opts.request.track_id.as_deref(),
+                                opts.request.timeline_start_ticks.unwrap_or(Ticks::ZERO),
+                                &imported.id,
+                                &opts.request.prompt,
+                                redactions,
+                                probed.duration_ticks,
+                                probed.has_audio,
+                            )?;
+                        commands.extend(placement_cmds);
+                        (Some(v_clip_id), a_clip_id)
+                    } else {
+                        (None, None)
+                    };
+                let result = VideoGenResult {
+                    job_id: ctx.job_id.as_str().to_string(),
+                    asset_id: imported.id.clone(),
+                    relative_path: imported.asset_path.clone(),
+                    duration_ticks: probed.duration_ticks,
+                    width: probed.width,
+                    height: probed.height,
+                    frame_rate: probed.frame_rate,
+                    has_audio: probed.has_audio,
+                    clip_id,
+                    audio_clip_id,
+                };
+                result.validate().map_err(DaemonError::Proto)?;
+                (
+                    format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
+                    None,
+                    None,
+                    Some(result),
+                )
+            } else if let Some(target) = placement {
+                let (deliverable, page) = resolve_image_gen_placement(project, target)?;
 
-        let video_result = if let (Some(opts), Some(probed)) = (video_gen_opts, probed_video.as_ref())
-        {
-            let (clip_id, audio_clip_id) = if let Some(deliv_id) =
-                opts.request.deliverable_id.as_deref()
-            {
-                let (placement_cmds, v_clip_id, a_clip_id) = build_video_gen_placement_commands(
-                    project,
-                    deliv_id,
-                    opts.request.track_id.as_deref(),
-                    opts.request.timeline_start_ticks.unwrap_or(Ticks::ZERO),
-                    &imported.id,
-                    &opts.request.prompt,
-                    redactions,
-                    probed.duration_ticks,
-                    probed.has_audio,
-                )?;
-                commands.extend(placement_cmds);
-                (Some(v_clip_id), a_clip_id)
+                let layer_id = allocate_unique_generated_layer_id(&imported.id, &page.layers);
+                let layer_name = match target.layer_name.as_deref() {
+                    Some(explicit) => {
+                        validate_label(explicit, "placement.layer_name")?;
+                        explicit.to_string()
+                    }
+                    None => format!("Generated Image ({})", tool.name),
+                };
+                let fit_scale = if imported.width > page.width || imported.height > page.height {
+                    (page.width as f32 / imported.width.max(1) as f32)
+                        .min(page.height as f32 / imported.height.max(1) as f32)
+                } else {
+                    1.0
+                };
+                let layer = Layer {
+                    id: layer_id.clone(),
+                    name: layer_name,
+                    visible: true,
+                    locked: false,
+                    opacity: 1.0,
+                    transform: Transform2D {
+                        x: page.width as f32 / 2.0,
+                        y: page.height as f32 / 2.0,
+                        scale_x: fit_scale,
+                        scale_y: fit_scale,
+                        rotation_deg: 0.0,
+                    },
+                    content: LayerKind::Image {
+                        media_id: imported.id.clone(),
+                    },
+                };
+
+                commands.push(ProtoCommand::AddLayer {
+                    composition_id: deliverable.composition_id.clone(),
+                    page_id: page.id.clone(),
+                    layer,
+                    index: None,
+                });
+                (
+                    format!(
+                        "Generate & place Smart Media `{}` via `{}`",
+                        imported.id, tool.id
+                    ),
+                    Some(PlacedLayerMeta {
+                        layer_id,
+                        deliverable_id: target.deliverable_id.clone(),
+                        page_id: page.id.clone(),
+                    }),
+                    None,
+                    None,
+                )
             } else {
-                (None, None)
+                (
+                    format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
+                    None,
+                    None,
+                    None,
+                )
             };
 
-            let result = VideoGenResult {
-                job_id: ctx.job_id.as_str().to_string(),
-                asset_id: imported.id.clone(),
-                relative_path: imported.asset_path.clone(),
-                duration_ticks: probed.duration_ticks,
-                width: probed.width,
-                height: probed.height,
-                frame_rate: probed.frame_rate,
-                has_audio: probed.has_audio,
-                clip_id,
-                audio_clip_id,
-            };
-            result.validate()?;
-            Some(result)
-        } else {
-            None
-        };
-
-        let tx = Transaction::new(
-            format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
-            commands,
-        )
-        .map_err(DaemonError::Proto)?;
-
-        Ok((tx, video_result))
+        let tx = Transaction::new(tx_label, commands).map_err(DaemonError::Proto)?;
+        Ok((tx, placed_meta, prevalidated_matte, prevalidated_video))
     };
 
-    let (tx, video_result) = match build_tx() {
-        Ok(pair) => pair,
+    let (tx, placed_meta, mut matte_result, video_result) = match build_tx() {
+        Ok(quad) => quad,
         Err(err) => {
             if let Some(created) = newly_created_asset.as_deref() {
                 rollback_imported_asset_file(&canonical_dir, created);
@@ -1649,20 +2671,49 @@ async fn import_and_commit_generated_artifact(
         }
     };
 
-    let turn_ctx = video_gen_opts.and_then(|opts| opts.turn_context.as_ref());
-    if let Err(err) =
-        commit_with_turn_context(&ctx.state, &canonical_dir, &mut session, tx, turn_ctx).await
+    let diff = match commit_with_turn_context(
+        &ctx.state,
+        &canonical_dir,
+        &mut session,
+        tx,
+        turn_context,
+    )
+    .await
     {
-        if let Some(created) = newly_created_asset.as_deref() {
-            rollback_imported_asset_file(&canonical_dir, created);
+        Ok(diff) => diff,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
         }
-        return Err(err);
+    };
+
+    if let Some(res) = matte_result.as_mut() {
+        res.revision = Some(diff.revision);
     }
 
-    Ok(ImportCommitOutcome::Committed {
-        asset_id: imported.id,
-        relative_path: imported.asset_path,
-        video_result,
+    let (layer_id, deliverable_id, page_id) = match placed_meta {
+        Some(meta) => (Some(meta.layer_id), Some(meta.deliverable_id), Some(meta.page_id)),
+        None => (None, None, None),
+    };
+
+    Ok(CommittedMediaArtifact {
+        image_gen: ImageGenResult {
+            job_id: ctx.job_id.as_str().to_string(),
+            tool_id: tool.id.clone(),
+            asset_id: imported.id,
+            relative_path: imported.asset_path,
+            width: imported.width,
+            height: imported.height,
+            sha256: imported.sha256,
+            layer_id,
+            deliverable_id,
+            page_id,
+            revision: Some(diff.revision),
+        },
+        matte: matte_result,
+        video_gen: video_result,
     })
 }
 
@@ -1754,9 +2805,11 @@ fn build_video_gen_placement_commands(
             track_id: track.id.clone(),
             clip: video_clip,
         });
-    } else if let Some(existing_track) = timeline.tracks.iter().find(|t| {
-        t.kind == TrackKind::Video && !track_intersects_range(t, placed_range)
-    }) {
+    } else if let Some(existing_track) = timeline
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video && !track_intersects_range(t, placed_range))
+    {
         commands.push(ProtoCommand::AddClip {
             composition_id: composition_id.clone(),
             track_id: existing_track.id.clone(),
@@ -1778,7 +2831,7 @@ fn build_video_gen_placement_commands(
     }
 
     let audio_clip_id = if has_audio {
-        let a_clip_id = allocate_unique_audio_clip_id(timeline, audio_tracks, media_id);
+        let a_clip_id = allocate_unique_video_gen_audio_clip_id(timeline, audio_tracks, media_id);
         let audio_clip = AudioClip {
             id: a_clip_id.clone(),
             name: clip_name,
@@ -1889,7 +2942,7 @@ fn allocate_unique_video_clip_id(
     )
 }
 
-fn allocate_unique_audio_clip_id(
+fn allocate_unique_video_gen_audio_clip_id(
     timeline: &zonda_doc::Timeline,
     audio_tracks: &[AudioTrack],
     media_id: &str,
@@ -1940,6 +2993,615 @@ fn allocate_unique_audio_track_id(
         "track-audio-gen-{}",
         TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+fn build_matte_apply_commands(
+    project: &zonda_doc::Project,
+    plan: &MatteSegmentJobPlan,
+    imported_asset_id: &str,
+    tool_id: &str,
+) -> Result<(String, Vec<ProtoCommand>, Option<String>), DaemonError> {
+    match plan.apply_mode {
+        MatteApplyMode::ImportOnly => Ok((
+            format!("Matte cutout `{imported_asset_id}` via `{tool_id}`"),
+            Vec::new(),
+            None,
+        )),
+        MatteApplyMode::ReplaceLayerAsset => {
+            let target = plan
+                .layer_target
+                .as_ref()
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "replace_layer_asset requires a resolved target layer",
+                })?;
+            let (_, _, target_layer) = find_static_layer_with_index(
+                project,
+                &target.composition_id,
+                &target.page_id,
+                &target.layer_id,
+            )?;
+            if target_layer.locked {
+                return Err(DaemonError::Engine(EngineError::LayerLocked {
+                    layer_id: target.layer_id.clone(),
+                }));
+            }
+            if !matches!(target_layer.content, LayerKind::Image { .. }) {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "matte_segment target layer must be an Image Layer",
+                });
+            }
+            let cmd = ProtoCommand::UpdateLayer {
+                composition_id: target.composition_id.clone(),
+                page_id: target.page_id.clone(),
+                layer_id: target.layer_id.clone(),
+                name: None,
+                opacity: None,
+                transform: None,
+                content: Some(LayerKind::Image {
+                    media_id: imported_asset_id.to_string(),
+                }),
+            };
+            Ok((
+                format!(
+                    "Remove background on layer `{}` via `{tool_id}`",
+                    target.layer_id
+                ),
+                vec![cmd],
+                None,
+            ))
+        }
+        MatteApplyMode::AddLayerAbove => {
+            let target = plan
+                .layer_target
+                .as_ref()
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "add_layer_above requires a resolved target layer",
+                })?;
+            let (target_idx, page, target_layer) = find_static_layer_with_index(
+                project,
+                &target.composition_id,
+                &target.page_id,
+                &target.layer_id,
+            )?;
+            if !matches!(target_layer.content, LayerKind::Image { .. }) {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "matte_segment target layer must be an Image Layer",
+                });
+            }
+            let new_id = allocate_unique_cutout_layer_id(&target.layer_id, &page.layers);
+            let new_layer = Layer {
+                id: new_id.clone(),
+                name: target_layer.name.clone(),
+                visible: true,
+                locked: false,
+                opacity: target_layer.opacity,
+                transform: target_layer.transform,
+                content: LayerKind::Image {
+                    media_id: imported_asset_id.to_string(),
+                },
+            };
+            let cmd = ProtoCommand::AddLayer {
+                composition_id: target.composition_id.clone(),
+                page_id: target.page_id.clone(),
+                layer: new_layer,
+                index: Some(target_idx.saturating_add(1)),
+            };
+            Ok((
+                format!(
+                    "Add cutout layer above `{}` via `{tool_id}`",
+                    target.layer_id
+                ),
+                vec![cmd],
+                Some(new_id),
+            ))
+        }
+    }
+}
+
+fn clean_f32_json_value(value: f32) -> Value {
+    let formatted = format!("{value}");
+    if let Ok(num) = serde_json::from_str::<serde_json::Number>(&formatted) {
+        return Value::Number(num);
+    }
+    serde_json::Number::from_f64(f64::from(value))
+        .map_or_else(|| Value::String(formatted), Value::Number)
+}
+
+fn sanitize_audio_synth_error(err: DaemonError, sanitized: String) -> DaemonError {
+    match err {
+        DaemonError::InvalidMediaToolRequest { .. }
+        | DaemonError::InvalidSecretRequest { .. }
+        | DaemonError::MissingSecretReference { .. }
+        | DaemonError::MediaToolTimeout { .. }
+        | DaemonError::MediaToolOutputTooLarge { .. }
+        | DaemonError::PayloadTooLarge { .. }
+        | DaemonError::TooManyActiveMediaJobs { .. }
+        | DaemonError::Doc(_)
+        | DaemonError::Proto(_)
+        | DaemonError::Engine(_)
+        | DaemonError::Media(_)
+        | DaemonError::Plugin(_) => err,
+        _ => DaemonError::Transport { reason: sanitized },
+    }
+}
+
+fn allocate_unique_voiceover_track_id(existing: &[AudioTrack]) -> String {
+    for n in 1u64..=10_000 {
+        let candidate = format!("audio-voiceover-{n}");
+        if !existing.iter().any(|t| t.id == candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "audio-voiceover-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_audio_clip_id(existing: &[AudioTrack], asset_id: &str) -> String {
+    let base = format!("clip-{asset_id}");
+    let exists = |id: &str| {
+        existing
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == id))
+    };
+    if !exists(&base) {
+        return base;
+    }
+    for n in 1u64..=10_000 {
+        let candidate = format!("{base}-{n}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "clip-vo-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Validates requested `audio_synth` timeline placement against `project` before invoking an
+/// external TTS binary or cloud provider so invalid targets fail fast without side effects.
+pub(crate) fn precheck_audio_synth_placement(
+    project: &zonda_doc::Project,
+    request: &AudioSynthRequest,
+) -> Result<(), DaemonError> {
+    let Some(deliv_id) = request.deliverable_id.as_deref() else {
+        return Ok(());
+    };
+    let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliv_id.to_string(),
+        })
+    })?;
+    let composition = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "audio_synth timeline placement requires a timed Composition",
+            });
+        }
+    };
+    let start = request.timeline_start_ticks.unwrap_or(Ticks::ZERO);
+    if start < Ticks::ZERO || start >= timeline.duration {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "audio_synth timeline_start_ticks must lie within the Composition timeline duration",
+        });
+    }
+    let existing_tracks = project.audio_tracks(&composition.id);
+    let creates_new_track = match request.track_id.as_deref() {
+        Some(tid) => !existing_tracks.iter().any(|t| t.id == tid),
+        None => true,
+    };
+    if creates_new_track && existing_tracks.len() >= MAX_AUDIO_TRACKS {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "composition already reached MAX_AUDIO_TRACKS",
+        });
+    }
+    Ok(())
+}
+
+/// Executes the full `audio_synth` workflow via `MediaJobManager`: validates request, resolves
+/// inline text or canonical `docs/*.md` Copy Doc, pre-validates optional timeline placement,
+/// runs the configured `AudioSynth` Media Tool (subprocess or `HttpAsync`), probes exact audio
+/// duration in `zonda-time::Ticks`, imports non-destructively into `<project>/assets/` with
+/// sanitized provenance, and commits Smart Media + optional `AudioTrack`/`AudioClip` placement
+/// in a single atomic, undoable `zonda-proto` Transaction.
+pub(crate) async fn run_audio_synth_for_state(
+    state: &AppState,
+    project_dir: &str,
+    request: AudioSynthRequest,
+    config_dir: Option<&str>,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<AudioSynthResponse, DaemonError> {
+    request.validate()?;
+
+    // Open/resolve canonical project directory and read any referenced Copy Doc with an explicit
+    // `MAX_AUDIO_SYNTH_TEXT_BYTES` pre-read ceiling on a blocking thread BEFORE acquiring
+    // `registry_lock` so large `docs/*.md` files cannot amplify memory or stall other requests.
+    let (canonical_dir, session_lock) = state.get_or_open_session(project_dir).await?;
+    let (resolved_text, source_copy_doc_path) = match (&request.text, &request.copy_doc_path) {
+        (Some(inline), None) => (inline.clone(), None),
+        (None, Some(rel_path)) => {
+            let normalized = zonda_doc::validate_copy_doc_path(rel_path)?;
+            let dir_for_read = canonical_dir.clone();
+            let norm_for_read = normalized.clone();
+            let content = tokio::task::spawn_blocking(move || -> Result<String, DaemonError> {
+                let resolved_path = zonda_doc::resolve_copy_doc_path(&dir_for_read, &norm_for_read)?;
+                let limits = zonda_doc::ParseLimits {
+                    max_bytes: MAX_AUDIO_SYNTH_TEXT_BYTES,
+                    max_depth: zonda_doc::DEFAULT_MAX_JSON_DEPTH,
+                };
+                let bytes = zonda_doc::read_bounded_file(&resolved_path, limits)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|source| DaemonError::InvalidUtf8 { source })?;
+                if text.trim().is_empty() {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc is empty and cannot be synthesized to voiceover audio",
+                    });
+                }
+                if text.contains('\0') {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc content cannot contain NUL bytes",
+                    });
+                }
+                Ok(text.to_string())
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("Copy Doc read task failed: {err}"),
+            })??;
+            (content, Some(normalized))
+        }
+        _ => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "exactly one of `text` or `copy_doc_path` is required",
+            });
+        }
+    };
+
+    let completion_rx = {
+        // Coordinate job registration with `delete_project_tool` under `registry_lock`.
+        let _reg_guard = state.registry_lock.lock().await;
+        let cfg_dir = match config_dir {
+            Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+            None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+        };
+        let registry = state
+            .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+            .await?;
+
+        let resolved_tool = match request.tool_id.as_deref() {
+            Some(tid) => {
+                let found = registry.media_tool(tid).cloned().ok_or_else(|| {
+                    zonda_plugin::PluginError::ToolNotFound {
+                        tool_id: tid.to_string(),
+                    }
+                })?;
+                if found.tool.kind != MediaToolKind::AudioSynth {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "specified media tool is not of kind `audio_synth`",
+                    });
+                }
+                found.tool
+            }
+            None => {
+                let mut candidates: Vec<&zonda_plugin::ResolvedMediaTool> = registry
+                    .media_tools()
+                    .into_iter()
+                    .filter(|t| t.tool.kind == MediaToolKind::AudioSynth)
+                    .collect();
+                candidates.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
+                candidates
+                    .first()
+                    .map(|t| t.tool.clone())
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "no `audio_synth` Media Tool plugin is configured",
+                    })?
+            }
+        };
+
+        {
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            precheck_audio_synth_placement(session.engine.project(), &request)?;
+        }
+
+        let mut params = BTreeMap::new();
+        params.insert("text".to_string(), Value::String(resolved_text));
+        params.insert("language".to_string(), Value::String(request.language.clone()));
+        params.insert(
+            "voice_id".to_string(),
+            Value::String(request.voice_id.clone().unwrap_or_default()),
+        );
+        params.insert(
+            "speed".to_string(),
+            clean_f32_json_value(request.speed.unwrap_or(1.0)),
+        );
+
+        let spec = AudioSynthJobSpec {
+            request,
+            source_copy_doc_path,
+            turn_context,
+        };
+
+        let (_job_resp, rx) = state.media_jobs.start_audio_synth_job(
+            state.clone(),
+            canonical_dir,
+            cfg_dir,
+            resolved_tool,
+            params,
+            spec,
+        )?;
+        rx
+    };
+
+    completion_rx.await.map_err(|_| DaemonError::Transport {
+        reason: "audio_synth job terminated without returning a result".to_string(),
+    })?
+}
+
+async fn import_and_commit_audio_synth_artifact(
+    ctx: &MediaJobRunContext,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    spec: &AudioSynthJobSpec,
+    redactions: &[String],
+    temp_artifact_path: &Path,
+) -> Result<AudioSynthResponse, DaemonError> {
+    let ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| is_supported_audio_synth_extension(e))
+        .ok_or(DaemonError::InvalidMediaToolRequest {
+            reason: "audio_synth output file extension must be one of wav, mp3, flac, m4a, ogg",
+        })?
+        .to_ascii_lowercase();
+
+    // Validate and probe audio duration in exact `zonda-time::Ticks` BEFORE touching `assets/`.
+    let probe_path = temp_artifact_path.to_path_buf();
+    let probed = tokio::task::spawn_blocking(move || probe_audio(&probe_path))
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("audio probe task failed: {err}"),
+        })?
+        .map_err(DaemonError::Media)?;
+    if probed.duration <= Ticks::ZERO {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "probed synthesized audio has zero or negative duration",
+        });
+    }
+    let duration_ticks = probed.duration;
+
+    let raw_dir = ctx.canonical_dir.to_string_lossy();
+    let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
+    let mut session = session_lock.lock().await;
+    ctx.state
+        .reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    // Re-validate placement under lock before copying into `<project>/assets/`.
+    precheck_audio_synth_placement(session.engine.project(), &spec.request)?;
+
+    let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
+    let asset_file_name = format!("{asset_id}.{ext}");
+
+    let (mut imported, newly_created_asset) = import_generated_media_with_rollback(
+        &canonical_dir,
+        temp_artifact_path,
+        asset_id,
+        asset_file_name,
+    )
+    .await?;
+
+    if imported.kind != MediaKind::Audio {
+        if let Some(created) = newly_created_asset.as_deref() {
+            rollback_imported_asset_file(&canonical_dir, created);
+        }
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "synthesized artifact was not classified as audio SmartMedia",
+        });
+    }
+    imported.duration = Some(duration_ticks);
+
+    struct PlacementMeta {
+        deliverable_id: String,
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+    }
+
+    let build_tx = || -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
+        let project = session.engine.project();
+        let sanitized_params = build_audio_synth_provenance_params(
+            &spec.request,
+            spec.source_copy_doc_path.as_deref(),
+            duration_ticks,
+            redactions,
+        );
+
+        let prov_cmd = build_provenance_ext_command(
+            project,
+            &imported,
+            tool,
+            backend_kind,
+            sanitized_params,
+        )?;
+
+        let mut commands = vec![
+            ProtoCommand::AddSmartMedia {
+                media: imported.clone(),
+            },
+            prov_cmd,
+        ];
+
+        let placement_meta = if let Some(deliv_id) = spec.request.deliverable_id.as_deref() {
+            let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "deliverable",
+                    id: deliv_id.to_string(),
+                })
+            })?;
+            let composition = project
+                .compositions
+                .get(&deliverable.composition_id)
+                .ok_or_else(|| {
+                    DaemonError::Doc(DocError::MissingReference {
+                        kind: "composition",
+                        id: deliverable.composition_id.clone(),
+                    })
+                })?;
+            let timeline = match &composition.body {
+                CompositionKind::Timed { timeline } => timeline,
+                CompositionKind::Static { .. } => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "audio_synth timeline placement requires a timed Composition",
+                    });
+                }
+            };
+
+            let start = spec.request.timeline_start_ticks.unwrap_or(Ticks::ZERO);
+            let end = start.checked_add(duration_ticks).map_err(|_| {
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "audio clip end tick overflow",
+                }
+            })?;
+            if end > timeline.duration {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "synthesized audio clip exceeds Composition timeline duration",
+                });
+            }
+
+            let existing_tracks = project.audio_tracks(&composition.id);
+            let clip_id = allocate_unique_audio_clip_id(existing_tracks, &imported.id);
+            let clip_name = format!("Voiceover ({})", spec.request.language);
+            let clip = AudioClip {
+                id: clip_id.clone(),
+                name: clip_name,
+                media_id: imported.id.clone(),
+                timeline_in: start,
+                duration: duration_ticks,
+                source_in: Ticks::ZERO,
+                playback_rate: Rational::ONE,
+                gain: 1.0,
+                muted: false,
+            };
+
+            let resolved_track_id = match spec.request.track_id.as_deref() {
+                Some(tid) if existing_tracks.iter().any(|t| t.id == tid) => {
+                    commands.push(ProtoCommand::AddAudioClip {
+                        composition_id: composition.id.clone(),
+                        track_id: tid.to_string(),
+                        clip,
+                    });
+                    tid.to_string()
+                }
+                Some(new_tid) => {
+                    commands.push(ProtoCommand::AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: AudioTrack {
+                            id: new_tid.to_string(),
+                            name: "Voiceover".to_string(),
+                            gain: 1.0,
+                            muted: false,
+                            clips: vec![clip],
+                        },
+                        index: None,
+                    });
+                    new_tid.to_string()
+                }
+                None => {
+                    let auto_tid = allocate_unique_voiceover_track_id(existing_tracks);
+                    commands.push(ProtoCommand::AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: AudioTrack {
+                            id: auto_tid.clone(),
+                            name: "Voiceover".to_string(),
+                            gain: 1.0,
+                            muted: false,
+                            clips: vec![clip],
+                        },
+                        index: None,
+                    });
+                    auto_tid
+                }
+            };
+
+            Some(PlacementMeta {
+                deliverable_id: deliv_id.to_string(),
+                composition_id: composition.id.clone(),
+                track_id: resolved_track_id,
+                clip_id,
+            })
+        } else {
+            None
+        };
+
+        let tx = Transaction::new(
+            format!("Synthesize voiceover `{}` via `{}`", imported.id, tool.id),
+            commands,
+        )
+        .map_err(DaemonError::Proto)?;
+        Ok((tx, placement_meta))
+    };
+
+    let (tx, placement_meta) = match build_tx() {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    let diff = match commit_with_turn_context(
+        &ctx.state,
+        &canonical_dir,
+        &mut session,
+        tx,
+        spec.turn_context.as_ref(),
+    )
+    .await
+    {
+        Ok(diff) => diff,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    let result = AudioSynthResult {
+        job_id: ctx.job_id.as_str().to_string(),
+        tool_id: tool.id.clone(),
+        asset_id: imported.id,
+        relative_path: imported.asset_path,
+        duration_ticks,
+        deliverable_id: placement_meta.as_ref().map(|p| p.deliverable_id.clone()),
+        composition_id: placement_meta.as_ref().map(|p| p.composition_id.clone()),
+        track_id: placement_meta.as_ref().map(|p| p.track_id.clone()),
+        clip_id: placement_meta.as_ref().map(|p| p.clip_id.clone()),
+    };
+    result.validate()?;
+
+    Ok(AudioSynthResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        result,
+        base_revision: diff.base_revision,
+        revision: diff.revision,
+        diff,
+    })
 }
 
 fn allocate_unique_generated_asset_id(
@@ -2147,27 +3809,100 @@ fn push_bounded_argv_chunk(
     Ok(())
 }
 
+fn standalone_param_placeholder(raw: &str) -> Option<&str> {
+    if raw.starts_with("${") {
+        return None;
+    }
+    let key = raw.strip_prefix('{')?.strip_suffix('}')?;
+    if key.is_empty() || key.contains('{') || key.contains('}') {
+        return None;
+    }
+    Some(key)
+}
+
+fn push_joined_reference_paths(
+    arg: &mut OsString,
+    reference_paths: &[PathBuf],
+    arg_budget: &mut usize,
+    total_budget: &mut usize,
+) -> Result<(), DaemonError> {
+    for (idx, path) in reference_paths.iter().enumerate() {
+        if idx > 0 {
+            push_bounded_argv_chunk(arg, OsStr::new(","), arg_budget, total_budget)?;
+        }
+        push_bounded_argv_chunk(arg, path.as_os_str(), arg_budget, total_budget)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
-    resolved_paths: ResolvedMediaPaths<'_>,
+    input_media_path: Option<&Path>,
+    text_file_path: Option<&Path>,
+    reference_paths: &[PathBuf],
+    output_path: &Path,
+) -> Result<Vec<OsString>, DaemonError> {
+    render_general_subprocess_argv_with_video_refs(
+        template,
+        params,
+        input_media_path,
+        text_file_path,
+        reference_paths,
+        ResolvedVideoRefPaths::default(),
+        output_path,
+    )
+}
+
+fn render_general_subprocess_argv_with_video_refs(
+    template: &[String],
+    params: &BTreeMap<String, Value>,
+    input_media_path: Option<&Path>,
+    text_file_path: Option<&Path>,
+    reference_paths: &[PathBuf],
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     output_path: &Path,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
-    if let Some(inp) = resolved_paths.input_media_path {
+    if let Some(inp) = input_media_path {
         validate_no_traversal(inp)?;
     }
-    if let Some(ref_img) = resolved_paths.reference_image_path {
+    if let Some(tf) = text_file_path {
+        validate_no_traversal(tf)?;
+    }
+    for ref_path in reference_paths {
+        validate_no_traversal(ref_path)?;
+    }
+    if let Some(ref_img) = video_ref_paths.reference_image_path {
         validate_no_traversal(ref_img)?;
     }
-    if let Some(end_img) = resolved_paths.end_frame_path {
+    if let Some(end_img) = video_ref_paths.end_frame_path {
         validate_no_traversal(end_img)?;
     }
 
     let output_prefix = output_path.with_extension("");
     let mut total_budget = MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES;
     let mut rendered = Vec::with_capacity(template.len());
-    for entry in template {
+    let mut idx = 0usize;
+    while let Some(entry) = template.get(idx) {
+        if entry.starts_with('-')
+            && let Some(next_entry) = template.get(idx + 1)
+            && let Some(param_name) = standalone_param_placeholder(next_entry)
+        {
+            let omit_optional = if param_name == "reference_paths" {
+                reference_paths.is_empty()
+            } else {
+                !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
+                    && !params.contains_key(param_name)
+            };
+            if omit_optional {
+                idx += 2;
+                continue;
+            }
+        }
+        idx += 1;
+
         if entry.contains("${secret:") || entry.contains("${env:") {
             return Err(DaemonError::InvalidMediaToolRequest {
                 reason: "${secret:...} and ${env:...} references are forbidden in subprocess args_template; pass them via backend.env",
@@ -2196,12 +3931,24 @@ fn render_general_subprocess_argv(
             rendered.push(arg);
             continue;
         }
-        if entry == "{input_path}" || entry == "{media_path}" {
-            let inp = resolved_paths
-                .input_media_path
-                .ok_or(DaemonError::InvalidMediaToolRequest {
-                    reason: "tool args_template requires {input_path} but no media_id was provided",
-                })?;
+        if entry == "{text_file_path}" {
+            let tf = text_file_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {text_file_path} but no text input file was prepared",
+            })?;
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                tf.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{input_path}" || entry == "{media_path}" || entry == "{input_image_path}" {
+            let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {input_path} / {input_image_path} but no media_id was provided",
+            })?;
             let mut arg = OsString::new();
             push_bounded_argv_chunk(
                 &mut arg,
@@ -2212,9 +3959,20 @@ fn render_general_subprocess_argv(
             rendered.push(arg);
             continue;
         }
+        if entry == "{reference_paths}" {
+            if reference_paths.is_empty() {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "tool args_template requires {reference_paths} but no reference assets were provided",
+                });
+            }
+            let mut arg = OsString::new();
+            push_joined_reference_paths(&mut arg, reference_paths, &mut arg_budget, &mut total_budget)?;
+            rendered.push(arg);
+            continue;
+        }
         if entry == "{reference_image_path}" {
             let mut arg = OsString::new();
-            if let Some(ref_img) = resolved_paths.reference_image_path {
+            if let Some(ref_img) = video_ref_paths.reference_image_path {
                 push_bounded_argv_chunk(
                     &mut arg,
                     ref_img.as_os_str(),
@@ -2227,7 +3985,7 @@ fn render_general_subprocess_argv(
         }
         if entry == "{end_frame_path}" {
             let mut arg = OsString::new();
-            if let Some(end_img) = resolved_paths.end_frame_path {
+            if let Some(end_img) = video_ref_paths.end_frame_path {
                 push_bounded_argv_chunk(
                     &mut arg,
                     end_img.as_os_str(),
@@ -2276,12 +4034,21 @@ fn render_general_subprocess_argv(
                     &mut arg_budget,
                     &mut total_budget,
                 )?,
-                "input_path" | "media_path" => {
-                    let inp = resolved_paths.input_media_path.ok_or(
-                        DaemonError::InvalidMediaToolRequest {
-                            reason: "tool args_template requires {input_path} but no media_id was provided",
-                        },
+                "text_file_path" => {
+                    let tf = text_file_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "tool args_template requires {text_file_path} but no text input file was prepared",
+                    })?;
+                    push_bounded_argv_chunk(
+                        &mut arg,
+                        tf.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
                     )?;
+                }
+                "input_path" | "media_path" | "input_image_path" => {
+                    let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "tool args_template requires {input_path} / {input_image_path} but no media_id was provided",
+                    })?;
                     push_bounded_argv_chunk(
                         &mut arg,
                         inp.as_os_str(),
@@ -2289,8 +4056,21 @@ fn render_general_subprocess_argv(
                         &mut total_budget,
                     )?;
                 }
+                "reference_paths" => {
+                    if reference_paths.is_empty() {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "tool args_template requires {reference_paths} but no reference assets were provided",
+                        });
+                    }
+                    push_joined_reference_paths(
+                        &mut arg,
+                        reference_paths,
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
+                }
                 "reference_image_path" => {
-                    if let Some(ref_img) = resolved_paths.reference_image_path {
+                    if let Some(ref_img) = video_ref_paths.reference_image_path {
                         push_bounded_argv_chunk(
                             &mut arg,
                             ref_img.as_os_str(),
@@ -2300,7 +4080,7 @@ fn render_general_subprocess_argv(
                     }
                 }
                 "end_frame_path" => {
-                    if let Some(end_img) = resolved_paths.end_frame_path {
+                    if let Some(end_img) = video_ref_paths.end_frame_path {
                         push_bounded_argv_chunk(
                             &mut arg,
                             end_img.as_os_str(),
@@ -2310,7 +4090,9 @@ fn render_general_subprocess_argv(
                     }
                 }
                 other => {
-                    if let Some(val) = params.get(other) {
+                    if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&other)
+                        && let Some(val) = params.get(other)
+                    {
                         let max_piece = arg_budget.min(total_budget);
                         let formatted = format_json_scalar_bounded(
                             val,
@@ -2365,19 +4147,48 @@ fn resolve_headers(
     Ok(out)
 }
 
-fn render_body_template(
+#[cfg(test)]
+fn render_body_template_with_budget(
     template: &Value,
     params: &BTreeMap<String, Value>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
+    max_body_bytes: usize,
 ) -> Result<Value, DaemonError> {
-    let mut budget = MAX_HTTP_BODY_BYTES;
-    render_body_template_inner(template, params, secret_store, redactions, 0, &mut budget)
+    render_body_template_with_budget_and_video_refs(
+        template,
+        params,
+        ResolvedVideoRefPaths::default(),
+        secret_store,
+        redactions,
+        max_body_bytes,
+    )
+}
+
+fn render_body_template_with_budget_and_video_refs(
+    template: &Value,
+    params: &BTreeMap<String, Value>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+    max_body_bytes: usize,
+) -> Result<Value, DaemonError> {
+    let mut budget = max_body_bytes;
+    render_body_template_inner(
+        template,
+        params,
+        video_ref_paths,
+        secret_store,
+        redactions,
+        0,
+        &mut budget,
+    )
 }
 
 fn render_body_template_inner(
     template: &Value,
     params: &BTreeMap<String, Value>,
+    video_ref_paths: ResolvedVideoRefPaths<'_>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
     depth: usize,
@@ -2397,14 +4208,25 @@ fn render_body_template_inner(
         }
         Value::String(s) => {
             // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
-            if !s.starts_with("${")
-                && let Some(param_name) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
-                && !param_name.contains('{')
-                && !param_name.contains('}')
-                && let Some(val) = params.get(param_name)
-            {
-                account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
-                return Ok(val.clone());
+            if let Some(param_name) = standalone_param_placeholder(s) {
+                if param_name == "reference_image_path" {
+                    if let Some(ref_img) = video_ref_paths.reference_image_path {
+                        let val = Value::String(ref_img.to_string_lossy().into_owned());
+                        account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
+                        return Ok(val);
+                    }
+                } else if param_name == "end_frame_path" {
+                    if let Some(end_img) = video_ref_paths.end_frame_path {
+                        let val = Value::String(end_img.to_string_lossy().into_owned());
+                        account_json_value_bytes(&val, budget, depth, BODY_LIMIT_ERR)?;
+                        return Ok(val);
+                    }
+                } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
+                    && let Some(val) = params.get(param_name)
+                {
+                    account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
+                    return Ok(val.clone());
+                }
             }
 
             // Single left-to-right pass resolves `${secret:...}` / `${env:...}` and `{param}`
@@ -2440,7 +4262,21 @@ fn render_body_template_inner(
                     push_unique_redactions(redactions, secrets);
                     consume_byte_budget(budget, json_escaped_str_len(&resolved), BODY_LIMIT_ERR)?;
                     out.push_str(&resolved);
-                } else if let Some(val) = params.get(key) {
+                } else if key == "reference_image_path" {
+                    if let Some(ref_img) = video_ref_paths.reference_image_path {
+                        let ref_str = ref_img.to_string_lossy();
+                        consume_byte_budget(budget, json_escaped_str_len(&ref_str), BODY_LIMIT_ERR)?;
+                        out.push_str(&ref_str);
+                    }
+                } else if key == "end_frame_path" {
+                    if let Some(end_img) = video_ref_paths.end_frame_path {
+                        let end_str = end_img.to_string_lossy();
+                        consume_byte_budget(budget, json_escaped_str_len(&end_str), BODY_LIMIT_ERR)?;
+                        out.push_str(&end_str);
+                    }
+                } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&key)
+                    && let Some(val) = params.get(key)
+                {
                     if let Value::String(param_str) = val {
                         consume_byte_budget(
                             budget,
@@ -2471,6 +4307,7 @@ fn render_body_template_inner(
                 out.push(render_body_template_inner(
                     item,
                     params,
+                    video_ref_paths,
                     secret_store,
                     redactions,
                     depth + 1,
@@ -2483,6 +4320,18 @@ fn render_body_template_inner(
             consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
+                if let Value::String(raw_val) = v
+                    && let Some(param_name) = standalone_param_placeholder(raw_val)
+                {
+                    let omit = match param_name {
+                        "reference_image_path" => video_ref_paths.reference_image_path.is_none(),
+                        "end_frame_path" => video_ref_paths.end_frame_path.is_none(),
+                        _ => !params.contains_key(param_name),
+                    };
+                    if omit {
+                        continue;
+                    }
+                }
                 consume_byte_budget(
                     budget,
                     json_escaped_str_len(k).saturating_add(4),
@@ -2493,6 +4342,7 @@ fn render_body_template_inner(
                     render_body_template_inner(
                         v,
                         params,
+                        video_ref_paths,
                         secret_store,
                         redactions,
                         depth + 1,
@@ -3080,6 +4930,99 @@ fn validate_remote_job_id(id: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Validates and percent-encodes an optional `voice_id` before substituting `{voice_id}` into an
+/// `HttpAsync` `submit.url` path segment. Rejects missing/empty values and URL structure or
+/// injection characters while safely percent-encoding non-delimiter characters such as `:` or `+`.
+fn validate_url_path_voice_id(raw_voice: Option<&str>) -> Result<String, DaemonError> {
+    let voice = match raw_voice {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "HttpAsync submit.url contains {voice_id} placeholder but request.voice_id was not provided",
+            });
+        }
+    };
+    if voice == "."
+        || voice.len() > zonda_proto::MAX_AUDIO_SYNTH_VOICE_ID_BYTES
+        || voice.contains("..")
+        || voice.contains("${")
+        || voice.bytes().any(|b| {
+            !b.is_ascii()
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@' | b'{' | b'}')
+        })
+    {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+        });
+    }
+    let mut encoded = String::with_capacity(voice.len());
+    for b in voice.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
+            encoded.push(char::from(b));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{b:02X}"));
+        }
+    }
+    Ok(encoded)
+}
+
+fn validate_no_dot_url_path_segments(url: &str) -> Result<(), DaemonError> {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    if let Some((_, path_and_query)) = after_scheme.split_once('/') {
+        let path_only = path_and_query
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        if path_only
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
+        {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "expanded HttpAsync submit.url cannot contain dot path segments",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_audio_synth_provenance_params(
+    request: &AudioSynthRequest,
+    source_copy_doc_path: Option<&str>,
+    duration_ticks: Ticks,
+    redactions: &[String],
+) -> BTreeMap<String, Value> {
+    let mut sanitized_params = BTreeMap::new();
+    sanitized_params.insert(
+        "language".to_string(),
+        sanitize_json_value(&Value::String(request.language.clone()), redactions, 0),
+    );
+    sanitized_params.insert(
+        "duration_ticks".to_string(),
+        Value::Number(duration_ticks.as_i64().into()),
+    );
+    if let Some(voice_id) = &request.voice_id {
+        sanitized_params.insert(
+            "voice_id".to_string(),
+            sanitize_json_value(&Value::String(voice_id.clone()), redactions, 0),
+        );
+    }
+    if let Some(speed) = request.speed {
+        sanitized_params.insert("speed".to_string(), clean_f32_json_value(speed));
+    }
+    if let Some(copy_doc_path) = source_copy_doc_path {
+        sanitized_params.insert(
+            "source_copy_doc_path".to_string(),
+            sanitize_json_value(&Value::String(copy_doc_path.to_string()), redactions, 0),
+        );
+    }
+    sanitized_params
+}
+
 
 fn remaining_until(deadline: Instant) -> Result<Duration, DaemonError> {
     let now = Instant::now();
@@ -3292,7 +5235,7 @@ fn verify_bounded_artifact_file(
 /// `MediaKind::Image`, and resolves to a readable regular file on disk.
 pub(crate) fn resolve_optional_reference_image(
     canonical_dir: &Path,
-    project: &Project,
+    project: &zonda_doc::Project,
     asset_id: Option<&str>,
     field: &'static str,
 ) -> Result<Option<PathBuf>, DaemonError> {
@@ -3323,7 +5266,7 @@ pub(crate) fn resolve_optional_reference_image(
 /// Validates optional `video_gen` timeline placement targets against `project` before launching
 /// the background job.
 pub(crate) fn validate_video_gen_placement_preflight(
-    project: &Project,
+    project: &zonda_doc::Project,
     deliverable_id: Option<&str>,
     track_id: Option<&str>,
 ) -> Result<(), DaemonError> {
@@ -3399,6 +5342,342 @@ pub(crate) fn resolve_optional_input_media(
     Ok(Some(resolved))
 }
 
+/// Resolves the target static layer (when requested) and strictly read-only source image asset
+/// for a `matte_segment` request before spawning the async job.
+pub(crate) fn resolve_matte_segment_target(
+    canonical_dir: &Path,
+    project: &zonda_doc::Project,
+    req: &zonda_proto::MatteSegmentRequest,
+) -> Result<(String, PathBuf, Option<MatteLayerTarget>), DaemonError> {
+    let (resolved_asset_id, layer_target) = if let Some(layer_id) = req.layer_id.as_deref() {
+        let (comp_id, page_id, layer) = find_matte_layer_target(
+            project,
+            req.composition_id.as_deref(),
+            req.page_id.as_deref(),
+            layer_id,
+        )?;
+        let LayerKind::Image {
+            media_id: layer_media_id,
+        } = &layer.content
+        else {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "matte_segment target layer must be an Image Layer",
+            });
+        };
+        if req.apply_mode == MatteApplyMode::ReplaceLayerAsset && layer.locked {
+            return Err(DaemonError::Engine(EngineError::LayerLocked {
+                layer_id: layer.id.clone(),
+            }));
+        }
+        let asset_id = req
+            .asset_id
+            .clone()
+            .unwrap_or_else(|| layer_media_id.clone());
+        (
+            asset_id,
+            Some(MatteLayerTarget {
+                composition_id: comp_id,
+                page_id,
+                layer_id: layer.id.clone(),
+            }),
+        )
+    } else {
+        let asset_id = req.asset_id.clone().ok_or(DaemonError::InvalidMediaToolRequest {
+            reason: "matte_segment requires asset_id or layer_id",
+        })?;
+        (asset_id, None)
+    };
+
+    let source_media = project.media.get(&resolved_asset_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "smart_media",
+            id: resolved_asset_id.clone(),
+        })
+    })?;
+    if source_media.kind != MediaKind::Image {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "matte_segment source Smart Media asset must be an image",
+        });
+    }
+    // Validate resolved IDs upfront against MatteSegmentResult's strict `..`-free contract so an
+    // incompatible existing document identifier fails cleanly before running the tool or committing.
+    if resolved_asset_id.contains("..") {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "matte_segment source asset_id cannot contain parent-directory segments",
+        });
+    }
+    if let Some(target) = &layer_target
+        && (target.composition_id.contains("..")
+            || target.page_id.contains("..")
+            || target.layer_id.contains(".."))
+    {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "matte_segment target layer coordinates cannot contain parent-directory segments",
+        });
+    }
+    let source_path = resolve_smart_media_path(canonical_dir, source_media)?;
+    Ok((resolved_asset_id, source_path, layer_target))
+}
+
+fn find_matte_layer_target<'a>(
+    project: &'a zonda_doc::Project,
+    composition_id: Option<&str>,
+    page_id: Option<&str>,
+    layer_id: &str,
+) -> Result<(String, String, &'a Layer), DaemonError> {
+    if let (Some(cid), Some(pid)) = (composition_id, page_id) {
+        let (_, _, layer) = find_static_layer_with_index(project, cid, pid, layer_id)?;
+        return Ok((cid.to_string(), pid.to_string(), layer));
+    }
+
+    let mut found: Vec<(String, String, &'a Layer)> = Vec::new();
+    for (cid, comp) in &project.compositions {
+        if let Some(filter_cid) = composition_id
+            && cid != filter_cid
+        {
+            continue;
+        }
+        let CompositionKind::Static { pages } = &comp.body else {
+            continue;
+        };
+        for page in pages {
+            if let Some(filter_pid) = page_id
+                && page.id != filter_pid
+            {
+                continue;
+            }
+            if let Some(layer) = page.layers.iter().find(|l| l.id == layer_id) {
+                found.push((cid.clone(), page.id.clone(), layer));
+            }
+        }
+    }
+
+    match found.len() {
+        0 => Err(DaemonError::Engine(EngineError::NotFound {
+            kind: "layer",
+            id: layer_id.to_string(),
+        })),
+        1 => found
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                DaemonError::Engine(EngineError::NotFound {
+                    kind: "layer",
+                    id: layer_id.to_string(),
+                })
+            }),
+        _ => Err(DaemonError::InvalidMediaToolRequest {
+            reason: "matte_segment layer_id matched multiple pages; specify composition_id and page_id",
+        }),
+    }
+}
+
+fn find_static_layer_with_index<'a>(
+    project: &'a zonda_doc::Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+) -> Result<(usize, &'a Page, &'a Layer), DaemonError> {
+    let comp = project.compositions.get(composition_id).ok_or_else(|| {
+        DaemonError::Engine(EngineError::NotFound {
+            kind: "composition",
+            id: composition_id.to_string(),
+        })
+    })?;
+    let CompositionKind::Static { pages } = &comp.body else {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "matte_segment layer target must live in a static composition",
+        });
+    };
+    let page = pages.iter().find(|p| p.id == page_id).ok_or_else(|| {
+        DaemonError::Engine(EngineError::NotFound {
+            kind: "page",
+            id: page_id.to_string(),
+        })
+    })?;
+    let (idx, layer) = page
+        .layers
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.id == layer_id)
+        .ok_or_else(|| {
+            DaemonError::Engine(EngineError::NotFound {
+                kind: "layer",
+                id: layer_id.to_string(),
+            })
+        })?;
+    Ok((idx, page, layer))
+}
+
+fn allocate_unique_cutout_layer_id(base_layer_id: &str, existing_layers: &[Layer]) -> String {
+    let candidate = format!("{base_layer_id}-cutout");
+    if !existing_layers.iter().any(|l| l.id == candidate) {
+        return candidate;
+    }
+    for idx in 2u32..=10_000 {
+        let next = format!("{base_layer_id}-cutout-{idx}");
+        if !existing_layers.iter().any(|l| l.id == next) {
+            return next;
+        }
+    }
+    format!(
+        "{base_layer_id}-cutout-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn open_regular_file_readonly(path: &Path) -> Result<(File, fs::Metadata), DaemonError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| {
+                if source.raw_os_error() == Some(libc::ELOOP) {
+                    DaemonError::NotAFile {
+                        path: path.to_path_buf(),
+                    }
+                } else {
+                    DaemonError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                }
+            })?
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let lstat = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return Err(DaemonError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        File::open(path).map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+    };
+
+    let meta = file.metadata().map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(DaemonError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok((file, meta))
+}
+
+fn stage_readonly_input_copy(src: &Path, dst: &Path) -> Result<(), DaemonError> {
+    let (file, meta) = open_regular_file_readonly(src)?;
+    if meta.len() == 0 || meta.len() > MAX_COPY_IMPORT_BYTES {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "source image is empty or exceeds maximum supported byte size",
+        });
+    }
+    let mut reader = file.take(MAX_COPY_IMPORT_BYTES.saturating_add(1));
+    let mut writer = File::create(dst).map_err(|source| DaemonError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    let copied = io::copy(&mut reader, &mut writer).map_err(|source| DaemonError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    if copied == 0 || copied > MAX_COPY_IMPORT_BYTES {
+        let _ = fs::remove_file(dst);
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "source image is empty or exceeds maximum supported byte size",
+        });
+    }
+    writer.flush().map_err(|source| DaemonError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    drop(writer);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o444));
+    }
+    Ok(())
+}
+
+fn str_contains_param_placeholder(s: &str, param_name: &str) -> bool {
+    if !s.starts_with("${")
+        && let Some(key) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
+        && !key.contains('{')
+        && !key.contains('}')
+    {
+        return key == param_name;
+    }
+
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        let is_dollar_ref = open > 0 && rest.as_bytes().get(open - 1) == Some(&b'$');
+        let after = rest.get(open + 1..).unwrap_or("");
+        let Some(close) = after.find('}') else {
+            return false;
+        };
+        let key = after.get(..close).unwrap_or("");
+        if !is_dollar_ref && key == param_name {
+            return true;
+        }
+        rest = after.get(close + 1..).unwrap_or("");
+    }
+    false
+}
+
+fn http_submit_requires_inline_image(method: HttpMethod, body_template: &Value) -> bool {
+    !matches!(method, HttpMethod::Get)
+        && json_contains_param_placeholder(body_template, "input_image_base64")
+}
+
+fn json_contains_param_placeholder(val: &Value, param_name: &str) -> bool {
+    match val {
+        Value::String(s) => str_contains_param_placeholder(s, param_name),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_contains_param_placeholder(item, param_name)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| json_contains_param_placeholder(v, param_name)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn read_and_encode_base64_readonly(path: &Path, max_raw_bytes: usize) -> Result<String, DaemonError> {
+    let (file, meta) = open_regular_file_readonly(path)?;
+    if meta.len() > max_raw_bytes as u64 {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "source image exceeds maximum size for inline base64 HTTP submit body",
+        });
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take((max_raw_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if raw.is_empty() || raw.len() > max_raw_bytes {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "source image is empty or exceeds base64 HTTP submit byte limit",
+        });
+    }
+    Ok(crate::mcp::encode_base64_standard(&raw))
+}
+
 fn lock_store(store: &StdMutex<MediaJobStore>) -> std::sync::MutexGuard<'_, MediaJobStore> {
     match store.lock() {
         Ok(guard) => guard,
@@ -3441,6 +5720,21 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use serde_json::json;
     use tokio::net::TcpListener;
+
+    fn render_body_template(
+        template: &Value,
+        params: &BTreeMap<String, Value>,
+        secret_store: &UserSecretStore,
+        redactions: &mut Vec<String>,
+    ) -> Result<Value, DaemonError> {
+        render_body_template_with_budget(
+            template,
+            params,
+            secret_store,
+            redactions,
+            MAX_HTTP_BODY_BYTES,
+        )
+    }
 
     // Test-only ECDSA P-256 CA + end-entity loopback certificate chain (IP:127.0.0.1, DNS:localhost),
     // valid 2020-01-01..2099-01-01, used solely for hermetic in-process TLS tests.
@@ -3885,28 +6179,20 @@ mod tests {
         let empty_params = BTreeMap::new();
         for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
             let tpl = vec![forbidden.to_string()];
-            let err = render_general_subprocess_argv(
-                &tpl,
-                &empty_params,
-                ResolvedMediaPaths::default(),
-                out_path,
-            );
+            let err =
+                render_general_subprocess_argv(&tpl, &empty_params, None, None, &[], out_path);
             assert!(
                 matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
                 "subprocess argv render must reject `{forbidden}`, got {err:?}"
             );
         }
 
-        // 2. Single argument amplification exceeds per-arg 64 KiB cap cleanly.
+        // 2. Single argument amplification exceeds per-arg cap cleanly.
         let mut params = BTreeMap::new();
         params.insert("p".to_string(), json!("X".repeat(2048)));
         let single_arg_amp = vec!["{p}".repeat(40)];
-        let err_arg = render_general_subprocess_argv(
-            &single_arg_amp,
-            &params,
-            ResolvedMediaPaths::default(),
-            out_path,
-        );
+        let err_arg =
+            render_general_subprocess_argv(&single_arg_amp, &params, None, None, &[], out_path);
         assert!(matches!(
             err_arg,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -3919,67 +6205,15 @@ mod tests {
         let err_total = render_general_subprocess_argv(
             &multi_arg_amp,
             &params_total,
-            ResolvedMediaPaths::default(),
+            None,
+            None,
+            &[],
             out_path,
         );
         assert!(matches!(
             err_total,
             Err(DaemonError::InvalidMediaToolRequest { .. })
         ));
-
-        // 4. Caller `params` can NEVER inject `{reference_image_path}` or `{end_frame_path}`:
-        //    only host-resolved `ResolvedMediaPaths` are substituted.
-        let mut malicious_params = BTreeMap::new();
-        malicious_params.insert(
-            "reference_image_path".to_string(),
-            json!("../../../other-project/assets/secret.png"),
-        );
-        malicious_params.insert("end_frame_path".to_string(), json!("/etc/passwd"));
-        let ref_tpl = vec![
-            "--ref".to_string(),
-            "{reference_image_path}".to_string(),
-            "--end".to_string(),
-            "{end_frame_path}".to_string(),
-            "--inline".to_string(),
-            "a={reference_image_path};b={end_frame_path}".to_string(),
-        ];
-        let rendered_no_host = render_general_subprocess_argv(
-            &ref_tpl,
-            &malicious_params,
-            ResolvedMediaPaths::default(),
-            out_path,
-        )
-        .expect("render with empty host paths");
-        for arg in &rendered_no_host {
-            let s = arg.to_string_lossy();
-            assert!(!s.contains("secret.png"), "attacker ref path leaked: {s}");
-            assert!(!s.contains("/etc/passwd"), "attacker end path leaked: {s}");
-        }
-        assert_eq!(rendered_no_host[1], OsString::from(""));
-        assert_eq!(rendered_no_host[3], OsString::from(""));
-        assert_eq!(rendered_no_host[5], OsString::from("a=;b="));
-
-        // When host-resolved paths are provided, they are substituted instead of `params`.
-        let host_paths = ResolvedMediaPaths {
-            input_media_path: None,
-            reference_image_path: Some(Path::new("/safe/project/assets/ref.png")),
-            end_frame_path: Some(Path::new("/safe/project/assets/end.png")),
-        };
-        let rendered_host =
-            render_general_subprocess_argv(&ref_tpl, &malicious_params, host_paths, out_path)
-                .expect("render with host paths");
-        assert_eq!(
-            rendered_host[1],
-            OsString::from("/safe/project/assets/ref.png")
-        );
-        assert_eq!(
-            rendered_host[3],
-            OsString::from("/safe/project/assets/end.png")
-        );
-        assert_eq!(
-            rendered_host[5],
-            OsString::from("a=/safe/project/assets/ref.png;b=/safe/project/assets/end.png")
-        );
     }
 
     #[test]
@@ -4055,9 +6289,9 @@ mod tests {
                         created_at: now.clone(),
                         updated_at: now,
                     },
-                    video_result: None,
                     cancel_tx,
                     task_handle: None,
+                    video_result: None,
                 },
             );
         }
@@ -4142,6 +6376,1156 @@ mod tests {
     }
 
     #[test]
+    fn validate_url_path_voice_id_rejects_missing_or_unsafe_and_encodes_non_delimiters() {
+        let missing = validate_url_path_voice_id(None).expect_err("missing voice_id must fail");
+        assert!(
+            matches!(missing, DaemonError::InvalidMediaToolRequest { reason } if reason.contains("not provided")),
+            "expected clear missing voice_id reason, got {missing:?}"
+        );
+        let empty = validate_url_path_voice_id(Some("")).expect_err("empty voice_id must fail");
+        assert!(matches!(
+            empty,
+            DaemonError::InvalidMediaToolRequest { .. }
+        ));
+
+        for bad in [
+            ".",
+            "..",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "v?foo=bar",
+            "v#frag",
+            "v%2fescape",
+            "evil@host",
+            "${secret:k}",
+            "voice{x}",
+            "has space",
+            "ctrl\nchar",
+            "café",
+        ] {
+            assert!(
+                matches!(
+                    validate_url_path_voice_id(Some(bad)),
+                    Err(DaemonError::InvalidMediaToolRequest { .. })
+                ),
+                "unsafe voice_id must be rejected: {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_url_path_voice_id(Some("21m00Tcm4TlvDq8ikWAM")).expect("plain"),
+            "21m00Tcm4TlvDq8ikWAM"
+        );
+        assert_eq!(
+            validate_url_path_voice_id(Some("provider:voice+v2")).expect("encoded"),
+            "provider%3Avoice%2Bv2"
+        );
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/tts/.").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/./tts").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/../tts").is_err());
+        assert!(validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice.v2").is_ok());
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_accepts_max_audio_synth_text_with_flag_prefix() {
+        let out_path = Path::new("/tmp/zonda-out.wav");
+        let max_text = "A".repeat(zonda_proto::MAX_AUDIO_SYNTH_TEXT_BYTES);
+        let mut params = BTreeMap::new();
+        params.insert("text".to_string(), Value::String(max_text.clone()));
+        let tpl = vec!["--text={text}".to_string(), "{output_path}".to_string()];
+        let rendered = render_general_subprocess_argv(&tpl, &params, None, None, &[], out_path)
+            .expect("64 KiB text inside --text={text} must render within arg budget");
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0], OsString::from(format!("--text={max_text}")));
+    }
+
+    #[test]
+    fn build_audio_synth_provenance_params_sanitizes_source_copy_doc_path_and_secrets() {
+        let req = AudioSynthRequest {
+            text: None,
+            copy_doc_path: Some("docs/voiceover.md".to_string()),
+            language: "en-US".to_string(),
+            tool_id: Some("user.tts.http".to_string()),
+            voice_id: Some("voice-sk-live-secret-123".to_string()),
+            speed: Some(1.1),
+            deliverable_id: None,
+            track_id: None,
+            timeline_start_ticks: None,
+        };
+        let redactions = vec!["sk-live-secret-123".to_string()];
+        let params = build_audio_synth_provenance_params(
+            &req,
+            Some("docs/${secret:tts_key}-sk-live-secret-123.md"),
+            Ticks::from_millis(500).expect("500ms"),
+            &redactions,
+        );
+        let copy_path_val = params
+            .get("source_copy_doc_path")
+            .and_then(Value::as_str)
+            .expect("source_copy_doc_path present");
+        assert!(
+            !copy_path_val.contains("${secret:") && !copy_path_val.contains("sk-live-secret-123"),
+            "source_copy_doc_path must never persist secret templates or secret values, got: {copy_path_val:?}"
+        );
+        let voice_val = params
+            .get("voice_id")
+            .and_then(Value::as_str)
+            .expect("voice_id present");
+        assert!(
+            !voice_val.contains("sk-live-secret-123"),
+            "voice_id must redact stored secret substrings, got: {voice_val:?}"
+        );
+    }
+
+    #[test]
+    fn matte_layer_resolution_handles_unique_ambiguous_collision_and_dotdot_ids() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("matte-unit-proj");
+        fs::create_dir_all(project_dir.join("assets")).expect("mkdir assets");
+        let asset_file = project_dir.join("assets/photo.png");
+        fs::write(&asset_file, b"stub").expect("write stub asset");
+
+        let make_image_layer = |id: &str, media_id: &str| Layer {
+            id: id.to_string(),
+            name: id.to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda_doc::Transform2D::identity(),
+            content: LayerKind::Image {
+                media_id: media_id.to_string(),
+            },
+        };
+
+        let mut project = zonda_doc::Project::new("Matte Unit", "en").expect("project");
+        project.media.insert(
+            "img-1".to_string(),
+            zonda_doc::SmartMedia {
+                id: "img-1".to_string(),
+                kind: MediaKind::Image,
+                storage: zonda_doc::MediaStorage::CopiedAsset,
+                asset_path: "assets/photo.png".to_string(),
+                sha256: "a".repeat(64),
+                size_bytes: 4,
+                width: 8,
+                height: 8,
+                duration: None,
+            },
+        );
+        project.media.insert(
+            "bad..asset".to_string(),
+            zonda_doc::SmartMedia {
+                id: "bad..asset".to_string(),
+                kind: MediaKind::Image,
+                storage: zonda_doc::MediaStorage::CopiedAsset,
+                asset_path: "assets/photo.png".to_string(),
+                sha256: "b".repeat(64),
+                size_bytes: 4,
+                width: 8,
+                height: 8,
+                duration: None,
+            },
+        );
+        project.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Deck".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![
+                        Page {
+                            id: "page-1".to_string(),
+                            name: "P1".to_string(),
+                            width: 100,
+                            height: 100,
+                            background: zonda_doc::ColorRgba::from_u8(255, 255, 255, 255),
+                            layers: vec![
+                                make_image_layer("unique-layer", "img-1"),
+                                make_image_layer("shared-layer", "img-1"),
+                                make_image_layer("bad..layer", "img-1"),
+                            ],
+                        },
+                        Page {
+                            id: "page-2".to_string(),
+                            name: "P2".to_string(),
+                            width: 100,
+                            height: 100,
+                            background: zonda_doc::ColorRgba::from_u8(255, 255, 255, 255),
+                            layers: vec![make_image_layer("shared-layer", "img-1")],
+                        },
+                    ],
+                },
+            },
+        );
+
+        // 1. Unique match with omitted composition_id/page_id resolves unambiguously.
+        let (cid, pid, layer) =
+            find_matte_layer_target(&project, None, None, "unique-layer").expect("unique match");
+        assert_eq!((cid.as_str(), pid.as_str(), layer.id.as_str()), ("comp-1", "page-1", "unique-layer"));
+
+        // 2. Ambiguous match across two pages fails cleanly unless disambiguated.
+        let ambig = find_matte_layer_target(&project, None, None, "shared-layer")
+            .expect_err("ambiguous layer must fail");
+        assert!(matches!(ambig, DaemonError::InvalidMediaToolRequest { .. }));
+        let (cid2, pid2, _) =
+            find_matte_layer_target(&project, Some("comp-1"), Some("page-2"), "shared-layer")
+                .expect("explicit page match");
+        assert_eq!((cid2.as_str(), pid2.as_str()), ("comp-1", "page-2"));
+
+        // 3. Collision-free cutout layer ID allocation.
+        let mut layers = vec![make_image_layer("hero", "img-1")];
+        assert_eq!(allocate_unique_cutout_layer_id("hero", &layers), "hero-cutout");
+        layers.push(make_image_layer("hero-cutout", "img-1"));
+        assert_eq!(allocate_unique_cutout_layer_id("hero", &layers), "hero-cutout-2");
+        layers.push(make_image_layer("hero-cutout-2", "img-1"));
+        assert_eq!(allocate_unique_cutout_layer_id("hero", &layers), "hero-cutout-3");
+
+        // 4. Upfront rejection of `..` in resolved asset_id or layer_id prevents post-commit drift.
+        let bad_asset_req = zonda_proto::MatteSegmentRequest {
+            asset_id: Some("bad..asset".to_string()),
+            layer_id: None,
+            composition_id: None,
+            page_id: None,
+            tool_id: None,
+            apply_mode: MatteApplyMode::ImportOnly,
+            foreground_hint: None,
+        };
+        assert!(matches!(
+            resolve_matte_segment_target(&project_dir, &project, &bad_asset_req),
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+
+        let bad_layer_req = zonda_proto::MatteSegmentRequest {
+            asset_id: None,
+            layer_id: Some("bad..layer".to_string()),
+            composition_id: Some("comp-1".to_string()),
+            page_id: Some("page-1".to_string()),
+            tool_id: None,
+            apply_mode: MatteApplyMode::ReplaceLayerAsset,
+            foreground_hint: None,
+        };
+        assert!(matches!(
+            resolve_matte_segment_target(&project_dir, &project, &bad_layer_req),
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn build_matte_apply_commands_rechecks_image_layer_kind_at_commit_time() {
+        let mut project = zonda_doc::Project::new("Concurrent Mutation", "en").expect("project");
+        let text_layer = Layer {
+            id: "hero".to_string(),
+            name: "Hero".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda_doc::Transform2D::identity(),
+            content: LayerKind::Text {
+                text: "Mutated concurrently to text".to_string(),
+                language: "en".to_string(),
+                style: zonda_doc::TextStyle {
+                    font_family: "sans-serif".to_string(),
+                    font_size: 24.0,
+                    font_weight: 400,
+                    color: zonda_doc::ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: zonda_doc::TextAlignment::Left,
+                    max_width: None,
+                },
+            },
+        };
+        project.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Deck".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "P1".to_string(),
+                        width: 100,
+                        height: 100,
+                        background: zonda_doc::ColorRgba::from_u8(0, 0, 0, 255),
+                        layers: vec![text_layer],
+                    }],
+                },
+            },
+        );
+
+        for mode in [MatteApplyMode::AddLayerAbove, MatteApplyMode::ReplaceLayerAsset] {
+            let plan = MatteSegmentJobPlan {
+                source_asset_id: "img-1".to_string(),
+                apply_mode: mode,
+                layer_target: Some(MatteLayerTarget {
+                    composition_id: "comp-1".to_string(),
+                    page_id: "page-1".to_string(),
+                    layer_id: "hero".to_string(),
+                }),
+                turn_context: None,
+                completion_tx: None,
+            };
+            let err = build_matte_apply_commands(&project, &plan, "cutout-1", "user.rembg")
+                .expect_err("non-image target layer must fail at commit time");
+            assert!(
+                matches!(err, DaemonError::InvalidMediaToolRequest { .. }),
+                "expected InvalidMediaToolRequest for {mode:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_contains_param_placeholder_ignores_dollar_refs_and_matches_real_placeholders() {
+        assert!(json_contains_param_placeholder(
+            &json!({"image": "{input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(json_contains_param_placeholder(
+            &json!({"items": ["data:image/png;base64,{input_image_base64}"]}),
+            "input_image_base64"
+        ));
+        assert!(json_contains_param_placeholder(
+            &json!({"combo": "${secret:KEY}:{input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(!json_contains_param_placeholder(
+            &json!({"not_param": "${input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(!json_contains_param_placeholder(
+            &json!({"secret": "${secret:input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(!json_contains_param_placeholder(
+            &json!({"unclosed": "{input_image_base64"}),
+            "input_image_base64"
+        ));
+
+        let with_inline = json!({"image": "{input_image_base64}"});
+        assert!(!http_submit_requires_inline_image(
+            HttpMethod::Get,
+            &with_inline
+        ));
+        assert!(http_submit_requires_inline_image(
+            HttpMethod::Post,
+            &with_inline
+        ));
+        assert!(http_submit_requires_inline_image(
+            HttpMethod::Put,
+            &with_inline
+        ));
+        assert!(!http_submit_requires_inline_image(
+            HttpMethod::Post,
+            &json!({"image": "${input_image_base64}"})
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_file_helpers_reject_symlinks_and_fifos_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let regular = tmp.path().join("regular.png");
+        fs::write(&regular, b"hello").expect("write regular");
+
+        let link = tmp.path().join("link.png");
+        std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+        let dst = tmp.path().join("staged.png");
+
+        assert!(matches!(
+            stage_readonly_input_copy(&link, &dst),
+            Err(DaemonError::NotAFile { .. })
+        ));
+        assert!(matches!(
+            read_and_encode_base64_readonly(&link, 1024),
+            Err(DaemonError::NotAFile { .. })
+        ));
+
+        let fifo = tmp.path().join("pipe.png");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstring fifo");
+        // SAFETY: c_fifo is a valid NUL-terminated path inside our private TempDir.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo must succeed");
+
+        assert!(matches!(
+            stage_readonly_input_copy(&fifo, &dst),
+            Err(DaemonError::NotAFile { .. })
+        ));
+        assert!(matches!(
+            read_and_encode_base64_readonly(&fifo, 1024),
+            Err(DaemonError::NotAFile { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_image_gen_raster_file_accepts_png_jpg_webp_and_rejects_corrupt_and_unsupported() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        let mut pixels = Vec::with_capacity(16 * 12 * 4);
+        for y in 0..12u8 {
+            for x in 0..16u8 {
+                pixels.extend_from_slice(&[x * 16, y * 20, 128, 255]);
+            }
+        }
+        let img = zonda_render::RgbaImageBuffer::new(16, 12, pixels).expect("valid buffer");
+
+        // 1. Real encoded PNG passes full pixel decode.
+        let png_path = tmp.path().join("sample.png");
+        let png_bytes = zonda_render::encode_png_bytes(&img).expect("encode png");
+        fs::write(&png_path, &png_bytes).expect("write png");
+        let pv = validate_image_gen_raster_file(&png_path, 64 * 1024).expect("valid png must pass");
+        assert_eq!((pv.width, pv.height, pv.ext), (16, 12, "png"));
+        assert_eq!(pv.sha256, sha256_bytes(&png_bytes));
+
+        // 2. Real encoded JPEG passes full pixel decode.
+        let jpg_path = tmp.path().join("sample.jpg");
+        let jpg_bytes =
+            zonda_render::encode_jpg_bytes(&img, zonda_render::DEFAULT_JPG_QUALITY).expect("jpg");
+        fs::write(&jpg_path, &jpg_bytes).expect("write jpg");
+        let jv =
+            validate_image_gen_raster_file(&jpg_path, 64 * 1024).expect("valid jpeg must pass");
+        assert_eq!((jv.width, jv.height, jv.ext), (16, 12, "jpg"));
+        assert_eq!(jv.sha256, sha256_bytes(&jpg_bytes));
+
+        // 3. Real encoded WebP passes full pixel decode.
+        let webp_path = tmp.path().join("sample.webp");
+        let webp_bytes = zonda_render::encode_webp_bytes(&img).expect("encode webp");
+        fs::write(&webp_path, &webp_bytes).expect("write webp");
+        let wv =
+            validate_image_gen_raster_file(&webp_path, 64 * 1024).expect("valid webp must pass");
+        assert_eq!((wv.width, wv.height, wv.ext), (16, 12, "webp"));
+        assert_eq!(wv.sha256, sha256_bytes(&webp_bytes));
+
+        // 4. Header-only scanless JPEG, bitstream-less WebP, and corrupt-IDAT PNG are REJECTED.
+        let scanless_jpg_path = tmp.path().join("scanless.jpg");
+        let scanless_jpg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, // SOF0, len=11
+            0x08, // 8-bit precision
+            0x00, 0x0C, // height = 12
+            0x00, 0x10, // width = 16
+            0x01, 0x01, 0x11, 0x00, // 1 component
+            0xFF, 0xD9, // EOI without SOS/scan data
+        ];
+        fs::write(&scanless_jpg_path, &scanless_jpg).expect("write scanless jpg");
+        assert!(
+            validate_image_gen_raster_file(&scanless_jpg_path, 64 * 1024).is_err(),
+            "scanless JPEG without scan data must be rejected by full decode"
+        );
+
+        let header_only_webp_path = tmp.path().join("header_only.webp");
+        let mut header_only_webp = Vec::new();
+        header_only_webp.extend_from_slice(b"RIFF");
+        header_only_webp.extend_from_slice(&22u32.to_le_bytes());
+        header_only_webp.extend_from_slice(b"WEBP");
+        header_only_webp.extend_from_slice(b"VP8X");
+        header_only_webp.extend_from_slice(&10u32.to_le_bytes());
+        header_only_webp.extend_from_slice(&[0u8; 4]);
+        header_only_webp.extend_from_slice(&[19, 0, 0]);
+        header_only_webp.extend_from_slice(&[9, 0, 0]);
+        fs::write(&header_only_webp_path, &header_only_webp).expect("write header-only webp");
+        assert!(
+            validate_image_gen_raster_file(&header_only_webp_path, 64 * 1024).is_err(),
+            "bitstream-less WebP VP8X must be rejected by full decode"
+        );
+
+        let corrupt_png_path = tmp.path().join("corrupt.png");
+        let mut corrupt_png = png_bytes.clone();
+        // Flip bytes inside IDAT payload / CRC after the 33-byte PNG signature + IHDR chunk.
+        if corrupt_png.len() > 48 {
+            corrupt_png[44] ^= 0xFF;
+            corrupt_png[45] ^= 0xAA;
+        }
+        fs::write(&corrupt_png_path, &corrupt_png).expect("write corrupt png");
+        assert!(
+            validate_image_gen_raster_file(&corrupt_png_path, 64 * 1024).is_err(),
+            "PNG with corrupt IDAT must be rejected by full decode"
+        );
+
+        // 5. Oversized byte ceiling rejected.
+        assert!(
+            validate_image_gen_raster_file(&webp_path, 4).is_err(),
+            "file exceeding max_artifact_bytes must fail"
+        );
+
+        // 6. GIF, BMP, SVG, and empty files are strictly rejected for image_gen.
+        let gif_path = tmp.path().join("bad.gif");
+        fs::write(&gif_path, b"GIF89a\x04\x00\x04\x00\x00\x00\x00").expect("write gif");
+        assert!(validate_image_gen_raster_file(&gif_path, 4096).is_err());
+
+        let bmp_path = tmp.path().join("bad.bmp");
+        let mut bmp = vec![0u8; 54];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[14] = 40;
+        bmp[18] = 4;
+        bmp[22] = 4;
+        fs::write(&bmp_path, &bmp).expect("write bmp");
+        assert!(validate_image_gen_raster_file(&bmp_path, 4096).is_err());
+
+        let svg_path = tmp.path().join("bad.svg");
+        fs::write(&svg_path, b"<svg xmlns='http://www.w3.org/2000/svg'></svg>").expect("write svg");
+        assert!(validate_image_gen_raster_file(&svg_path, 4096).is_err());
+
+        let empty_path = tmp.path().join("empty.png");
+        fs::write(&empty_path, b"").expect("write empty");
+        assert!(validate_image_gen_raster_file(&empty_path, 4096).is_err());
+    }
+
+    #[test]
+    fn optional_unset_placeholders_are_omitted_for_starter_image_gen_templates() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let secret_store = UserSecretStore::load_from_config_dir(tmp.path()).expect("store");
+        let mut redactions = Vec::new();
+
+        let minimal_req = ImageGenRequest {
+            tool_id: None,
+            prompt: "editorial ceramic vase".to_string(),
+            negative_prompt: None,
+            width: None,
+            height: None,
+            aspect_ratio: None,
+            seed: None,
+            reference_asset_ids: Vec::new(),
+            placement: None,
+        };
+        let (min_params, _) = build_image_gen_param_maps(&minimal_req);
+
+        // 1. BYOK HTTP starter template omits unset optional keys instead of sending `""`.
+        let byok = zonda_plugin::starter_image_gen_byok_manifest();
+        let MediaToolBackend::HttpAsync(http_cfg) = byok.effective_backend() else {
+            panic!("expected HttpAsync backend");
+        };
+        let rendered_min_body = render_body_template(
+            &http_cfg.submit.body_template,
+            &min_params,
+            &secret_store,
+            &mut redactions,
+        )
+        .expect("render minimal BYOK body");
+        assert_eq!(
+            rendered_min_body,
+            serde_json::json!({ "prompt": "editorial ceramic vase" }),
+            "unset optional fields must be omitted from JSON submit body"
+        );
+
+        // 2. Local CLI starter template omits unset `--flag {param}` pairs cleanly.
+        let local = zonda_plugin::starter_image_gen_local_manifest();
+        let MediaToolBackend::Subprocess(sub_cfg) = local.effective_backend() else {
+            panic!("expected Subprocess backend");
+        };
+        let out_path = tmp.path().join("out.png");
+        let rendered_min_argv =
+            render_general_subprocess_argv(&sub_cfg.args_template, &min_params, None, None, &[], &out_path)
+                .expect("render minimal local argv");
+        let min_strings: Vec<String> = rendered_min_argv
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            min_strings,
+            vec![
+                "--prompt".to_string(),
+                "editorial ceramic vase".to_string(),
+                "--output".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ],
+            "unset optional CLI flags must be omitted instead of passing empty strings"
+        );
+
+        // 3. When optional parameters ARE provided, both templates preserve typed values and flags.
+        let full_req = ImageGenRequest {
+            tool_id: None,
+            prompt: "editorial ceramic vase".to_string(),
+            negative_prompt: Some("blurry".to_string()),
+            width: Some(1024),
+            height: Some(768),
+            aspect_ratio: Some("4:3".to_string()),
+            seed: Some(42),
+            reference_asset_ids: Vec::new(),
+            placement: None,
+        };
+        let (full_params, _) = build_image_gen_param_maps(&full_req);
+        let rendered_full_body = render_body_template(
+            &http_cfg.submit.body_template,
+            &full_params,
+            &secret_store,
+            &mut redactions,
+        )
+        .expect("render full BYOK body");
+        assert_eq!(
+            rendered_full_body,
+            serde_json::json!({
+                "prompt": "editorial ceramic vase",
+                "negative_prompt": "blurry",
+                "width": 1024,
+                "height": 768,
+                "aspect_ratio": "4:3",
+                "seed": 42
+            })
+        );
+
+        let rendered_full_argv =
+            render_general_subprocess_argv(&sub_cfg.args_template, &full_params, None, None, &[], &out_path)
+                .expect("render full local argv");
+        let full_strings: Vec<String> = rendered_full_argv
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            full_strings,
+            vec![
+                "--prompt".to_string(),
+                "editorial ceramic vase".to_string(),
+                "--negative-prompt".to_string(),
+                "blurry".to_string(),
+                "--width".to_string(),
+                "1024".to_string(),
+                "--height".to_string(),
+                "768".to_string(),
+                "--aspect-ratio".to_string(),
+                "4:3".to_string(),
+                "--seed".to_string(),
+                "42".to_string(),
+                "--output".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn http_async_voice_id_in_submit_url_executes_and_generic_start_rejects_audio_synth() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        use zonda_plugin::{
+            HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, HttpResultSpec, HttpSubmitSpec,
+            MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolBackend, MediaToolManifest,
+            MediaToolOutputFormat, PLUGIN_MANIFEST_SCHEMA_VERSION,
+        };
+
+        use crate::client::DaemonClient;
+        use crate::server::{DaemonConfig, start_daemon_with_http_policy};
+
+        fn encode_base64_std(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+                let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+                out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+                if chunk.len() > 1 {
+                    out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(char::from(TABLE[(n & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        // Build a minimal valid 16-bit PCM mono 16kHz 250ms WAV payload.
+        let sample_rate: u32 = 16_000;
+        let num_samples: u32 = sample_rate / 4;
+        let data_bytes: u32 = num_samples * 2;
+        let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        let wav_b64 = encode_base64_std(&wav);
+
+        // Start a minimal mock TTS HTTP server capturing the exact request path.
+        let seen_paths: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+        let seen_paths_srv = StdArc::clone(&seen_paths);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tts server");
+        let port = listener.local_addr().expect("local addr").port();
+        let response_json = serde_json::to_string(&json!({ "audio_base64": wav_b64 }))
+            .expect("encode mock json");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if let Some(path) = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                {
+                    seen_paths_srv
+                        .lock()
+                        .expect("lock seen_paths")
+                        .push(path.to_string());
+                }
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let rt_dir = tmp.path().join("rt");
+        let cfg_dir = tmp.path().join("cfg");
+        let projects_dir = tmp.path().join("projects");
+        let plugin_dir = cfg_dir.join("plugins").join("mock-voice-url-tts");
+        fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+
+        let tool_manifest = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.voice-url-tts.synth".to_string(),
+            name: "Voice URL Synth".to_string(),
+            version: "0.1.0".to_string(),
+            description: Some("Mock HTTP TTS using {voice_id} in submit.url".to_string()),
+            kind: MediaToolKind::AudioSynth,
+            binary: String::new(),
+            args_template: Vec::new(),
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+                submit: HttpSubmitSpec {
+                    url: format!("http://127.0.0.1:{port}/v1/tts/{{voice_id}}"),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template: json!({ "text": "{text}", "language": "{language}" }),
+                    job_id_path: None,
+                },
+                poll: None,
+                result: HttpResultSpec {
+                    result_url_path: None,
+                    result_base64_path: Some("audio_base64".to_string()),
+                    output_extension: "wav".to_string(),
+                },
+                timeout_ms: 10_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 2 * 1024 * 1024,
+            })),
+        };
+        fs::write(
+            plugin_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_string_pretty(&tool_manifest).expect("serialize tool manifest"),
+        )
+        .expect("write media_tool.json");
+
+        let daemon = start_daemon_with_http_policy(
+            DaemonConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                runtime_dir: rt_dir,
+                config_dir: Some(cfg_dir.clone()),
+                projects_dir: Some(projects_dir.clone()),
+            },
+            HttpEndpointPolicy::allow_loopback_for_tests(),
+        )
+        .await
+        .expect("start daemon");
+        let client = DaemonClient::from_discovery(daemon.discovery().clone());
+        let project_dir = projects_dir.join("voice-url-proj");
+        let _ = client
+            .new_project(
+                "Voice URL Project",
+                Some(&project_dir),
+                Some(&cfg_dir),
+                Some(&projects_dir),
+            )
+            .await
+            .expect("create project");
+
+        // 1. Generic POST /v1/media-jobs/start must reject MediaToolKind::AudioSynth.
+        let generic_err = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                tool_id: "user.voice-url-tts.synth".to_string(),
+                media_id: None,
+                params: BTreeMap::from([("text".to_string(), json!("hello"))]),
+                config_dir: Some(cfg_dir.to_string_lossy().into_owned()),
+            })
+            .await
+            .expect_err("generic start_media_job must reject AudioSynth tools");
+        assert!(
+            generic_err.to_string().contains("audio_synth")
+                || generic_err.to_string().contains("audio-synth"),
+            "unexpected generic start rejection error: {generic_err}"
+        );
+
+        // 2. Missing voice_id when submit.url contains {voice_id} fails with clear error.
+        let missing_voice_err = client
+            .audio_synth(
+                &project_dir,
+                &AudioSynthRequest {
+                    text: Some("No voice id".to_string()),
+                    copy_doc_path: None,
+                    language: "en".to_string(),
+                    tool_id: Some("user.voice-url-tts.synth".to_string()),
+                    voice_id: None,
+                    speed: None,
+                    deliverable_id: None,
+                    track_id: None,
+                    timeline_start_ticks: None,
+                },
+                Some(&cfg_dir),
+            )
+            .await
+            .expect_err("missing voice_id for {voice_id} submit.url must fail");
+        assert!(
+            missing_voice_err.to_string().contains("voice_id"),
+            "expected clear missing voice_id error, got: {missing_voice_err}"
+        );
+
+        // 3. Valid voice_id with `:` and `+` is percent-encoded cleanly into submit.url path.
+        let ok_resp = client
+            .audio_synth(
+                &project_dir,
+                &AudioSynthRequest {
+                    text: Some("Voice in URL path".to_string()),
+                    copy_doc_path: None,
+                    language: "en".to_string(),
+                    tool_id: Some("user.voice-url-tts.synth".to_string()),
+                    voice_id: Some("provider:voice+v2".to_string()),
+                    speed: None,
+                    deliverable_id: None,
+                    track_id: None,
+                    timeline_start_ticks: None,
+                },
+                Some(&cfg_dir),
+            )
+            .await
+            .expect("audio_synth with {voice_id} in submit.url must succeed");
+        assert_eq!(
+            ok_resp.result.duration_ticks,
+            Ticks::from_millis(250).expect("250ms")
+        );
+        let paths = seen_paths.lock().expect("lock seen_paths").clone();
+        assert_eq!(paths, vec!["/v1/tts/provider%3Avoice%2Bv2".to_string()]);
+
+        daemon.shutdown().await.expect("shutdown daemon");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_async_image_gen_aborts_download_over_25_mib_before_writing_temp_file() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(&project_dir).expect("mkdir proj");
+        fs::write(project_dir.join(PROJECT_FILE_NAME), "{}").expect("write zonda.json");
+
+        // Local HTTP server: POST /submit returns a download URL whose GET response streams 26 MiB.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let addr = listener.local_addr().expect("local addr");
+        let submit_url = format!("http://{addr}/submit");
+        let download_url = format!("http://{addr}/oversized.png");
+        let download_url_for_srv = download_url.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp_buf = [0u8; 1024];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut tmp_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp_buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&req_buf);
+                if head.starts_with("POST /submit") {
+                    let body = serde_json::json!({
+                        "output": { "url": download_url_for_srv }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    let total_bytes: usize = 26 * 1024 * 1024;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {total_bytes}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk = vec![0x42u8; 64 * 1024];
+                    let mut sent = 0usize;
+                    while sent < total_bytes {
+                        let to_send = (total_bytes - sent).min(chunk.len());
+                        if stream.write_all(&chunk[..to_send]).await.is_err() {
+                            break;
+                        }
+                        sent += to_send;
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        // Manifest explicitly requests a 64 MiB download limit, but ImageGen must clamp to 25 MiB
+        // BEFORE reading the HTTP response body or creating any temporary file on disk.
+        let cfg = zonda_plugin::HttpAsyncBackendConfig {
+            submit: zonda_plugin::HttpSubmitSpec {
+                url: submit_url,
+                method: HttpMethod::Post,
+                headers: BTreeMap::new(),
+                body_template: serde_json::json!({ "prompt": "{prompt}" }),
+                job_id_path: None,
+            },
+            poll: None,
+            result: zonda_plugin::HttpResultSpec {
+                result_url_path: Some("output.url".to_string()),
+                result_base64_path: None,
+                output_extension: "png".to_string(),
+            },
+            timeout_ms: 15_000,
+            max_response_bytes: 1024 * 1024,
+            max_download_bytes: 64 * 1024 * 1024,
+        };
+
+        let mut params = BTreeMap::new();
+        params.insert("prompt".to_string(), serde_json::json!("giant test"));
+        let store = UserSecretStore::new();
+        let mut redactions = Vec::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut env = HttpAsyncExecEnv {
+            canonical_dir: &project_dir,
+            http_policy: HttpEndpointPolicy::allow_loopback_for_tests(),
+            cancel_rx,
+            on_progress: |_| true,
+        };
+
+        let outcome = execute_http_async_job_with_env(
+            &mut env,
+            MediaToolKind::ImageGen,
+            &cfg,
+            &params,
+            None,
+            ResolvedVideoRefPaths::default(),
+            &store,
+            &mut redactions,
+        )
+        .await;
+        let _ = srv.await;
+
+        let err = outcome.err();
+        assert!(
+            matches!(
+                err,
+                Some(DaemonError::PayloadTooLarge { max, .. }) if max == MAX_COPY_IMPORT_BYTES as usize
+            ),
+            "ImageGen HTTP download > 25 MiB must abort mid-stream with PayloadTooLarge(25 MiB), got: {err:?}"
+        );
+
+        let cache_dir = project_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(MEDIA_JOBS_CACHE_DIR_NAME);
+        assert!(
+            !cache_dir.exists(),
+            "aborted oversized HTTP download must never create or write temporary files in .zonda/cache/media_jobs"
+        );
+    }
+
+    #[test]
+    fn untrusted_reference_paths_param_is_rejected_and_never_expanded_in_subprocess_argv() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let out_path = tmp.path().join("out.png");
+
+        // 1. Generic start_job caller param validation rejects every reserved host path key.
+        for reserved in RESERVED_HOST_PATH_PLACEHOLDER_KEYS {
+            let mut attacker_params = BTreeMap::new();
+            attacker_params.insert(reserved.to_string(), json!("/etc/passwd"));
+            let err = validate_caller_media_job_params(&attacker_params);
+            assert!(
+                matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+                "caller params containing reserved host path key `{reserved}` must be rejected, got: {err:?}"
+            );
+        }
+
+        // 2. Even if an untrusted `params["reference_paths"]` entry were somehow passed into
+        // `render_general_subprocess_argv`, `{reference_paths}` NEVER reads `params`:
+        // - Optional `--reference-paths {reference_paths}` is omitted when host `reference_paths` is empty.
+        let mut injected_params = BTreeMap::new();
+        injected_params.insert("prompt".to_string(), json!("safe prompt"));
+        injected_params.insert("reference_paths".to_string(), json!("/etc/passwd,/root/.ssh/id_rsa"));
+
+        let opt_template = vec![
+            "--prompt".to_string(),
+            "{prompt}".to_string(),
+            "--reference-paths".to_string(),
+            "{reference_paths}".to_string(),
+            "--out".to_string(),
+            "{output_path}".to_string(),
+        ];
+        let rendered_empty_refs = render_general_subprocess_argv(
+            &opt_template,
+            &injected_params,
+            None,
+            None,
+            &[],
+            &out_path,
+        )
+        .expect("optional flag with empty host reference_paths must omit flag cleanly");
+        let rendered_strings: Vec<String> = rendered_empty_refs
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered_strings,
+            vec![
+                "--prompt".to_string(),
+                "safe prompt".to_string(),
+                "--out".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ],
+            "untrusted params[reference_paths] must never leak into rendered argv"
+        );
+
+        // - Inline `refs={reference_paths}` with empty host `reference_paths` fails closed
+        //   instead of expanding attacker `params["reference_paths"]`.
+        let inline_template = vec!["refs={reference_paths}".to_string()];
+        let inline_err = render_general_subprocess_argv(
+            &inline_template,
+            &injected_params,
+            None,
+            None,
+            &[],
+            &out_path,
+        );
+        assert!(
+            matches!(inline_err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+            "inline {{reference_paths}} with empty host slice must fail closed, got: {inline_err:?}"
+        );
+
+        // 3. When host-validated `reference_paths` are supplied, ONLY those paths are expanded.
+        let ref_a = tmp.path().join("ref_a.png");
+        let ref_b = tmp.path().join("ref_b.png");
+        let rendered_with_refs = render_general_subprocess_argv(
+            &opt_template,
+            &injected_params,
+            None,
+            None,
+            &[ref_a.clone(), ref_b.clone()],
+            &out_path,
+        )
+        .expect("host-validated reference_paths must render cleanly");
+        let with_refs_strings: Vec<String> = rendered_with_refs
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let expected_joined = format!("{},{}", ref_a.display(), ref_b.display());
+        assert_eq!(
+            with_refs_strings,
+            vec![
+                "--prompt".to_string(),
+                "safe prompt".to_string(),
+                "--reference-paths".to_string(),
+                expected_joined,
+                "--out".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_video_ref_paths_never_read_caller_params() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let out_path = tmp.path().join("out.mp4");
+        let mut malicious_params = BTreeMap::new();
+        malicious_params.insert(
+            "reference_image_path".to_string(),
+            json!("../../../other-project/assets/secret.png"),
+        );
+        malicious_params.insert("end_frame_path".to_string(), json!("/etc/passwd"));
+        let ref_tpl = vec![
+            "--ref".to_string(),
+            "{reference_image_path}".to_string(),
+            "--end".to_string(),
+            "{end_frame_path}".to_string(),
+            "--inline".to_string(),
+            "a={reference_image_path};b={end_frame_path}".to_string(),
+        ];
+        let rendered_no_host = render_general_subprocess_argv_with_video_refs(
+            &ref_tpl,
+            &malicious_params,
+            None,
+            None,
+            &[],
+            ResolvedVideoRefPaths::default(),
+            &out_path,
+        )
+        .expect("render with empty host paths");
+        for arg in &rendered_no_host {
+            let s = arg.to_string_lossy();
+            assert!(!s.contains("secret.png"), "attacker ref path leaked: {s}");
+            assert!(!s.contains("/etc/passwd"), "attacker end path leaked: {s}");
+        }
+        assert_eq!(rendered_no_host[1], OsString::from(""));
+        assert_eq!(rendered_no_host[3], OsString::from(""));
+        assert_eq!(rendered_no_host[5], OsString::from("a=;b="));
+
+        let host_paths = ResolvedVideoRefPaths {
+            reference_image_path: Some(Path::new("/safe/project/assets/ref.png")),
+            end_frame_path: Some(Path::new("/safe/project/assets/end.png")),
+        };
+        let rendered_host = render_general_subprocess_argv_with_video_refs(
+            &ref_tpl,
+            &malicious_params,
+            None,
+            None,
+            &[],
+            host_paths,
+            &out_path,
+        )
+        .expect("render with host paths");
+        assert_eq!(
+            rendered_host[1],
+            OsString::from("/safe/project/assets/ref.png")
+        );
+        assert_eq!(
+            rendered_host[3],
+            OsString::from("/safe/project/assets/end.png")
+        );
+        assert_eq!(
+            rendered_host[5],
+            OsString::from("a=/safe/project/assets/ref.png;b=/safe/project/assets/end.png")
+        );
+    }
+
+    #[test]
     fn sanitize_generated_clip_name_redacts_secrets_and_secret_refs() {
         let redactions = vec!["sk-super-secret-token-999".to_string()];
         let from_raw = sanitize_generated_clip_name(
@@ -4222,7 +7606,7 @@ mod tests {
             "clip-vid1-2"
         );
         assert_eq!(
-            allocate_unique_audio_clip_id(&timeline, &audio_tracks, "vid1"),
+            allocate_unique_video_gen_audio_clip_id(&timeline, &audio_tracks, "vid1"),
             "aclip-vid1-2"
         );
         assert_eq!(
@@ -4253,10 +7637,10 @@ mod tests {
         fs::create_dir_all(&runtime_dir).expect("mkdir rt");
         fs::create_dir_all(&config_dir).expect("mkdir cfg");
 
-        let proj = Project::new("VideoGen Ext Guard", "2026-12-21T00:00:00Z").expect("project");
+        let proj =
+            zonda_doc::Project::new("VideoGen Ext Guard", "2026-12-21T00:00:00Z").expect("project");
         zonda_doc::save_project_dir(&project_dir, &proj).expect("save zonda.json");
 
-        // Mock HTTP server tracks whether any request ever reached the provider.
         let mp4_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/v1_bt709_quads.mp4");
         let mp4_bytes = Arc::new(fs::read(&mp4_fixture).expect("read valid mp4 fixture"));
@@ -4335,7 +7719,7 @@ mod tests {
         )
         .expect("write html tool.json");
 
-        // 2. Subprocess VideoGen tool with `output_extension: None` (would fall back to `.bin`).
+        // 2. Subprocess VideoGen tool with `output_extension: None`.
         let no_ext_sub_tool = MediaToolManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
             id: "untrusted.video.sub-noext".to_string(),

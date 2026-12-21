@@ -767,8 +767,50 @@ media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
 
-# AI Video Generation (video_gen) UI
+# AI Background Removal & Cutout (matte_segment)
+cmd-category-layer = Layer
+cmd-layer-remove-background-title = Remove Background
+inspector-remove-background-button = Remove Background
+matte-segment-setup-hint = Configure a matte_segment Media Tool plugin to enable background removal.
+matte-segment-running-hint = Removing background…
+matte-segment-select-image-hint = Select an Image layer to remove its background.
+matte-segment-replace-layer-label = Replace Layer Asset
+matte-segment-add-layer-above-label = Add Cutout Above
+matte-segment-import-only-label = Import Cutout Only
+
+# AI Image Generation (image_gen) drawer, Smart Media trigger, and Command Palette
+image-gen-open-button = Generate Image
+image-gen-drawer-title = Generate Image
+image-gen-drawer-close = Close
+image-gen-tool-label = Image generator
+image-gen-prompt-label = Prompt
+image-gen-prompt-placeholder = Describe the image to generate…
+image-gen-negative-prompt-label = Negative prompt (optional)
+image-gen-aspect-ratio-label = Aspect ratio
+image-gen-place-on-page-label = Place on active page
+image-gen-submit-button = Generate Image
+image-gen-setup-hint-title = No image generator configured
+image-gen-setup-hint-body = Add a local or bring-your-own-key image generator manifest in your plugins folder, then save your API key in Providers & Keys.
+image-gen-open-providers-button = Open Providers & Keys
+image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
+image-gen-err-empty-prompt = Enter a prompt before generating an image.
+image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
+image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
+image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
+image-gen-err-no-tool = Configure an image generator before generating an image.
+image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
+image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys
+
+# AI Voiceover & TTS (audio_synth)
 cmd-category-media = Media
+cmd-audio-synth-generate-title = Generate Voiceover
+copy-doc-generate-voiceover-btn = Generate Voiceover
+copy-doc-generate-voiceover-tooltip = Synthesize voiceover audio from this Copy Doc
+audio-synth-completed-notice = Generated voiceover at { $path }.
+audio-synth-failed-notice = Voiceover synthesis failed: { $reason }
+copy-doc-err-invalid-voiceover-request = Voiceover parameters are invalid for this Copy Doc.
+
+# AI Video Generation (video_gen) UI
 cmd-media-generate-video-title = Generate Video
 video-gen-trigger-button = Generate Video
 video-gen-drawer-title = Generate Video
