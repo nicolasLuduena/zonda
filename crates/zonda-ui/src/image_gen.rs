@@ -2,7 +2,7 @@ use rune::{Color, El, ScrollSpec, Spring, Tx, col, el, row, text};
 use rune_kit_core::{Button, CalloutVariant, ControlSize, Kit, ScrollBar, TextInput};
 use zonda_proto::{
     ImageGenPlacement, ImageGenRequest, MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES,
-    MAX_IMAGE_GEN_PROMPT_BYTES, ProtoError,
+    MAX_IMAGE_GEN_PROMPT_BYTES,
 };
 
 use crate::daemon::MediaToolSummary;
@@ -225,21 +225,7 @@ impl ImageGenDrawerState {
             reference_asset_ids: Vec::new(),
             placement,
         };
-        req.validate().map_err(|err| match err {
-            ProtoError::InvalidField {
-                field: "image_gen.prompt",
-                ..
-            } if trimmed_prompt.len() > MAX_IMAGE_GEN_PROMPT_BYTES => {
-                "image-gen-err-prompt-too-long"
-            }
-            ProtoError::InvalidField {
-                field: "image_gen.negative_prompt",
-                ..
-            } if neg_trimmed.len() > MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES => {
-                "image-gen-err-negative-prompt-too-long"
-            }
-            _ => "image-gen-err-invalid-request",
-        })?;
+        req.validate().map_err(|_| "image-gen-err-invalid-request")?;
         Ok(req)
     }
 }

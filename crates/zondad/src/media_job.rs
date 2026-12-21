@@ -72,6 +72,24 @@ const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
+const RESERVED_HOST_PATH_PLACEHOLDER_KEYS: [&str; 5] = [
+    "output_path",
+    "output_prefix",
+    "input_path",
+    "media_path",
+    "reference_paths",
+];
+
+fn validate_caller_media_job_params(params: &BTreeMap<String, Value>) -> Result<(), DaemonError> {
+    for reserved in RESERVED_HOST_PATH_PLACEHOLDER_KEYS {
+        if params.contains_key(reserved) {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "caller params cannot supply reserved host path placeholder keys (output_path, output_prefix, input_path, media_path, reference_paths)",
+            });
+        }
+    }
+    Ok(())
+}
 
 static TEMP_ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -253,6 +271,7 @@ impl MediaJobManager {
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
+        validate_caller_media_job_params(&req.params)?;
         let params = req.params.clone();
         let (resp, _completion_rx) = self.start_job_internal(
             state,
@@ -263,6 +282,7 @@ impl MediaJobManager {
                 template_params: params.clone(),
                 provenance_params: params,
                 input_media_path,
+                reference_paths: Vec::new(),
                 placement: None,
                 turn_context: None,
             },
@@ -295,8 +315,7 @@ impl MediaJobManager {
             });
         }
 
-        let (template_params, provenance_params) =
-            build_image_gen_param_maps(request, &options.reference_paths);
+        let (template_params, provenance_params) = build_image_gen_param_maps(request);
         let input_media_path = options.reference_paths.first().cloned();
 
         self.start_job_internal(
@@ -308,6 +327,7 @@ impl MediaJobManager {
                 template_params,
                 provenance_params,
                 input_media_path,
+                reference_paths: options.reference_paths,
                 placement: options.placement,
                 turn_context: options.turn_context,
             },
@@ -640,6 +660,7 @@ struct MediaJobExecutionSpec {
     template_params: BTreeMap<String, Value>,
     provenance_params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
+    reference_paths: Vec<PathBuf>,
     placement: Option<ImageGenPlacement>,
     turn_context: Option<TurnSnapshotContext>,
 }
@@ -689,16 +710,7 @@ async fn run_media_job_worker(
     let exec_result = match backend {
         MediaToolBackend::Subprocess(mut cfg) => {
             cfg.max_output_bytes = max_artifact_bytes;
-            execute_subprocess_job(
-                &ctx,
-                &spec.tool.id,
-                &cfg,
-                &spec.template_params,
-                spec.input_media_path.as_deref(),
-                &secret_store,
-                &mut redactions,
-            )
-            .await
+            execute_subprocess_job(&ctx, &spec, &cfg, &secret_store, &mut redactions).await
         }
         MediaToolBackend::HttpAsync(cfg) => {
             execute_http_async_job(
@@ -781,10 +793,8 @@ async fn run_media_job_worker(
 
 async fn execute_subprocess_job(
     ctx: &MediaJobRunContext,
-    tool_id: &str,
+    spec: &MediaJobExecutionSpec,
     cfg: &SubprocessBackendConfig,
-    params: &BTreeMap<String, Value>,
-    input_media_path: Option<&Path>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
@@ -792,6 +802,7 @@ async fn execute_subprocess_job(
         return Ok(ExecutionOutcome::Cancelled);
     }
 
+    let tool_id = spec.tool.id.as_str();
     let ext = cfg.output_extension.as_deref().unwrap_or("bin");
     let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, ext)?;
     let uses_output_file = cfg
@@ -801,8 +812,9 @@ async fn execute_subprocess_job(
 
     let argv = render_general_subprocess_argv(
         &cfg.args_template,
-        params,
-        input_media_path,
+        &spec.template_params,
+        spec.input_media_path.as_deref(),
+        &spec.reference_paths,
         artifact_guard.path(),
     )?;
 
@@ -1291,7 +1303,6 @@ where
 
 fn build_image_gen_param_maps(
     request: &ImageGenRequest,
-    reference_paths: &[PathBuf],
 ) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
     let mut template_params = BTreeMap::new();
     let mut provenance_params = BTreeMap::new();
@@ -1318,12 +1329,6 @@ fn build_image_gen_param_maps(
         provenance_params.insert("seed".to_string(), Value::Number(seed.into()));
     }
     if !request.reference_asset_ids.is_empty() {
-        let joined_paths = reference_paths
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(",");
-        template_params.insert("reference_paths".to_string(), Value::String(joined_paths));
         provenance_params.insert(
             "reference_asset_ids".to_string(),
             Value::Array(
@@ -1919,15 +1924,34 @@ fn standalone_param_placeholder(raw: &str) -> Option<&str> {
     Some(key)
 }
 
+fn push_joined_reference_paths(
+    arg: &mut OsString,
+    reference_paths: &[PathBuf],
+    arg_budget: &mut usize,
+    total_budget: &mut usize,
+) -> Result<(), DaemonError> {
+    for (idx, path) in reference_paths.iter().enumerate() {
+        if idx > 0 {
+            push_bounded_argv_chunk(arg, OsStr::new(","), arg_budget, total_budget)?;
+        }
+        push_bounded_argv_chunk(arg, path.as_os_str(), arg_budget, total_budget)?;
+    }
+    Ok(())
+}
+
 fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
+    reference_paths: &[PathBuf],
     output_path: &Path,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
     if let Some(inp) = input_media_path {
         validate_no_traversal(inp)?;
+    }
+    for ref_path in reference_paths {
+        validate_no_traversal(ref_path)?;
     }
 
     let output_prefix = output_path.with_extension("");
@@ -1938,14 +1962,17 @@ fn render_general_subprocess_argv(
         if entry.starts_with('-')
             && let Some(next_entry) = template.get(idx + 1)
             && let Some(param_name) = standalone_param_placeholder(next_entry)
-            && !matches!(
-                param_name,
-                "output_path" | "output_prefix" | "input_path" | "media_path"
-            )
-            && !params.contains_key(param_name)
         {
-            idx += 2;
-            continue;
+            let omit_optional = if param_name == "reference_paths" {
+                reference_paths.is_empty()
+            } else {
+                !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
+                    && !params.contains_key(param_name)
+            };
+            if omit_optional {
+                idx += 2;
+                continue;
+            }
         }
         idx += 1;
 
@@ -1988,6 +2015,17 @@ fn render_general_subprocess_argv(
                 &mut arg_budget,
                 &mut total_budget,
             )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{reference_paths}" {
+            if reference_paths.is_empty() {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "tool args_template requires {reference_paths} but no reference assets were provided",
+                });
+            }
+            let mut arg = OsString::new();
+            push_joined_reference_paths(&mut arg, reference_paths, &mut arg_budget, &mut total_budget)?;
             rendered.push(arg);
             continue;
         }
@@ -2036,6 +2074,19 @@ fn render_general_subprocess_argv(
                     push_bounded_argv_chunk(
                         &mut arg,
                         inp.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
+                }
+                "reference_paths" => {
+                    if reference_paths.is_empty() {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "tool args_template requires {reference_paths} but no reference assets were provided",
+                        });
+                    }
+                    push_joined_reference_paths(
+                        &mut arg,
+                        reference_paths,
                         &mut arg_budget,
                         &mut total_budget,
                     )?;
@@ -2129,6 +2180,7 @@ fn render_body_template_inner(
         Value::String(s) => {
             // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
             if let Some(param_name) = standalone_param_placeholder(s)
+                && !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&param_name)
                 && let Some(val) = params.get(param_name)
             {
                 account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
@@ -2168,7 +2220,9 @@ fn render_body_template_inner(
                     push_unique_redactions(redactions, secrets);
                     consume_byte_budget(budget, json_escaped_str_len(&resolved), BODY_LIMIT_ERR)?;
                     out.push_str(&resolved);
-                } else if let Some(val) = params.get(key) {
+                } else if !RESERVED_HOST_PATH_PLACEHOLDER_KEYS.contains(&key)
+                    && let Some(val) = params.get(key)
+                {
                     if let Value::String(param_str) = val {
                         consume_byte_budget(
                             budget,
@@ -3528,7 +3582,7 @@ mod tests {
         let empty_params = BTreeMap::new();
         for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
             let tpl = vec![forbidden.to_string()];
-            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path);
+            let err = render_general_subprocess_argv(&tpl, &empty_params, None, &[], out_path);
             assert!(
                 matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
                 "subprocess argv render must reject `{forbidden}`, got {err:?}"
@@ -3539,7 +3593,7 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("p".to_string(), json!("X".repeat(2048)));
         let single_arg_amp = vec!["{p}".repeat(40)];
-        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, out_path);
+        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, &[], out_path);
         assert!(matches!(
             err_arg,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -3550,7 +3604,7 @@ mod tests {
         params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
         let multi_arg_amp = vec!["{chunk}".to_string(); 10];
         let err_total =
-            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, out_path);
+            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, &[], out_path);
         assert!(matches!(
             err_total,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -3845,7 +3899,7 @@ mod tests {
             reference_asset_ids: Vec::new(),
             placement: None,
         };
-        let (min_params, _) = build_image_gen_param_maps(&minimal_req, &[]);
+        let (min_params, _) = build_image_gen_param_maps(&minimal_req);
 
         // 1. BYOK HTTP starter template omits unset optional keys instead of sending `""`.
         let byok = zonda_plugin::starter_image_gen_byok_manifest();
@@ -3872,7 +3926,7 @@ mod tests {
         };
         let out_path = tmp.path().join("out.png");
         let rendered_min_argv =
-            render_general_subprocess_argv(&sub_cfg.args_template, &min_params, None, &out_path)
+            render_general_subprocess_argv(&sub_cfg.args_template, &min_params, None, &[], &out_path)
                 .expect("render minimal local argv");
         let min_strings: Vec<String> = rendered_min_argv
             .into_iter()
@@ -3901,7 +3955,7 @@ mod tests {
             reference_asset_ids: Vec::new(),
             placement: None,
         };
-        let (full_params, _) = build_image_gen_param_maps(&full_req, &[]);
+        let (full_params, _) = build_image_gen_param_maps(&full_req);
         let rendered_full_body = render_body_template(
             &http_cfg.submit.body_template,
             &full_params,
@@ -3922,7 +3976,7 @@ mod tests {
         );
 
         let rendered_full_argv =
-            render_general_subprocess_argv(&sub_cfg.args_template, &full_params, None, &out_path)
+            render_general_subprocess_argv(&sub_cfg.args_template, &full_params, None, &[], &out_path)
                 .expect("render full local argv");
         let full_strings: Vec<String> = rendered_full_argv
             .into_iter()
@@ -4074,6 +4128,104 @@ mod tests {
         assert!(
             !cache_dir.exists(),
             "aborted oversized HTTP download must never create or write temporary files in .zonda/cache/media_jobs"
+        );
+    }
+
+    #[test]
+    fn untrusted_reference_paths_param_is_rejected_and_never_expanded_in_subprocess_argv() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let out_path = tmp.path().join("out.png");
+
+        // 1. Generic start_job caller param validation rejects every reserved host path key.
+        for reserved in RESERVED_HOST_PATH_PLACEHOLDER_KEYS {
+            let mut attacker_params = BTreeMap::new();
+            attacker_params.insert(reserved.to_string(), json!("/etc/passwd"));
+            let err = validate_caller_media_job_params(&attacker_params);
+            assert!(
+                matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+                "caller params containing reserved host path key `{reserved}` must be rejected, got: {err:?}"
+            );
+        }
+
+        // 2. Even if an untrusted `params["reference_paths"]` entry were somehow passed into
+        // `render_general_subprocess_argv`, `{reference_paths}` NEVER reads `params`:
+        // - Optional `--reference-paths {reference_paths}` is omitted when host `reference_paths` is empty.
+        let mut injected_params = BTreeMap::new();
+        injected_params.insert("prompt".to_string(), json!("safe prompt"));
+        injected_params.insert("reference_paths".to_string(), json!("/etc/passwd,/root/.ssh/id_rsa"));
+
+        let opt_template = vec![
+            "--prompt".to_string(),
+            "{prompt}".to_string(),
+            "--reference-paths".to_string(),
+            "{reference_paths}".to_string(),
+            "--out".to_string(),
+            "{output_path}".to_string(),
+        ];
+        let rendered_empty_refs = render_general_subprocess_argv(
+            &opt_template,
+            &injected_params,
+            None,
+            &[],
+            &out_path,
+        )
+        .expect("optional flag with empty host reference_paths must omit flag cleanly");
+        let rendered_strings: Vec<String> = rendered_empty_refs
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered_strings,
+            vec![
+                "--prompt".to_string(),
+                "safe prompt".to_string(),
+                "--out".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ],
+            "untrusted params[reference_paths] must never leak into rendered argv"
+        );
+
+        // - Inline `refs={reference_paths}` with empty host `reference_paths` fails closed
+        //   instead of expanding attacker `params["reference_paths"]`.
+        let inline_template = vec!["refs={reference_paths}".to_string()];
+        let inline_err = render_general_subprocess_argv(
+            &inline_template,
+            &injected_params,
+            None,
+            &[],
+            &out_path,
+        );
+        assert!(
+            matches!(inline_err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+            "inline {{reference_paths}} with empty host slice must fail closed, got: {inline_err:?}"
+        );
+
+        // 3. When host-validated `reference_paths` are supplied, ONLY those paths are expanded.
+        let ref_a = tmp.path().join("ref_a.png");
+        let ref_b = tmp.path().join("ref_b.png");
+        let rendered_with_refs = render_general_subprocess_argv(
+            &opt_template,
+            &injected_params,
+            None,
+            &[ref_a.clone(), ref_b.clone()],
+            &out_path,
+        )
+        .expect("host-validated reference_paths must render cleanly");
+        let with_refs_strings: Vec<String> = rendered_with_refs
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let expected_joined = format!("{},{}", ref_a.display(), ref_b.display());
+        assert_eq!(
+            with_refs_strings,
+            vec![
+                "--prompt".to_string(),
+                "safe prompt".to_string(),
+                "--reference-paths".to_string(),
+                expected_joined,
+                "--out".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ]
         );
     }
 }

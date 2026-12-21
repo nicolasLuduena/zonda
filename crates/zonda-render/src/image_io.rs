@@ -194,6 +194,22 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     decode_image_bytes_bounded(bytes)
 }
 
+/// Maximum uncompressed RGBA8 byte allocation permitted when decoding an image (256 MiB / 64M pixels).
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+fn validate_decoded_rgba_dimensions(width: u32, height: u32) -> Result<(), RenderError> {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+    let rgba_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if rgba_bytes > MAX_IMAGE_DECODE_ALLOC_BYTES {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+    Ok(())
+}
+
 fn bounded_image_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, RenderError> {
     if (bytes.len() as u64) > MAX_COPY_IMPORT_BYTES {
         return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
@@ -210,7 +226,7 @@ fn bounded_image_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, Rend
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_CANVAS_DIMENSION);
     limits.max_image_height = Some(MAX_CANVAS_DIMENSION);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
     reader.limits(limits);
     Ok(reader)
 }
@@ -244,9 +260,7 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
     })?;
     let width = decoded.width();
     let height = decoded.height();
-    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
-        return Err(RenderError::InvalidDimensions { width, height });
-    }
+    validate_decoded_rgba_dimensions(width, height)?;
     Ok((width, height, canonical_ext))
 }
 
@@ -297,6 +311,7 @@ fn decode_image_bytes_bounded(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderErr
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
         message: err.to_string(),
     })?;
+    validate_decoded_rgba_dimensions(decoded.width(), decoded.height())?;
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     RgbaImageBuffer::new(width, height, rgba.into_raw())

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -395,6 +395,7 @@ pub(crate) struct ShellState {
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
     pub(crate) image_gen_drawer: ImageGenDrawerState,
+    pub(crate) media_tools_pending_projects: VecDeque<Option<PathBuf>>,
     pub(crate) image_gen_prompt_edit: TextEdit,
     pub(crate) image_gen_negative_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
@@ -650,6 +651,7 @@ impl ShellState {
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
             image_gen_drawer: ImageGenDrawerState::new(),
+            media_tools_pending_projects: VecDeque::new(),
             image_gen_prompt_edit: TextEdit::default(),
             image_gen_negative_edit: TextEdit::default(),
             media_jobs: MediaJobsState::new(),
@@ -937,6 +939,9 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.image_gen_drawer.clear_for_project_switch();
+                    self.image_gen_prompt_edit = TextEdit::default();
+                    self.image_gen_negative_edit = TextEdit::default();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -976,13 +981,14 @@ impl ShellState {
                     self.time_travel.set_snapshots(snaps);
                 }
                 if new_dir.is_some() {
-                    self.bridge.send_async(BridgeCommand::ListMediaTools);
+                    self.request_media_tools_refresh();
                 }
             }
             BridgeEvent::Disconnected { reason } => {
                 self.image_gen_drawer.clear_for_project_switch();
                 self.image_gen_prompt_edit = TextEdit::default();
                 self.image_gen_negative_edit = TextEdit::default();
+                self.media_tools_pending_projects.clear();
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 self.chat_pending_attachments.clear();
@@ -1070,7 +1076,7 @@ impl ShellState {
                     if self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
                     {
-                        self.bridge.send_async(BridgeCommand::ListMediaTools);
+                        self.request_media_tools_refresh();
                     }
                     if self.providers_drawer.is_open()
                         && self.active_mirror.is_some()
@@ -1184,7 +1190,7 @@ impl ShellState {
                 }
                 self.error_banner = None;
                 if matches!(self.status, DaemonStatus::Connected { .. }) {
-                    self.bridge.send_async(BridgeCommand::ListMediaTools);
+                    self.request_media_tools_refresh();
                 }
             }
             BridgeEvent::SkillsLoaded {
@@ -1493,9 +1499,19 @@ impl ShellState {
                 return;
             }
             BridgeEvent::MediaToolsLoaded { tools } => {
-                self.image_gen_drawer.set_tools(tools);
-                if self.palette.is_open() {
-                    self.refresh_palette_items();
+                let current_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let is_stale = self
+                    .media_tools_pending_projects
+                    .pop_front()
+                    .is_some_and(|expected_dir| expected_dir != current_dir);
+                if !is_stale {
+                    self.image_gen_drawer.set_tools(tools);
+                    if self.palette.is_open() {
+                        self.refresh_palette_items();
+                    }
                 }
                 return;
             }
@@ -1506,10 +1522,10 @@ impl ShellState {
                     .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
                 {
                     self.media_jobs.upsert_job(job);
+                    self.image_gen_drawer.set_error_message(None);
+                    let notice = self.catalog.lookup("image-gen-started-notice");
+                    self.image_gen_drawer.set_status_message(Some(notice));
                 }
-                self.image_gen_drawer.set_error_message(None);
-                let notice = self.catalog.lookup("image-gen-started-notice");
-                self.image_gen_drawer.set_status_message(Some(notice));
                 return;
             }
             BridgeEvent::ChatStateLoaded {
@@ -3581,6 +3597,15 @@ impl ShellState {
             .send_async(BridgeCommand::CancelMediaJob { job_id });
     }
 
+    fn request_media_tools_refresh(&mut self) {
+        let project_dir = self
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
+        self.media_tools_pending_projects.push_back(project_dir);
+        self.bridge.send_async(BridgeCommand::ListMediaTools);
+    }
+
     pub(crate) fn open_image_gen_drawer(&mut self) {
         if self.palette.is_open() {
             self.close_palette();
@@ -3598,7 +3623,7 @@ impl ShellState {
         self.image_gen_drawer.set_error_message(None);
         self.image_gen_drawer.open();
         if matches!(self.status, DaemonStatus::Connected { .. }) {
-            self.bridge.send_async(BridgeCommand::ListMediaTools);
+            self.request_media_tools_refresh();
         }
     }
 
@@ -10082,5 +10107,78 @@ mod tests {
         assert!(state.image_gen_negative_edit.text.is_empty());
         assert_eq!(state.image_gen_drawer.status_message(), None);
         assert_eq!(state.image_gen_drawer.error_message(), None);
+
+        // 3. Stale `ImageGenStarted` and stale `MediaToolsLoaded` for a previous project must be ignored.
+        let mirror_b = build_test_mirror(2, "Beta", "Script", false);
+        let beta_dir = mirror_b.project_dir().to_path_buf();
+        let (mut state2, _rec2) = build_test_shell("en", mirror_b);
+        state2.open_image_gen_drawer();
+        state2.image_gen_prompt_edit.text = "alpha draft".to_string();
+        state2.image_gen_negative_edit.text = "alpha neg".to_string();
+
+        // Simulate a pending ListMediaTools issued while project Alpha was active (replacing the
+        // refresh queued by open_image_gen_drawer above).
+        state2.media_tools_pending_projects.clear();
+        state2
+            .media_tools_pending_projects
+            .push_back(Some(PathBuf::from("/tmp/old-project-alpha")));
+        state2.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "stale.alpha.tool".to_string(),
+                name: "Stale Alpha Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert!(
+            !state2.image_gen_drawer.has_configured_tools(),
+            "stale MediaToolsLoaded for an older project must not overwrite active project tools"
+        );
+
+        // Matching project MediaToolsLoaded applies cleanly.
+        state2
+            .media_tools_pending_projects
+            .push_back(Some(beta_dir.clone()));
+        state2.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "beta.tool".to_string(),
+                name: "Beta Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert_eq!(state2.image_gen_drawer.selected_tool_id(), Some("beta.tool"));
+
+        // Stale ImageGenStarted for an older project must neither record the job nor show a banner.
+        state2.apply_bridge_event(BridgeEvent::ImageGenStarted {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "media-job-stale".to_string(),
+                project_dir: "/tmp/old-project-alpha".to_string(),
+                tool_id: "stale.alpha.tool".to_string(),
+                tool_kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Queued,
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:00Z".to_string(),
+            },
+        });
+        assert_eq!(state2.image_gen_drawer.status_message(), None);
+
+        // Connected event switching to a different project clears Generate Image drawer & edits.
+        state2.apply_bridge_event(BridgeEvent::Connected {
+            pid: 1,
+            port: 0,
+            ws_live: true,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(!state2.image_gen_drawer.has_configured_tools());
+        assert!(state2.image_gen_prompt_edit.text.is_empty());
+        assert!(state2.image_gen_negative_edit.text.is_empty());
     }
 }
