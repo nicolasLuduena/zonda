@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
     ColorRgba, EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer,
-    EvaluatedScene, EvaluatedShaderPass, EvaluatedTextLayer, EvaluatedTransitionInput,
-    EvaluatedVideoLayer, EvaluatedVisualSource, MAX_CANVAS_DIMENSION, SHADER_EFFECT_UNIFORM_BYTES,
-    ShaderKind, Transform2D, resolve_project_asset_path,
+    EvaluatedScene, EvaluatedShaderPass, EvaluatedShapeLayer, EvaluatedTextLayer,
+    EvaluatedTransitionInput, EvaluatedVideoLayer, EvaluatedVisualSource, MAX_CANVAS_DIMENSION,
+    SHADER_EFFECT_UNIFORM_BYTES, ShaderKind, ShapeFill, ShapeGeometry, Transform2D,
+    resolve_project_asset_path,
 };
 
 use crate::error::RenderError;
@@ -24,6 +25,31 @@ use crate::wgsl_runtime::{
 const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
 const EFFECT_VS_SHADER_SOURCE: &str = include_str!("effect_vs.wgsl");
+const SHAPE_SHADER_SOURCE: &str = include_str!("shape.wgsl");
+
+/// Returns the built-in analytic SDF WGSL shader source used to render geometric Shape layers.
+pub fn shape_wgsl_source() -> &'static str {
+    SHAPE_SHADER_SOURCE
+}
+
+/// Parses and validates the built-in analytic SDF Shape WGSL shader via `naga`.
+pub fn validate_shape_wgsl() -> Result<(), RenderError> {
+    let module = naga::front::wgsl::parse_str(SHAPE_SHADER_SOURCE).map_err(|err| {
+        RenderError::InvalidShaderSyntax {
+            message: err.message().to_string(),
+        }
+    })?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    let _info = validator
+        .validate(&module)
+        .map_err(|err| RenderError::InvalidShaderSyntax {
+            message: err.to_string(),
+        })?;
+    Ok(())
+}
 const TICKS_PER_SECOND_F64: f64 = 705_600_000.0;
 const INITIAL_UNIFORM_SLOTS: u32 = 256;
 const MAX_CACHED_TEXT_TEXTURES: usize = 128;
@@ -248,6 +274,19 @@ struct LayerUniforms {
     flags: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ShapeUniforms {
+    corners: [[f32; 4]; 4],
+    header: [f32; 4],
+    geom: [f32; 4],
+    stroke_color: [f32; 4],
+    stroke_grad: [f32; 4],
+    solid_color: [f32; 4],
+    stop_colors: [[f32; 4]; 16],
+    stop_offsets: [[f32; 4]; 4],
+}
+
 struct CachedTexture {
     width: u32,
     height: u32,
@@ -320,17 +359,21 @@ struct GpuState {
     shader: wgpu::ShaderModule,
     yuv_shader: wgpu::ShaderModule,
     effect_vs_shader: wgpu::ShaderModule,
+    shape_shader: wgpu::ShaderModule,
     uniform_bgl: wgpu::BindGroupLayout,
     texture_bgl: wgpu::BindGroupLayout,
     yuv_bgl: wgpu::BindGroupLayout,
     effect_params_bgl: wgpu::BindGroupLayout,
     transition_texture_bgl: wgpu::BindGroupLayout,
+    shape_uniform_bgl: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     yuv_pipeline_layout: wgpu::PipelineLayout,
     effect_filter_pipeline_layout: wgpu::PipelineLayout,
     effect_transition_pipeline_layout: wgpu::PipelineLayout,
+    shape_pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     yuv_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    shape_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     runtime_modules: HashMap<RuntimeShaderKey, wgpu::ShaderModule>,
     runtime_pipelines: HashMap<RuntimePipelineKey, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
@@ -344,6 +387,11 @@ struct GpuState {
     effect_uniform_stride: u32,
     effect_uniform_capacity: u32,
     next_effect_uniform_slot: u32,
+    shape_uniform_buffer: wgpu::Buffer,
+    shape_uniform_bind_group: wgpu::BindGroup,
+    shape_uniform_stride: u32,
+    shape_uniform_capacity: u32,
+    next_shape_uniform_slot: u32,
     white_texture: wgpu::Texture,
     white_uploaded: bool,
     white_bind_group: wgpu::BindGroup,
@@ -502,6 +550,7 @@ impl SceneRenderer {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.next_uniform_slot = 0;
             gpu.next_effect_uniform_slot = 0;
+            gpu.next_shape_uniform_slot = 0;
         }
     }
 
@@ -798,6 +847,9 @@ impl SceneRenderer {
                 self.prepare_single_image_layer(device, queue, project_dir, img, max_dim)?;
             }
             EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
+            EvaluatedLayer::Shape(shape_layer) => {
+                shape_layer.validate()?;
+            }
             EvaluatedLayer::Text(text) => {
                 self.prepare_single_text_layer(device, queue, max_dim, text, protected_text_keys)?;
             }
@@ -861,6 +913,10 @@ impl SceneRenderer {
             }
             EvaluatedVisualSource::Caption(caption) => {
                 self.prepare_single_caption_layer(device, queue, max_dim, caption, protected_text_keys)
+            }
+            EvaluatedVisualSource::Shape(shape_layer) => {
+                shape_layer.validate()?;
+                Ok(())
             }
         }
     }
@@ -946,18 +1002,40 @@ impl SceneRenderer {
                 | EvaluatedLayer::Video(_)
                 | EvaluatedLayer::Text(_)
                 | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Shape(_)
                 | EvaluatedLayer::Audio(_) => {}
             }
         }
 
+        let shape_prepass_slots = u32::try_from(
+            frame
+                .layers
+                .iter()
+                .filter(|l| match l {
+                    EvaluatedLayer::Filtered(f) => {
+                        matches!(f.source, EvaluatedVisualSource::Shape(_))
+                    }
+                    EvaluatedLayer::Transition(tr) => {
+                        matches!(tr.from.source, EvaluatedVisualSource::Shape(_))
+                            || matches!(tr.to.source, EvaluatedVisualSource::Shape(_))
+                    }
+                    _ => false,
+                })
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         let req_v = gpu
             .next_uniform_slot
             .saturating_add(prepass_vertex_slots);
         let req_e = gpu
             .next_effect_uniform_slot
             .saturating_add(prepass_effect_slots);
+        let req_s = gpu
+            .next_shape_uniform_slot
+            .saturating_add(shape_prepass_slots.saturating_mul(2));
         gpu.ensure_uniform_slots(device, req_v)?;
         gpu.ensure_effect_uniform_slots(device, req_e)?;
+        gpu.ensure_shape_uniform_slots(device, req_s)?;
 
         // Phase 1: Validate every runtime shader pass across the entire frame up front so we
         // reserve cache capacity ONCE without ever evicting modules/pipelines mid-frame.
@@ -1040,6 +1118,7 @@ impl SceneRenderer {
                 | EvaluatedLayer::Video(_)
                 | EvaluatedLayer::Text(_)
                 | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Shape(_)
                 | EvaluatedLayer::Audio(_) => {}
             }
         }
@@ -1257,6 +1336,7 @@ impl SceneRenderer {
                 | EvaluatedLayer::Video(_)
                 | EvaluatedLayer::Text(_)
                 | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Shape(_)
                 | EvaluatedLayer::Audio(_) => {}
             }
         }
@@ -1367,6 +1447,7 @@ impl SceneRenderer {
                 }
                 EvaluatedLayer::Image(_)
                 | EvaluatedLayer::Video(_)
+                | EvaluatedLayer::Shape(_)
                 | EvaluatedLayer::Audio(_) => {}
                 EvaluatedLayer::Filtered(filtered) => match &filtered.source {
                     EvaluatedVisualSource::Text(text_layer) => {
@@ -1387,7 +1468,9 @@ impl SceneRenderer {
                             &scene_text_keys,
                         )?;
                     }
-                    EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                    EvaluatedVisualSource::Image(_)
+                    | EvaluatedVisualSource::Video(_)
+                    | EvaluatedVisualSource::Shape(_) => {}
                 },
                 EvaluatedLayer::Transition(tr) => {
                     for src in [&tr.from.source, &tr.to.source] {
@@ -1410,7 +1493,9 @@ impl SceneRenderer {
                                     &scene_text_keys,
                                 )?;
                             }
-                            EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                            EvaluatedVisualSource::Image(_)
+                            | EvaluatedVisualSource::Video(_)
+                            | EvaluatedVisualSource::Shape(_) => {}
                         }
                     }
                 }
@@ -1770,10 +1855,28 @@ impl SceneRenderer {
             })?;
         gpu.ensure_effect_uniform_slots(device, required_effect_slots)?;
 
+        let shape_draws_needed = u32::try_from(
+            frame
+                .layers
+                .iter()
+                .filter(|l| matches!(l, EvaluatedLayer::Shape(_)))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let required_shape_slots = gpu
+            .next_shape_uniform_slot
+            .checked_add(shape_draws_needed)
+            .ok_or(RenderError::InvalidDimensions {
+                width: frame.canvas_width,
+                height: frame.canvas_height,
+            })?;
+        gpu.ensure_shape_uniform_slots(device, required_shape_slots)?;
+
         gpu.ensure_rgba_pipeline(device, params.format);
-        // Pre-warm the planar YUV420P pipeline alongside RGBA on initial render so mid-session
-        // Static -> Timed composition switches never stall a 120Hz frame on shader compilation.
+        // Pre-warm the planar YUV420P and analytic SDF Shape pipelines alongside RGBA on initial
+        // render so mid-session switches never stall a 120Hz frame on shader compilation.
         gpu.ensure_yuv_pipeline(device, params.format);
+        gpu.ensure_shape_pipeline(device, params.format);
 
         // Ensure runtime `.wgsl` pipelines for `params.format` are reserved & cached up front
         // without evicting any pipeline needed by the current frame.
@@ -1810,6 +1913,7 @@ impl SceneRenderer {
                 | EvaluatedLayer::Video(_)
                 | EvaluatedLayer::Text(_)
                 | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Shape(_)
                 | EvaluatedLayer::Audio(_) => {}
             }
         }
@@ -2069,6 +2173,22 @@ impl SceneRenderer {
                     pass.set_bind_group(1, &cached.bind_group, &[]);
                     pass.draw(0..6, 0..1);
                 }
+                EvaluatedLayer::Shape(shape_layer) => {
+                    let shape_uniform = build_shape_uniforms(
+                        shape_layer,
+                        frame.canvas_width,
+                        frame.canvas_height,
+                        params,
+                        slot_opacity,
+                        srgb_flag,
+                    )?;
+                    let offset = gpu.write_shape_uniform_slot(queue, &shape_uniform);
+                    if let Some(shape_pipeline) = gpu.shape_pipelines.get(&params.format) {
+                        pass.set_pipeline(shape_pipeline);
+                    }
+                    pass.set_bind_group(0, &gpu.shape_uniform_bind_group, &[offset]);
+                    pass.draw(0..6, 0..1);
+                }
                 EvaluatedLayer::Filtered(_) => {
                     let (
                         final_shader_hash,
@@ -2288,6 +2408,10 @@ impl GpuState {
             label: Some("zonda-render runtime effect vertex shader"),
             source: wgpu::ShaderSource::Wgsl(EFFECT_VS_SHADER_SOURCE.into()),
         });
+        let shape_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zonda-render analytic sdf shape shader"),
+            source: wgpu::ShaderSource::Wgsl(SHAPE_SHADER_SOURCE.into()),
+        });
 
         let uniform_min_size = wgpu::BufferSize::new(std::mem::size_of::<LayerUniforms>() as u64);
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2415,6 +2539,21 @@ impl GpuState {
                 ],
             });
 
+        let shape_min_size = wgpu::BufferSize::new(std::mem::size_of::<ShapeUniforms>() as u64);
+        let shape_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zonda-render shape uniform bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: shape_min_size,
+                },
+                count: None,
+            }],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zonda-render pipeline layout"),
             bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
@@ -2445,6 +2584,12 @@ impl GpuState {
                 ],
                 immediate_size: 0,
             });
+        let shape_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("zonda-render analytic sdf shape pipeline layout"),
+                bind_group_layouts: &[Some(&shape_uniform_bgl)],
+                immediate_size: 0,
+            });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("zonda-render linear clamp sampler"),
@@ -2466,6 +2611,14 @@ impl GpuState {
             device,
             &effect_params_bgl,
             effect_uniform_stride,
+            INITIAL_UNIFORM_SLOTS,
+        );
+        let shape_uniform_stride =
+            align_up_u32(std::mem::size_of::<ShapeUniforms>() as u32, alignment);
+        let (shape_uniform_buffer, shape_uniform_bind_group) = create_shape_uniform_buffer(
+            device,
+            &shape_uniform_bgl,
+            shape_uniform_stride,
             INITIAL_UNIFORM_SLOTS,
         );
 
@@ -2503,17 +2656,21 @@ impl GpuState {
             shader,
             yuv_shader,
             effect_vs_shader,
+            shape_shader,
             uniform_bgl,
             texture_bgl,
             yuv_bgl,
             effect_params_bgl,
             transition_texture_bgl,
+            shape_uniform_bgl,
             pipeline_layout,
             yuv_pipeline_layout,
             effect_filter_pipeline_layout,
             effect_transition_pipeline_layout,
+            shape_pipeline_layout,
             pipelines: HashMap::new(),
             yuv_pipelines: HashMap::new(),
+            shape_pipelines: HashMap::new(),
             runtime_modules: HashMap::new(),
             runtime_pipelines: HashMap::new(),
             sampler,
@@ -2527,6 +2684,11 @@ impl GpuState {
             effect_uniform_stride,
             effect_uniform_capacity: INITIAL_UNIFORM_SLOTS,
             next_effect_uniform_slot: 0,
+            shape_uniform_buffer,
+            shape_uniform_bind_group,
+            shape_uniform_stride,
+            shape_uniform_capacity: INITIAL_UNIFORM_SLOTS,
+            next_shape_uniform_slot: 0,
             white_texture,
             white_uploaded: false,
             white_bind_group,
@@ -2633,6 +2795,55 @@ impl GpuState {
         let offset = slot.saturating_mul(self.effect_uniform_stride);
         queue.write_buffer(
             &self.effect_uniform_buffer,
+            u64::from(offset),
+            bytemuck::bytes_of(uniforms),
+        );
+        offset
+    }
+
+    fn ensure_shape_uniform_slots(
+        &mut self,
+        device: &wgpu::Device,
+        required_slots: u32,
+    ) -> Result<(), RenderError> {
+        if required_slots <= self.shape_uniform_capacity {
+            return Ok(());
+        }
+        let mut new_cap = self.shape_uniform_capacity.max(1);
+        while new_cap < required_slots {
+            new_cap = new_cap.checked_mul(2).unwrap_or(required_slots);
+        }
+        let total_size = u64::from(self.shape_uniform_stride)
+            .checked_mul(u64::from(new_cap))
+            .ok_or(RenderError::InvalidBufferLength {
+                expected: usize::MAX,
+                actual: 0,
+            })?;
+        if total_size > device.limits().max_buffer_size {
+            return Err(RenderError::InvalidBufferLength {
+                expected: device.limits().max_buffer_size as usize,
+                actual: total_size as usize,
+            });
+        }
+        let (buffer, bind_group) = create_shape_uniform_buffer(
+            device,
+            &self.shape_uniform_bgl,
+            self.shape_uniform_stride,
+            new_cap,
+        );
+        self.shape_uniform_buffer = buffer;
+        self.shape_uniform_bind_group = bind_group;
+        self.shape_uniform_capacity = new_cap;
+        self.next_shape_uniform_slot = 0;
+        Ok(())
+    }
+
+    fn write_shape_uniform_slot(&mut self, queue: &wgpu::Queue, uniforms: &ShapeUniforms) -> u32 {
+        let slot = self.next_shape_uniform_slot;
+        self.next_shape_uniform_slot = self.next_shape_uniform_slot.saturating_add(1);
+        let offset = slot.saturating_mul(self.shape_uniform_stride);
+        queue.write_buffer(
+            &self.shape_uniform_buffer,
             u64::from(offset),
             bytemuck::bytes_of(uniforms),
         );
@@ -2772,6 +2983,46 @@ impl GpuState {
 
     fn ensure_rgba_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         let _ = self.pipeline_for_format(device, format);
+    }
+
+    fn ensure_shape_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let shader = &self.shape_shader;
+        let layout = &self.shape_pipeline_layout;
+        let _ = self.shape_pipelines.entry(format).or_insert_with(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("zonda-render analytic sdf shape pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
     }
 
     fn ensure_yuv_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -3294,6 +3545,72 @@ fn render_source_tight_to_rgba8(
                 caption.opacity,
             )))
         }
+        EvaluatedVisualSource::Shape(shape_layer) => {
+            shape_layer.validate()?;
+            let (bbox_w, bbox_h) = shape_tight_bbox_size(shape_layer);
+            let w = (bbox_w.ceil().max(1.0) as u32).min(max_dim);
+            let h = (bbox_h.ceil().max(1.0) as u32).min(max_dim);
+            if w == 0 || h == 0 || w > max_dim || h > max_dim {
+                return Err(RenderError::InvalidDimensions { width: w, height: h });
+            }
+            gpu.ensure_shape_pipeline(device, target_fmt);
+            let (tex, view, bg) = create_intermediate_rgba8_target(
+                device,
+                &gpu.texture_bgl,
+                &gpu.sampler,
+                "zonda-render filtered shape intermediate",
+                w,
+                h,
+            );
+            let centered_shape = EvaluatedShapeLayer {
+                layer_id: shape_layer.layer_id.clone(),
+                shape: shape_layer.shape.clone(),
+                transform: Transform2D {
+                    x: (w as f32) * 0.5,
+                    y: (h as f32) * 0.5,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            };
+            let tight_params = ViewportDrawParams::full_target(w, h, target_fmt, true);
+            let shape_uniform =
+                build_shape_uniforms(&centered_shape, w, h, &tight_params, 1.0, 1.0)?;
+            let offset = gpu.write_shape_uniform_slot(queue, &shape_uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render filtered shape prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.shape_pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                pass.set_bind_group(0, &gpu.shape_uniform_bind_group, &[offset]);
+                pass.draw(0..6, 0..1);
+            }
+            Ok(Some((
+                tex,
+                bg,
+                w,
+                h,
+                None,
+                shape_layer.transform,
+                shape_layer.opacity,
+            )))
+        }
     }
 }
 
@@ -3519,6 +3836,36 @@ fn render_transition_input_to_canvas_rgba8(
                 pass.draw(0..6, 0..1);
             }
         }
+        EvaluatedVisualSource::Shape(shape_layer) => {
+            shape_layer.validate()?;
+            gpu.ensure_shape_pipeline(device, target_fmt);
+            let shape_uniform =
+                build_shape_uniforms(shape_layer, cw, ch, &canvas_params, 1.0, 1.0)?;
+            let offset = gpu.write_shape_uniform_slot(queue, &shape_uniform);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zonda-render transition shape input prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(pipeline) = gpu.shape_pipelines.get(&target_fmt) {
+                    pass.set_pipeline(pipeline);
+                }
+                pass.set_bind_group(0, &gpu.shape_uniform_bind_group, &[offset]);
+                pass.draw(0..6, 0..1);
+            }
+        }
         EvaluatedVisualSource::Text(_) | EvaluatedVisualSource::Caption(_) => {
             let _ = max_dim;
             let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3588,6 +3935,184 @@ fn create_uniform_buffer(
     (buffer, bind_group)
 }
 
+fn create_shape_uniform_buffer(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    stride: u32,
+    slots: u32,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let total_size = u64::from(stride).saturating_mul(u64::from(slots));
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("zonda-render shape uniform buffer"),
+        size: total_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zonda-render shape uniform bind group"),
+        layout: bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<ShapeUniforms>() as u64),
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+fn shape_tight_bbox_size(shape_layer: &EvaluatedShapeLayer) -> (f32, f32) {
+    let stroke_pad = shape_layer.shape.stroke.as_ref().map_or(0.0, |s| s.width);
+    let aa_pad = 6.0;
+    match &shape_layer.shape.geometry {
+        ShapeGeometry::Rect {
+            width,
+            height,
+            corner_radius: _,
+        }
+        | ShapeGeometry::Ellipse { width, height } => {
+            (*width + stroke_pad + aa_pad, *height + stroke_pad + aa_pad)
+        }
+        ShapeGeometry::Line { x2, y2 } => {
+            (x2.abs() + stroke_pad + aa_pad, y2.abs() + stroke_pad + aa_pad)
+        }
+    }
+}
+
+fn build_shape_uniforms(
+    shape_layer: &EvaluatedShapeLayer,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: &ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+) -> Result<ShapeUniforms, RenderError> {
+    shape_layer.validate()?;
+    let (shape_kind, geom_x, geom_y, corner_radius, bbox_half_w, bbox_half_h) =
+        match shape_layer.shape.geometry {
+            ShapeGeometry::Rect {
+                width,
+                height,
+                corner_radius,
+            } => (
+                0.0_f32,
+                width * 0.5,
+                height * 0.5,
+                corner_radius,
+                width * 0.5,
+                height * 0.5,
+            ),
+            ShapeGeometry::Ellipse { width, height } => (
+                1.0_f32,
+                width * 0.5,
+                height * 0.5,
+                0.0_f32,
+                width * 0.5,
+                height * 0.5,
+            ),
+            ShapeGeometry::Line { x2, y2 } => (
+                2.0_f32,
+                x2 * 0.5,
+                y2 * 0.5,
+                0.0_f32,
+                (x2 * 0.5).abs(),
+                (y2 * 0.5).abs(),
+            ),
+        };
+
+    let (stroke_color, stroke_width) = match &shape_layer.shape.stroke {
+        Some(s) => (color_to_array(s.color), s.width),
+        None => ([0.0, 0.0, 0.0, 0.0], 0.0_f32),
+    };
+
+    let mut fill_kind = 0.0_f32;
+    let mut stop_count = 0.0_f32;
+    let mut solid_color = [0.0_f32; 4];
+    let mut stop_colors = [[0.0_f32; 4]; 16];
+    let mut stop_offsets = [[0.0_f32; 4]; 4];
+    let mut grad_dir_x = 1.0_f32;
+    let mut grad_dir_y = 0.0_f32;
+    let mut grad_half_extent = bbox_half_w.max(1e-4);
+
+    match &shape_layer.shape.fill {
+        ShapeFill::None => {}
+        ShapeFill::Solid(c) => {
+            fill_kind = 1.0;
+            solid_color = color_to_array(*c);
+        }
+        ShapeFill::LinearGradient { angle_deg, stops } => {
+            fill_kind = 2.0;
+            stop_count = stops.len() as f32;
+            let (sin_a, cos_a) = exact_sin_cos_deg(f64::from(*angle_deg));
+            grad_dir_x = cos_a as f32;
+            grad_dir_y = sin_a as f32;
+            grad_half_extent =
+                (bbox_half_w * grad_dir_x.abs() + bbox_half_h * grad_dir_y.abs()).max(1e-4);
+            for (idx, stop) in stops.iter().enumerate() {
+                if let Some(dst_col) = stop_colors.get_mut(idx) {
+                    *dst_col = color_to_array(stop.color);
+                }
+                if let Some(vec_slot) = stop_offsets.get_mut(idx / 4)
+                    && let Some(lane) = vec_slot.get_mut(idx % 4)
+                {
+                    *lane = stop.offset;
+                }
+            }
+        }
+    }
+
+    let Transform2D {
+        x,
+        y,
+        scale_x,
+        scale_y,
+        rotation_deg,
+    } = shape_layer.transform;
+
+    let stroke_half = stroke_width * 0.5;
+    let pad_x = (3.0 / scale_x.abs().max(0.05)).clamp(3.0, 64.0);
+    let pad_y = (3.0 / scale_y.abs().max(0.05)).clamp(3.0, 64.0);
+    let quad_half_w = f64::from(bbox_half_w + stroke_half + pad_x);
+    let quad_half_h = f64::from(bbox_half_h + stroke_half + pad_y);
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
+    let cx = f64::from(x);
+    let cy = f64::from(y);
+    let sx = f64::from(scale_x);
+    let sy = f64::from(scale_y);
+
+    let corner_locals = [
+        (-quad_half_w, -quad_half_h),
+        (quad_half_w, -quad_half_h),
+        (-quad_half_w, quad_half_h),
+        (quad_half_w, quad_half_h),
+    ];
+
+    let mut corners = [[0.0_f32; 4]; 4];
+    for (dst, (lx, ly)) in corners.iter_mut().zip(corner_locals) {
+        let scaled_x = lx * sx;
+        let scaled_y = ly * sy;
+        let rx = scaled_x * cos_t - scaled_y * sin_t;
+        let ry = scaled_x * sin_t + scaled_y * cos_t;
+        let ndc = canvas_point_to_ndc(cx + rx, cy + ry, canvas_width, canvas_height, params);
+        *dst = [ndc[0], ndc[1], lx as f32, ly as f32];
+    }
+
+    let effective_opacity = (shape_layer.opacity * slot_opacity).clamp(0.0, 1.0);
+    Ok(ShapeUniforms {
+        corners,
+        header: [shape_kind, fill_kind, stop_count, srgb_flag],
+        geom: [geom_x, geom_y, corner_radius, effective_opacity],
+        stroke_color,
+        stroke_grad: [stroke_width, grad_dir_x, grad_dir_y, grad_half_extent],
+        solid_color,
+        stop_colors,
+        stop_offsets,
+    })
+}
+
 fn evict_unprotected_text_cache(gpu: &mut GpuState, protected_keys: &HashSet<TextCacheKey>) {
     gpu.text_textures
         .retain(|existing_key, _| protected_keys.contains(existing_key));
@@ -3621,7 +4146,9 @@ fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>,
                 EvaluatedVisualSource::Caption(caption) => {
                     push_key(TextCacheKey::from_caption_layer(caption))?;
                 }
-                EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                EvaluatedVisualSource::Image(_)
+                | EvaluatedVisualSource::Video(_)
+                | EvaluatedVisualSource::Shape(_) => {}
             },
             EvaluatedLayer::Transition(tr) => {
                 for src in [&tr.from.source, &tr.to.source] {
@@ -3632,11 +4159,16 @@ fn collect_text_keys(layers: &[EvaluatedLayer]) -> Result<HashSet<TextCacheKey>,
                         EvaluatedVisualSource::Caption(caption) => {
                             push_key(TextCacheKey::from_caption_layer(caption))?;
                         }
-                        EvaluatedVisualSource::Image(_) | EvaluatedVisualSource::Video(_) => {}
+                        EvaluatedVisualSource::Image(_)
+                        | EvaluatedVisualSource::Video(_)
+                        | EvaluatedVisualSource::Shape(_) => {}
                     }
                 }
             }
-            EvaluatedLayer::Image(_) | EvaluatedLayer::Video(_) | EvaluatedLayer::Audio(_) => {}
+            EvaluatedLayer::Image(_)
+            | EvaluatedLayer::Video(_)
+            | EvaluatedLayer::Shape(_)
+            | EvaluatedLayer::Audio(_) => {}
         }
     }
     Ok(keys)

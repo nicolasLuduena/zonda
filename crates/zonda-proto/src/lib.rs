@@ -31,12 +31,12 @@ pub use bounds::{
 };
 pub use command::{
     Command, MAX_RESTORE_TRANSCRIPT_DOCS, MAX_TRANSCRIPT_CUT_SPANS, RippleDeleteTarget,
-    Transaction, TranscriptCutMode, TranscriptCutSpan,
+    ShapeStrokeUpdate, Transaction, TranscriptCutMode, TranscriptCutSpan, VariableBindingUpdate,
 };
 pub use diff::{
     AudioTrackClipsDelta, AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp,
-    DocumentDiff, IndexedAudioClip, IndexedClip, PageDimensions, TrackClipsDelta,
-    TrackClipsTransition,
+    DocumentDiff, IndexedAudioClip, IndexedClip, PageDimensions, TimedShapeTransition,
+    TrackClipsDelta, TrackClipsTransition, apply_timed_shape_transitions,
 };
 pub use error::ProtoError;
 pub use image_gen::{

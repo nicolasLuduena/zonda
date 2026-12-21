@@ -1021,7 +1021,12 @@ pub(crate) fn resolve_inpaint_target_metadata(
 
         let layer_media_id = match &layer.content {
             LayerKind::Image { media_id } => media_id.clone(),
-            LayerKind::Text { .. } => {
+            LayerKind::Text {
+                text: _,
+                style: _,
+                language: _,
+            }
+            | LayerKind::Shape(_) => {
                 return Err(DaemonError::InvalidMediaToolRequest {
                     reason: "inpaint_edit target layer must be an Image Layer",
                 });

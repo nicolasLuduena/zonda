@@ -252,7 +252,12 @@ impl InpaintMaskOverlayState {
         }
         let media_id = match &layer.content {
             LayerKind::Image { media_id } => media_id.clone(),
-            LayerKind::Text { .. } => return Err(InpaintMaskOverlayError::NotImageLayer),
+            LayerKind::Text {
+                text: _,
+                style: _,
+                language: _,
+            }
+            | LayerKind::Shape(_) => return Err(InpaintMaskOverlayError::NotImageLayer),
         };
 
         self.active = true;

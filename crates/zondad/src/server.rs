@@ -1369,20 +1369,31 @@ async fn handle_transcript_cut(
     // committed response or diff broadcast (and leaves the session eligible for a later reload).
     let _ = session.refresh_hashes();
 
-    let (transcript, removed_ranges) = match diff.ops.first() {
-        Some(DiffOp::TranscriptCutApplied {
-            new_transcript_asset,
-            removed_ranges,
-            ..
-        }) => ((**new_transcript_asset).clone(), removed_ranges.clone()),
-        _ => {
-            return Err(DaemonError::Transport {
-                reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
-                    .to_string(),
-            }
-            .into());
-        }
-    };
+    let (transcript, removed_ranges) = diff
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DiffOp::TranscriptCutApplied {
+                composition_id: _,
+                transcript_id: _,
+                removed_ranges,
+                transcript_removed_ranges: _,
+                old_timeline_duration: _,
+                new_timeline_duration: _,
+                track_deltas: _,
+                audio_track_deltas: _,
+                timed_shape_transitions: _,
+                old_transcript_asset: _,
+                new_transcript_asset,
+                removed_words: _,
+                reverted: _,
+            } => Some(((**new_transcript_asset).clone(), removed_ranges.clone())),
+            _ => None,
+        })
+        .ok_or_else(|| DaemonError::Transport {
+            reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
+                .to_string(),
+        })?;
     let remaining_word_count = transcript.word_count;
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();

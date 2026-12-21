@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zonda_doc::{
-    AudioClip, AudioTrack, Clip, CompositionKind, MAX_STATIC_PAGES, Page, Project, Timeline,
-    TranscriptDocument, sha256_bytes,
+    AudioClip, AudioTrack, Clip, CompositionKind, MAX_STATIC_PAGES,
+    MAX_TIMED_SHAPES_PER_COMPOSITION, Page, Project, Timeline, TranscriptDocument, sha256_bytes,
 };
 use zonda_proto::{
     CompositionDimensions, DiffOp, DocumentDiff, apply_audio_track_clips_delta,
-    apply_track_clips_delta, apply_transcript_words_delta,
+    apply_timed_shape_transitions, apply_track_clips_delta, apply_transcript_words_delta,
 };
 use zonda_time::Ticks;
 
@@ -492,6 +492,7 @@ fn apply_single_op(
                 });
             }
             let _ = project.audio_tracks.remove(composition_id);
+            let _ = project.timed_shapes.remove(composition_id);
             project
                 .variable_bindings
                 .retain(|binding| binding.composition_id != *composition_id);
@@ -943,6 +944,16 @@ fn apply_single_op(
             project
                 .variable_bindings
                 .retain(|binding| binding.variable_id != *variable_id);
+            for shapes in project.timed_shapes.values_mut() {
+                for shape in shapes {
+                    if shape.fill_variable.as_ref() == Some(variable_id) {
+                        shape.fill_variable = None;
+                    }
+                    if shape.stroke_variable.as_ref() == Some(variable_id) {
+                        shape.stroke_variable = None;
+                    }
+                }
+            }
             Ok(())
         }
         DiffOp::VariableUpdated {
@@ -1282,8 +1293,9 @@ fn apply_single_op(
             removed_range: _,
             track_transitions,
             audio_track_transitions,
+            timed_shape_transitions,
         } => {
-            // Pre-validate timeline and audio track targets before mutating the mirror.
+            // Pre-validate timeline, audio track, and timed shape targets before mutating the mirror.
             let mut track_indices = Vec::with_capacity(track_transitions.len());
             {
                 let timeline = find_timeline_mut(project, composition_id)?;
@@ -1348,6 +1360,23 @@ fn apply_single_op(
                 }
             }
 
+            let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+                None
+            } else {
+                Some(
+                    apply_timed_shape_transitions(
+                        project.timed_shapes(composition_id),
+                        timed_shape_transitions,
+                        false,
+                    )
+                    .map_err(|err| DaemonError::MirrorApply {
+                        reason: format!(
+                            "timed shapes diverged in mirror during ripple: {err}"
+                        ),
+                    })?,
+                )
+            };
+
             {
                 let timeline = find_timeline_mut(project, composition_id)?;
                 for (track_idx, transition) in
@@ -1385,6 +1414,16 @@ fn apply_single_op(
                 }
             }
 
+            if let Some(next_shapes) = staged_timed_shapes {
+                if next_shapes.is_empty() {
+                    let _ = project.timed_shapes.remove(composition_id);
+                } else {
+                    project
+                        .timed_shapes
+                        .insert(composition_id.clone(), next_shapes);
+                }
+            }
+
             Ok(())
         }
         DiffOp::TranscriptCutApplied {
@@ -1396,6 +1435,7 @@ fn apply_single_op(
             new_timeline_duration,
             track_deltas,
             audio_track_deltas,
+            timed_shape_transitions,
             old_transcript_asset,
             new_transcript_asset,
             removed_words,
@@ -1539,6 +1579,23 @@ fn apply_single_op(
                 }
             }
 
+            let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+                None
+            } else {
+                Some(
+                    apply_timed_shape_transitions(
+                        project.timed_shapes(composition_id),
+                        timed_shape_transitions,
+                        *reverted,
+                    )
+                    .map_err(|err| DaemonError::MirrorApply {
+                        reason: format!(
+                            "timed shapes diverged in mirror during transcript cut: {err}"
+                        ),
+                    })?,
+                )
+            };
+
             {
                 let timeline = find_timeline_mut(project, composition_id)?;
                 timeline.duration = *new_timeline_duration;
@@ -1570,6 +1627,16 @@ fn apply_single_op(
                         }
                     })?;
                     audio_track.clips = next_clips;
+                }
+            }
+
+            if let Some(next_shapes) = staged_timed_shapes {
+                if next_shapes.is_empty() {
+                    let _ = project.timed_shapes.remove(composition_id);
+                } else {
+                    project
+                        .timed_shapes
+                        .insert(composition_id.clone(), next_shapes);
                 }
             }
 
@@ -2153,6 +2220,112 @@ fn apply_single_op(
                 });
             }
             *deliverable = new_deliverable.clone();
+            Ok(())
+        }
+        DiffOp::TimedShapeAdded {
+            composition_id,
+            index,
+            shape_layer,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline_duration = timed_timeline(project, composition_id)?.duration;
+            let _ = shape_layer
+                .validate(timeline_duration, &project.variables)
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            let existing = project.timed_shapes(composition_id);
+            if existing.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!(
+                        "composition `{composition_id}` exceeds maximum timed shapes ({MAX_TIMED_SHAPES_PER_COMPOSITION})"
+                    ),
+                });
+            }
+            if existing.iter().any(|s| s.id == shape_layer.id) {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!(
+                        "timed shape `{}` already exists in composition `{composition_id}`",
+                        shape_layer.id
+                    ),
+                });
+            }
+            if *index > existing.len() {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("timed shape insert index {index} out of bounds"),
+                });
+            }
+            project
+                .timed_shapes
+                .entry(composition_id.clone())
+                .or_default()
+                .insert(*index, shape_layer.clone());
+            Ok(())
+        }
+        DiffOp::TimedShapeUpdated {
+            composition_id,
+            shape_id,
+            old_shape,
+            new_shape,
+        } => {
+            validate_mirror_op(op)?;
+            let timeline_duration = timed_timeline(project, composition_id)?.duration;
+            let _ = new_shape
+                .validate(timeline_duration, &project.variables)
+                .map_err(|err| DaemonError::MirrorApply {
+                    reason: err.to_string(),
+                })?;
+            let shapes = project.timed_shapes.get_mut(composition_id).ok_or_else(|| {
+                DaemonError::MirrorApply {
+                    reason: format!(
+                        "timed shape `{shape_id}` not found in composition `{composition_id}`"
+                    ),
+                }
+            })?;
+            let target = shapes
+                .iter_mut()
+                .find(|s| s.id == *shape_id)
+                .ok_or_else(|| DaemonError::MirrorApply {
+                    reason: format!(
+                        "timed shape `{shape_id}` not found in composition `{composition_id}`"
+                    ),
+                })?;
+            if target != old_shape {
+                return Err(DaemonError::MirrorApply {
+                    reason: format!("timed shape `{shape_id}` state diverged in mirror"),
+                });
+            }
+            *target = new_shape.clone();
+            Ok(())
+        }
+        DiffOp::TimedShapeRemoved {
+            composition_id,
+            index,
+            shape_layer,
+        } => {
+            validate_mirror_op(op)?;
+            let became_empty = {
+                let shapes = project.timed_shapes.get_mut(composition_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!("timed shapes for composition `{composition_id}` not found"),
+                    }
+                })?;
+                let Some(existing) = shapes.get(*index) else {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("timed shape remove index {index} out of bounds"),
+                    });
+                };
+                if existing != shape_layer {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("timed shape at index {index} diverged in mirror"),
+                    });
+                }
+                let _ = shapes.remove(*index);
+                shapes.is_empty()
+            };
+            if became_empty {
+                let _ = project.timed_shapes.remove(composition_id);
+            }
             Ok(())
         }
     }

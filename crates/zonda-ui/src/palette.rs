@@ -7,6 +7,7 @@ use crate::daemon::{
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::inpaint_mask::PALETTE_CMD_INPAINT_MASK_OVERLAY_ID;
+use crate::layers::QuickShapePreset;
 use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
 use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
 
@@ -44,6 +45,7 @@ pub enum PaletteAction {
     ApplyPlatformPreset { preset_id: String },
     ReloadPlugins,
     ToggleSafeZones,
+    InsertShape { preset: QuickShapePreset },
     OpenProviders,
     OpenImageGen,
     GenerateVideo,
@@ -387,6 +389,56 @@ pub fn build_palette_items_for_workspace(
             enabled: true,
             action: PaletteAction::ToggleSafeZones,
         });
+    }
+
+    // Quick Shape insertion commands when an active Project is open (B1).
+    let has_active_project = active_project_dir.is_some()
+        || registry.is_some_and(|reg| reg.active_project.is_some());
+    if has_active_project {
+        let edit_category = catalog.lookup("cmd-category-edit");
+        for (id, preset, extra_keywords) in [
+            (
+                "shape.insert.rect",
+                QuickShapePreset::Rect,
+                &["rect", "rectangle", "box", "square", "rectangulo", "rectángulo"][..],
+            ),
+            (
+                "shape.insert.rounded_rect",
+                QuickShapePreset::RoundedRect,
+                &["rounded", "card", "rect", "radius", "tarjeta", "redondeado"][..],
+            ),
+            (
+                "shape.insert.ellipse",
+                QuickShapePreset::Ellipse,
+                &["ellipse", "circle", "oval", "badge", "elipse", "circulo", "círculo"][..],
+            ),
+            (
+                "shape.insert.line",
+                QuickShapePreset::Line,
+                &["line", "divider", "rule", "stroke", "linea", "línea"][..],
+            ),
+        ] {
+            if !items.iter().any(|item| item.id == id) {
+                let mut keywords = vec![
+                    "shape".to_string(),
+                    "insert".to_string(),
+                    "add".to_string(),
+                    "forma".to_string(),
+                    "insertar".to_string(),
+                ];
+                keywords.extend(extra_keywords.iter().map(|k| (*k).to_string()));
+                items.push(PaletteItem {
+                    id: id.to_string(),
+                    title: catalog.lookup(preset.title_key()),
+                    category: edit_category.clone(),
+                    subtitle: None,
+                    shortcut: None,
+                    keywords,
+                    enabled: true,
+                    action: PaletteAction::InsertShape { preset },
+                });
+            }
+        }
     }
 
     // Dynamic per-pack Brand Kit and Platform Preset actions follow core commands.

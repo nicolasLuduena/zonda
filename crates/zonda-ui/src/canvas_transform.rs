@@ -651,6 +651,33 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             }
             Some([media.width as f32, media.height as f32])
         }
+        LayerKind::Shape(shape) => match &shape.geometry {
+            zonda_doc::ShapeGeometry::Rect {
+                width,
+                height,
+                corner_radius: _,
+            }
+            | zonda_doc::ShapeGeometry::Ellipse { width, height } => {
+                if width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0 {
+                    Some([*width, *height])
+                } else {
+                    None
+                }
+            }
+            zonda_doc::ShapeGeometry::Line { x2, y2 } => {
+                if !x2.is_finite() || !y2.is_finite() || (*x2 == 0.0 && *y2 == 0.0) {
+                    return None;
+                }
+                let pad = shape
+                    .stroke
+                    .as_ref()
+                    .map(|s| s.width)
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .unwrap_or(8.0)
+                    .max(8.0);
+                Some([x2.abs().max(pad), y2.abs().max(pad)])
+            }
+        },
         LayerKind::Text {
             text,
             language,
@@ -830,6 +857,47 @@ pub fn hit_test_layer_at_canvas_point(
         let lx = dx * cos_t + dy * sin_t;
         let ly = -dx * sin_t + dy * cos_t;
 
+        if let LayerKind::Shape(shape) = &layer.content
+            && let zonda_doc::ShapeGeometry::Line { x2, y2 } = &shape.geometry
+        {
+            // Evaluate local-space point-to-segment distance against the rendered stroke capsule
+            // (matching `shape.wgsl`) plus a 4px canvas-space pick halo for thin lines so
+            // anisotropic scaling never inflates the hit target perpendicular to the segment.
+            let sx = f64::from(scale_x);
+            let sy = f64::from(scale_y);
+            let ux = lx / sx;
+            let uy = ly / sy;
+            let half_x = 0.5 * f64::from(*x2);
+            let half_y = 0.5 * f64::from(*y2);
+            let pax = ux + half_x;
+            let pay = uy + half_y;
+            let bax = f64::from(*x2);
+            let bay = f64::from(*y2);
+            let denom = (bax * bax + bay * bay).max(1e-6);
+            let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+            let local_dist = (pax - bax * h).hypot(pay - bay * h);
+            let stroke_half = shape
+                .stroke
+                .as_ref()
+                .map(|s| 0.5 * f64::from(s.width))
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(0.0);
+            if local_dist <= stroke_half {
+                return Some(layer.id.clone());
+            }
+            let ax = -half_x * sx;
+            let ay = -half_y * sy;
+            let wbax = bax * sx;
+            let wbay = bay * sy;
+            let wdenom = (wbax * wbax + wbay * wbay).max(1e-6);
+            let wh = (((lx - ax) * wbax + (ly - ay) * wbay) / wdenom).clamp(0.0, 1.0);
+            let world_dist = ((lx - ax) - wbax * wh).hypot((ly - ay) - wbay * wh);
+            if world_dist <= 4.0 {
+                return Some(layer.id.clone());
+            }
+            continue;
+        }
+
         if lx.abs() <= half_w && ly.abs() <= half_h {
             return Some(layer.id.clone());
         }
@@ -912,6 +980,9 @@ pub fn apply_preview_transform_to_scene(
             EvaluatedLayer::Text(txt) if txt.layer_id == layer_id => {
                 txt.transform = transform;
             }
+            EvaluatedLayer::Shape(shape) if shape.layer_id == layer_id => {
+                shape.transform = transform;
+            }
             EvaluatedLayer::Filtered(filtered) => match &mut filtered.source {
                 EvaluatedVisualSource::Image(img) if img.layer_id == layer_id => {
                     img.transform = transform;
@@ -919,13 +990,18 @@ pub fn apply_preview_transform_to_scene(
                 EvaluatedVisualSource::Text(txt) if txt.layer_id == layer_id => {
                     txt.transform = transform;
                 }
+                EvaluatedVisualSource::Shape(shape) if shape.layer_id == layer_id => {
+                    shape.transform = transform;
+                }
                 EvaluatedVisualSource::Image(_)
                 | EvaluatedVisualSource::Text(_)
+                | EvaluatedVisualSource::Shape(_)
                 | EvaluatedVisualSource::Video(_)
                 | EvaluatedVisualSource::Caption(_) => {}
             },
             EvaluatedLayer::Image(_)
             | EvaluatedLayer::Text(_)
+            | EvaluatedLayer::Shape(_)
             | EvaluatedLayer::Video(_)
             | EvaluatedLayer::Audio(_)
             | EvaluatedLayer::Caption(_)
@@ -1219,6 +1295,101 @@ mod tests {
         assert!(
             wide_w > narrow_w * 2.0,
             "Parley metrics must measure wide glyphs ({wide_w}) significantly wider than narrow glyphs ({narrow_w}) at equal char count"
+        );
+    }
+
+    #[test]
+    fn diagonal_line_shape_hit_tests_along_segment_and_misses_empty_bbox_corners() {
+        use zonda_doc::{ColorRgba, ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke};
+
+        let project = Project::new("LineHit", "2026-12-20T18:00:00Z").expect("project");
+        let page = Page {
+            id: "page-1".to_string(),
+            name: "Page 1".to_string(),
+            width: 300,
+            height: 300,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![Layer {
+                id: "diag-line".to_string(),
+                name: "Diagonal".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 150.0,
+                    y: 150.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Shape(ShapeLayer {
+                    geometry: ShapeGeometry::Line {
+                        x2: 100.0,
+                        y2: 100.0,
+                    },
+                    fill: ShapeFill::None,
+                    stroke: Some(ShapeStroke {
+                        color: ColorRgba::from_u8(255, 220, 80, 255),
+                        width: 4.0,
+                    }),
+                }),
+            }],
+        };
+
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [150.0, 150.0]).as_deref(),
+            Some("diag-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [180.0, 180.0]).as_deref(),
+            Some("diag-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [190.0, 110.0]),
+            None,
+            "empty corner of diagonal line bounding box must not register a hit"
+        );
+
+        // Anisotropic scale (scale_x = 10.0, scale_y = 1.0) on a horizontal line of stroke 2px:
+        // rendered stroke thickness perpendicular to the line is 2px (half-thickness 1px), so a
+        // point 12px off the line must NOT hit (old scale_max halo would have inflated it to 10px+).
+        let aniso_page = Page {
+            id: "p2".to_string(),
+            name: "Aniso".to_string(),
+            width: 400,
+            height: 400,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![Layer {
+                id: "aniso-line".to_string(),
+                name: "Stretched Line".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 200.0,
+                    y: 200.0,
+                    scale_x: 10.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Shape(ShapeLayer {
+                    geometry: ShapeGeometry::Line { x2: 20.0, y2: 0.0 },
+                    fill: ShapeFill::None,
+                    stroke: Some(ShapeStroke {
+                        color: ColorRgba::from_u8(255, 220, 80, 255),
+                        width: 2.0,
+                    }),
+                }),
+            }],
+        };
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &aniso_page, [200.0, 200.0]).as_deref(),
+            Some("aniso-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &aniso_page, [200.0, 208.0]),
+            None,
+            "anisotropic scale along line axis must not inflate perpendicular hit halo"
         );
     }
 }
