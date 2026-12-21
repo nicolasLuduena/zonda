@@ -28,10 +28,10 @@ use zonda_acp::{
     MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
     MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
-    RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
-    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
-    zonda_mcp_tool_descriptors,
+    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN, OpenProjectHostRequest,
+    RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderFrameTarget,
+    RestoreSnapshotHostRequest, SwitchProjectHostRequest, TranscribeMediaHostRequest,
+    TurnSnapshotContext, VideoGenRequest, zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene, INTERNALS_DIR_NAME,
@@ -54,9 +54,12 @@ use zonda_render::{
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
-use crate::protocol::MediaJobStartRequest;
+use crate::protocol::{MediaJobStartRequest, VideoGenStartRequest};
 use crate::security::RequestAuth;
-use crate::server::{ApiError, AppState, read_bounded_body_json, start_media_job_for_state};
+use crate::server::{
+    ApiError, AppState, read_bounded_body_json, start_media_job_for_state,
+    start_video_gen_for_state,
+};
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
 pub const MCP_ENDPOINT_PATH: &str = "/v1/mcp";
@@ -1006,6 +1009,25 @@ impl AgentHost for DaemonAgentHost {
                 .state
                 .media_jobs
                 .cancel_job(&canonical_dir, job_id, &self.state.ws_tx)
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn video_gen<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: VideoGenRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let req = VideoGenStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                request,
+                config_dir: None,
+            };
+            let resp = start_video_gen_for_state(&self.state, &req, turn_context)
+                .await
                 .map_err(map_daemon_error)?;
             serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
         })
@@ -2328,6 +2350,39 @@ async fn dispatch_mcp_tool_call(
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let job_id = required_str_arg(&args_obj, "job_id")?;
             host.media_job_cancel(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_VIDEO_GEN => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "tool_id",
+                    "prompt",
+                    "reference_image_asset_id",
+                    "end_frame_asset_id",
+                    "aspect_ratio",
+                    "duration_secs",
+                    "seed",
+                    "deliverable_id",
+                    "track_id",
+                    "timeline_start_ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: VideoGenRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid video_gen arguments: {err}"))
+                })?;
+            request
+                .validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.video_gen(&project_dir, request, turn_ctx)
                 .await
                 .map(McpToolPayload::Structured)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))

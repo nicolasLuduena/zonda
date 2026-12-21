@@ -766,3 +766,26 @@ media-job-cancel-button = Cancel Job
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
+
+# AI Video Generation (video_gen) UI
+cmd-category-media = Media
+cmd-media-generate-video-title = Generate Video
+video-gen-trigger-button = Generate Video
+video-gen-drawer-title = Generate Video
+video-gen-drawer-close = Close
+video-gen-prompt-label = Prompt
+video-gen-prompt-placeholder = Describe the video clip you want to generate…
+video-gen-aspect-ratio-label = Aspect ratio
+video-gen-duration-label = Duration (s)
+video-gen-seed-label = Seed
+video-gen-place-on-timeline-label = Place on Timeline
+video-gen-submit-button = Generate Video
+video-gen-jobs-heading = Video generation jobs
+video-gen-jobs-empty = No video generation jobs in this project yet.
+video-gen-err-empty-prompt = Enter a prompt before generating a video.
+video-gen-err-prompt-too-long = Prompt exceeds the 4096-byte maximum length.
+video-gen-err-invalid-aspect-ratio = Aspect ratio must use positive W:H format (for example 16:9).
+video-gen-err-invalid-duration = Duration must be a whole number of seconds between 1 and 60.
+video-gen-err-invalid-seed = Seed must be a non-negative whole number.
+video-gen-err-negative-start-ticks = Timeline start position cannot be negative.
+video-gen-started-notice = Video generation job { $jobId } started.

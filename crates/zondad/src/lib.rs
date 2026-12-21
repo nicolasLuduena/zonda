@@ -74,7 +74,7 @@ pub use protocol::{
     SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse, SnapshotListResponse,
     SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse, TranscriptCutRequest,
     TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse, TxDispatchRequest,
-    TxResponse, WsServerMessage,
+    TxResponse, VideoGenStartRequest, WsServerMessage,
 };
 pub use registry::{ProjectRegistry, REGISTRY_FILE_NAME, REGISTRY_SCHEMA_VERSION, RegistryEntry};
 pub use secrets::{MASKED_SECRET_PREVIEW, SECRETS_FILE_NAME, SecretMetadata, UserSecretStore};

@@ -20,7 +20,10 @@ use zonda_plugin::{
     ResolvedPlatformPreset, ResolvedShaderEffect, ResolvedSkill, ShaderFilterTarget,
     SkillStateScope,
 };
-use zonda_proto::{DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan};
+use zonda_proto::{
+    DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan, VideoGenRequest,
+    VideoGenResult,
+};
 use zonda_time::{Ticks, TimeRange};
 
 use crate::media_job::MediaJobRecord;
@@ -1130,6 +1133,17 @@ pub struct MediaJobStartRequest {
     pub config_dir: Option<String>,
 }
 
+/// Request payload for `POST /v1/media-jobs/video-gen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoGenStartRequest {
+    pub project_dir: String,
+    #[serde(flatten)]
+    pub request: VideoGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
 /// Request payload identifying a tracked Media Job (`POST /v1/media-jobs/get`, `POST /v1/media-jobs/cancel`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1138,12 +1152,14 @@ pub struct MediaJobRefRequest {
     pub job_id: String,
 }
 
-/// Response returned by `POST /v1/media-jobs/start` and `POST /v1/media-jobs/get`.
+/// Response returned by `POST /v1/media-jobs/start`, `POST /v1/media-jobs/video-gen`, and `POST /v1/media-jobs/get`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaJobResponse {
     pub project_dir: String,
     pub job: MediaJobRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_result: Option<VideoGenResult>,
 }
 
 /// Response returned by `POST /v1/media-jobs/list`.

@@ -30,7 +30,8 @@ use zonda_doc::{
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_proto::{
     CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
-    apply_audio_track_clips_delta, apply_track_clips_delta, apply_transcript_words_delta,
+    VideoGenRequest, VideoGenResult, apply_audio_track_clips_delta, apply_track_clips_delta,
+    apply_transcript_words_delta,
 };
 use zonda_time::Ticks;
 
@@ -1157,6 +1158,26 @@ struct MediaJobRefBody {
     job_id: String,
 }
 
+#[derive(Debug, Serialize)]
+struct VideoGenStartBody<'a> {
+    project_dir: String,
+    #[serde(flatten)]
+    request: &'a VideoGenRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobSingleEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+    #[serde(default)]
+    #[allow(dead_code)]
+    video_result: Option<VideoGenResult>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MediaJobListEnvelope {
@@ -2157,6 +2178,32 @@ impl DaemonConnection {
         };
         let env: MediaJobCancelEnvelope = self
             .request_json(Method::POST, "/v1/media-jobs/cancel", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Starts a tracked asynchronous AI video generation (`video_gen`) Media Job
+    /// (`POST /v1/media-jobs/video-gen`).
+    pub async fn start_video_gen(
+        &self,
+        project_dir: &Path,
+        request: &VideoGenRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        request.validate().map_err(|err| DaemonError::Transport {
+            reason: err.to_string(),
+        })?;
+        let body = VideoGenStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request,
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobSingleEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/video-gen", &body)
             .await?;
         Ok(env.job)
     }
@@ -4885,6 +4932,9 @@ pub enum BridgeCommand {
     CancelMediaJob {
         job_id: String,
     },
+    StartVideoGen {
+        request: VideoGenRequest,
+    },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -4985,6 +5035,9 @@ pub enum BridgeEvent {
         jobs: Vec<MediaJobRecord>,
     },
     MediaJobUpdated {
+        job: MediaJobRecord,
+    },
+    VideoGenStarted {
         job: MediaJobRecord,
     },
     ChatStateLoaded {
@@ -7362,6 +7415,29 @@ async fn handle_bridge_command(
             };
             match c.cancel_media_job(&project_dir, &job_id).await {
                 Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartVideoGen { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_video_gen(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::VideoGenStarted { job }, None),
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
                 }

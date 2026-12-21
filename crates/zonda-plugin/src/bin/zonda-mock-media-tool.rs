@@ -15,6 +15,10 @@ use std::time::Duration;
 
 use zonda_doc::sha256_bytes;
 
+const EMBEDDED_AV_MP4_FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/p5_av_sample.mp4");
+const EMBEDDED_VIDEO_ONLY_MP4_FIXTURE: &[u8] =
+    include_bytes!("../../../../tests/fixtures/v1_bt709_quads.mp4");
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -29,6 +33,9 @@ fn run() -> Result<(), (u8, String)> {
     let mut args = env::args_os().skip(1);
     let mut out_path: Option<PathBuf> = None;
     let mut fixture_path: Option<PathBuf> = None;
+    let mut embedded_fixture: Option<&'static [u8]> = None;
+    let mut reference_image_path: Option<PathBuf> = None;
+    let mut end_frame_path: Option<PathBuf> = None;
     let mut sleep_ms: u64 = 0;
     let mut emit_progress = false;
     let mut require_env: Vec<(String, String)> = Vec::new();
@@ -38,7 +45,10 @@ fn run() -> Result<(), (u8, String)> {
 
     while let Some(arg) = args.next() {
         let Some(flag) = arg.to_str() else {
-            return Err((2, "non-UTF-8 flag passed to zonda-mock-media-tool".to_string()));
+            return Err((
+                2,
+                "non-UTF-8 flag passed to zonda-mock-media-tool".to_string(),
+            ));
         };
         match flag {
             "--out" | "--output-path" => {
@@ -53,10 +63,47 @@ fn run() -> Result<(), (u8, String)> {
                     .ok_or_else(|| (2, "missing value for --fixture".to_string()))?;
                 fixture_path = Some(PathBuf::from(value));
             }
+            "--generate-mp4" => {
+                embedded_fixture = Some(EMBEDDED_AV_MP4_FIXTURE);
+            }
+            "--generate-mp4-video-only" => {
+                embedded_fixture = Some(EMBEDDED_VIDEO_ONLY_MP4_FIXTURE);
+            }
             "--prompt" => {
                 let _ = args
                     .next()
                     .ok_or_else(|| (2, "missing value for --prompt".to_string()))?;
+            }
+            "--reference-image" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --reference-image".to_string()))?;
+                if !value.is_empty() {
+                    reference_image_path = Some(PathBuf::from(value));
+                }
+            }
+            "--end-frame" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --end-frame".to_string()))?;
+                if !value.is_empty() {
+                    end_frame_path = Some(PathBuf::from(value));
+                }
+            }
+            "--aspect-ratio" => {
+                let _ = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --aspect-ratio".to_string()))?;
+            }
+            "--duration-secs" => {
+                let _ = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --duration-secs".to_string()))?;
+            }
+            "--seed" => {
+                let _ = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --seed".to_string()))?;
             }
             "--sleep-ms" => {
                 let value = args
@@ -127,6 +174,27 @@ fn run() -> Result<(), (u8, String)> {
         }
     }
 
+    // Verify optional reference/end-frame paths exist read-only without mutating them.
+    for (label, opt_path) in [
+        ("reference image", reference_image_path.as_ref()),
+        ("end frame", end_frame_path.as_ref()),
+    ] {
+        if let Some(p) = opt_path {
+            let meta = fs::metadata(p).map_err(|e| {
+                (
+                    3,
+                    format!("failed to read {label} `{}`: {e}", p.display()),
+                )
+            })?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err((
+                    3,
+                    format!("{label} `{}` is not a non-empty regular file", p.display()),
+                ));
+            }
+        }
+    }
+
     if emit_progress {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(stderr, "ZONDA_PROGRESS:0.25");
@@ -177,9 +245,19 @@ fn run() -> Result<(), (u8, String)> {
         return Ok(());
     }
 
-    let fixture = fixture_path.ok_or_else(|| (2, "missing required --fixture <path>".to_string()))?;
-    let bytes = fs::read(&fixture)
-        .map_err(|e| (3, format!("failed to read fixture {}: {e}", fixture.display())))?;
+    let bytes: Vec<u8> = if let Some(embedded) = embedded_fixture {
+        embedded.to_vec()
+    } else {
+        let fixture = fixture_path.ok_or_else(|| {
+            (
+                2,
+                "missing required --fixture <path>, --generate-mp4, or --generate-mp4-video-only"
+                    .to_string(),
+            )
+        })?;
+        fs::read(&fixture)
+            .map_err(|e| (3, format!("failed to read fixture {}: {e}", fixture.display())))?
+    };
 
     match &out_path {
         Some(path) => {

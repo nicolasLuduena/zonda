@@ -87,6 +87,7 @@ use crate::providers::{
     MediaJobsState, ProvidersDrawerState, view_media_jobs_top_indicator,
     view_providers_drawer_with_overlays,
 };
+use crate::video_gen::{VideoGenDrawerState, view_video_gen_drawer_with_overlays};
 use crate::safe_zones::{
     ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
     view_safe_zone_indicator, view_safe_zone_toggle_button_with_overlays,
@@ -393,6 +394,11 @@ pub(crate) struct ShellState {
     pub(crate) providers_drawer: ProvidersDrawerState,
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
+    pub(crate) video_gen_drawer: VideoGenDrawerState,
+    pub(crate) video_gen_prompt_edit: TextEdit,
+    pub(crate) video_gen_aspect_edit: TextEdit,
+    pub(crate) video_gen_duration_edit: TextEdit,
+    pub(crate) video_gen_seed_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
     next_untitled_index: u32,
     error_banner: Option<String>,
@@ -645,6 +651,11 @@ impl ShellState {
             providers_drawer: ProvidersDrawerState::new(),
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
+            video_gen_drawer: VideoGenDrawerState::new(),
+            video_gen_prompt_edit: TextEdit::default(),
+            video_gen_aspect_edit: TextEdit::default(),
+            video_gen_duration_edit: TextEdit::default(),
+            video_gen_seed_edit: TextEdit::default(),
             media_jobs: MediaJobsState::new(),
             next_untitled_index: 1,
             error_banner: None,
@@ -930,6 +941,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.video_gen_drawer.clear_for_project_switch();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -1051,6 +1063,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.video_gen_drawer.clear_for_project_switch();
                     if self.providers_drawer.is_open()
                         && self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
@@ -1464,6 +1477,23 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
                 {
+                    self.media_jobs.upsert_job(job);
+                }
+                return;
+            }
+            BridgeEvent::VideoGenStarted { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    let mut args = FluentArgs::new();
+                    args.set("jobId", job.job_id.clone());
+                    let notice = self
+                        .catalog
+                        .lookup_args("video-gen-started-notice", &args);
+                    self.video_gen_drawer.set_error_message(None);
+                    self.video_gen_drawer.set_status_message(Some(notice));
                     self.media_jobs.upsert_job(job);
                 }
                 return;
@@ -1897,6 +1927,10 @@ impl ShellState {
                 ) {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
+                }
+                if kind == BridgeActionErrorKind::MediaJob {
+                    self.video_gen_drawer.set_status_message(None);
+                    self.video_gen_drawer.set_error_message(Some(msg.clone()));
                 }
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
@@ -3440,6 +3474,9 @@ impl ShellState {
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
         let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
@@ -3471,6 +3508,9 @@ impl ShellState {
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
         }
         self.providers_drawer.open();
         if matches!(self.status, DaemonStatus::Connected { .. }) {
@@ -3522,8 +3562,74 @@ impl ShellState {
 
     pub(crate) fn trigger_cancel_media_job(&mut self, job_id: String) {
         self.providers_drawer.set_error_message(None);
+        self.video_gen_drawer.set_error_message(None);
         self.bridge
             .send_async(BridgeCommand::CancelMediaJob { job_id });
+    }
+
+    pub(crate) fn open_video_gen_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if let Some(mirror) = self.active_mirror.as_ref() {
+            let sel_deliv = self.layout.selection().selected_deliverable_id.clone();
+            if let Some(ref did) = sel_deliv
+                && let Some(deliv) = mirror.project().deliverables.get(did)
+                && let Some(comp) = mirror.project().compositions.get(&deliv.composition_id)
+                && matches!(comp.body, zonda_doc::CompositionKind::Timed { .. })
+            {
+                self.video_gen_drawer.set_deliverable_id(Some(did.clone()));
+                self.video_gen_drawer.set_place_on_timeline(true);
+            }
+        }
+        self.video_gen_drawer.open();
+        if self.active_mirror.is_some() && matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.bridge.send_async(BridgeCommand::ListMediaJobs);
+        }
+    }
+
+    pub(crate) fn close_video_gen_drawer(&mut self) {
+        self.video_gen_drawer.close();
+    }
+
+    pub(crate) fn toggle_video_gen_drawer(&mut self) {
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        } else {
+            self.open_video_gen_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_start_video_gen(&mut self) {
+        self.video_gen_drawer
+            .set_prompt(self.video_gen_prompt_edit.text.clone());
+        self.video_gen_drawer
+            .set_aspect_ratio(self.video_gen_aspect_edit.text.clone());
+        self.video_gen_drawer
+            .set_duration_secs_input(self.video_gen_duration_edit.text.clone());
+        self.video_gen_drawer
+            .set_seed_input(self.video_gen_seed_edit.text.clone());
+        match self.video_gen_drawer.build_request() {
+            Ok(request) => {
+                self.video_gen_drawer.set_error_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::StartVideoGen { request });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.video_gen_drawer.set_status_message(None);
+                self.video_gen_drawer.set_error_message(Some(msg));
+            }
+        }
     }
 
     fn trigger_start_planned_exports(&mut self) {
@@ -3620,6 +3726,9 @@ impl ShellState {
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3844,6 +3953,9 @@ impl ShellState {
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
         }
         self.time_travel.open();
         self.time_travel.set_notice(None);
@@ -4323,6 +4435,9 @@ impl ShellState {
             PaletteAction::OpenProviders => {
                 self.open_providers_drawer();
             }
+            PaletteAction::GenerateVideo => {
+                self.open_video_gen_drawer();
+            }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();
                 args.set("id", id);
@@ -4446,6 +4561,15 @@ fn is_providers_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("k")))
 }
 
+fn is_video_gen_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('g')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("g")))
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
@@ -4492,6 +4616,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_providers_shortcut(ev) {
         tx.instant();
         s.toggle_providers_drawer();
+        return true;
+    }
+    if s.video_gen_drawer.is_open() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.close_video_gen_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_video_gen_shortcut(ev) && s.active_mirror.is_some() {
+        tx.instant();
+        s.toggle_video_gen_drawer();
         return true;
     }
     if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
@@ -8098,6 +8232,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
 
     if s.providers_drawer.is_open() {
         view_providers_drawer_with_overlays(s, &s.kit, &mut overlays);
+    }
+
+    if s.video_gen_drawer.is_open() {
+        view_video_gen_drawer_with_overlays(s, &s.kit, &mut overlays);
     }
 
     if s.palette.is_open() {

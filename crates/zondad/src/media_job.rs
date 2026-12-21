@@ -26,20 +26,23 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
+use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, SmartMedia,
+    AudioClip, AudioTrack, Clip, CompositionKind, DocError, INTERNALS_DIR_NAME, MediaKind,
+    MediaStorage, PROJECT_FILE_NAME, Project, SmartMedia, Track, TrackKind, Transform2D,
     resolve_smart_media_path, validate_identifier, validate_json_depth, validate_no_traversal,
 };
-use zonda_media::{ImportOptions, smart_media_import};
+use zonda_media::{ImportOptions, probe_audio, probe_video, smart_media_import};
 use zonda_plugin::{
     HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
     MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
     MediaToolBackendKind, MediaToolKind, MediaToolManifest, ParsedHttpEndpointUrl,
     SubprocessBackendConfig, is_forbidden_endpoint_ip, is_sensitive_key_name,
     parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
-    validate_http_download_url, validate_http_endpoint_url,
+    validate_http_download_url, validate_http_endpoint_url, validate_video_gen_manifest,
 };
-use zonda_proto::{Command as ProtoCommand, Transaction};
+use zonda_proto::{Command as ProtoCommand, Transaction, VideoGenRequest, VideoGenResult};
+use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
 
 use crate::error::DaemonError;
 use crate::media_tool::ensure_checked_subdir;
@@ -141,8 +144,15 @@ pub struct MediaJobRecord {
 
 struct TrackedMediaJobEntry {
     record: MediaJobRecord,
+    video_result: Option<VideoGenResult>,
     cancel_tx: watch::Sender<bool>,
     task_handle: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct VideoGenJobOptions {
+    pub(crate) request: VideoGenRequest,
+    pub(crate) provenance_params: BTreeMap<String, Value>,
+    pub(crate) turn_context: Option<TurnSnapshotContext>,
 }
 
 #[derive(Default)]
@@ -293,13 +303,14 @@ impl MediaJobManager {
                     job_id: job_id_bg,
                     cancel_rx,
                 };
-                run_media_job_worker(ctx, tool, params, input_media_path).await;
+                run_media_job_worker(ctx, tool, params, input_media_path, None).await;
             });
 
             store.insert_job(
                 canonical_dir,
                 TrackedMediaJobEntry {
                     record: record.clone(),
+                    video_result: None,
                     cancel_tx,
                     task_handle: Some(handle),
                 },
@@ -310,6 +321,157 @@ impl MediaJobManager {
         Ok(MediaJobResponse {
             project_dir: project_dir_str,
             job: record,
+            video_result: None,
+        })
+    }
+
+    /// Validates a typed `video_gen` Media Job start request, registers a `Queued` job,
+    /// broadcasts its initial WebSocket event, and spawns the background execution + video probe
+    /// + Smart Media import + optional atomic Timeline placement worker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_video_gen_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        request: VideoGenRequest,
+        reference_image_path: Option<PathBuf>,
+        end_frame_path: Option<PathBuf>,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        let http_policy = state.http_policy;
+        validate_video_gen_manifest(&tool, http_policy)?;
+        request.validate()?;
+
+        let permit = Arc::clone(&self.worker_permits)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::TooManyActiveMediaJobs {
+                limit: MAX_ACTIVE_MEDIA_JOBS,
+            })?;
+
+        let now = now_rfc3339();
+        let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+        let job_num = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let job_id = MediaJobId(format!("media-job-{job_num}"));
+        let record = MediaJobRecord {
+            job_id: job_id.clone(),
+            project_dir: project_dir_str.clone(),
+            tool_id: tool.id.clone(),
+            tool_kind: tool.kind,
+            backend_kind: tool.backend_kind(),
+            state: MediaJobState::Queued,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        // Build template parameters for HttpAsync body_template & Subprocess args_template.
+        let mut params: BTreeMap<String, Value> = BTreeMap::new();
+        params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
+        if let Some(ref p) = reference_image_path {
+            params.insert(
+                "reference_image_path".to_string(),
+                Value::String(p.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(ref p) = end_frame_path {
+            params.insert(
+                "end_frame_path".to_string(),
+                Value::String(p.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(ref ar) = request.aspect_ratio {
+            params.insert("aspect_ratio".to_string(), Value::String(ar.clone()));
+        }
+        if let Some(secs) = request.duration_secs {
+            params.insert("duration_secs".to_string(), Value::String(secs.to_string()));
+        }
+        if let Some(seed) = request.seed {
+            params.insert("seed".to_string(), Value::String(seed.to_string()));
+        }
+
+        // Build portable, sanitized provenance parameters (asset IDs, never raw local paths).
+        let mut provenance_params: BTreeMap<String, Value> = BTreeMap::new();
+        provenance_params.insert("prompt".to_string(), Value::String(request.prompt.clone()));
+        if let Some(ref id) = request.reference_image_asset_id {
+            provenance_params.insert(
+                "reference_image_asset_id".to_string(),
+                Value::String(id.clone()),
+            );
+        }
+        if let Some(ref id) = request.end_frame_asset_id {
+            provenance_params.insert("end_frame_asset_id".to_string(), Value::String(id.clone()));
+        }
+        if let Some(ref ar) = request.aspect_ratio {
+            provenance_params.insert("aspect_ratio".to_string(), Value::String(ar.clone()));
+        }
+        if let Some(secs) = request.duration_secs {
+            provenance_params.insert("duration_secs".to_string(), Value::Number(secs.into()));
+        }
+        if let Some(seed) = request.seed {
+            provenance_params.insert("seed".to_string(), Value::Number(seed.into()));
+        }
+
+        let video_opts = VideoGenJobOptions {
+            request,
+            provenance_params,
+            turn_context,
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let store_bg = Arc::clone(&self.store);
+        let ws_seq_bg = Arc::clone(&self.ws_sequence);
+        let ws_tx_bg = state.ws_tx.clone();
+        let ws_tx_initial = state.ws_tx.clone();
+        let dir_bg = canonical_dir.clone();
+        let job_id_bg = job_id;
+
+        {
+            let mut store = lock_store(&self.store);
+            if store.active_job_count() >= MAX_ACTIVE_MEDIA_JOBS {
+                return Err(DaemonError::TooManyActiveMediaJobs {
+                    limit: MAX_ACTIVE_MEDIA_JOBS,
+                });
+            }
+
+            let handle = tokio::spawn(async move {
+                let _permit = permit;
+                let ctx = MediaJobRunContext {
+                    state,
+                    store: store_bg,
+                    ws_tx: ws_tx_bg,
+                    ws_sequence: ws_seq_bg,
+                    canonical_dir: dir_bg,
+                    cfg_dir,
+                    job_id: job_id_bg,
+                    cancel_rx,
+                };
+                run_media_job_worker(
+                    ctx,
+                    tool,
+                    params,
+                    reference_image_path,
+                    Some(video_opts),
+                )
+                .await;
+            });
+
+            store.insert_job(
+                canonical_dir,
+                TrackedMediaJobEntry {
+                    record: record.clone(),
+                    video_result: None,
+                    cancel_tx,
+                    task_handle: Some(handle),
+                },
+            );
+            emit_media_job_ws(&ws_tx_initial, &self.ws_sequence, &record);
+        }
+
+        Ok(MediaJobResponse {
+            project_dir: project_dir_str,
+            job: record,
+            video_result: None,
         })
     }
 
@@ -344,6 +506,7 @@ impl MediaJobManager {
         Ok(MediaJobResponse {
             project_dir: canonical_dir.to_string_lossy().into_owned(),
             job: entry.record.clone(),
+            video_result: entry.video_result.clone(),
         })
     }
 
@@ -499,6 +662,14 @@ impl MediaJobRunContext {
     }
 
     fn finish_terminal(&self, state: MediaJobState) {
+        self.finish_terminal_with_video_result(state, None);
+    }
+
+    fn finish_terminal_with_video_result(
+        &self,
+        state: MediaJobState,
+        video_result: Option<VideoGenResult>,
+    ) {
         let mut store = lock_store(&self.store);
         let Some(entry) = store.find_mut(&self.canonical_dir, self.job_id.as_str()) else {
             return;
@@ -506,6 +677,7 @@ impl MediaJobRunContext {
         if entry.record.state.is_terminal() {
             return;
         }
+        entry.video_result = video_result;
         entry.record.state = state;
         entry.record.updated_at = now_rfc3339();
         emit_media_job_ws(&self.ws_tx, &self.ws_sequence, &entry.record);
@@ -538,6 +710,7 @@ async fn run_media_job_worker(
     tool: MediaToolManifest,
     params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
+    video_gen_opts: Option<VideoGenJobOptions>,
 ) {
     if ctx.is_cancelled() {
         ctx.finish_terminal(MediaJobState::Cancelled);
@@ -610,22 +783,47 @@ async fn run_media_job_worker(
         &params,
         &redactions,
         artifact_guard.path(),
+        video_gen_opts.as_ref(),
     )
     .await
     {
-        Ok((asset_id, relative_path)) => {
+        Ok(ImportCommitOutcome::Committed {
+            asset_id,
+            relative_path,
+            video_result,
+        }) => {
             drop(artifact_guard);
-            ctx.finish_terminal(MediaJobState::Succeeded {
-                asset_id,
-                relative_path,
-            });
+            ctx.finish_terminal_with_video_result(
+                MediaJobState::Succeeded {
+                    asset_id,
+                    relative_path,
+                },
+                video_result,
+            );
+        }
+        Ok(ImportCommitOutcome::Cancelled) => {
+            drop(artifact_guard);
+            ctx.finish_terminal(MediaJobState::Cancelled);
         }
         Err(err) => {
             drop(artifact_guard);
-            let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
-            ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+            if ctx.is_cancelled() {
+                ctx.finish_terminal(MediaJobState::Cancelled);
+            } else {
+                let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+            }
         }
     }
+}
+
+enum ImportCommitOutcome {
+    Committed {
+        asset_id: String,
+        relative_path: String,
+        video_result: Option<VideoGenResult>,
+    },
+    Cancelled,
 }
 
 async fn execute_subprocess_job(
@@ -1092,6 +1290,14 @@ async fn execute_http_async_job(
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
+struct ProbedVideoArtifact {
+    width: u32,
+    height: u32,
+    duration_ticks: Ticks,
+    frame_rate: FrameRate,
+    has_audio: bool,
+}
+
 async fn import_and_commit_generated_artifact(
     ctx: &MediaJobRunContext,
     tool: &MediaToolManifest,
@@ -1099,12 +1305,63 @@ async fn import_and_commit_generated_artifact(
     params: &BTreeMap<String, Value>,
     redactions: &[String],
     temp_artifact_path: &Path,
-) -> Result<(String, String), DaemonError> {
+    video_gen_opts: Option<&VideoGenJobOptions>,
+) -> Result<ImportCommitOutcome, DaemonError> {
+    if ctx.is_cancelled() {
+        return Ok(ImportCommitOutcome::Cancelled);
+    }
+
+    // For `video_gen`, probe video + audio streams strictly BEFORE touching `<project>/assets/`.
+    let probed_video = if video_gen_opts.is_some() {
+        let probe_path = temp_artifact_path.to_path_buf();
+        let probed = tokio::task::spawn_blocking(move || -> Result<ProbedVideoArtifact, DaemonError> {
+            let vp = probe_video(&probe_path).map_err(DaemonError::Media)?;
+            let duration_ticks = if vp.duration > Ticks::ZERO {
+                vp.duration
+            } else if vp.frame_count > 0 {
+                i64::try_from(vp.frame_count)
+                    .ok()
+                    .and_then(|frames| vp.frame_rate.frame_to_ticks(frames).ok())
+                    .filter(|dur| *dur > Ticks::ZERO)
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "generated video duration could not be converted to exact Ticks",
+                    })?
+            } else {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "generated video reported non-positive duration",
+                });
+            };
+            let has_audio = probe_audio(&probe_path).is_ok();
+            Ok(ProbedVideoArtifact {
+                width: vp.width,
+                height: vp.height,
+                duration_ticks,
+                frame_rate: vp.frame_rate,
+                has_audio,
+            })
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("video probe task failed: {err}"),
+        })??;
+        Some(probed)
+    } else {
+        None
+    };
+
+    if ctx.is_cancelled() {
+        return Ok(ImportCommitOutcome::Cancelled);
+    }
+
     let raw_dir = ctx.canonical_dir.to_string_lossy();
     let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
     let mut session = session_lock.lock().await;
     ctx.state
         .reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    if ctx.is_cancelled() {
+        return Ok(ImportCommitOutcome::Cancelled);
+    }
 
     let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
     let ext = temp_artifact_path
@@ -1149,14 +1406,24 @@ async fn import_and_commit_generated_artifact(
         MediaStorage::PathReference => None,
     };
 
-    let build_tx = || -> Result<Transaction, DaemonError> {
-        let mut provenance = read_media_provenance_ext(session.engine.project())?
-            .unwrap_or(MediaProvenanceExt {
-                schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
-                entries: BTreeMap::new(),
-            });
+    if ctx.is_cancelled() {
+        if let Some(created) = newly_created_asset.as_deref() {
+            rollback_imported_asset_file(&canonical_dir, created);
+        }
+        return Ok(ImportCommitOutcome::Cancelled);
+    }
 
-        let sanitized_params = sanitize_provenance_params(params, redactions);
+    let build_tx = || -> Result<(Transaction, Option<VideoGenResult>), DaemonError> {
+        let project = session.engine.project();
+        let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
+            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        });
+
+        let raw_prov_params = video_gen_opts
+            .map(|opts| &opts.provenance_params)
+            .unwrap_or(params);
+        let sanitized_params = sanitize_provenance_params(raw_prov_params, redactions);
         let entry = MediaProvenanceEntry {
             asset_id: imported.id.clone(),
             relative_path: imported.asset_path.clone(),
@@ -1173,23 +1440,72 @@ async fn import_and_commit_generated_artifact(
         let prov_value = serde_json::to_value(&provenance)
             .map_err(|source| DaemonError::MalformedJson { source })?;
 
-        Transaction::new(
+        let mut commands = vec![
+            ProtoCommand::AddSmartMedia {
+                media: imported.clone(),
+            },
+            ProtoCommand::SetProjectExt {
+                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+                value: Some(prov_value),
+            },
+        ];
+
+        let video_result = if let (Some(opts), Some(probed)) = (video_gen_opts, probed_video.as_ref())
+        {
+            if imported.kind != MediaKind::Video {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "video_gen artifact did not import as a Video Smart Media asset",
+                });
+            }
+
+            let (clip_id, audio_clip_id) = if let Some(deliv_id) =
+                opts.request.deliverable_id.as_deref()
+            {
+                let (placement_cmds, v_clip_id, a_clip_id) = build_video_gen_placement_commands(
+                    project,
+                    deliv_id,
+                    opts.request.track_id.as_deref(),
+                    opts.request.timeline_start_ticks.unwrap_or(Ticks::ZERO),
+                    &imported.id,
+                    &opts.request.prompt,
+                    probed.duration_ticks,
+                    probed.has_audio,
+                )?;
+                commands.extend(placement_cmds);
+                (Some(v_clip_id), a_clip_id)
+            } else {
+                (None, None)
+            };
+
+            let result = VideoGenResult {
+                job_id: ctx.job_id.as_str().to_string(),
+                asset_id: imported.id.clone(),
+                relative_path: imported.asset_path.clone(),
+                duration_ticks: probed.duration_ticks,
+                width: probed.width,
+                height: probed.height,
+                frame_rate: probed.frame_rate,
+                has_audio: probed.has_audio,
+                clip_id,
+                audio_clip_id,
+            };
+            result.validate()?;
+            Some(result)
+        } else {
+            None
+        };
+
+        let tx = Transaction::new(
             format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
-            vec![
-                ProtoCommand::AddSmartMedia {
-                    media: imported.clone(),
-                },
-                ProtoCommand::SetProjectExt {
-                    namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                    value: Some(prov_value),
-                },
-            ],
+            commands,
         )
-        .map_err(DaemonError::Proto)
+        .map_err(DaemonError::Proto)?;
+
+        Ok((tx, video_result))
     };
 
-    let tx = match build_tx() {
-        Ok(tx) => tx,
+    let (tx, video_result) = match build_tx() {
+        Ok(pair) => pair,
         Err(err) => {
             if let Some(created) = newly_created_asset.as_deref() {
                 rollback_imported_asset_file(&canonical_dir, created);
@@ -1198,8 +1514,9 @@ async fn import_and_commit_generated_artifact(
         }
     };
 
+    let turn_ctx = video_gen_opts.and_then(|opts| opts.turn_context.as_ref());
     if let Err(err) =
-        commit_with_turn_context(&ctx.state, &canonical_dir, &mut session, tx, None).await
+        commit_with_turn_context(&ctx.state, &canonical_dir, &mut session, tx, turn_ctx).await
     {
         if let Some(created) = newly_created_asset.as_deref() {
             rollback_imported_asset_file(&canonical_dir, created);
@@ -1207,7 +1524,264 @@ async fn import_and_commit_generated_artifact(
         return Err(err);
     }
 
-    Ok((imported.id, imported.asset_path))
+    Ok(ImportCommitOutcome::Committed {
+        asset_id: imported.id,
+        relative_path: imported.asset_path,
+        video_result,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_video_gen_placement_commands(
+    project: &Project,
+    deliverable_id: &str,
+    requested_track_id: Option<&str>,
+    start_ticks: Ticks,
+    media_id: &str,
+    prompt: &str,
+    duration_ticks: Ticks,
+    has_audio: bool,
+) -> Result<(Vec<ProtoCommand>, String, Option<String>), DaemonError> {
+    let deliverable = project.deliverables.get(deliverable_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliverable_id.to_string(),
+        })
+    })?;
+    let composition_id = deliverable.composition_id.clone();
+    let composition = project.compositions.get(&composition_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "composition",
+            id: composition_id.clone(),
+        })
+    })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen timeline placement requires a timed Composition Deliverable",
+            });
+        }
+    };
+
+    let placed_range = TimeRange::from_start_duration(start_ticks, duration_ticks)
+        .map_err(|err| DaemonError::Doc(DocError::Time(err)))?;
+    let mut commands = Vec::new();
+    if placed_range.end > timeline.duration {
+        commands.push(ProtoCommand::UpdateTimeline {
+            composition_id: composition_id.clone(),
+            duration: Some(placed_range.end),
+            frame_rate: None,
+            background: None,
+        });
+    }
+
+    let clip_name = sanitize_generated_clip_name(prompt, media_id);
+    let video_clip_id = allocate_unique_video_clip_id(timeline, media_id);
+    let video_clip = Clip {
+        id: video_clip_id.clone(),
+        name: clip_name.clone(),
+        media_id: media_id.to_string(),
+        timeline_in: start_ticks,
+        duration: duration_ticks,
+        source_in: Ticks::ZERO,
+        playback_rate: Rational::ONE,
+        opacity: 1.0,
+        transform: Transform2D {
+            x: (timeline.width as f32) * 0.5,
+            y: (timeline.height as f32) * 0.5,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        },
+    };
+
+    if let Some(tid) = requested_track_id {
+        let track = timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "track",
+                    id: tid.to_string(),
+                })
+            })?;
+        if track.kind != TrackKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen target track must have kind TrackKind::Video",
+            });
+        }
+        commands.push(ProtoCommand::AddClip {
+            composition_id: composition_id.clone(),
+            track_id: track.id.clone(),
+            clip: video_clip,
+        });
+    } else if let Some(existing_track) = timeline.tracks.iter().find(|t| {
+        t.kind == TrackKind::Video && !track_intersects_range(t, placed_range)
+    }) {
+        commands.push(ProtoCommand::AddClip {
+            composition_id: composition_id.clone(),
+            track_id: existing_track.id.clone(),
+            clip: video_clip,
+        });
+    } else {
+        let new_track_id = allocate_unique_video_track_id(timeline);
+        commands.push(ProtoCommand::AddTrack {
+            composition_id: composition_id.clone(),
+            track: Track {
+                id: new_track_id,
+                name: "Generated Video".to_string(),
+                kind: TrackKind::Video,
+                visible: true,
+                clips: vec![video_clip],
+            },
+            index: None,
+        });
+    }
+
+    let audio_clip_id = if has_audio {
+        let audio_tracks = project.audio_tracks(&composition_id);
+        let a_clip_id = allocate_unique_audio_clip_id(audio_tracks, media_id);
+        let audio_clip = AudioClip {
+            id: a_clip_id.clone(),
+            name: clip_name,
+            media_id: media_id.to_string(),
+            timeline_in: start_ticks,
+            duration: duration_ticks,
+            source_in: Ticks::ZERO,
+            playback_rate: Rational::ONE,
+            gain: 1.0,
+            muted: false,
+        };
+        if let Some(existing_audio_track) = audio_tracks
+            .iter()
+            .find(|t| !audio_track_intersects_range(t, placed_range))
+        {
+            commands.push(ProtoCommand::AddAudioClip {
+                composition_id: composition_id.clone(),
+                track_id: existing_audio_track.id.clone(),
+                clip: audio_clip,
+            });
+        } else {
+            let new_audio_track_id = allocate_unique_audio_track_id(audio_tracks);
+            commands.push(ProtoCommand::AddAudioTrack {
+                composition_id,
+                track: AudioTrack {
+                    id: new_audio_track_id,
+                    name: "Generated Audio".to_string(),
+                    gain: 1.0,
+                    muted: false,
+                    clips: vec![audio_clip],
+                },
+                index: None,
+            });
+        }
+        Some(a_clip_id)
+    } else {
+        None
+    };
+
+    Ok((commands, video_clip_id, audio_clip_id))
+}
+
+fn track_intersects_range(track: &Track, range: TimeRange) -> bool {
+    track
+        .clips
+        .iter()
+        .any(|c| c.timeline_range().is_ok_and(|r| r.intersects(range)))
+}
+
+fn audio_track_intersects_range(track: &AudioTrack, range: TimeRange) -> bool {
+    track
+        .clips
+        .iter()
+        .any(|c| c.timeline_range().is_ok_and(|r| r.intersects(range)))
+}
+
+fn sanitize_generated_clip_name(prompt: &str, fallback_id: &str) -> String {
+    let cleaned: String = prompt
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn allocate_unique_video_clip_id(timeline: &zonda_doc::Timeline, media_id: &str) -> String {
+    let base = format!("clip-{media_id}");
+    let exists = |cand: &str| {
+        timeline
+            .tracks
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == cand))
+    };
+    if !exists(&base) {
+        return base;
+    }
+    for n in 2u64..=10_000 {
+        let cand = format!("{base}-{n}");
+        if !exists(&cand) {
+            return cand;
+        }
+    }
+    format!(
+        "{base}-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_audio_clip_id(audio_tracks: &[AudioTrack], media_id: &str) -> String {
+    let base = format!("aclip-{media_id}");
+    let exists = |cand: &str| {
+        audio_tracks
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == cand))
+    };
+    if !exists(&base) {
+        return base;
+    }
+    for n in 2u64..=10_000 {
+        let cand = format!("{base}-{n}");
+        if !exists(&cand) {
+            return cand;
+        }
+    }
+    format!(
+        "{base}-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_video_track_id(timeline: &zonda_doc::Timeline) -> String {
+    for n in 1u64..=10_000 {
+        let cand = format!("track-video-gen-{n}");
+        if !timeline.tracks.iter().any(|t| t.id == cand) {
+            return cand;
+        }
+    }
+    format!(
+        "track-video-gen-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_audio_track_id(audio_tracks: &[AudioTrack]) -> String {
+    for n in 1u64..=10_000 {
+        let cand = format!("track-audio-gen-{n}");
+        if !audio_tracks.iter().any(|t| t.id == cand) {
+            return cand;
+        }
+    }
+    format!(
+        "track-audio-gen-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn allocate_unique_generated_asset_id(
@@ -2499,6 +3073,97 @@ fn verify_bounded_artifact_file(
     Ok(total)
 }
 
+/// Resolves an optional reference image asset ID (`reference_image_asset_id` /
+/// `end_frame_asset_id`) read-only from `project.media`, ensuring the asset exists, is
+/// `MediaKind::Image`, and resolves to a readable regular file on disk.
+pub(crate) fn resolve_optional_reference_image(
+    canonical_dir: &Path,
+    project: &Project,
+    asset_id: Option<&str>,
+    field: &'static str,
+) -> Result<Option<PathBuf>, DaemonError> {
+    let Some(id) = asset_id else {
+        return Ok(None);
+    };
+    validate_identifier(id, field)?;
+    let media = project.media.get(id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "smart_media",
+            id: id.to_string(),
+        })
+    })?;
+    if media.kind != MediaKind::Image {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "video_gen reference/end frame asset must have MediaKind::Image",
+        });
+    }
+    let resolved = resolve_smart_media_path(canonical_dir, media)?;
+    if !resolved.is_file() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "video_gen reference/end frame file is missing on disk",
+        });
+    }
+    Ok(Some(resolved))
+}
+
+/// Validates optional `video_gen` timeline placement targets against `project` before launching
+/// the background job.
+pub(crate) fn validate_video_gen_placement_preflight(
+    project: &Project,
+    deliverable_id: Option<&str>,
+    track_id: Option<&str>,
+) -> Result<(), DaemonError> {
+    let Some(deliv_id) = deliverable_id else {
+        if track_id.is_some() {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen track_id requires deliverable_id",
+            });
+        }
+        return Ok(());
+    };
+    let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliv_id.to_string(),
+        })
+    })?;
+    let composition = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen timeline placement requires a timed Composition Deliverable",
+            });
+        }
+    };
+    if let Some(tid) = track_id {
+        let track = timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "track",
+                    id: tid.to_string(),
+                })
+            })?;
+        if track.kind != TrackKind::Video {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen target track must have kind TrackKind::Video",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolves an optional input `media_id` from `project` into its canonical source file path
 /// without mutating it.
 pub(crate) fn resolve_optional_input_media(
@@ -3108,6 +3773,7 @@ mod tests {
                         created_at: now.clone(),
                         updated_at: now,
                     },
+                    video_result: None,
                     cancel_tx,
                     task_handle: None,
                 },

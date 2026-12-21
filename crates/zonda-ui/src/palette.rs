@@ -16,6 +16,9 @@ pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
 /// Command Palette item ID for opening the Providers & API Keys drawer.
 pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
 
+/// Command Palette item ID for opening the Generate Video (`video_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_VIDEO_ID: &str = "media.generate_video";
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -32,6 +35,7 @@ pub enum PaletteAction {
     ReloadPlugins,
     ToggleSafeZones,
     OpenProviders,
+    GenerateVideo,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -485,6 +489,26 @@ pub fn build_palette_items_with_snapshots(
             ],
             enabled: registry.is_some(),
             action: PaletteAction::OpenProviders,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VIDEO_ID.to_string(),
+            title: catalog.lookup("cmd-media-generate-video-title"),
+            category: catalog.lookup("cmd-category-media"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Shift+G")),
+            keywords: vec![
+                "generate".to_string(),
+                "video".to_string(),
+                "ai".to_string(),
+                "clip".to_string(),
+                "video_gen".to_string(),
+                "timeline".to_string(),
+                "generar".to_string(),
+                "video".to_string(),
+                "ia".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::GenerateVideo,
         });
     }
 

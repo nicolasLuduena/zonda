@@ -766,3 +766,26 @@ media-job-cancel-button = Cancelar trabajo
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Trabajos Multimedia ({ $count })
 media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
+
+# Generación de video con IA (video_gen)
+cmd-category-media = Medios
+cmd-media-generate-video-title = Generar video
+video-gen-trigger-button = Generar video
+video-gen-drawer-title = Generar video
+video-gen-drawer-close = Cerrar
+video-gen-prompt-label = Descripción
+video-gen-prompt-placeholder = Describe el clip de video que quieres generar…
+video-gen-aspect-ratio-label = Relación de aspecto
+video-gen-duration-label = Duración (s)
+video-gen-seed-label = Semilla
+video-gen-place-on-timeline-label = Colocar en la línea de tiempo
+video-gen-submit-button = Generar video
+video-gen-jobs-heading = Trabajos de generación de video
+video-gen-jobs-empty = Todavía no hay trabajos de generación de video en este proyecto.
+video-gen-err-empty-prompt = Escribe una descripción antes de generar un video.
+video-gen-err-prompt-too-long = La descripción supera el límite máximo de 4096 bytes.
+video-gen-err-invalid-aspect-ratio = La relación de aspecto debe usar formato W:H positivo (por ejemplo 16:9).
+video-gen-err-invalid-duration = La duración debe ser un número entero de segundos entre 1 y 60.
+video-gen-err-invalid-seed = La semilla debe ser un número entero no negativo.
+video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo no puede ser negativa.
+video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
