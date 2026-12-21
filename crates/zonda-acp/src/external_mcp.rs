@@ -418,9 +418,12 @@ fn collect_uri_userinfo_credentials(
         let scheme_start = value
             .get(..sep)
             .and_then(|prefix| {
-                prefix.rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                prefix
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
             })
-            .map_or(0, |idx| idx.saturating_add(1));
+            .map_or(0, |(idx, c)| idx.saturating_add(c.len_utf8()));
         let scheme = value.get(scheme_start..sep).unwrap_or("");
         let valid_scheme = scheme
             .as_bytes()
@@ -2292,5 +2295,55 @@ mod tests {
                 .any(|s| s == "ssh://git@github.com/org/repo" || s == "git"),
             "passwordless ssh://git@host URI must not be falsely scrubbed: {stdio_secrets:?}"
         );
+    }
+
+    #[test]
+    fn uri_userinfo_credentials_preceded_by_multibyte_utf8_are_collected() {
+        let mut stdio_env = BTreeMap::new();
+        // 2-byte ('é'), 3-byte ('—'), and 4-byte ('🔑') UTF-8 characters immediately before scheme://
+        stdio_env.insert(
+            "NOTE_TWO_BYTE".to_string(),
+            "conexiónépostgres://alice:utf8pass2@db.example/app".to_string(),
+        );
+        stdio_env.insert(
+            "NOTE_THREE_BYTE".to_string(),
+            "primary—redis://:utf8pass3@127.0.0.1:6379/0".to_string(),
+        );
+        stdio_env.insert(
+            "NOTE_FOUR_BYTE".to_string(),
+            "🔑https://bob:utf8pass4@api.example/v1".to_string(),
+        );
+
+        let srv = ExternalMcpServer {
+            name: "utf8-uri-tool".to_string(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "zonda-helper".to_string(),
+                args: Vec::new(),
+                env: stdio_env,
+            },
+            allow_insecure_loopback: false,
+        };
+
+        let (_cfg, secrets) = srv
+            .resolve_to_mcp_config_with_secrets(|_, _| None)
+            .expect("resolve stdio with multibyte UTF-8 URI prefixes");
+
+        for expected in [
+            "conexiónépostgres://alice:utf8pass2@db.example/app",
+            "alice:utf8pass2",
+            "utf8pass2",
+            "primary—redis://:utf8pass3@127.0.0.1:6379/0",
+            ":utf8pass3",
+            "utf8pass3",
+            "🔑https://bob:utf8pass4@api.example/v1",
+            "bob:utf8pass4",
+            "utf8pass4",
+        ] {
+            assert!(
+                secrets.iter().any(|s| s == expected),
+                "expected `{expected}` to be collected after multibyte UTF-8 prefix: {secrets:?}"
+            );
+        }
     }
 }
