@@ -72,6 +72,7 @@ use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
+use crate::image_gen::{ImageGenDrawerState, view_image_gen_drawer_with_overlays};
 use crate::media::{SmartMediaPanelState, media_kind_label_key, validate_media_input_path};
 use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
@@ -393,6 +394,9 @@ pub(crate) struct ShellState {
     pub(crate) providers_drawer: ProvidersDrawerState,
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
+    pub(crate) image_gen_drawer: ImageGenDrawerState,
+    pub(crate) image_gen_prompt_edit: TextEdit,
+    pub(crate) image_gen_negative_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
     next_untitled_index: u32,
     error_banner: Option<String>,
@@ -645,6 +649,9 @@ impl ShellState {
             providers_drawer: ProvidersDrawerState::new(),
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
+            image_gen_drawer: ImageGenDrawerState::new(),
+            image_gen_prompt_edit: TextEdit::default(),
+            image_gen_negative_edit: TextEdit::default(),
             media_jobs: MediaJobsState::new(),
             next_untitled_index: 1,
             error_banner: None,
@@ -968,8 +975,12 @@ impl ShellState {
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
+                if new_dir.is_some() {
+                    self.bridge.send_async(BridgeCommand::ListMediaTools);
+                }
             }
             BridgeEvent::Disconnected { reason } => {
+                self.image_gen_drawer.set_tools(Vec::new());
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 self.chat_pending_attachments.clear();
@@ -1051,6 +1062,12 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.image_gen_drawer.set_tools(Vec::new());
+                    if self.active_mirror.is_some()
+                        && matches!(self.status, DaemonStatus::Connected { .. })
+                    {
+                        self.bridge.send_async(BridgeCommand::ListMediaTools);
+                    }
                     if self.providers_drawer.is_open()
                         && self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
@@ -1162,6 +1179,9 @@ impl ShellState {
                         .finish_reload_catalog(project_dir.as_deref(), None);
                 }
                 self.error_banner = None;
+                if matches!(self.status, DaemonStatus::Connected { .. }) {
+                    self.bridge.send_async(BridgeCommand::ListMediaTools);
+                }
             }
             BridgeEvent::SkillsLoaded {
                 project_dir,
@@ -1466,6 +1486,23 @@ impl ShellState {
                 {
                     self.media_jobs.upsert_job(job);
                 }
+                return;
+            }
+            BridgeEvent::MediaToolsLoaded { tools } => {
+                self.image_gen_drawer.set_tools(tools);
+                return;
+            }
+            BridgeEvent::ImageGenStarted { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    self.media_jobs.upsert_job(job);
+                }
+                self.image_gen_drawer.set_error_message(None);
+                let notice = self.catalog.lookup("image-gen-started-notice");
+                self.image_gen_drawer.set_status_message(Some(notice));
                 return;
             }
             BridgeEvent::ChatStateLoaded {
@@ -1897,6 +1934,12 @@ impl ShellState {
                 ) {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
+                }
+                if matches!(kind, BridgeActionErrorKind::MediaJob)
+                    && self.image_gen_drawer.is_open()
+                {
+                    self.image_gen_drawer.set_status_message(None);
+                    self.image_gen_drawer.set_error_message(Some(msg.clone()));
                 }
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
@@ -3440,6 +3483,9 @@ impl ShellState {
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
         let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
@@ -3471,6 +3517,9 @@ impl ShellState {
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
         }
         self.providers_drawer.open();
         if matches!(self.status, DaemonStatus::Connected { .. }) {
@@ -3524,6 +3573,85 @@ impl ShellState {
         self.providers_drawer.set_error_message(None);
         self.bridge
             .send_async(BridgeCommand::CancelMediaJob { job_id });
+    }
+
+    pub(crate) fn open_image_gen_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        self.image_gen_drawer.open();
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.bridge.send_async(BridgeCommand::ListMediaTools);
+        }
+    }
+
+    pub(crate) fn close_image_gen_drawer(&mut self) {
+        self.image_gen_drawer.close();
+    }
+
+    pub(crate) fn toggle_image_gen_drawer(&mut self) {
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        } else {
+            self.open_image_gen_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_start_image_gen(&mut self) {
+        self.image_gen_drawer
+            .set_prompt_input(self.image_gen_prompt_edit.text.clone());
+        self.image_gen_drawer
+            .set_negative_prompt_input(self.image_gen_negative_edit.text.clone());
+
+        let active_placement = self.active_image_gen_placement();
+        match self.image_gen_drawer.build_request(active_placement) {
+            Ok(request) => {
+                self.image_gen_drawer.set_error_message(None);
+                self.image_gen_drawer.set_status_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::StartImageGen { request });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.image_gen_drawer.set_status_message(None);
+                self.image_gen_drawer.set_error_message(Some(msg));
+            }
+        }
+    }
+
+    fn active_image_gen_placement(&self) -> Option<zonda_proto::ImageGenPlacement> {
+        let mirror = self.active_mirror.as_ref()?;
+        let project = mirror.project();
+        let deliverable_id = self
+            .layout
+            .selection()
+            .selected_deliverable_id
+            .clone()
+            .or_else(|| project.deliverables.keys().next().cloned())?;
+        let deliv = project.deliverables.get(&deliverable_id)?;
+        let comp = project.compositions.get(&deliv.composition_id)?;
+        let zonda_doc::CompositionKind::Static { pages } = &comp.body else {
+            return None;
+        };
+        let page_index = self
+            .selected_page_id
+            .as_deref()
+            .and_then(|pid| pages.iter().position(|p| p.id == pid))
+            .unwrap_or(0);
+        Some(zonda_proto::ImageGenPlacement {
+            deliverable_id,
+            page_index,
+            layer_name: None,
+        })
     }
 
     fn trigger_start_planned_exports(&mut self) {
@@ -3620,6 +3748,9 @@ impl ShellState {
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3844,6 +3975,9 @@ impl ShellState {
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
         }
         self.time_travel.open();
         self.time_travel.set_notice(None);
@@ -4323,6 +4457,9 @@ impl ShellState {
             PaletteAction::OpenProviders => {
                 self.open_providers_drawer();
             }
+            PaletteAction::OpenImageGen => {
+                self.open_image_gen_drawer();
+            }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();
                 args.set("id", id);
@@ -4446,6 +4583,15 @@ fn is_providers_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("k")))
 }
 
+fn is_image_gen_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('g')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("g")))
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
@@ -4492,6 +4638,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_providers_shortcut(ev) {
         tx.instant();
         s.toggle_providers_drawer();
+        return true;
+    }
+    if s.image_gen_drawer.is_open() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.close_image_gen_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_image_gen_shortcut(ev) {
+        tx.instant();
+        s.toggle_image_gen_drawer();
         return true;
     }
     if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
@@ -8098,6 +8254,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
 
     if s.providers_drawer.is_open() {
         view_providers_drawer_with_overlays(s, &s.kit, &mut overlays);
+    }
+
+    if s.image_gen_drawer.is_open() {
+        view_image_gen_drawer_with_overlays(s, &s.kit, &mut overlays);
     }
 
     if s.palette.is_open() {

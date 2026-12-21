@@ -45,6 +45,19 @@ pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
 /// Current schema version for [`MediaProvenanceExt`].
 pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 
+/// Supported raster file extensions for `MediaToolKind::ImageGen` outputs.
+pub const IMAGE_GEN_SUPPORTED_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+/// Returns `true` when `ext` is a supported `image_gen` raster extension (`png`, `jpg`, `jpeg`,
+/// or `webp`, matched ASCII case-insensitively without leading dots or control bytes).
+pub fn is_supported_image_gen_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && !ext.contains('\0')
+        && IMAGE_GEN_SUPPORTED_EXTENSIONS
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
 const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;

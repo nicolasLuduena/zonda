@@ -766,3 +766,24 @@ media-job-cancel-button = Cancel Job
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
+
+# AI Image Generation (image_gen) drawer, Smart Media trigger, and Command Palette
+image-gen-open-button = Generate Image
+image-gen-drawer-title = Generate Image
+image-gen-drawer-close = Close
+image-gen-tool-label = Image Generator
+image-gen-prompt-label = Prompt
+image-gen-prompt-placeholder = Describe the image to generate…
+image-gen-negative-prompt-label = Negative prompt (optional)
+image-gen-aspect-ratio-label = Aspect ratio
+image-gen-place-on-page-label = Place on active page
+image-gen-submit-button = Generate Image
+image-gen-setup-hint-title = No image generator configured
+image-gen-setup-hint-body = Install a declarative BYOK or local image_gen manifest under plugins/ and store your API key in Providers & Keys.
+image-gen-open-providers-button = Open Providers & Keys
+image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
+image-gen-err-empty-prompt = Enter a prompt before generating an image.
+image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
+image-gen-err-no-tool = Configure an image_gen Media Tool before generating an image.
+image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
+image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys

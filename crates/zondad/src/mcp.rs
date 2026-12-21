@@ -15,18 +15,19 @@ use zonda_acp::{
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
     ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
     CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
-    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
-    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImageGenRequest,
+    ImageGenResult, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest, ListPluginsRequest,
+    MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION,
+    MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA,
+    MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT,
+    MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION,
+    MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START,
+    MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
+    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
     RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
@@ -56,7 +57,9 @@ use zonda_time::Ticks;
 use crate::error::DaemonError;
 use crate::protocol::MediaJobStartRequest;
 use crate::security::RequestAuth;
-use crate::server::{ApiError, AppState, read_bounded_body_json, start_media_job_for_state};
+use crate::server::{
+    ApiError, AppState, read_bounded_body_json, run_image_gen_for_state, start_media_job_for_state,
+};
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
 pub const MCP_ENDPOINT_PATH: &str = "/v1/mcp";
@@ -497,9 +500,27 @@ impl AgentHost for DaemonAgentHost {
                     serde_json::to_value(resp)
                         .map_err(|source| AcpError::MalformedJson { source })
                 }
+                "image_gen" => {
+                    let request: ImageGenRequest = serde_json::from_value(if args.is_null() {
+                        json!({})
+                    } else {
+                        args
+                    })
+                    .map_err(|err| AcpError::HostRejected {
+                        reason: format!("invalid image_gen args: {err}"),
+                    })?;
+                    request.validate().map_err(|err| AcpError::HostRejected {
+                        reason: err.to_string(),
+                    })?;
+                    let res =
+                        run_image_gen_for_state(&self.state, &canonical_dir, request, None, None)
+                            .await
+                            .map_err(map_daemon_error)?;
+                    serde_json::to_value(res).map_err(|source| AcpError::MalformedJson { source })
+                }
                 other => Err(AcpError::HostRejected {
                     reason: format!(
-                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, transcribe_media, or start_media_job)"
+                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, transcribe_media, start_media_job, or image_gen)"
                     ),
                 }),
             }
@@ -1008,6 +1029,22 @@ impl AgentHost for DaemonAgentHost {
                 .cancel_job(&canonical_dir, job_id, &self.state.ws_tx)
                 .map_err(map_daemon_error)?;
             serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn generate_image<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ImageGenRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, ImageGenResult> {
+        Box::pin(async move {
+            request.validate().map_err(|err| AcpError::HostRejected {
+                reason: err.to_string(),
+            })?;
+            run_image_gen_for_state(&self.state, project_dir, request, turn_context, None)
+                .await
+                .map_err(map_daemon_error)
         })
     }
 
@@ -2331,6 +2368,41 @@ async fn dispatch_mcp_tool_call(
                 .await
                 .map(McpToolPayload::Structured)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_GENERATE_IMAGE => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "tool_id",
+                    "prompt",
+                    "negative_prompt",
+                    "width",
+                    "height",
+                    "aspect_ratio",
+                    "seed",
+                    "reference_asset_ids",
+                    "placement",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: ImageGenRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid generate_image arguments: {err}"))
+                })?;
+            request
+                .validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .generate_image(&project_dir, request, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            serde_json::to_value(result)
+                .map(McpToolPayload::Structured)
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))
         }
         MCP_TOOL_UNDO => {
             reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
