@@ -12,6 +12,8 @@ use rune_kit_core::{
     TextInput,
 };
 
+use zonda_proto::TurnSnapshotLink;
+
 use crate::chat::{
     ChatAgentProfile, ChatAgentStatus, ChatFallbackPermissionPolicy, ChatPaneState,
     ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatStopReason,
@@ -22,9 +24,11 @@ use crate::chat::{
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_danger, zonda_button_primary, zonda_button_quiet, zonda_button_secondary,
+    zonda_button_toggle_selected,
     zonda_callout_banner, zonda_markdown_style, zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::theme::DirectionCTheme;
+use crate::turn_diff::{build_turn_receipt_view, should_show_turn_receipt};
 
 const PREVIEW_THUMB_W: f32 = 160.0;
 const PREVIEW_THUMB_H: f32 = 120.0;
@@ -137,6 +141,27 @@ pub(crate) trait ChatHost: 'static {
     /// Picks the fallback permission policy used when the agent advertises no modes.
     fn chat_choose_fallback_policy(&mut self, policy: ChatFallbackPermissionPolicy) {
         let _ = policy;
+    }
+
+    /// Returns `true` when the viewport Before/After Compare overlay is active for `(thread_id, turn_id)`.
+    fn chat_is_comparing_turn(&self, thread_id: &str, turn_id: &str) -> bool {
+        let _ = (thread_id, turn_id);
+        false
+    }
+
+    /// Toggles the viewport Before/After Compare overlay for a mutating turn.
+    fn chat_toggle_compare_turn(
+        &mut self,
+        thread_id: String,
+        turn_id: String,
+        link: TurnSnapshotLink,
+    ) {
+        let _ = (thread_id, turn_id, link);
+    }
+
+    /// Triggers 1-click atomic undo of a mutating turn back to its pre-turn Time Travel Snapshot.
+    fn chat_undo_turn(&mut self, thread_id: String, turn_id: String) {
+        let _ = (thread_id, turn_id);
     }
 }
 
@@ -1911,7 +1936,111 @@ fn view_turn<S: ChatHost>(
         ));
     }
 
-    turn_col.child(reply)
+    let mut out = turn_col.child(reply);
+    if should_show_turn_receipt(turn)
+        && let Some(link) = turn.snapshot_link.as_ref()
+        && let Some(thread_id) = s.chat_state().active_thread().map(|th| th.id.clone())
+    {
+        out = out.child(view_turn_receipt(
+            s,
+            kit,
+            turn_idx,
+            thread_id,
+            turn,
+            link,
+        ));
+    }
+    out
+}
+
+/// Compact Turn Receipt strip under a mutating AI turn showing `Rev A → B`, a localized summary
+/// of changed items, a **Compare (Before / After)** toggle, and 1-click **Undo turn**.
+fn view_turn_receipt<S: ChatHost>(
+    s: &S,
+    kit: &Kit,
+    turn_idx: usize,
+    thread_id: String,
+    turn: &ChatTurn,
+    link: &TurnSnapshotLink,
+) -> El {
+    let t = s.chat_theme();
+    let catalog = s.chat_catalog();
+    let is_comparing = s.chat_is_comparing_turn(&thread_id, &turn.turn_id);
+    let receipt = build_turn_receipt_view(catalog, link, turn.diff_summary.as_ref(), is_comparing);
+
+    let thread_for_compare = thread_id.clone();
+    let turn_for_compare = turn.turn_id.clone();
+    let link_for_compare = link.clone();
+    let compare_btn = if is_comparing {
+        zonda_button_toggle_selected(receipt.compare_label, kit)
+    } else {
+        zonda_button_secondary(receipt.compare_label, kit)
+    }
+    .help(receipt.compare_tooltip)
+    .control_size(ControlSize::Small)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        tx.instant();
+        s.chat_toggle_compare_turn(
+            thread_for_compare.clone(),
+            turn_for_compare.clone(),
+            link_for_compare.clone(),
+        );
+    })
+    .build(kit)
+    .key(format!("chat-turn-compare-btn-{turn_idx}"));
+
+    let thread_for_undo = thread_id;
+    let turn_for_undo = turn.turn_id.clone();
+    let undo_btn = zonda_button_quiet(receipt.undo_label, kit)
+        .help(receipt.undo_tooltip)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.chat_undo_turn(thread_for_undo.clone(), turn_for_undo.clone());
+        })
+        .build(kit)
+        .key(format!("chat-turn-undo-btn-{turn_idx}"));
+
+    let meta_row = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(receipt.revision_label)
+                .key(format!("chat-turn-receipt-rev-{turn_idx}"))
+                .shrink_by(0.0)
+                .font(DirectionCTheme::mono_tabular(11.0, 600.0))
+                .color(t.text_secondary),
+        )
+        .child(
+            text(receipt.summary_text)
+                .key(format!("chat-turn-receipt-summary-{turn_idx}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.5, 400.0))
+                .color(t.text_secondary),
+        );
+
+    let actions_row = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(6.0)
+        .child(compare_btn)
+        .child(undo_btn);
+
+    col()
+        .key(format!("chat-turn-receipt-{turn_idx}"))
+        .w_full()
+        .min_w(0.0)
+        .pt(8.0)
+        .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .child(meta_row)
+        .child(actions_row)
 }
 
 /// One tool-call step as a disclosure card: status word, title, expand control. Expanding it

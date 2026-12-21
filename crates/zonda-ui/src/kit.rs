@@ -293,6 +293,19 @@ pub fn zonda_button_secondary(label: impl Into<String>, kit: &Kit) -> Button {
         ))
 }
 
+/// Selected toggle/segment action: raised surface fill, hover surface, amber text, no border.
+pub fn zonda_button_toggle_selected(label: impl Into<String>, kit: &Kit) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .skin(zonda_button_skin(
+            kit.c.bg_button_neutral,
+            kit.c.hover,
+            kit.c.pressed,
+            kit.c.text_accent,
+            kit.c.icon_accent,
+        ))
+}
+
 /// Quiet action: transparent until hovered, secondary text, no border or sheen.
 pub fn zonda_button_quiet(label: impl Into<String>, kit: &Kit) -> Button {
     Button::new(label)

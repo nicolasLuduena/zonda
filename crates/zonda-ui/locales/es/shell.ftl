@@ -739,6 +739,46 @@ inspector-tx-clip-opacity = Actualizar opacidad de clip
 viewport-zoom-reset = Ajustar
 viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajustar (Mod+0)
 
+# B3 Comparación Antes/Después de turnos y deshacer turno en 1 clic
+turn-receipt-rev = Rev. { $from } → { $to }
+turn-receipt-compare = Comparar
+turn-receipt-compare-active = Comparando
+turn-receipt-compare-tooltip = Comparar antes y después en el visor
+turn-receipt-undo = Deshacer turno
+turn-receipt-undo-tooltip = Restaurar el proyecto a la instantánea capturada antes de este turno
+turn-receipt-summary-deliverables = { $count ->
+    [one] 1 entregable
+   *[other] { $count } entregables
+}
+turn-receipt-summary-layers = { $count ->
+    [one] 1 capa
+   *[other] { $count } capas
+}
+turn-receipt-summary-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+turn-receipt-summary-variables = { $count ->
+    [one] 1 variable
+   *[other] { $count } variables
+}
+turn-receipt-summary-copy-docs = { $count ->
+    [one] 1 documento de texto
+   *[other] { $count } documentos de texto
+}
+turn-receipt-summary-generic = Proyecto actualizado
+turn-receipt-undo-success = Turno deshecho y restaurada la Rev. { $rev }
+turn-receipt-undo-failed = No se pudo deshacer el turno: { $reason }
+turn-receipt-err-no-snapshot = Este turno no tiene una instantánea previa para restaurar.
+viewport-compare-before = Antes
+viewport-compare-after = Después
+viewport-compare-split = Dividido
+viewport-compare-toggle-btn = Antes / Después
+viewport-compare-toggle-tooltip = Alternar entre las vistas Dividido, Antes y Después (B)
+viewport-compare-exit-btn = Salir
+viewport-compare-loading = Renderizando instantánea de comparación…
+viewport-compare-error = No se pudo renderizar la instantánea de comparación: { $reason }
+
 # Marcos de margen seguro de texto y avisos de desbordamiento (B2 / #143)
 canvas-text-safe-margin-label = Margen seguro de texto
 canvas-text-overflow-warning-label = Aviso de desbordamiento de texto

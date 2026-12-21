@@ -10,7 +10,7 @@ pub use zonda_proto::{
     MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult, VideoGenRequest,
     VideoGenResult,
 };
-use zonda_proto::{DocumentDiff, InpaintEditRequest, LayoutDiagnostic, Transaction};
+use zonda_proto::{DocumentDiff, InpaintEditRequest, LayoutDiagnostic, SnapshotId, Transaction};
 
 use crate::error::AcpError;
 use crate::external_mcp::{
@@ -208,6 +208,8 @@ pub struct RenderFrameRequest {
     pub target: RenderFrameTarget,
     #[serde(default)]
     pub show_safe_zones: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<SnapshotId>,
 }
 
 /// Structured result returned by [`AgentHost::render_frame`] with canonical `.zonda/cache/qa/`
@@ -967,9 +969,10 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RENDER_FRAME.to_string(),
-            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays and optional read-only `snapshot_id` rendering. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
             input_schema: render_frame_target_input_schema(
                 "Deliverable identifier to render.",
+                true,
                 true,
             ),
         },
@@ -1868,6 +1871,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
             input_schema: render_frame_target_input_schema(
                 "Deliverable identifier to inspect.",
                 false,
+                false,
             ),
         },
     ]
@@ -1920,7 +1924,11 @@ fn render_frame_target_schema_props() -> serde_json::Map<String, Value> {
     props
 }
 
-fn render_frame_target_input_schema(deliverable_description: &str, include_safe_zones: bool) -> Value {
+fn render_frame_target_input_schema(
+    deliverable_description: &str,
+    include_safe_zones: bool,
+    include_snapshot_id: bool,
+) -> Value {
     let mut props = serde_json::Map::new();
     props.insert(
         "project_dir".to_string(),
@@ -1944,6 +1952,15 @@ fn render_frame_target_input_schema(deliverable_description: &str, include_safe_
                 "type": "boolean",
                 "default": false,
                 "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
+            }),
+        );
+    }
+    if include_snapshot_id {
+        props.insert(
+            "snapshot_id".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional Time Travel Snapshot ID in `.zonda/history.db` to render read-only without mutating live project state."
             }),
         );
     }

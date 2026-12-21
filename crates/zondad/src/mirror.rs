@@ -166,7 +166,8 @@ impl DocumentMirror {
             | WsServerMessage::ExportJobEvent { .. }
             | WsServerMessage::MediaJobEvent { .. }
             | WsServerMessage::SwitchProjectRequested { .. }
-            | WsServerMessage::ProjectsListUpdated => Ok(None),
+            | WsServerMessage::ProjectsListUpdated
+            | WsServerMessage::TurnReceiptUpdated { .. } => Ok(None),
             WsServerMessage::Diff {
                 project_dir,
                 base_revision,

@@ -243,6 +243,8 @@ fn chat_store_enforces_schema_version_id_match_turn_cap_delete_and_dir_symlinks(
             error: None,
             started_at: "2026-12-15T10:00:00Z".to_string(),
             completed_at: Some("2026-12-15T10:00:01Z".to_string()),
+            snapshot_link: None,
+            diff_summary: None,
         });
     }
     assert!(matches!(

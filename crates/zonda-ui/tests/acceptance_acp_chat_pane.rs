@@ -248,6 +248,8 @@ fn persist_prior_chat_thread(project_dir: &Path) {
             error: None,
             started_at: "2026-12-16T00:00:05Z".to_string(),
             completed_at: Some("2026-12-16T00:00:06Z".to_string()),
+            snapshot_link: None,
+            diff_summary: None,
         }],
     };
     let json_text = serde_json::to_string_pretty(&prior).expect("serialize prior chat thread");

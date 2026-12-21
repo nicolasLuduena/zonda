@@ -6,7 +6,7 @@ use serde_json::Value;
 use zonda_acp::{
     ActiveWorkspaceContext, AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences,
     ChatThreadSummary, ExternalMcpServer, FallbackPermissionPolicy, PermissionRequest,
-    PromptCapabilities, RedactedExternalMcpServer, SessionConfigState,
+    PromptCapabilities, RedactedExternalMcpServer, RenderFrameTarget, SessionConfigState,
 };
 use zonda_doc::{
     ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
@@ -22,8 +22,9 @@ use zonda_plugin::{
 };
 use zonda_proto::{
     AudioSynthRequest, AudioSynthResult, DocumentDiff, ImageGenRequest, InpaintEditRequest,
-    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, Transaction, TranscriptCutMode,
-    TranscriptCutSpan, VideoGenRequest, VideoGenResult,
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, SnapshotId, Transaction,
+    TranscriptCutMode, TranscriptCutSpan, TurnDiffSummary, TurnSnapshotLink, VideoGenRequest,
+    VideoGenResult,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -454,6 +455,15 @@ pub enum WsServerMessage {
     },
     /// Notifies connected clients that the `ProjectRegistry` (`projects.json`) changed.
     ProjectsListUpdated,
+    /// Notifies connected clients that a completed mutating AI turn recorded its Turn Receipt
+    /// (`TurnSnapshotLink` + deterministic `TurnDiffSummary`) in `.zonda/chats/`.
+    TurnReceiptUpdated {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: Box<TurnDiffSummary>,
+    },
 }
 
 /// Wire mirror for [`WsServerMessage`] deserialization so empty variants (`ProjectsListUpdated {}`)
@@ -509,6 +519,13 @@ enum WsServerMessageWire {
         project_dir: String,
     },
     ProjectsListUpdated {},
+    TurnReceiptUpdated {
+        project_dir: String,
+        thread_id: String,
+        turn_id: String,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: Box<TurnDiffSummary>,
+    },
 }
 
 impl<'de> Deserialize<'de> for WsServerMessage {
@@ -601,6 +618,19 @@ impl<'de> Deserialize<'de> for WsServerMessage {
                 Ok(Self::SwitchProjectRequested { project_dir })
             }
             WsServerMessageWire::ProjectsListUpdated {} => Ok(Self::ProjectsListUpdated),
+            WsServerMessageWire::TurnReceiptUpdated {
+                project_dir,
+                thread_id,
+                turn_id,
+                snapshot_link,
+                diff_summary,
+            } => Ok(Self::TurnReceiptUpdated {
+                project_dir,
+                thread_id,
+                turn_id,
+                snapshot_link,
+                diff_summary,
+            }),
         }
     }
 }
@@ -919,6 +949,50 @@ pub struct SnapshotListResponse {
 pub struct SnapshotCreateResponse {
     pub project_dir: String,
     pub snapshot: SnapshotMetadata,
+}
+
+/// Request payload for `POST /v1/projects/render-frame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderFrameHttpRequest {
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub target: RenderFrameTarget,
+    #[serde(default)]
+    pub show_safe_zones: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<SnapshotId>,
+}
+
+/// Request payload for `POST /v1/chats/turn-diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTurnDiffRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+/// Response returned by `POST /v1/chats/turn-diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTurnDiffResponse {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_link: Option<TurnSnapshotLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<TurnDiffSummary>,
+}
+
+/// Request payload for `POST /v1/chats/undo-turn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatUndoTurnRequest {
+    pub project_dir: String,
+    pub thread_id: String,
+    pub turn_id: String,
 }
 
 /// Request payload for `POST /v1/projects/media/import`.

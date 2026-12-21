@@ -18,8 +18,9 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_acp::{
-    AcpError, ActiveWorkspaceContext, ExternalMcpRegistry, RenderedSessionContext,
-    SessionContextLimits, TurnSnapshotContext,
+    AcpError, ActiveWorkspaceContext, AgentHost, ChatStore, ExternalMcpRegistry,
+    RenderFrameRequest, RenderFrameResult, RenderedSessionContext, SessionContextLimits,
+    TurnSnapshotContext, validate_thread_id,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage,
@@ -41,6 +42,7 @@ use zonda_plugin::{
 };
 use zonda_proto::{
     Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, ImageGenRequest, ImageGenResult, Transaction,
+    TurnDiffSummary, TurnSnapshotLink, compute_turn_diff_summary, validate_snapshot_id,
 };
 use zonda_render::{OffscreenGpu, RenderError};
 
@@ -59,7 +61,7 @@ use crate::inpaint::{
     InpaintJobContext, PARAM_MASK_PATH, PARAM_MODE, PARAM_PROMPT, PARAM_SEED,
     probe_image_dimensions_bounded, read_checked_cache_mask, resolve_inpaint_target_metadata,
 };
-use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
+use crate::mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_job::{
     ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_matte_segment_target,
     resolve_optional_input_media, resolve_optional_reference_image, run_audio_synth_for_state,
@@ -72,8 +74,9 @@ use crate::protocol::{
     ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
     ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
     ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
-    ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ChatThreadResponse, ChatTurnDiffRequest, ChatTurnDiffResponse, ChatUndoTurnRequest,
+    ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse, ErrorResponse,
+    EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
     ExternalMcpDeleteRequest, ExternalMcpDeleteResponse, ExternalMcpListResponse,
     ExternalMcpServerResponse, ExternalMcpToggleRequest, ExternalMcpUpsertRequest, HealthResponse,
@@ -82,8 +85,9 @@ use crate::protocol::{
     MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
     MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
     ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
-    RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
-    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
+    RelinkMediaRequest, RelinkMediaResponse, RenderFrameHttpRequest, SecretKeyRequest,
+    SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
+    ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
@@ -308,6 +312,39 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cfg_dir: PathBuf, proj_root: PathBuf) -> Self {
+        let (ws_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, _) = watch::channel(false);
+        let security = SecurityState::new(12345, "test-token");
+        Self {
+            pid: std::process::id(),
+            default_config_dir: Some(cfg_dir),
+            default_projects_dir: Some(proj_root),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            plugins: Arc::new(Mutex::new(PluginCacheState {
+                generation: 0,
+                entries: BTreeMap::new(),
+            })),
+            project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
+            offscreen_gpu: Arc::new(Mutex::new(None)),
+            skills_state_lock: Arc::new(Mutex::new(())),
+            external_mcp_lock: Arc::new(Mutex::new(())),
+            registry_lock: Arc::new(Mutex::new(())),
+            security: security.clone(),
+            active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            brand_kit_write_lock: Arc::new(Mutex::new(())),
+            secrets_write_lock: Arc::new(Mutex::new(())),
+            http_policy: HttpEndpointPolicy::default(),
+            chats: Arc::new(ChatManager::with_mcp_security(security)),
+            exports: Arc::new(ExportJobManager::new()),
+            media_jobs: Arc::new(MediaJobManager::new()),
+            command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
+            ws_tx,
+            shutdown_tx,
+        }
+    }
+
     pub(crate) fn resolve_effective_config_dir(
         &self,
         req_override: Option<&str>,
@@ -656,17 +693,44 @@ impl AppState {
         canonical_dir: &Path,
         thread_id: &str,
         turn_id: &str,
-    ) {
+        pre_turn_snapshot_id: Option<&str>,
+    ) -> Option<(TurnSnapshotLink, TurnDiffSummary)> {
+        let pre_id = pre_turn_snapshot_id?;
+        if validate_snapshot_id(pre_id).is_err() {
+            return None;
+        }
         let raw = canonical_dir.to_string_lossy();
         let Ok((canon, session_lock)) = self.get_or_open_session(&raw).await else {
-            return;
+            return None;
         };
         let mut session = session_lock.lock().await;
         let _ = self.reload_session_and_notify(&canon, &mut session);
+        let loaded_pre = session.engine.load_snapshot(pre_id).ok()?;
+        if session.engine.revision() <= loaded_pre.metadata.revision {
+            return None;
+        }
         let label = format!("AI turn {thread_id} ({turn_id}): post-turn");
-        let _ = session
+        let post_meta = session
             .engine
-            .create_auto_snapshot(Some(&label), now_rfc3339());
+            .create_auto_snapshot(Some(&label), now_rfc3339())
+            .ok()?;
+
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: loaded_pre.metadata.snapshot_id,
+            post_snapshot_id: post_meta.snapshot_id,
+            pre_revision: loaded_pre.metadata.revision,
+            post_revision: post_meta.revision,
+        };
+        if link.validate().is_err() {
+            return None;
+        }
+        let summary = compute_turn_diff_summary(
+            &loaded_pre.project,
+            &loaded_pre.copy_docs,
+            session.engine.project(),
+            session.engine.copy_docs(),
+        );
+        Some((link, summary))
     }
 }
 
@@ -829,6 +893,7 @@ pub async fn start_daemon_with_http_policy(
                         "/v1/projects/snapshots/restore",
                         post(handle_restore_time_travel_snapshot),
                     )
+                    .route("/v1/projects/render-frame", post(handle_render_frame))
                     .route("/v1/projects/tx", post(handle_tx))
                     .route("/v1/projects/transcript/doc", post(handle_get_transcript_doc))
                     .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
@@ -888,6 +953,8 @@ pub async fn start_daemon_with_http_policy(
                     .route("/v1/chats/agent-status", post(handle_chat_agent_status))
                     .route("/v1/chats/agent-install", post(handle_chat_agent_install))
                     .route("/v1/chats/permission", post(handle_chat_permission))
+                    .route("/v1/chats/turn-diff", post(handle_chat_turn_diff))
+                    .route("/v1/chats/undo-turn", post(handle_chat_undo_turn))
                     .route("/v1/external-mcp", get(handle_list_external_mcp))
                     .route("/v1/external-mcp/upsert", post(handle_upsert_external_mcp))
                     .route("/v1/external-mcp/toggle", post(handle_toggle_external_mcp))
@@ -2434,13 +2501,19 @@ async fn handle_chat_prompt(
             .await?,
     );
     let hook_state = state.clone();
-    let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
-        let st = hook_state.clone();
-        Box::pin(async move {
-            st.capture_post_turn_snapshot(&proj_dir, &thread_id, &turn_id)
-                .await;
-        })
-    });
+    let post_turn_hook: PostTurnSnapshotCallback =
+        Arc::new(move |proj_dir, thread_id, turn_id, pre_snap_id| {
+            let st = hook_state.clone();
+            Box::pin(async move {
+                st.capture_post_turn_snapshot(
+                    &proj_dir,
+                    &thread_id,
+                    &turn_id,
+                    pre_snap_id.as_deref(),
+                )
+                .await
+            })
+        });
     let resp = state
         .chats
         .send_prompt_with_context_and_snapshot_hook(
@@ -2516,6 +2589,146 @@ async fn handle_chat_permission(
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
     let resp = state.chats.answer_permission(&canonical_dir, &req).await?;
     Ok(Json(resp))
+}
+
+async fn handle_render_frame(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<RenderFrameResult>, ApiError> {
+    let req: RenderFrameHttpRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let host = DaemonAgentHost::new(state);
+    let result = host
+        .render_frame(
+            &canonical_dir,
+            RenderFrameRequest {
+                deliverable_id: req.deliverable_id,
+                target: req.target,
+                show_safe_zones: req.show_safe_zones,
+                snapshot_id: req.snapshot_id,
+            },
+        )
+        .await
+        .map_err(DaemonError::Acp)?;
+    Ok(Json(result))
+}
+
+async fn handle_chat_turn_diff(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatTurnDiffResponse>, ApiError> {
+    let req: ChatTurnDiffRequest = read_bounded_body_json(body).await?;
+    let _ = validate_thread_id(&req.thread_id).map_err(DaemonError::Acp)?;
+    validate_identifier(&req.turn_id, "turn_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let store = ChatStore::new(&canonical_dir).map_err(DaemonError::Acp)?;
+    let thread = store
+        .load_thread(&req.thread_id)
+        .map_err(DaemonError::Acp)?;
+    let Some(turn) = thread.turns.into_iter().find(|t| t.turn_id == req.turn_id) else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostNotFound {
+            reason: format!(
+                "chat turn `{}` not found in thread `{}`",
+                req.turn_id, req.thread_id
+            ),
+        })));
+    };
+
+    if let Some(link) = turn.snapshot_link.as_ref() {
+        link.validate()?;
+    }
+
+    let mut diff_summary = turn.diff_summary;
+    if diff_summary.is_none()
+        && let Some(link) = turn.snapshot_link.as_ref()
+    {
+        let session = session_lock.lock().await;
+        if let (Ok(before), Ok(after)) = (
+            session.engine.load_snapshot(&link.pre_snapshot_id),
+            session.engine.load_snapshot(&link.post_snapshot_id),
+        ) {
+            diff_summary = Some(compute_turn_diff_summary(
+                &before.project,
+                &before.copy_docs,
+                &after.project,
+                &after.copy_docs,
+            ));
+        }
+    }
+
+    Ok(Json(ChatTurnDiffResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        thread_id: req.thread_id,
+        turn_id: req.turn_id,
+        snapshot_link: turn.snapshot_link,
+        diff_summary,
+    }))
+}
+
+async fn handle_chat_undo_turn(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ChatUndoTurnRequest = read_bounded_body_json(body).await?;
+    let _ = validate_thread_id(&req.thread_id).map_err(DaemonError::Acp)?;
+    validate_identifier(&req.turn_id, "turn_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    if state.chats.has_active_turn_for_project(&canonical_dir).await {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
+    }
+
+    let store = ChatStore::new(&canonical_dir).map_err(DaemonError::Acp)?;
+    let thread = store
+        .load_thread(&req.thread_id)
+        .map_err(DaemonError::Acp)?;
+    let Some(turn) = thread.turns.into_iter().find(|t| t.turn_id == req.turn_id) else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostNotFound {
+            reason: format!(
+                "chat turn `{}` not found in thread `{}`",
+                req.turn_id, req.thread_id
+            ),
+        })));
+    };
+    let Some(link) = turn.snapshot_link else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostRejected {
+            reason: format!(
+                "chat turn `{}` has no pre-turn snapshot link to undo",
+                req.turn_id
+            ),
+        })));
+    };
+    link.validate()?;
+
+    let project_gate = state.chats.project_turn_gate(&canonical_dir).await;
+    let _project_gate_guard = project_gate.lock().await;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    if state.chats.has_active_turn_for_project(&canonical_dir).await {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
+    }
+
+    let diff = session.engine.restore_snapshot(&link.pre_snapshot_id)?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+    drop(_project_gate_guard);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -3560,6 +3773,7 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ChatSessionConfigUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::TurnReceiptUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::MediaJobEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. })
                             | (Some(_), WsServerMessage::SwitchProjectRequested { .. })
@@ -3956,6 +4170,220 @@ mod tests {
 
         drop(g2);
         assert!(!active.lock().expect("lock").contains_key(&proj));
+    }
+
+    #[tokio::test]
+    async fn capture_post_turn_snapshot_creates_no_orphan_when_pre_snapshot_missing_or_unreadable() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_root = tmp.path().join("projects");
+        let (canonical_dir, _proj) = init_project_in_dir(
+            &proj_root.join("orphan-check"),
+            "Orphan Check",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let base_snap = engine
+            .create_auto_snapshot(Some("pre-turn"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create base snapshot");
+        let initial_count = engine.list_snapshots().expect("list snaps").len();
+        drop(engine);
+
+        let (ws_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, _) = watch::channel(false);
+        let security = SecurityState::new(12345, "test-token");
+        let state = AppState {
+            pid: std::process::id(),
+            default_config_dir: Some(cfg_dir),
+            default_projects_dir: Some(proj_root),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            plugins: Arc::new(Mutex::new(PluginCacheState {
+                generation: 0,
+                entries: BTreeMap::new(),
+            })),
+            project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
+            offscreen_gpu: Arc::new(Mutex::new(None)),
+            skills_state_lock: Arc::new(Mutex::new(())),
+            external_mcp_lock: Arc::new(Mutex::new(())),
+            registry_lock: Arc::new(Mutex::new(())),
+            security: security.clone(),
+            active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            brand_kit_write_lock: Arc::new(Mutex::new(())),
+            secrets_write_lock: Arc::new(Mutex::new(())),
+            http_policy: HttpEndpointPolicy::default(),
+            chats: Arc::new(ChatManager::with_mcp_security(security)),
+            exports: Arc::new(ExportJobManager::new()),
+            media_jobs: Arc::new(MediaJobManager::new()),
+            command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
+            ws_tx,
+            shutdown_tx,
+        };
+
+        // Missing, traversal, nonexistent, and non-advancing pre_turn_snapshot_id must all return
+        // None without creating any orphan snapshot in `.zonda/history.db`.
+        for pre_id in [
+            None,
+            Some("../escape"),
+            Some("snap-999999"),
+            Some(base_snap.snapshot_id.as_str()),
+        ] {
+            assert!(
+                state
+                    .capture_post_turn_snapshot(&canonical_dir, "thread-1", "turn-1", pre_id)
+                    .await
+                    .is_none(),
+                "expected None for pre_turn_snapshot_id={pre_id:?}"
+            );
+        }
+
+        let engine_after = ProjectEngine::open(&canonical_dir).expect("reopen engine");
+        assert_eq!(
+            engine_after.list_snapshots().expect("list snaps").len(),
+            initial_count,
+            "failed capture_post_turn_snapshot calls must never leave orphaned snapshots"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_render_frame_reuses_cache_and_turn_diff_rejects_tampered_link() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let rt_dir = tmp.path().join("rt");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_root = tmp.path().join("projects");
+        let (canonical_dir, mut project) = init_project_in_dir(
+            &proj_root.join("cache-and-tamper"),
+            "Cache And Tamper",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+        project.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Comp 1".to_string(),
+                body: zonda_doc::CompositionKind::Static {
+                    pages: vec![zonda_doc::Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: zonda_doc::ColorRgba::from_u8(30, 60, 90, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-1".to_string(),
+            zonda_doc::Deliverable {
+                id: "deliv-1".to_string(),
+                name: "Poster".to_string(),
+                composition_id: "comp-1".to_string(),
+                format: zonda_doc::ExportFormat::Png,
+                width: 64,
+                height: 64,
+                copy_docs: Vec::new(),
+            },
+        );
+        zonda_doc::save_project_dir(&canonical_dir, &project).expect("save project");
+
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("snap-cache"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let daemon = start_daemon(DaemonConfig {
+            runtime_dir: rt_dir,
+            config_dir: Some(cfg_dir),
+            projects_dir: Some(proj_root),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        })
+        .await
+        .expect("start daemon");
+        let client = DaemonClient::from_discovery(daemon.discovery().clone());
+
+        // 1. Repeated snapshot render_frame reuses a single deterministic PNG in `.zonda/cache/qa/`.
+        let req = RenderFrameHttpRequest {
+            project_dir: canonical_dir.to_string_lossy().into_owned(),
+            deliverable_id: "deliv-1".to_string(),
+            target: zonda_acp::RenderFrameTarget::Page { page_index: 0 },
+            show_safe_zones: false,
+            snapshot_id: Some(snap.snapshot_id.clone()),
+        };
+        let first = client.render_frame(&req).await.expect("first snapshot render");
+        let second = client
+            .render_frame(&req)
+            .await
+            .expect("second snapshot render");
+        assert_eq!(first.output_path, second.output_path);
+        assert_eq!(first.sha256, second.sha256);
+        let qa_entries: Vec<_> = fs::read_dir(canonical_dir.join(".zonda/cache/qa"))
+            .expect("read qa cache dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            qa_entries.len(),
+            1,
+            "repeated snapshot render_frame must not accumulate duplicate QA PNGs"
+        );
+
+        // 2. Tampered `.zonda/chats/<id>.json` with invalid snapshot_link is rejected by turn-diff.
+        let store = ChatStore::new(&canonical_dir).expect("store");
+        let mut thread = zonda_acp::ChatThread::new(
+            "thread-tampered".to_string(),
+            canonical_dir.to_string_lossy().into_owned(),
+            zonda_acp::AgentProfileKind::Mock,
+            Some("Tampered".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        thread.turns.push(zonda_acp::ChatTurn {
+            turn_id: "turn-1".to_string(),
+            turn_index: 1,
+            prompt: "edit".to_string(),
+            attachments: Vec::new(),
+            status: zonda_acp::TurnStatus::Completed,
+            stop_reason: Some(zonda_acp::StopReason::EndTurn),
+            assistant_text: "ok".to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: None,
+            snapshot_link: Some(TurnSnapshotLink {
+                pre_snapshot_id: "snap-000001".to_string(),
+                post_snapshot_id: "snap-000002".to_string(),
+                pre_revision: 1,
+                post_revision: 2,
+            }),
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: Some("2026-12-20T00:00:01Z".to_string()),
+        });
+        let chat_file = store.save_thread(&thread).expect("save valid chat thread");
+        thread.turns[0].snapshot_link = Some(TurnSnapshotLink {
+            pre_snapshot_id: "../escape".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        });
+        fs::write(
+            &chat_file,
+            serde_json::to_string_pretty(&thread).expect("serialize"),
+        )
+        .expect("tamper chat file");
+
+        let diff_err = client
+            .chat_turn_diff(&canonical_dir, "thread-tampered", "turn-1")
+            .await
+            .expect_err("turn-diff must reject tampered snapshot_link");
+        assert!(
+            matches!(diff_err, DaemonError::HttpStatus { status: 400, .. }),
+            "expected HTTP 400 on tampered snapshot_link, got {diff_err:?}"
+        );
+
+        daemon.shutdown().await.expect("shutdown daemon");
     }
 
     #[test]

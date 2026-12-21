@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use zonda_acp::ExternalMcpServer;
+use zonda_acp::{ExternalMcpServer, RenderFrameResult};
 use zonda_doc::{validate_bcp47_language_tag, validate_json_depth, validate_no_traversal};
 use zonda_plugin::{SkillStateScope, validate_skill_id};
 use zonda_proto::{AudioSynthRequest, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction};
@@ -31,8 +31,9 @@ use crate::protocol::{
     ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
     ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
     ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
-    ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ChatThreadResponse, ChatTurnDiffRequest, ChatTurnDiffResponse, ChatUndoTurnRequest,
+    ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse, ErrorResponse,
+    EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
     ExternalMcpDeleteRequest, ExternalMcpDeleteResponse, ExternalMcpListResponse,
     ExternalMcpServerResponse, ExternalMcpToggleRequest, ExternalMcpUpsertRequest, HealthResponse,
@@ -41,8 +42,9 @@ use crate::protocol::{
     MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
     MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
     ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
-    RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
-    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
+    RelinkMediaRequest, RelinkMediaResponse, RenderFrameHttpRequest, SecretKeyRequest,
+    SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
+    ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
@@ -827,6 +829,53 @@ impl DaemonClient {
             thread_id: thread_id.to_string(),
         };
         self.request_json(Method::POST, "/v1/chats/close", &req)
+            .await
+    }
+
+    /// Renders a Deliverable Page or exact timed `Ticks` frame from either the live document or
+    /// an explicit immutable `.zonda/history.db` snapshot (`POST /v1/projects/render-frame`).
+    pub async fn render_frame(
+        &self,
+        req: &RenderFrameHttpRequest,
+    ) -> Result<RenderFrameResult, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        self.request_json(Method::POST, "/v1/projects/render-frame", req)
+            .await
+    }
+
+    /// Fetches the persisted [`TurnSnapshotLink`] and [`TurnDiffSummary`] for a chat turn
+    /// (`POST /v1/chats/turn-diff`).
+    pub async fn chat_turn_diff(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<ChatTurnDiffResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ChatTurnDiffRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/chats/turn-diff", &req)
+            .await
+    }
+
+    /// Atomically restores a project to the specified chat turn's `pre_snapshot_id`
+    /// (`POST /v1/chats/undo-turn`), respecting active-turn safety guards.
+    pub async fn chat_undo_turn(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<TxResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let req = ChatUndoTurnRequest {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+        };
+        self.request_json(Method::POST, "/v1/chats/undo-turn", &req)
             .await
     }
 

@@ -398,6 +398,8 @@ async fn save_limits_reject_prompt_before_spawning_agent_and_failed_start_rolls_
             error: None,
             started_at: "2026-12-15T10:00:00Z".to_string(),
             completed_at: Some("2026-12-15T10:00:01Z".to_string()),
+            snapshot_link: None,
+            diff_summary: None,
         });
     }
     store.save_thread(&full_thread).expect("seed max_turns thread");
@@ -687,6 +689,8 @@ async fn remaining_file_budget_counts_step_payloads_and_persists_truncated_faile
             error: None,
             started_at: "2026-12-15T10:00:00Z".to_string(),
             completed_at: Some("2026-12-15T10:00:01Z".to_string()),
+            snapshot_link: None,
+            diff_summary: None,
         });
     }
     store.save_thread(&thread).expect("seed ~3.8 MiB thread");

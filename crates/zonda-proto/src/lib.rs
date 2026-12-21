@@ -19,6 +19,7 @@ mod layout_diagnostics;
 mod matte;
 mod schema;
 mod transcript_delta;
+mod turn_diff;
 mod video_gen;
 
 pub use audio_synth::{
@@ -66,6 +67,10 @@ pub use transcript_delta::{
     TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,
     apply_transcript_words_delta, collapse_tick_across_removed_ranges,
     expand_tick_across_removed_ranges,
+};
+pub use turn_diff::{
+    EntityDiffIds, MAX_SNAPSHOT_ID_BYTES, SnapshotId, TurnDiffSummary, TurnSnapshotLink,
+    compute_turn_diff_summary, validate_snapshot_id,
 };
 pub use video_gen::{
     MAX_VIDEO_GEN_ASPECT_RATIO_BYTES, MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES,

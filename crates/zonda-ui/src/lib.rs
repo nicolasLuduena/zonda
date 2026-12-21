@@ -44,6 +44,7 @@ pub mod timeline;
 pub mod timeline_cache;
 pub mod transcript;
 mod transcript_view;
+pub mod turn_diff;
 pub mod updater;
 pub(crate) mod updater_identity;
 pub mod video_gen;
