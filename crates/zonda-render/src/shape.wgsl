@@ -166,7 +166,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             fill_col = sample_linear_gradient(in.local_pos);
         }
-        let fill_cov = smoothstep(0.5 * aa, -0.5 * aa, d);
+        let fill_cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, d);
         fill_rgb = clamp(fill_col.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         fill_a = clamp(fill_col.a * fill_cov, 0.0, 1.0);
     }
@@ -176,7 +176,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var stroke_a = 0.0;
     if stroke_width > 0.0 {
         let stroke_d = select(abs(d) - 0.5 * stroke_width, d - 0.5 * stroke_width, is_line);
-        let stroke_cov = smoothstep(0.5 * aa, -0.5 * aa, stroke_d);
+        let stroke_cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, stroke_d);
         stroke_rgb = clamp(u.stroke_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         stroke_a = clamp(u.stroke_color.a * stroke_cov, 0.0, 1.0);
     }

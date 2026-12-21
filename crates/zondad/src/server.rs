@@ -1301,9 +1301,19 @@ async fn handle_transcript_cut(
         .iter()
         .find_map(|op| match op {
             DiffOp::TranscriptCutApplied {
-                new_transcript_asset,
+                composition_id: _,
+                transcript_id: _,
                 removed_ranges,
-                ..
+                transcript_removed_ranges: _,
+                old_timeline_duration: _,
+                new_timeline_duration: _,
+                track_deltas: _,
+                audio_track_deltas: _,
+                timed_shape_transitions: _,
+                old_transcript_asset: _,
+                new_transcript_asset,
+                removed_words: _,
+                reverted: _,
             } => Some(((**new_transcript_asset).clone(), removed_ranges.clone())),
             _ => None,
         })

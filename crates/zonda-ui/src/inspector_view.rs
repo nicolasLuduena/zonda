@@ -999,93 +999,52 @@ fn view_shape_inspector_group(
                 .child(fill_value_row),
         );
 
-        if let Some((var_id, resolved_col)) = resolve_shape_bound_variable(
+        let fill_bound = resolve_shape_bound_variable(
             proj,
             comp_id,
             &page.id,
             &layer.id,
             LayerProperty::ShapeFillColor,
-        ) {
-            let mut var_right = row().min_w(0.0).items_center().gap(6.0);
-            if let Some(col_rgba) = resolved_col {
-                var_right = var_right.child(
-                    el().size(10.0, 10.0)
-                        .fill(doc_color_to_rune(col_rgba))
-                        .border(1.0, t.border_strong)
-                        .a11y_hidden(),
-                );
-            }
-            var_right = var_right.child(
-                text(var_id)
-                    .min_w(0.0)
-                    .truncate()
-                    .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                    .color(t.text_secondary),
-            );
-            shape_group = shape_group.child(
-                row()
-                    .key("inspector-shape-fill-var-row")
-                    .w_full()
-                    .min_w(0.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(
-                        text(s.catalog.lookup("inspector-shape-var-bound-label"))
-                            .min_w(0.0)
-                            .truncate()
-                            .font(DirectionCTheme::sans(10.5, 400.0))
-                            .color(t.text_muted),
-                    )
-                    .child(var_right),
-            );
+        );
+        if let Some((var_id, resolved_col)) = &fill_bound {
+            shape_group = shape_group.child(bound_variable_row(
+                "inspector-shape-fill-var-row",
+                s.catalog.lookup("inspector-shape-var-bound-label"),
+                var_id.clone(),
+                *resolved_col,
+                t,
+            ));
         }
 
         // Quick studio fill color swatches (updates Solid color or Gradient start stop).
-        let mut fill_swatches = row()
-            .key("inspector-shape-fill-swatches")
-            .w_full()
-            .min_w(0.0)
-            .items_center()
-            .justify_end()
-            .gap(6.0);
-        for (swatch_name, swatch_color) in shape_swatch_palette() {
-            let target_fill = match &shape.fill {
-                ShapeFill::LinearGradient { angle_deg, stops } => {
-                    let mut next_stops = stops.clone();
-                    if let Some(first) = next_stops.first_mut() {
-                        first.color = swatch_color;
+        // Disabled while a ShapeFillColor Variable binding overrides the fill color so clicking
+        // a swatch cannot emit a visually no-op undo entry.
+        let fill_swatches_enabled = editable && fill_bound.is_none();
+        let current_fill = shape.fill.clone();
+        let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        shape_group = shape_group.child(color_swatch_row(
+            "inspector-shape-fill-swatches",
+            "inspector-shape-fill-swatch",
+            fill_swatches_enabled,
+            t,
+            move |s, tx, swatch_color| {
+                let target_fill = match &current_fill {
+                    ShapeFill::LinearGradient { angle_deg, stops } => {
+                        let mut next_stops = stops.clone();
+                        if let Some(first) = next_stops.first_mut() {
+                            first.color = swatch_color;
+                        }
+                        ShapeFill::LinearGradient {
+                            angle_deg: *angle_deg,
+                            stops: next_stops,
+                        }
                     }
-                    ShapeFill::LinearGradient {
-                        angle_deg: *angle_deg,
-                        stops: next_stops,
-                    }
-                }
-                ShapeFill::None | ShapeFill::Solid(_) => ShapeFill::Solid(swatch_color),
-            };
-            let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
-            let mut swatch_el = el()
-                .key(format!("inspector-shape-fill-swatch-{swatch_name}"))
-                .role("button")
-                .label(format_hex_rgba(swatch_color))
-                .focusable(editable)
-                .size(16.0, 16.0)
-                .fill(doc_color_to_rune(swatch_color))
-                .border(1.0, t.border_strong);
-            if editable {
-                swatch_el = swatch_el.on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    tx.instant();
-                    s.trigger_inspector_shape_fill(
-                        cs.clone(),
-                        ps.clone(),
-                        ls.clone(),
-                        target_fill.clone(),
-                    );
-                });
-            }
-            fill_swatches = fill_swatches.child(swatch_el);
-        }
-        shape_group = shape_group.child(fill_swatches);
+                    ShapeFill::None | ShapeFill::Solid(_) => ShapeFill::Solid(swatch_color),
+                };
+                tx.instant();
+                s.trigger_inspector_shape_fill(cs.clone(), ps.clone(), ls.clone(), target_fill);
+            },
+        ));
 
         if let ShapeFill::LinearGradient { angle_deg, stops } = &shape.fill {
             let dec_angle = (*angle_deg - 45.0).rem_euclid(360.0);
@@ -1208,86 +1167,47 @@ fn view_shape_inspector_group(
             .child(stroke_right),
     );
 
-    if let Some((var_id, resolved_col)) = resolve_shape_bound_variable(
+    let stroke_bound = resolve_shape_bound_variable(
         proj,
         comp_id,
         &page.id,
         &layer.id,
         LayerProperty::ShapeStrokeColor,
-    ) {
-        let mut var_right = row().min_w(0.0).items_center().gap(6.0);
-        if let Some(col_rgba) = resolved_col {
-            var_right = var_right.child(
-                el().size(10.0, 10.0)
-                    .fill(doc_color_to_rune(col_rgba))
-                    .border(1.0, t.border_strong)
-                    .a11y_hidden(),
-            );
-        }
-        var_right = var_right.child(
-            text(var_id)
-                .min_w(0.0)
-                .truncate()
-                .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                .color(t.text_secondary),
-        );
-        shape_group = shape_group.child(
-            row()
-                .key("inspector-shape-stroke-var-row")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(s.catalog.lookup("inspector-shape-var-bound-label"))
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::sans(10.5, 400.0))
-                        .color(t.text_muted),
-                )
-                .child(var_right),
-        );
+    );
+    if let Some((var_id, resolved_col)) = &stroke_bound {
+        shape_group = shape_group.child(bound_variable_row(
+            "inspector-shape-stroke-var-row",
+            s.catalog.lookup("inspector-shape-var-bound-label"),
+            var_id.clone(),
+            *resolved_col,
+            t,
+        ));
     }
 
     if let Some(st) = &shape.stroke {
-        let mut stroke_swatches = row()
-            .key("inspector-shape-stroke-swatches")
-            .w_full()
-            .min_w(0.0)
-            .items_center()
-            .justify_end()
-            .gap(6.0);
-        for (swatch_name, swatch_color) in shape_swatch_palette() {
-            let next_stroke = ShapeStrokeUpdate::Set {
-                stroke: ShapeStroke {
-                    color: swatch_color,
-                    width: st.width,
-                },
-            };
-            let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
-            let mut swatch_el = el()
-                .key(format!("inspector-shape-stroke-swatch-{swatch_name}"))
-                .role("button")
-                .label(format_hex_rgba(swatch_color))
-                .focusable(editable)
-                .size(16.0, 16.0)
-                .fill(doc_color_to_rune(swatch_color))
-                .border(1.0, t.border_strong);
-            if editable {
-                swatch_el = swatch_el.on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    tx.instant();
-                    s.trigger_inspector_shape_stroke(
-                        cs.clone(),
-                        ps.clone(),
-                        ls.clone(),
-                        next_stroke.clone(),
-                    );
-                });
-            }
-            stroke_swatches = stroke_swatches.child(swatch_el);
-        }
-        shape_group = shape_group.child(stroke_swatches);
+        let stroke_swatches_enabled = editable && stroke_bound.is_none();
+        let stroke_width = st.width;
+        let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
+        shape_group = shape_group.child(color_swatch_row(
+            "inspector-shape-stroke-swatches",
+            "inspector-shape-stroke-swatch",
+            stroke_swatches_enabled,
+            t,
+            move |s, tx, swatch_color| {
+                tx.instant();
+                s.trigger_inspector_shape_stroke(
+                    cs.clone(),
+                    ps.clone(),
+                    ls.clone(),
+                    ShapeStrokeUpdate::Set {
+                        stroke: ShapeStroke {
+                            color: swatch_color,
+                            width: stroke_width,
+                        },
+                    },
+                );
+            },
+        ));
 
         let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
@@ -1807,6 +1727,90 @@ where
                 .color(t.text_muted),
         )
     }
+}
+
+fn bound_variable_row(
+    key: &'static str,
+    bound_label: String,
+    var_id: String,
+    resolved_col: Option<ColorRgba>,
+    t: DirectionCTheme,
+) -> El {
+    let mut var_right = row().min_w(0.0).items_center().gap(6.0);
+    if let Some(col_rgba) = resolved_col {
+        var_right = var_right.child(
+            el().size(10.0, 10.0)
+                .fill(doc_color_to_rune(col_rgba))
+                .border(1.0, t.border_strong)
+                .a11y_hidden(),
+        );
+    }
+    var_right = var_right.child(
+        text(var_id)
+            .min_w(0.0)
+            .truncate()
+            .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+            .color(t.text_secondary),
+    );
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(bound_label)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::sans(11.0, 400.0))
+                .color(t.text_muted),
+        )
+        .child(var_right)
+}
+
+fn color_swatch_row<F>(
+    row_key: &'static str,
+    swatch_key_prefix: &'static str,
+    enabled: bool,
+    t: DirectionCTheme,
+    on_pick: F,
+) -> El
+where
+    F: Fn(&mut ShellState, &mut Tx, ColorRgba) + Clone + 'static,
+{
+    let mut swatches = row()
+        .key(row_key)
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_end()
+        .gap(6.0);
+    for (swatch_name, swatch_color) in shape_swatch_palette() {
+        let mut swatch_el = el()
+            .key(format!("{swatch_key_prefix}-{swatch_name}"))
+            .role("button")
+            .label(format_hex_rgba(swatch_color))
+            .focusable(enabled)
+            .size(16.0, 16.0)
+            .fill(doc_color_to_rune(swatch_color))
+            .border(
+                1.0,
+                if enabled {
+                    t.border_strong
+                } else {
+                    t.border_subtle
+                },
+            );
+        if enabled {
+            let pick = on_pick.clone();
+            swatch_el = swatch_el.on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                pick(s, tx, swatch_color);
+            });
+        }
+        swatches = swatches.child(swatch_el);
+    }
+    swatches
 }
 
 #[cfg(test)]

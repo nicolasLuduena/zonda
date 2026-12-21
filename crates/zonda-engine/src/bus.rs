@@ -10,9 +10,9 @@ use zonda_doc::{
 };
 use zonda_proto::{
     Command, CompositionDimensions, DiffKind, DiffOp, DocumentDiff, PageDimensions,
-    RippleDeleteTarget, ShapeStrokeUpdate, Transaction, TranscriptDocDelta, VariableBindingUpdate,
+    ShapeStrokeUpdate, Transaction, TranscriptDocDelta, VariableBindingUpdate,
 };
-use zonda_time::{Ticks, TimeRange};
+use zonda_time::Ticks;
 
 use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
@@ -239,16 +239,14 @@ impl CommandBus {
         let mut inverse_ops = Vec::with_capacity(commands.len());
 
         for cmd in commands {
-            let pairs = apply_command_ops(
+            let (fwd, inv) = apply_command(
                 &mut candidate,
                 &mut candidate_copy_docs,
                 &mut candidate_transcript_docs,
                 cmd,
             )?;
-            for (fwd, inv) in pairs {
-                forward_ops.push(fwd);
-                inverse_ops.push(inv);
-            }
+            forward_ops.push(fwd);
+            inverse_ops.push(inv);
         }
         inverse_ops.reverse();
 
@@ -357,7 +355,21 @@ impl CommandBus {
         let mut removed_transcript_restores: Vec<(String, TranscriptDocument)> = Vec::new();
         for op in &inverse_ops {
             match op {
-                DiffOp::TranscriptCutApplied { transcript_id, .. } => {
+                DiffOp::TranscriptCutApplied {
+                    composition_id: _,
+                    transcript_id,
+                    removed_ranges: _,
+                    transcript_removed_ranges: _,
+                    old_timeline_duration: _,
+                    new_timeline_duration: _,
+                    track_deltas: _,
+                    audio_track_deltas: _,
+                    timed_shape_transitions: _,
+                    old_transcript_asset: _,
+                    new_transcript_asset: _,
+                    removed_words: _,
+                    reverted: _,
+                } => {
                     modified_transcript_ids.insert(transcript_id.clone());
                 }
                 DiffOp::TranscriptDocsUpdated { updates } => {
@@ -717,183 +729,6 @@ fn validate_audio_track_dynamic(
         )?;
     }
     Ok(())
-}
-
-fn apply_command_ops(
-    project: &mut Project,
-    copy_docs: &mut BTreeMap<String, String>,
-    transcript_docs: &mut BTreeMap<String, TranscriptDocument>,
-    cmd: Command,
-) -> Result<Vec<(DiffOp, DiffOp)>, EngineError> {
-    match cmd {
-        Command::RippleDelete {
-            composition_id,
-            target,
-        } => {
-            let whole_timeline_range = match &target {
-                RippleDeleteTarget::Range {
-                    track_id: None,
-                    range,
-                } => Some(*range),
-                RippleDeleteTarget::Range {
-                    track_id: Some(_),
-                    range: _,
-                }
-                | RippleDeleteTarget::Clip {
-                    track_id: _,
-                    clip_id: _,
-                } => None,
-            };
-            let comp_for_shapes = composition_id.clone();
-            let primary = apply_ripple_delete(project, composition_id, target)?;
-            let mut pairs = vec![primary];
-            if let Some(range) = whole_timeline_range {
-                let shape_pairs = apply_ripple_timed_shapes(project, &comp_for_shapes, &[range])?;
-                pairs.extend(shape_pairs);
-            }
-            Ok(pairs)
-        }
-        Command::TranscriptCut {
-            composition_id,
-            transcript_id,
-            mode,
-            spans,
-            timeline_offset,
-        } => {
-            let comp_for_shapes = composition_id.clone();
-            let (fwd, inv) = apply_transcript_cut(
-                project,
-                transcript_docs,
-                composition_id,
-                transcript_id,
-                mode,
-                spans,
-                timeline_offset,
-            )?;
-            let removed_ranges = match &fwd {
-                DiffOp::TranscriptCutApplied { removed_ranges, .. } => removed_ranges.clone(),
-                _ => Vec::new(),
-            };
-            let mut pairs = apply_ripple_timed_shapes(project, &comp_for_shapes, &removed_ranges)?;
-            pairs.push((fwd, inv));
-            Ok(pairs)
-        }
-        other => {
-            let pair = apply_command(project, copy_docs, transcript_docs, other)?;
-            Ok(vec![pair])
-        }
-    }
-}
-
-fn apply_ripple_timed_shapes(
-    project: &mut Project,
-    composition_id: &str,
-    removed_ranges: &[TimeRange],
-) -> Result<Vec<(DiffOp, DiffOp)>, EngineError> {
-    if removed_ranges.is_empty() || project.timed_shapes(composition_id).is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let existing = project.timed_shapes(composition_id).to_vec();
-    let mut updates: Vec<(usize, zonda_doc::TimedShapeLayer, zonda_doc::TimedShapeLayer)> =
-        Vec::new();
-    let mut removals: Vec<(usize, zonda_doc::TimedShapeLayer)> = Vec::new();
-
-    for (idx, shape) in existing.iter().enumerate() {
-        let shape_start = shape.timeline_in;
-        let shape_end = shape_start
-            .checked_add(shape.duration)
-            .map_err(DocError::Time)?;
-        let mut before_ticks = Ticks::ZERO;
-        let mut overlap_ticks = Ticks::ZERO;
-        for range in removed_ranges {
-            if range.start < shape_start {
-                let before_end = range.end.min(shape_start);
-                let delta = before_end
-                    .checked_sub(range.start)
-                    .map_err(DocError::Time)?;
-                before_ticks = before_ticks.checked_add(delta).map_err(DocError::Time)?;
-            }
-            let ov_start = range.start.max(shape_start);
-            let ov_end = range.end.min(shape_end);
-            if ov_end > ov_start {
-                let ov = ov_end.checked_sub(ov_start).map_err(DocError::Time)?;
-                overlap_ticks = overlap_ticks.checked_add(ov).map_err(DocError::Time)?;
-            }
-        }
-        let new_start = shape_start
-            .checked_sub(before_ticks)
-            .map_err(DocError::Time)?;
-        let new_dur = shape
-            .duration
-            .checked_sub(overlap_ticks)
-            .map_err(DocError::Time)?;
-        if new_dur <= Ticks::ZERO {
-            removals.push((idx, shape.clone()));
-        } else if new_start != shape.timeline_in || new_dur != shape.duration {
-            let mut updated = shape.clone();
-            updated.timeline_in = new_start;
-            updated.duration = new_dur;
-            updates.push((idx, shape.clone(), updated));
-        }
-    }
-
-    let mut pairs = Vec::with_capacity(updates.len().saturating_add(removals.len()));
-    let became_empty = {
-        let Some(shapes) = project.timed_shapes.get_mut(composition_id) else {
-            return Ok(Vec::new());
-        };
-        for (idx, old_shape, new_shape) in updates {
-            let Some(slot) = shapes.get_mut(idx) else {
-                return Err(EngineError::IndexOutOfBounds {
-                    index: idx,
-                    len: shapes.len(),
-                });
-            };
-            *slot = new_shape.clone();
-            let shape_id = old_shape.id.clone();
-            pairs.push((
-                DiffOp::TimedShapeUpdated {
-                    composition_id: composition_id.to_string(),
-                    shape_id: shape_id.clone(),
-                    old_shape: old_shape.clone(),
-                    new_shape: new_shape.clone(),
-                },
-                DiffOp::TimedShapeUpdated {
-                    composition_id: composition_id.to_string(),
-                    shape_id,
-                    old_shape: new_shape,
-                    new_shape: old_shape,
-                },
-            ));
-        }
-        for (idx, removed_shape) in removals.into_iter().rev() {
-            if idx >= shapes.len() {
-                return Err(EngineError::IndexOutOfBounds {
-                    index: idx,
-                    len: shapes.len(),
-                });
-            }
-            let _ = shapes.remove(idx);
-            pairs.push((
-                DiffOp::TimedShapeRemoved {
-                    composition_id: composition_id.to_string(),
-                    index: idx,
-                    shape_layer: removed_shape.clone(),
-                },
-                DiffOp::TimedShapeAdded {
-                    composition_id: composition_id.to_string(),
-                    index: idx,
-                    shape_layer: removed_shape,
-                },
-            ));
-        }
-        shapes.is_empty()
-    };
-    if became_empty {
-        let _ = project.timed_shapes.remove(composition_id);
-    }
-    Ok(pairs)
 }
 
 fn apply_shape_patch(
@@ -2556,6 +2391,9 @@ fn apply_command(
             new_timeline.validate_with_transcripts(&project.media, &project.transcripts)?;
             for track in project.audio_tracks(&composition_id) {
                 track.validate(&project.media, new_timeline.duration)?;
+            }
+            for shape in project.timed_shapes(&composition_id) {
+                let _ = shape.validate(new_timeline.duration, &project.variables)?;
             }
             let timeline = find_timeline_mut(project, &composition_id)?;
             *timeline = new_timeline.clone();
@@ -4385,11 +4223,13 @@ fn apply_diff_op(
             removed_range: _,
             track_transitions,
             audio_track_transitions,
+            timed_shape_transitions,
         } => replay_timeline_ripple_applied(
             project,
             composition_id,
             track_transitions,
             audio_track_transitions,
+            timed_shape_transitions,
         ),
         DiffOp::TranscriptCutApplied {
             composition_id,
@@ -4400,6 +4240,7 @@ fn apply_diff_op(
             new_timeline_duration,
             track_deltas,
             audio_track_deltas,
+            timed_shape_transitions,
             old_transcript_asset,
             new_transcript_asset,
             removed_words,
@@ -4416,6 +4257,7 @@ fn apply_diff_op(
                 new_timeline_duration: *new_timeline_duration,
                 track_deltas,
                 audio_track_deltas,
+                timed_shape_transitions,
                 old_transcript_asset,
                 new_transcript_asset,
                 removed_words,
@@ -5225,8 +5067,8 @@ mod shape_review_tests {
         TRANSCRIPT_SCHEMA_VERSION, TimedShapeLayer, Track, TrackKind, TranscriptAsset,
         TranscriptWord, Transform2D, sha256_bytes,
     };
-    use zonda_proto::{TranscriptCutMode, TranscriptCutSpan};
-    use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND};
+    use zonda_proto::{RippleDeleteTarget, TranscriptCutMode, TranscriptCutSpan};
+    use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, TimeRange};
 
     fn make_timed_project_with_shapes() -> (Project, TranscriptDocument) {
         let mut project = Project::new("Shape Sync", "2026-12-20T18:00:00Z").expect("project");
@@ -5460,12 +5302,20 @@ mod shape_review_tests {
 
     #[test]
     fn transcript_cut_and_whole_timeline_ripple_delete_sync_timed_shapes_and_undo() {
-        let (project, tr_doc) = make_timed_project_with_shapes();
+        let (mut project, tr_doc) = make_timed_project_with_shapes();
+        // Unlock `ts-after` so all three shapes participate in ripple/cut synchronization.
+        for s in project
+            .timed_shapes
+            .get_mut("comp-t")
+            .expect("timed shapes")
+        {
+            s.locked = false;
+        }
         let initial_shapes = project.timed_shapes("comp-t").to_vec();
         let mut tr_map = BTreeMap::new();
         tr_map.insert(tr_doc.id.clone(), tr_doc);
         let mut bus =
-            CommandBus::new_with_assets(project, BTreeMap::new(), tr_map).expect("bus");
+            CommandBus::new_with_assets(project.clone(), BTreeMap::new(), tr_map).expect("bus");
 
         let cut_tx = Transaction::single(
             "Cut word 1",
@@ -5481,8 +5331,11 @@ mod shape_review_tests {
             },
         )
         .expect("cut tx");
-        bus.commit(cut_tx, "2026-12-20T18:01:00Z")
+        let cut_diff = bus
+            .commit(cut_tx, "2026-12-20T18:01:00Z")
             .expect("commit transcript cut");
+        assert_eq!(cut_diff.ops.len(), 1);
+        cut_diff.validate().expect("diff validates");
 
         let shapes_after = bus.project().timed_shapes("comp-t");
         assert_eq!(shapes_after.len(), 2);
@@ -5502,8 +5355,7 @@ mod shape_review_tests {
         bus.redo().expect("redo transcript cut");
         assert_eq!(bus.project().timed_shapes("comp-t").len(), 2);
 
-        let (project2, _) = make_timed_project_with_shapes();
-        let mut bus2 = CommandBus::new(project2).expect("bus2");
+        let mut bus2 = CommandBus::new(project).expect("bus2");
         let ripple_tx = Transaction::single(
             "Ripple delete [1s, 2s)",
             Command::RippleDelete {
@@ -5519,8 +5371,11 @@ mod shape_review_tests {
             },
         )
         .expect("ripple tx");
-        bus2.commit(ripple_tx, "2026-12-20T18:04:00Z")
+        let ripple_diff = bus2
+            .commit(ripple_tx, "2026-12-20T18:04:00Z")
             .expect("commit ripple");
+        assert_eq!(ripple_diff.ops.len(), 1);
+        ripple_diff.validate().expect("ripple diff validates");
         let after_ripple = bus2.project().timed_shapes("comp-t");
         assert_eq!(after_ripple.len(), 2);
         assert_eq!(after_ripple[0].id, "ts-overlap");
@@ -5536,5 +5391,382 @@ mod shape_review_tests {
             bus2.project().timed_shapes("comp-t"),
             initial_shapes.as_slice()
         );
+        bus2.redo().expect("redo ripple");
+        assert_eq!(bus2.project().timed_shapes("comp-t").len(), 2);
+    }
+
+    #[test]
+    fn max_256_timed_shapes_transcript_cut_and_ripple_delete_validate_and_undo_redo() {
+        let (mut project, tr_doc) = make_timed_project_with_shapes();
+        project.timed_shapes.clear();
+
+        let sample_shape = ShapeLayer {
+            geometry: ShapeGeometry::Rect {
+                width: 40.0,
+                height: 20.0,
+                corner_radius: 4.0,
+            },
+            fill: ShapeFill::Solid(ColorRgba::from_u8(200, 120, 40, 255)),
+            stroke: None,
+        };
+        for idx in 0..MAX_TIMED_SHAPES_PER_COMPOSITION {
+            let (timeline_in, duration) = match idx % 3 {
+                // Consumed by [1s, 2s)
+                0 => (Ticks::new(TICKS_PER_SECOND), Ticks::new(TICKS_PER_SECOND)),
+                // Overlaps [1s, 2s): [0.5s, 2.5s) -> [0.5s, 1.5s)
+                1 => (
+                    Ticks::new(TICKS_PER_SECOND / 2),
+                    Ticks::new(2 * TICKS_PER_SECOND),
+                ),
+                // Strictly after [1s, 2s): [3s, 4s) -> [2s, 3s)
+                _ => (
+                    Ticks::new(3 * TICKS_PER_SECOND),
+                    Ticks::new(TICKS_PER_SECOND),
+                ),
+            };
+            project
+                .add_timed_shape(
+                    "comp-t",
+                    TimedShapeLayer {
+                        id: format!("ts-{idx:03}"),
+                        name: format!("Shape {idx}"),
+                        timeline_in,
+                        duration,
+                        visible: true,
+                        locked: false,
+                        opacity: 1.0,
+                        transform: Transform2D::identity(),
+                        shape: sample_shape.clone(),
+                        fill_variable: None,
+                        stroke_variable: None,
+                    },
+                )
+                .expect("add timed shape");
+        }
+        assert_eq!(
+            project.timed_shapes("comp-t").len(),
+            MAX_TIMED_SHAPES_PER_COMPOSITION
+        );
+        let initial_shapes = project.timed_shapes("comp-t").to_vec();
+
+        // 1. TranscriptCut with 256 timed shapes produces 1 DiffOp, validates, undoes, redoes.
+        let mut tr_map = BTreeMap::new();
+        tr_map.insert(tr_doc.id.clone(), tr_doc);
+        let mut bus =
+            CommandBus::new_with_assets(project.clone(), BTreeMap::new(), tr_map).expect("bus");
+        let cut_tx = Transaction::single(
+            "Cut word 1 with 256 shapes",
+            Command::TranscriptCut {
+                composition_id: "comp-t".to_string(),
+                transcript_id: "tr-1".to_string(),
+                mode: TranscriptCutMode::DeleteSpans,
+                spans: vec![TranscriptCutSpan::Words {
+                    start_index: 1,
+                    end_index: 1,
+                }],
+                timeline_offset: Some(Ticks::ZERO),
+            },
+        )
+        .expect("cut tx");
+        let cut_diff = bus
+            .commit(cut_tx, "2026-12-20T18:10:00Z")
+            .expect("commit 256-shape transcript cut");
+        assert_eq!(cut_diff.ops.len(), 1);
+        cut_diff.validate().expect("diff validates");
+        for entry in bus.undo_stack() {
+            entry.validate().expect("history entry validates");
+        }
+        let expected_remaining = MAX_TIMED_SHAPES_PER_COMPOSITION
+            - (0..MAX_TIMED_SHAPES_PER_COMPOSITION)
+                .filter(|i| i % 3 == 0)
+                .count();
+        assert_eq!(bus.project().timed_shapes("comp-t").len(), expected_remaining);
+        let undo_diff = bus.undo().expect("undo 256-shape transcript cut");
+        undo_diff.validate().expect("undo diff validates");
+        assert_eq!(
+            bus.project().timed_shapes("comp-t"),
+            initial_shapes.as_slice()
+        );
+        let redo_diff = bus.redo().expect("redo 256-shape transcript cut");
+        redo_diff.validate().expect("redo diff validates");
+        assert_eq!(bus.project().timed_shapes("comp-t").len(), expected_remaining);
+
+        // 2. Whole-timeline RippleDelete with 256 timed shapes produces 1 DiffOp, validates, undoes, redoes.
+        let mut bus2 = CommandBus::new(project).expect("bus2");
+        let ripple_tx = Transaction::single(
+            "Ripple delete [1s, 2s) with 256 shapes",
+            Command::RippleDelete {
+                composition_id: "comp-t".to_string(),
+                target: RippleDeleteTarget::Range {
+                    track_id: None,
+                    range: TimeRange::new(
+                        Ticks::new(TICKS_PER_SECOND),
+                        Ticks::new(2 * TICKS_PER_SECOND),
+                    )
+                    .expect("range"),
+                },
+            },
+        )
+        .expect("ripple tx");
+        let ripple_diff = bus2
+            .commit(ripple_tx, "2026-12-20T18:11:00Z")
+            .expect("commit 256-shape ripple delete");
+        assert_eq!(ripple_diff.ops.len(), 1);
+        ripple_diff.validate().expect("ripple diff validates");
+        for entry in bus2.undo_stack() {
+            entry.validate().expect("ripple history entry validates");
+        }
+        assert_eq!(
+            bus2.project().timed_shapes("comp-t").len(),
+            expected_remaining
+        );
+        bus2.undo().expect("undo 256-shape ripple delete");
+        assert_eq!(
+            bus2.project().timed_shapes("comp-t"),
+            initial_shapes.as_slice()
+        );
+        bus2.redo().expect("redo 256-shape ripple delete");
+        assert_eq!(
+            bus2.project().timed_shapes("comp-t").len(),
+            expected_remaining
+        );
+    }
+
+    #[test]
+    fn update_timeline_validates_timed_shapes_and_preserves_undo() {
+        let (mut project, _) = make_timed_project_with_shapes();
+        // Keep only one unlocked shape at [3s, 4s) and trim the video clip to [0s, 2s) so shortening
+        // timeline duration to 2s violates ONLY the timed shape bound.
+        let CompositionKind::Timed { timeline } = &mut project
+            .compositions
+            .get_mut("comp-t")
+            .expect("comp-t")
+            .body
+        else {
+            panic!("expected timed composition");
+        };
+        timeline.tracks[0].clips[0].duration = Ticks::new(2 * TICKS_PER_SECOND);
+        project.timed_shapes.get_mut("comp-t").expect("shapes").retain(|s| s.id == "ts-after");
+        project.timed_shapes.get_mut("comp-t").expect("shapes")[0].locked = false;
+
+        let mut bus = CommandBus::new(project.clone()).expect("bus");
+        let before_json = bus.project().to_json_pretty().expect("before");
+
+        // Invalid order 1: UpdateTimeline(4s -> 2s) BEFORE RemoveTimedShape([3s, 4s)) must reject.
+        let bad_remove_tx = Transaction::new(
+            "Shorten then remove shape",
+            vec![
+                Command::UpdateTimeline {
+                    composition_id: "comp-t".to_string(),
+                    duration: Some(Ticks::new(2 * TICKS_PER_SECOND)),
+                    frame_rate: None,
+                    background: None,
+                },
+                Command::RemoveTimedShape {
+                    composition_id: "comp-t".to_string(),
+                    shape_id: "ts-after".to_string(),
+                },
+            ],
+        )
+        .expect("tx");
+        assert!(
+            bus.commit(bad_remove_tx, "2026-12-20T18:20:00Z").is_err(),
+            "UpdateTimeline shortening past an active timed shape must fail before RemoveTimedShape"
+        );
+        assert_eq!(bus.project().to_json_pretty().expect("unchanged"), before_json);
+
+        // Invalid order 2: UpdateTimeline(4s -> 2s) BEFORE UpdateTimedShape moving it inside [0, 2s) must reject.
+        let bad_update_tx = Transaction::new(
+            "Shorten then move shape",
+            vec![
+                Command::UpdateTimeline {
+                    composition_id: "comp-t".to_string(),
+                    duration: Some(Ticks::new(2 * TICKS_PER_SECOND)),
+                    frame_rate: None,
+                    background: None,
+                },
+                Command::UpdateTimedShape {
+                    composition_id: "comp-t".to_string(),
+                    shape_id: "ts-after".to_string(),
+                    name: None,
+                    timeline_in: Some(Ticks::ZERO),
+                    duration: Some(Ticks::new(TICKS_PER_SECOND)),
+                    visible: None,
+                    opacity: None,
+                    transform: None,
+                    geometry: None,
+                    fill: None,
+                    stroke: None,
+                    corner_radius: None,
+                    fill_variable: None,
+                    stroke_variable: None,
+                },
+            ],
+        )
+        .expect("tx");
+        assert!(
+            bus.commit(bad_update_tx, "2026-12-20T18:21:00Z").is_err(),
+            "UpdateTimeline shortening past an active timed shape must fail before UpdateTimedShape"
+        );
+        assert_eq!(bus.project().to_json_pretty().expect("unchanged"), before_json);
+
+        // Valid order 1: UpdateTimedShape BEFORE UpdateTimeline commits, undoes, and redoes cleanly.
+        let good_update_tx = Transaction::new(
+            "Move shape then shorten",
+            vec![
+                Command::UpdateTimedShape {
+                    composition_id: "comp-t".to_string(),
+                    shape_id: "ts-after".to_string(),
+                    name: None,
+                    timeline_in: Some(Ticks::ZERO),
+                    duration: Some(Ticks::new(TICKS_PER_SECOND)),
+                    visible: None,
+                    opacity: None,
+                    transform: None,
+                    geometry: None,
+                    fill: None,
+                    stroke: None,
+                    corner_radius: None,
+                    fill_variable: None,
+                    stroke_variable: None,
+                },
+                Command::UpdateTimeline {
+                    composition_id: "comp-t".to_string(),
+                    duration: Some(Ticks::new(2 * TICKS_PER_SECOND)),
+                    frame_rate: None,
+                    background: None,
+                },
+            ],
+        )
+        .expect("tx");
+        bus.commit(good_update_tx, "2026-12-20T18:22:00Z")
+            .expect("commit valid move+shorten");
+        bus.undo().expect("undo move+shorten");
+        assert_eq!(
+            bus.project().timed_shapes("comp-t")[0].timeline_in,
+            Ticks::new(3 * TICKS_PER_SECOND)
+        );
+        bus.redo().expect("redo move+shorten");
+        assert_eq!(
+            bus.project().timed_shapes("comp-t")[0].timeline_in,
+            Ticks::ZERO
+        );
+
+        // Valid order 2: RemoveTimedShape BEFORE UpdateTimeline commits, undoes, and redoes cleanly.
+        let mut bus2 = CommandBus::new(project).expect("bus2");
+        let good_remove_tx = Transaction::new(
+            "Remove shape then shorten",
+            vec![
+                Command::RemoveTimedShape {
+                    composition_id: "comp-t".to_string(),
+                    shape_id: "ts-after".to_string(),
+                },
+                Command::UpdateTimeline {
+                    composition_id: "comp-t".to_string(),
+                    duration: Some(Ticks::new(2 * TICKS_PER_SECOND)),
+                    frame_rate: None,
+                    background: None,
+                },
+            ],
+        )
+        .expect("tx");
+        bus2.commit(good_remove_tx, "2026-12-20T18:23:00Z")
+            .expect("commit valid remove+shorten");
+        assert!(bus2.project().timed_shapes("comp-t").is_empty());
+        bus2.undo().expect("undo remove+shorten");
+        assert_eq!(bus2.project().timed_shapes("comp-t").len(), 1);
+        assert_eq!(
+            bus2.project().timed_shapes("comp-t")[0].timeline_in,
+            Ticks::new(3 * TICKS_PER_SECOND)
+        );
+        bus2.redo().expect("redo remove+shorten");
+        assert!(bus2.project().timed_shapes("comp-t").is_empty());
+    }
+
+    #[test]
+    fn locked_timed_shape_rejects_affected_ripple_and_transcript_cut_but_allows_untouched() {
+        let (project, tr_doc) = make_timed_project_with_shapes();
+        // `ts-after` is locked at [3s, 4s), so cutting/rippling [1s, 2s) would shift it and must fail.
+        let before_json = project.to_json_pretty().expect("before");
+        let mut tr_map = BTreeMap::new();
+        tr_map.insert(tr_doc.id.clone(), tr_doc.clone());
+        let mut bus =
+            CommandBus::new_with_assets(project.clone(), BTreeMap::new(), tr_map).expect("bus");
+
+        let cut_tx = Transaction::single(
+            "Cut word 1 while locked shape follows",
+            Command::TranscriptCut {
+                composition_id: "comp-t".to_string(),
+                transcript_id: "tr-1".to_string(),
+                mode: TranscriptCutMode::DeleteSpans,
+                spans: vec![TranscriptCutSpan::Words {
+                    start_index: 1,
+                    end_index: 1,
+                }],
+                timeline_offset: Some(Ticks::ZERO),
+            },
+        )
+        .expect("cut tx");
+        let err = bus
+            .commit(cut_tx, "2026-12-20T18:30:00Z")
+            .expect_err("locked timed shape must reject TranscriptCut");
+        assert!(matches!(err, EngineError::LayerLocked { ref layer_id } if layer_id == "ts-after"));
+        assert_eq!(bus.project().to_json_pretty().expect("unchanged"), before_json);
+
+        let ripple_tx = Transaction::single(
+            "Ripple delete [1s, 2s) while locked shape follows",
+            Command::RippleDelete {
+                composition_id: "comp-t".to_string(),
+                target: RippleDeleteTarget::Range {
+                    track_id: None,
+                    range: TimeRange::new(
+                        Ticks::new(TICKS_PER_SECOND),
+                        Ticks::new(2 * TICKS_PER_SECOND),
+                    )
+                    .expect("range"),
+                },
+            },
+        )
+        .expect("ripple tx");
+        let err = bus
+            .commit(ripple_tx, "2026-12-20T18:31:00Z")
+            .expect_err("locked timed shape must reject whole-timeline RippleDelete");
+        assert!(matches!(err, EngineError::LayerLocked { ref layer_id } if layer_id == "ts-after"));
+        assert_eq!(bus.project().to_json_pretty().expect("unchanged"), before_json);
+
+        // A locked shape strictly BEFORE the removed range ([0s, 0.5s)) is untouched and allowed.
+        let mut untouched_project = project;
+        let shapes = untouched_project
+            .timed_shapes
+            .get_mut("comp-t")
+            .expect("shapes");
+        shapes.retain(|s| s.id == "ts-after");
+        shapes[0].timeline_in = Ticks::ZERO;
+        shapes[0].duration = Ticks::new(TICKS_PER_SECOND / 2);
+        shapes[0].locked = true;
+        let locked_before = shapes[0].clone();
+
+        let mut tr_map2 = BTreeMap::new();
+        tr_map2.insert(tr_doc.id.clone(), tr_doc);
+        let mut bus2 =
+            CommandBus::new_with_assets(untouched_project, BTreeMap::new(), tr_map2).expect("bus2");
+        let cut_tx2 = Transaction::single(
+            "Cut word 1 with untouched locked shape before cut",
+            Command::TranscriptCut {
+                composition_id: "comp-t".to_string(),
+                transcript_id: "tr-1".to_string(),
+                mode: TranscriptCutMode::DeleteSpans,
+                spans: vec![TranscriptCutSpan::Words {
+                    start_index: 1,
+                    end_index: 1,
+                }],
+                timeline_offset: Some(Ticks::ZERO),
+            },
+        )
+        .expect("cut tx2");
+        bus2.commit(cut_tx2, "2026-12-20T18:32:00Z")
+            .expect("untouched locked shape must allow TranscriptCut");
+        assert_eq!(bus2.project().timed_shapes("comp-t"), &[locked_before]);
+        bus2.undo().expect("undo untouched cut");
     }
 }

@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     AudioClip, AudioTrack, Clip, ColorRgba, Composition, CopyDoc, Deliverable, DocError, Layer,
     LayerProperty, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_TRACKS, MAX_STATIC_PAGES,
-    MAX_TRANSCRIPT_WORDS, Page, Project, SmartMedia, TimedShapeLayer, Timeline, Track,
-    TranscriptAsset, TranscriptWord, Transform2D, Variable, VariableId, VariableValue,
-    validate_copy_doc_content, validate_copy_doc_path, validate_copy_doc_rel_path,
-    validate_identifier, validate_label,
+    MAX_TIMED_SHAPES_PER_COMPOSITION, MAX_TRANSCRIPT_WORDS, Page, Project, SmartMedia,
+    TimedShapeLayer, Timeline, Track, TranscriptAsset, TranscriptWord, Transform2D, Variable,
+    VariableId, VariableValue, validate_copy_doc_content, validate_copy_doc_path,
+    validate_copy_doc_rel_path, validate_identifier, validate_label,
 };
 use zonda_time::{Ticks, TimeRange};
 
@@ -314,6 +314,197 @@ fn validate_audio_clip_slice_non_overlapping(clips: &[AudioClip]) -> Result<(), 
     Ok(())
 }
 
+/// Reversible transition for a single [`TimedShapeLayer`] affected by a timeline ripple or transcript cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimedShapeTransition {
+    /// Timed shape interval shifted or trimmed (`old_shape` -> `new_shape`).
+    Updated {
+        old_shape: Box<TimedShapeLayer>,
+        new_shape: Box<TimedShapeLayer>,
+    },
+    /// Timed shape removed at `index` (fully covered by removed ranges).
+    Removed {
+        index: usize,
+        shape_layer: Box<TimedShapeLayer>,
+    },
+    /// Timed shape restored at `index` (inverse of [`Self::Removed`]).
+    Added {
+        index: usize,
+        shape_layer: Box<TimedShapeLayer>,
+    },
+}
+
+impl TimedShapeTransition {
+    /// Returns the identifier of the affected [`TimedShapeLayer`].
+    pub fn shape_id(&self) -> &str {
+        match self {
+            Self::Updated {
+                old_shape,
+                new_shape: _,
+            } => &old_shape.id,
+            Self::Removed {
+                index: _,
+                shape_layer,
+            }
+            | Self::Added {
+                index: _,
+                shape_layer,
+            } => &shape_layer.id,
+        }
+    }
+
+    /// Returns the exact inverse transition.
+    pub fn invert(&self) -> Self {
+        match self {
+            Self::Updated {
+                old_shape,
+                new_shape,
+            } => Self::Updated {
+                old_shape: new_shape.clone(),
+                new_shape: old_shape.clone(),
+            },
+            Self::Removed { index, shape_layer } => Self::Added {
+                index: *index,
+                shape_layer: shape_layer.clone(),
+            },
+            Self::Added { index, shape_layer } => Self::Removed {
+                index: *index,
+                shape_layer: shape_layer.clone(),
+            },
+        }
+    }
+
+    /// Validates all fields of this [`TimedShapeTransition`] statically.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            Self::Updated {
+                old_shape,
+                new_shape,
+            } => {
+                let _ = old_shape.validate_structure()?;
+                let _ = new_shape.validate_structure()?;
+                if old_shape.id != new_shape.id {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "old_shape.id and new_shape.id must match",
+                    });
+                }
+                Ok(())
+            }
+            Self::Removed { index, shape_layer } | Self::Added { index, shape_layer } => {
+                if *index >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape transition index exceeds maximum timed shapes per composition",
+                    });
+                }
+                let _ = shape_layer.validate_structure()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn validate_timed_shape_transitions(transitions: &[TimedShapeTransition]) -> Result<(), ProtoError> {
+    if transitions.len() > MAX_TIMED_SHAPES_PER_COMPOSITION {
+        return Err(ProtoError::InvalidField {
+            field: "diff.timed_shape_transitions",
+            reason: "timed shape transitions exceed maximum timed shapes per composition",
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    for transition in transitions {
+        transition.validate()?;
+        if !seen_ids.insert(transition.shape_id()) {
+            return Err(ProtoError::InvalidField {
+                field: "diff.timed_shape_transitions",
+                reason: "duplicate shape_id in timed_shape_transitions",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Applies [`TimedShapeTransition`]s forward (`reverted = false`) or inversely (`reverted = true`)
+/// onto a composition's timed shape slice with bounds and divergence guards.
+pub fn apply_timed_shape_transitions(
+    current_shapes: &[TimedShapeLayer],
+    transitions: &[TimedShapeTransition],
+    reverted: bool,
+) -> Result<Vec<TimedShapeLayer>, ProtoError> {
+    validate_timed_shape_transitions(transitions)?;
+    let mut working = current_shapes.to_vec();
+    let ordered: Vec<TimedShapeTransition> = if reverted {
+        transitions
+            .iter()
+            .rev()
+            .map(TimedShapeTransition::invert)
+            .collect()
+    } else {
+        transitions.to_vec()
+    };
+    for transition in ordered {
+        match transition {
+            TimedShapeTransition::Updated {
+                old_shape,
+                new_shape,
+            } => {
+                let Some(target) = working.iter_mut().find(|s| s.id == old_shape.id) else {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape not found during transition replay",
+                    });
+                };
+                if *target != *old_shape {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape diverged from expected state during transition replay",
+                    });
+                }
+                *target = *new_shape;
+            }
+            TimedShapeTransition::Removed { index, shape_layer } => {
+                let Some(existing) = working.get(index) else {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape removal index out of bounds",
+                    });
+                };
+                if *existing != *shape_layer {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape diverged from expected state during removal replay",
+                    });
+                }
+                let _ = working.remove(index);
+            }
+            TimedShapeTransition::Added { index, shape_layer } => {
+                if working.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape insertion exceeds maximum timed shapes per composition",
+                    });
+                }
+                if index > working.len() {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape insertion index out of bounds",
+                    });
+                }
+                if working.iter().any(|s| s.id == shape_layer.id) {
+                    return Err(ProtoError::InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "duplicate timed shape id during insertion replay",
+                    });
+                }
+                working.insert(index, *shape_layer);
+            }
+        }
+    }
+    Ok(working)
+}
+
 /// Classification of the revision transition represented by a [`DocumentDiff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -532,6 +723,8 @@ pub enum DiffOp {
         track_transitions: Vec<TrackClipsTransition>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio_track_transitions: Vec<AudioTrackClipsTransition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        timed_shape_transitions: Vec<TimedShapeTransition>,
     },
     TranscriptCutApplied {
         composition_id: String,
@@ -545,6 +738,8 @@ pub enum DiffOp {
         track_deltas: Vec<TrackClipsDelta>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio_track_deltas: Vec<AudioTrackClipsDelta>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        timed_shape_transitions: Vec<TimedShapeTransition>,
         old_transcript_asset: Box<TranscriptAsset>,
         new_transcript_asset: Box<TranscriptAsset>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1142,6 +1337,7 @@ impl DiffOp {
                 removed_range,
                 track_transitions,
                 audio_track_transitions,
+                timed_shape_transitions,
             } => {
                 validate_identifier(composition_id, "diff.composition_id")?;
                 let _ = validate_positive_nonnegative_range(*removed_range, "diff.removed_range")?;
@@ -1170,6 +1366,7 @@ impl DiffOp {
                         });
                     }
                 }
+                validate_timed_shape_transitions(timed_shape_transitions)?;
                 Ok(())
             }
             Self::TranscriptCutApplied {
@@ -1181,6 +1378,7 @@ impl DiffOp {
                 new_timeline_duration,
                 track_deltas,
                 audio_track_deltas,
+                timed_shape_transitions,
                 old_transcript_asset,
                 new_transcript_asset,
                 removed_words,
@@ -1268,6 +1466,7 @@ impl DiffOp {
                         });
                     }
                 }
+                validate_timed_shape_transitions(timed_shape_transitions)?;
                 old_transcript_asset.validate_structure()?;
                 new_transcript_asset.validate_structure()?;
                 if old_transcript_asset.id != *transcript_id

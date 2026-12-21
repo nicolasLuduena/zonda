@@ -25,8 +25,8 @@ pub use command::{
 };
 pub use diff::{
     AudioTrackClipsDelta, AudioTrackClipsTransition, CompositionDimensions, DiffKind, DiffOp,
-    DocumentDiff, IndexedAudioClip, IndexedClip, PageDimensions, TrackClipsDelta,
-    TrackClipsTransition,
+    DocumentDiff, IndexedAudioClip, IndexedClip, PageDimensions, TimedShapeTransition,
+    TrackClipsDelta, TrackClipsTransition, apply_timed_shape_transitions,
 };
 pub use error::ProtoError;
 pub use schema::command_json_schema;

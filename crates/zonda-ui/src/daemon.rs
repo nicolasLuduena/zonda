@@ -31,7 +31,8 @@ use zonda_doc::{
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_proto::{
     CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
-    apply_audio_track_clips_delta, apply_track_clips_delta, apply_transcript_words_delta,
+    apply_audio_track_clips_delta, apply_timed_shape_transitions, apply_track_clips_delta,
+    apply_transcript_words_delta,
 };
 use zonda_time::Ticks;
 
@@ -3646,8 +3647,9 @@ fn apply_diff_ops(
                 removed_range: _,
                 track_transitions,
                 audio_track_transitions,
+                timed_shape_transitions,
             } => {
-                // Pre-validate timeline and audio track targets before mutating the mirror.
+                // Pre-validate timeline, audio track, and timed shape targets before mutating the mirror.
                 let mut track_indices = Vec::with_capacity(track_transitions.len());
                 {
                     let timeline = find_timeline_mut(project, composition_id)?;
@@ -3709,6 +3711,23 @@ fn apply_diff_ops(
                     }
                 }
 
+                let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+                    None
+                } else {
+                    Some(
+                        apply_timed_shape_transitions(
+                            project.timed_shapes(composition_id),
+                            timed_shape_transitions,
+                            false,
+                        )
+                        .map_err(|err| DaemonError::MirrorApply {
+                            reason: format!(
+                                "timed shapes diverged in mirror during ripple: {err}"
+                            ),
+                        })?,
+                    )
+                };
+
                 {
                     let timeline = find_timeline_mut(project, composition_id)?;
                     for (track_idx, transition) in
@@ -3743,6 +3762,16 @@ fn apply_diff_ops(
                         audio_track.clips = transition.new_clips.clone();
                     }
                 }
+
+                if let Some(next_shapes) = staged_timed_shapes {
+                    if next_shapes.is_empty() {
+                        let _ = project.timed_shapes.remove(composition_id);
+                    } else {
+                        project
+                            .timed_shapes
+                            .insert(composition_id.clone(), next_shapes);
+                    }
+                }
             }
             DiffOp::TranscriptCutApplied {
                 composition_id,
@@ -3753,6 +3782,7 @@ fn apply_diff_ops(
                 new_timeline_duration,
                 track_deltas,
                 audio_track_deltas,
+                timed_shape_transitions,
                 old_transcript_asset,
                 new_transcript_asset,
                 removed_words,
@@ -3885,6 +3915,23 @@ fn apply_diff_ops(
                     }
                 }
 
+                let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+                    None
+                } else {
+                    Some(
+                        apply_timed_shape_transitions(
+                            project.timed_shapes(composition_id),
+                            timed_shape_transitions,
+                            *reverted,
+                        )
+                        .map_err(|err| DaemonError::MirrorApply {
+                            reason: format!(
+                                "timed shapes diverged in mirror during transcript cut: {err}"
+                            ),
+                        })?,
+                    )
+                };
+
                 {
                     let timeline = find_timeline_mut(project, composition_id)?;
                     timeline.duration = *new_timeline_duration;
@@ -3915,6 +3962,16 @@ fn apply_diff_ops(
                             }
                         })?;
                         audio_track.clips = next_clips;
+                    }
+                }
+
+                if let Some(next_shapes) = staged_timed_shapes {
+                    if next_shapes.is_empty() {
+                        let _ = project.timed_shapes.remove(composition_id);
+                    } else {
+                        project
+                            .timed_shapes
+                            .insert(composition_id.clone(), next_shapes);
                     }
                 }
 
