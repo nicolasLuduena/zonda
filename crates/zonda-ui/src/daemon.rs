@@ -1106,6 +1106,65 @@ pub struct MediaJobRecord {
     pub updated_at: String,
 }
 
+/// Read-only summary of a discovered declarative Media Tool plugin returned by `GET /v1/plugins`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaToolSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub backend_kind: String,
+}
+
+#[derive(Serialize)]
+struct ImageGenJobStartBody<'a> {
+    project_dir: String,
+    request: &'a zonda_proto::ImageGenRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+}
+
+fn parse_media_tools_from_plugins_json(raw: &serde_json::Value) -> Vec<MediaToolSummary> {
+    let Some(items) = raw.get("media_tools").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(tool) = entry.get("tool") else {
+            continue;
+        };
+        let Some(id) = tool.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(kind) = tool.get("kind").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let backend_kind = tool
+            .get("backend")
+            .and_then(|b| b.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("subprocess");
+        out.push(MediaToolSummary {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            backend_kind: backend_kind.to_string(),
+        });
+    }
+    out
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretsListEnvelope {
@@ -1156,6 +1215,34 @@ struct DeleteSecretEnvelope {
 struct MediaJobRefBody {
     project_dir: String,
     job_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct MatteSegmentJobStartBody {
+    project_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    composition_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    foreground_hint: Option<zonda_proto::MatteForegroundHint>,
+    apply_mode: zonda_proto::MatteApplyMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobResponseEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2203,6 +2290,78 @@ impl DaemonConnection {
         };
         self.request_json(Method::POST, "/v1/media-tools/audio-synth", &body)
             .await
+    }
+
+    /// Starts a tracked asynchronous `matte_segment` background removal Media Job
+    /// (`POST /v1/media-jobs/matte-segment`).
+    pub async fn start_matte_segment_job(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::MatteSegmentRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        request
+            .validate()
+            .map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+        let body = MatteSegmentJobStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            asset_id: request.asset_id.clone(),
+            composition_id: request.composition_id.clone(),
+            page_id: request.page_id.clone(),
+            layer_id: request.layer_id.clone(),
+            tool_id: request.tool_id.clone(),
+            foreground_hint: request.foreground_hint,
+            apply_mode: request.apply_mode,
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobResponseEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/matte-segment", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Lists discovered declarative Media Tools via `GET /v1/plugins`.
+    pub async fn list_media_tools(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<Vec<MediaToolSummary>, DaemonError> {
+        let raw = self.fetch_plugins_raw(project_dir, config_dir).await?;
+        Ok(parse_media_tools_from_plugins_json(&raw))
+    }
+
+    /// Starts a tracked asynchronous `image_gen` Media Job (`POST /v1/media-jobs/image-gen`).
+    pub async fn start_image_gen(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::ImageGenRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        request
+            .validate()
+            .map_err(|err| DaemonError::HttpStatus {
+                status: 400,
+                message: err.to_string(),
+            })?;
+        let body = ImageGenJobStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request,
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/image-gen", &body)
+            .await?;
+        Ok(env.job)
     }
 
     /// Queries enabled Skills via `GET /v1/skills?active_only=true`, optionally localized to `locale`.
@@ -4937,6 +5096,13 @@ pub enum BridgeCommand {
         request_id: u64,
         request: AudioSynthRequest,
     },
+    StartMatteSegmentJob {
+        request: zonda_proto::MatteSegmentRequest,
+    },
+    ListMediaTools,
+    StartImageGen {
+        request: zonda_proto::ImageGenRequest,
+    },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -5050,6 +5216,12 @@ pub enum BridgeEvent {
         project_dir: PathBuf,
         request_id: u64,
         reason: String,
+    },
+    MediaToolsLoaded {
+        tools: Vec<MediaToolSummary>,
+    },
+    ImageGenStarted {
+        job: MediaJobRecord,
     },
     ChatStateLoaded {
         project_dir: PathBuf,
@@ -5166,6 +5338,7 @@ pub enum BridgeActionErrorKind {
     ConsolidateMedia,
     Secrets,
     MediaJob,
+    ListMediaTools,
 }
 
 struct BridgeRequest {
@@ -7526,6 +7699,78 @@ async fn handle_bridge_command(
             };
             match c.cancel_media_job(&project_dir, &job_id).await {
                 Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartMatteSegmentJob { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            if let Err(err) = request.validate() {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: err.to_string(),
+                    },
+                    None,
+                );
+            }
+            match c
+                .start_matte_segment_job(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::ListMediaTools => {
+            let project_dir = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf());
+            match c
+                .list_media_tools(project_dir.as_deref(), Some(&paths.config_dir))
+                .await
+            {
+                Ok(tools) => (BridgeEvent::MediaToolsLoaded { tools }, None),
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::ListMediaTools,
+                    err,
+                ),
+            }
+        }
+        BridgeCommand::StartImageGen { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_image_gen(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::ImageGenStarted { job }, None),
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
                 }

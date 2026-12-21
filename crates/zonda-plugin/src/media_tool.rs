@@ -208,40 +208,80 @@ impl MediaToolManifest {
             }
         }
 
-        if *kind == MediaToolKind::AudioSynth {
-            if *output_format != MediaToolOutputFormat::BinaryArtifact {
-                return Err(PluginError::InvalidField {
-                    field: "media_tool.output_format",
-                    reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
-                });
-            }
-            match backend {
-                Some(MediaToolBackend::Subprocess(cfg)) => {
-                    if let Some(ext) = &cfg.output_extension
-                        && !is_supported_audio_synth_extension(ext)
-                    {
+        match kind {
+            MediaToolKind::ImageGen => {
+                match output_format {
+                    MediaToolOutputFormat::BinaryArtifact => {}
+                    MediaToolOutputFormat::WhisperJson => {
                         return Err(PluginError::InvalidField {
-                            field: "media_tool.backend.output_extension",
-                            reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                            field: "media_tool.output_format",
+                            reason: "image_gen media tools require binary_artifact output_format",
                         });
                     }
                 }
-                Some(MediaToolBackend::HttpAsync(cfg))
-                    if !is_supported_audio_synth_extension(&cfg.result.output_extension) =>
-                {
-                    return Err(PluginError::InvalidField {
-                        field: "media_tool.backend.result.output_extension",
-                        reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
-                    });
-                }
-                Some(MediaToolBackend::HttpAsync(_)) => {}
-                None => {
-                    return Err(PluginError::InvalidField {
-                        field: "media_tool.backend",
-                        reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
-                    });
+                match backend {
+                    Some(MediaToolBackend::HttpAsync(cfg)) => {
+                        if !crate::media_tool_general::is_supported_image_gen_extension(
+                            &cfg.result.output_extension,
+                        ) {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.result.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !crate::media_tool_general::is_supported_image_gen_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    None => {}
                 }
             }
+            MediaToolKind::AudioSynth => {
+                if *output_format != MediaToolOutputFormat::BinaryArtifact {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.output_format",
+                        reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
+                    });
+                }
+                match backend {
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !is_supported_audio_synth_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::HttpAsync(cfg))
+                        if !is_supported_audio_synth_extension(&cfg.result.output_extension) =>
+                    {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend.result.output_extension",
+                            reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
+                        });
+                    }
+                    Some(MediaToolBackend::HttpAsync(_)) => {}
+                    None => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend",
+                            reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
+                        });
+                    }
+                }
+            }
+            MediaToolKind::Transcribe
+            | MediaToolKind::MatteSegment
+            | MediaToolKind::VideoGen
+            | MediaToolKind::InpaintEdit => {}
         }
 
         Ok(())

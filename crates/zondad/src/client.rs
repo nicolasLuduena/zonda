@@ -34,9 +34,9 @@ use crate::protocol::{
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
     HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
-    MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest, MediaJobResponse,
-    MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
+    MatteSegmentJobStartRequest, MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest,
+    MediaJobResponse, MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest,
+    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
     ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest,
     SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
     ShutdownResponse, SkillToggleRequest, SkillToggleResponse, SkillsResponse,
@@ -875,6 +875,34 @@ impl DaemonClient {
             validate_no_traversal(Path::new(cfg))?;
         }
         self.request_json(Method::POST, "/v1/media-jobs/start", req)
+            .await
+    }
+
+    /// Starts a tracked asynchronous `matte_segment` background removal Media Job
+    /// (`POST /v1/media-jobs/matte-segment`).
+    pub async fn start_matte_segment_job(
+        &self,
+        req: &MatteSegmentJobStartRequest,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(cfg) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(cfg))?;
+        }
+        self.request_json(Method::POST, "/v1/media-jobs/matte-segment", req)
+            .await
+    }
+
+    /// Starts a tracked asynchronous `image_gen` Media Job (`POST /v1/media-jobs/image-gen`).
+    pub async fn start_image_gen_job(
+        &self,
+        req: &crate::protocol::ImageGenJobStartRequest,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_no_traversal(Path::new(&req.project_dir))?;
+        if let Some(cfg) = req.config_dir.as_deref() {
+            validate_no_traversal(Path::new(cfg))?;
+        }
+        req.request.validate()?;
+        self.request_json(Method::POST, "/v1/media-jobs/image-gen", req)
             .await
     }
 

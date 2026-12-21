@@ -1,6 +1,6 @@
 use rune::{El, Spring, Tx, col, el, row, text};
 use zonda_doc::{ColorRgba, CompositionKind, Layer, LayerKind, Page, Project, TextStyle, Transform2D};
-use zonda_proto::{Command, Transaction};
+use zonda_proto::{Command, MatteApplyMode, MatteSegmentRequest, Transaction};
 
 use crate::daemon::ReadOnlyMirror;
 use crate::i18n::FluentArgs;
@@ -18,6 +18,116 @@ const STEP_SCALE_DELTA: f32 = 0.10;
 const STEP_ROT_DEG: f32 = 15.0;
 const STEP_OPACITY_DELTA: f32 = 0.10;
 const STEP_FONT_SIZE_PT: f32 = 4.0;
+
+/// Why the Inspector's "Remove Background" (`matte_segment`) action is currently unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveBackgroundDisabledReason {
+    NotImageLayer,
+    LayerLocked,
+    NoToolConfigured,
+    JobInProgress,
+}
+
+/// Pure UI state describing whether "Remove Background" is visible, enabled, and which Fluent hint
+/// key to render when disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveBackgroundActionState {
+    pub visible: bool,
+    pub enabled: bool,
+    pub disabled_reason: Option<RemoveBackgroundDisabledReason>,
+}
+
+impl RemoveBackgroundActionState {
+    /// Returns the Fluent `.ftl` hint key describing why the action is disabled, if applicable.
+    pub const fn hint_key(&self) -> Option<&'static str> {
+        match self.disabled_reason {
+            None | Some(RemoveBackgroundDisabledReason::NotImageLayer) => None,
+            Some(RemoveBackgroundDisabledReason::LayerLocked) => {
+                Some("inspector-layer-locked-hint")
+            }
+            Some(RemoveBackgroundDisabledReason::NoToolConfigured) => {
+                Some("matte-segment-setup-hint")
+            }
+            Some(RemoveBackgroundDisabledReason::JobInProgress) => {
+                Some("matte-segment-running-hint")
+            }
+        }
+    }
+}
+
+/// Evaluates availability of the Layer Inspector "Remove Background" trigger for `layer`.
+pub fn evaluate_remove_background_action(
+    layer: &Layer,
+    has_matte_segment_tool: bool,
+    has_active_matte_job: bool,
+) -> RemoveBackgroundActionState {
+    match &layer.content {
+        LayerKind::Image { .. } => {}
+        LayerKind::Text { .. } => {
+            return RemoveBackgroundActionState {
+                visible: false,
+                enabled: false,
+                disabled_reason: Some(RemoveBackgroundDisabledReason::NotImageLayer),
+            };
+        }
+    }
+    if layer.locked {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: Some(RemoveBackgroundDisabledReason::LayerLocked),
+        };
+    }
+    if !has_matte_segment_tool {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: Some(RemoveBackgroundDisabledReason::NoToolConfigured),
+        };
+    }
+    if has_active_matte_job {
+        return RemoveBackgroundActionState {
+            visible: true,
+            enabled: false,
+            disabled_reason: Some(RemoveBackgroundDisabledReason::JobInProgress),
+        };
+    }
+    RemoveBackgroundActionState {
+        visible: true,
+        enabled: true,
+        disabled_reason: None,
+    }
+}
+
+/// Builds a validated [`MatteSegmentRequest`] for an Image Layer from the Inspector.
+///
+/// Returns `None` for non-Image layers, when `apply_mode` is `ReplaceLayerAsset` on a locked layer,
+/// or if any identifier fails protocol validation.
+pub fn build_inspector_matte_segment_request(
+    composition_id: &str,
+    page_id: &str,
+    layer: &Layer,
+    apply_mode: MatteApplyMode,
+    tool_id: Option<String>,
+) -> Option<MatteSegmentRequest> {
+    let LayerKind::Image { media_id } = &layer.content else {
+        return None;
+    };
+    if apply_mode == MatteApplyMode::ReplaceLayerAsset && layer.locked {
+        return None;
+    }
+    let req = MatteSegmentRequest {
+        asset_id: Some(media_id.clone()),
+        composition_id: Some(composition_id.to_string()),
+        page_id: Some(page_id.to_string()),
+        layer_id: Some(layer.id.clone()),
+        tool_id,
+        foreground_hint: None,
+        apply_mode,
+    };
+    req.validate().ok()?;
+    Some(req)
+}
 
 /// Builds a validated `Command::TransformLayer` transaction for a static page layer.
 pub fn build_inspector_transform_tx(
@@ -681,6 +791,46 @@ fn view_layer_inspector(
                     true,
                     t,
                 ));
+            }
+            let matte_state = evaluate_remove_background_action(
+                layer,
+                s.has_matte_segment_tool(),
+                s.has_active_matte_segment_job(),
+            );
+            if matte_state.visible {
+                let req_opt = build_inspector_matte_segment_request(
+                    comp_id,
+                    &page.id,
+                    layer,
+                    MatteApplyMode::ReplaceLayerAsset,
+                    None,
+                );
+                let remove_bg_btn = inspector_small_btn(
+                    "inspector-remove-background-btn",
+                    s.catalog.lookup("inspector-remove-background-button"),
+                    matte_state.enabled && req_opt.is_some(),
+                    t,
+                    move |s: &mut ShellState, tx: &mut Tx| {
+                        tx.instant();
+                        if let Some(req) = req_opt.clone() {
+                            s.trigger_start_matte_segment(req);
+                        }
+                    },
+                );
+                img_group = img_group.child(remove_bg_btn);
+                if matte_state.disabled_reason != Some(RemoveBackgroundDisabledReason::LayerLocked)
+                    && let Some(hint_key) = matte_state.hint_key()
+                {
+                    img_group = img_group.child(
+                        text(s.catalog.lookup(hint_key))
+                            .key("inspector-remove-background-hint")
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap()
+                            .font(DirectionCTheme::sans(11.0, 400.0))
+                            .color(t.text_muted),
+                    );
+                }
             }
             panel = panel.child(img_group);
         }

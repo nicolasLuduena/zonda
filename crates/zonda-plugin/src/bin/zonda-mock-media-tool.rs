@@ -100,12 +100,16 @@ fn write_output(out_path: &Option<PathBuf>, bytes: &[u8]) -> Result<(), (u8, Str
 fn run() -> Result<(), (u8, String)> {
     let mut args = env::args_os().skip(1);
     let mut out_path: Option<PathBuf> = None;
+    let mut input_image_path: Option<PathBuf> = None;
+    let mut hint_json: Option<String> = None;
+    let mut write_hint_to: Option<PathBuf> = None;
     let mut fixture_path: Option<PathBuf> = None;
     let mut sleep_ms: u64 = 0;
     let mut emit_progress = false;
     let mut require_env: Vec<(String, String)> = Vec::new();
     let mut require_env_sha256: Vec<(String, String)> = Vec::new();
     let mut oversized_bytes: Option<usize> = None;
+    let mut invalid_output: Option<String> = None;
     let mut should_fail = false;
     let mut inline_text: Option<String> = None;
     let mut text_file_path: Option<PathBuf> = None;
@@ -124,16 +128,46 @@ fn run() -> Result<(), (u8, String)> {
                     .ok_or_else(|| (2, format!("missing value for {flag}")))?;
                 out_path = Some(PathBuf::from(value));
             }
+            "--input-image" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --input-image".to_string()))?;
+                input_image_path = Some(PathBuf::from(value));
+            }
+            "--hint-json" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --hint-json".to_string()))?;
+                hint_json = Some(value.to_string_lossy().into_owned());
+            }
+            "--write-hint-to" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --write-hint-to".to_string()))?;
+                write_hint_to = Some(PathBuf::from(value));
+            }
             "--fixture" => {
                 let value = args
                     .next()
                     .ok_or_else(|| (2, "missing value for --fixture".to_string()))?;
                 fixture_path = Some(PathBuf::from(value));
             }
-            "--prompt" => {
+            "--prompt"
+            | "--negative-prompt"
+            | "--width"
+            | "--height"
+            | "--aspect-ratio"
+            | "--seed"
+            | "--reference-paths" => {
                 let _ = args
                     .next()
-                    .ok_or_else(|| (2, "missing value for --prompt".to_string()))?;
+                    .ok_or_else(|| (2, format!("missing value for {flag}")))?;
+            }
+            "--invalid-output" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --invalid-output".to_string()))?;
+                invalid_output = Some(value.to_string_lossy().into_owned());
             }
             "--text" => {
                 let value = args
@@ -288,6 +322,33 @@ fn run() -> Result<(), (u8, String)> {
         }
     }
 
+    if let Some(input_path) = &input_image_path {
+        let file = fs::File::open(input_path).map_err(|e| {
+            (
+                3,
+                format!("failed to open input image {}: {e}", input_path.display()),
+            )
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            (
+                3,
+                format!("failed to stat input image {}: {e}", input_path.display()),
+            )
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err((3, "input image must be a non-empty regular file".to_string()));
+        }
+    }
+
+    if let Some(hint_out) = &write_hint_to {
+        let payload = hint_json.as_deref().unwrap_or("null");
+        fs::write(hint_out, payload).map_err(|e| {
+            (
+                1,
+                format!("failed to write hint to {}: {e}", hint_out.display()),
+            )
+        })?;
+    }
     if emit_progress {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(stderr, "ZONDA_PROGRESS:0.25");
@@ -357,6 +418,12 @@ fn run() -> Result<(), (u8, String)> {
             let _ = writeln!(stderr, "ZONDA_PROGRESS:1.0");
             let _ = stderr.flush();
         }
+        return Ok(());
+    }
+
+    if let Some(corrupt_text) = invalid_output {
+        let bytes = corrupt_text.as_bytes();
+        write_output(&out_path, bytes)?;
         return Ok(());
     }
 
