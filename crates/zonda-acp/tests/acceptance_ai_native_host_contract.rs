@@ -21,24 +21,24 @@ use zonda_acp::{
     ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
     CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
     EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
+    InpaintApplyMode, InpaintEditRequest, InpaintMask, InstantiateCopyTemplateHostRequest,
+    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
+    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
     MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
     MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
-    MCP_TOOL_DESCRIBE_COMMANDS,
-    MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
-    MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
-    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
-    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
-    RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderedSessionContext,
-    RestoreSnapshotHostRequest, SessionContextInput, SwitchProjectHostRequest,
-    TranscribeMediaHostRequest, TurnSnapshotContext, ZONDA_MCP_TOOL_NAMES,
-    zonda_mcp_tool_descriptors,
+    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
+    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE,
+    MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE,
+    MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS,
+    MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor,
+    NormalizedMaskRect, OpenProjectHostRequest, RelinkMediaHostRequest, RenderFrameRequest,
+    RenderFrameResult, RenderedSessionContext, RestoreSnapshotHostRequest, SessionContextInput,
+    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
+    ZONDA_MCP_TOOL_NAMES, zonda_mcp_tool_descriptors,
 };
 use zonda_proto::{DiffKind, DiffOp, DocumentDiff, Transaction};
 
@@ -530,6 +530,22 @@ impl AgentHost for FullStubHost {
             }))
         })
     }
+
+    fn inpaint_edit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InpaintEditRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        let dir = project_dir.to_string_lossy().into_owned();
+        Box::pin(async move {
+            Ok(json!({
+                "method": "inpaint_edit",
+                "project_dir": dir,
+                "request": serde_json::to_value(&request).unwrap_or(Value::Null),
+            }))
+        })
+    }
 }
 
 struct MinimalHost;
@@ -661,6 +677,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_DELETE_PROJECT,
             MCP_TOOL_MEDIA_JOB_STATUS,
             MCP_TOOL_MEDIA_JOB_CANCEL,
+            MCP_TOOL_INPAINT_EDIT,
         ]
     );
 
@@ -695,14 +712,15 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "delete_project",
         "media_job_status",
         "media_job_cancel",
+        "inpaint_edit",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 38);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 39);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 38);
+    assert_eq!(descriptors.len(), 39);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -759,6 +777,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("delete_project", &["project_dir", "confirm_title"]),
         ("media_job_status", &[]),
         ("media_job_cancel", &["job_id"]),
+        ("inpaint_edit", &["mask"]),
     ];
 
     for desc in &descriptors {
@@ -990,6 +1009,20 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("delete_project", &["project_dir", "confirm_title"]),
         ("media_job_status", &["job_id"]),
         ("media_job_cancel", &["job_id"]),
+        (
+            "inpaint_edit",
+            &[
+                "asset_id",
+                "composition_id",
+                "page_id",
+                "layer_id",
+                "tool_id",
+                "mask",
+                "prompt",
+                "seed",
+                "apply_mode",
+            ],
+        ),
     ];
     for (name, expected_props) in expected_properties {
         let props = by_name(name).input_schema["properties"]
@@ -1653,6 +1686,35 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert_eq!(value["method"], "delete_project");
     assert_eq!(value["request"]["confirm_title"], "Launch Spot");
 
+    let value = host
+        .inpaint_edit(
+            dir,
+            InpaintEditRequest {
+                asset_id: Some("media-hero".to_string()),
+                composition_id: Some("comp-main".to_string()),
+                page_id: Some("page-1".to_string()),
+                layer_id: Some("layer-hero".to_string()),
+                tool_id: None,
+                mask: InpaintMask::NormalizedRects {
+                    rects: vec![NormalizedMaskRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.4,
+                        height: 0.4,
+                    }],
+                },
+                prompt: Some("clean matte background".to_string()),
+                seed: Some(7),
+                apply_mode: InpaintApplyMode::ReplaceLayerAsset,
+            },
+            Some(turn_ctx()),
+        )
+        .await
+        .expect("inpaint_edit");
+    assert_eq!(value["method"], "inpaint_edit");
+    assert_eq!(value["project_dir"], dir_str);
+    assert_eq!(value["request"]["layer_id"], "layer-hero");
+
     // Existing minimal implementations remain source-compatible and new methods fail closed.
     let minimal: Arc<dyn AgentHost> = Arc::new(MinimalHost);
     let err = minimal
@@ -1721,6 +1783,31 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
             })
             .await
             .expect_err("default delete_project must fail closed"),
+        minimal
+            .inpaint_edit(
+                dir,
+                InpaintEditRequest {
+                    asset_id: Some("media-hero".to_string()),
+                    composition_id: None,
+                    page_id: None,
+                    layer_id: None,
+                    tool_id: None,
+                    mask: InpaintMask::NormalizedRects {
+                        rects: vec![NormalizedMaskRect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 0.5,
+                            height: 0.5,
+                        }],
+                    },
+                    prompt: None,
+                    seed: None,
+                    apply_mode: InpaintApplyMode::ImportOnly,
+                },
+                None,
+            )
+            .await
+            .expect_err("default inpaint_edit must fail closed"),
     ] {
         assert!(
             matches!(err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
