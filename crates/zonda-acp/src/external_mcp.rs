@@ -35,6 +35,7 @@ const MAX_SECRET_REFS_PER_SERVER: usize = 64;
 const MAX_RESOLVED_VALUE_BYTES: usize = 16 * 1024;
 const MAX_USER_SECRET_STORE_BYTES: usize = 256 * 1024;
 const USER_SECRET_STORE_FILE_NAME: &str = "secrets.json";
+const MIN_SCRUBBED_SECRET_BYTES: usize = 4;
 
 fn default_enabled_true() -> bool {
     true
@@ -371,7 +372,7 @@ impl ExternalMcpServer {
 }
 
 fn should_collect_resolved_value(field_key: &str, resolved: &str, had_refs: bool) -> bool {
-    if resolved.len() < 4 {
+    if resolved.len() < MIN_SCRUBBED_SECRET_BYTES {
         return false;
     }
     if had_refs {
@@ -712,6 +713,80 @@ impl ExternalMcpRegistry {
         }
         self.servers.push(server);
         Ok(())
+    }
+
+    /// Validates and inserts or updates an External MCP Server while preserving existing
+    /// headers or environment variables when editing a server with the same transport kind.
+    ///
+    /// Incoming entries overwrite matching keys unless the incoming value is empty and the key
+    /// already exists, in which case the existing value is retained. Keys not mentioned in the
+    /// incoming transport are kept intact.
+    pub fn upsert_preserving_secrets(
+        &mut self,
+        mut server: ExternalMcpServer,
+    ) -> Result<&ExternalMcpServer, AcpError> {
+        server.validate()?;
+        let idx = if let Some(pos) = self
+            .servers
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(&server.name))
+        {
+            if let Some(existing) = self.servers.get_mut(pos) {
+                match (&existing.transport, &mut server.transport) {
+                    (
+                        McpTransport::Http {
+                            headers: existing_headers,
+                            ..
+                        },
+                        McpTransport::Http { headers, .. },
+                    ) => {
+                        let mut merged = existing_headers.clone();
+                        for (k, v) in std::mem::take(headers) {
+                            if v.is_empty() && merged.contains_key(&k) {
+                                continue;
+                            }
+                            merged.insert(k, v);
+                        }
+                        *headers = merged;
+                    }
+                    (
+                        McpTransport::Stdio {
+                            env: existing_env, ..
+                        },
+                        McpTransport::Stdio { env, .. },
+                    ) => {
+                        let mut merged = existing_env.clone();
+                        for (k, v) in std::mem::take(env) {
+                            if v.is_empty() && merged.contains_key(&k) {
+                                continue;
+                            }
+                            merged.insert(k, v);
+                        }
+                        *env = merged;
+                    }
+                    _ => {}
+                }
+                server.validate()?;
+                *existing = server;
+            }
+            pos
+        } else {
+            if self.servers.len() >= DEFAULT_MAX_EXTERNAL_MCP_SERVERS {
+                return Err(AcpError::TooManyExternalMcpServers {
+                    actual: self.servers.len().saturating_add(1),
+                    max: DEFAULT_MAX_EXTERNAL_MCP_SERVERS,
+                });
+            }
+            self.servers.push(server);
+            self.servers.len().saturating_sub(1)
+        };
+        match self.servers.get(idx) {
+            Some(stored) => Ok(stored),
+            None => Err(AcpError::InvalidExternalMcp {
+                field: "server",
+                reason: "failed to store External MCP server".to_string(),
+            }),
+        }
     }
 
     /// Toggles `enabled` on an existing External MCP Server (case-insensitive name match).
@@ -1280,7 +1355,7 @@ where
                     ),
                 });
             }
-            if resolved.len() >= 2 {
+            if resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
                 sensitive_values.insert(resolved.clone());
             }
             out.push_str(&resolved);
@@ -1578,5 +1653,172 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700, "pre-existing config_dir must be tightened to 0700");
+    }
+
+    #[test]
+    fn short_resolved_secret_refs_below_four_bytes_are_not_collected_for_scrubbing() {
+        let mut env = BTreeMap::new();
+        env.insert("REGION".to_string(), "${env:SHORT_2}".to_string());
+        env.insert("STAGE".to_string(), "${secret:SHORT_3}".to_string());
+        env.insert("TOKEN".to_string(), "${env:VALID_4}".to_string());
+        env.insert("HEADER".to_string(), "Bearer ${env:SHORT_2}".to_string());
+
+        let srv = ExternalMcpServer {
+            name: "short-refs".to_string(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "zonda-helper".to_string(),
+                args: Vec::new(),
+                env,
+            },
+            allow_insecure_loopback: false,
+        };
+
+        let (_cfg, secrets) = srv
+            .resolve_to_mcp_config_with_secrets(|kind, key| match (kind, key) {
+                (SecretRefKind::Env, "SHORT_2") => Some("us".to_string()),
+                (SecretRefKind::Secret, "SHORT_3") => Some("dev".to_string()),
+                (SecretRefKind::Env, "VALID_4") => Some("abcd".to_string()),
+                _ => None,
+            })
+            .expect("resolve");
+
+        assert!(
+            !secrets.iter().any(|s| s == "us" || s == "dev"),
+            "2- and 3-char resolved values must not be collected: {secrets:?}"
+        );
+        assert!(
+            secrets.iter().any(|s| s == "abcd"),
+            "4-char resolved value must be collected: {secrets:?}"
+        );
+        assert!(
+            secrets.iter().any(|s| s == "Bearer us"),
+            "composite resolved value >= 4 chars must still be collected: {secrets:?}"
+        );
+    }
+
+    #[test]
+    fn upsert_preserving_secrets_retains_existing_and_extra_entries_across_edits() {
+        let mut reg = ExternalMcpRegistry::empty();
+        let mut initial_headers = BTreeMap::new();
+        initial_headers.insert(
+            "Authorization".to_string(),
+            "Bearer initial-secret-1".to_string(),
+        );
+        initial_headers.insert("X-Team-Secret".to_string(), "team-secret-2".to_string());
+
+        reg.upsert(ExternalMcpServer {
+            name: "Figma".to_string(),
+            enabled: false,
+            transport: McpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers: initial_headers,
+            },
+            allow_insecure_loopback: false,
+        })
+        .expect("initial upsert");
+
+        // 1. Editing URL + loopback with empty headers (or blank existing key) preserves ALL headers
+        //    even when matching name case-insensitively.
+        let mut blank_existing = BTreeMap::new();
+        blank_existing.insert("Authorization".to_string(), String::new());
+        let updated = reg
+            .upsert_preserving_secrets(ExternalMcpServer {
+                name: "figma".to_string(),
+                enabled: false,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:9001/mcp".to_string(),
+                    headers: blank_existing,
+                },
+                allow_insecure_loopback: true,
+            })
+            .expect("preserve edit");
+        assert!(!updated.enabled);
+        assert!(updated.allow_insecure_loopback);
+        match &updated.transport {
+            McpTransport::Http { url, headers } => {
+                assert_eq!(url, "http://127.0.0.1:9001/mcp");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer initial-secret-1")
+                );
+                assert_eq!(
+                    headers.get("X-Team-Secret").map(String::as_str),
+                    Some("team-secret-2")
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+
+        // 2. Rotating one header updates only that key while keeping extra headers intact.
+        let mut rotated = BTreeMap::new();
+        rotated.insert("Authorization".to_string(), "Bearer rotated-2".to_string());
+        let rotated_srv = reg
+            .upsert_preserving_secrets(ExternalMcpServer {
+                name: "figma".to_string(),
+                enabled: false,
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:9001/mcp".to_string(),
+                    headers: rotated,
+                },
+                allow_insecure_loopback: true,
+            })
+            .expect("rotate edit");
+        match &rotated_srv.transport {
+            McpTransport::Http { headers, .. } => {
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer rotated-2")
+                );
+                assert_eq!(
+                    headers.get("X-Team-Secret").map(String::as_str),
+                    Some("team-secret-2")
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+
+        // 3. Stdio env preservation works identically for multi-var servers.
+        let mut initial_env = BTreeMap::new();
+        initial_env.insert("API_KEY".to_string(), "stdio-secret-a".to_string());
+        initial_env.insert("ORG_TOKEN".to_string(), "stdio-secret-b".to_string());
+        reg.upsert(ExternalMcpServer {
+            name: "Helper".to_string(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "zonda-helper".to_string(),
+                args: vec!["--v1".to_string()],
+                env: initial_env,
+            },
+            allow_insecure_loopback: false,
+        })
+        .expect("initial stdio upsert");
+
+        let updated_stdio = reg
+            .upsert_preserving_secrets(ExternalMcpServer {
+                name: "helper".to_string(),
+                enabled: true,
+                transport: McpTransport::Stdio {
+                    command: "zonda-helper".to_string(),
+                    args: vec!["--v2".to_string()],
+                    env: BTreeMap::new(),
+                },
+                allow_insecure_loopback: false,
+            })
+            .expect("preserve stdio edit");
+        match &updated_stdio.transport {
+            McpTransport::Stdio { args, env, .. } => {
+                assert_eq!(args, &vec!["--v2".to_string()]);
+                assert_eq!(
+                    env.get("API_KEY").map(String::as_str),
+                    Some("stdio-secret-a")
+                );
+                assert_eq!(
+                    env.get("ORG_TOKEN").map(String::as_str),
+                    Some("stdio-secret-b")
+                );
+            }
+            other => panic!("expected Stdio transport, got {other:?}"),
+        }
     }
 }

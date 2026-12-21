@@ -1421,7 +1421,7 @@ pub fn build_zonda_mcp_server_config(
 }
 
 /// Validates an [`McpServerConfig`] before passing it to an external ACP agent in `session/new`,
-/// enforcing HTTPS or ADR-0002 loopback-only HTTP endpoints, header safety, and no shell
+/// enforcing HTTPS or loopback-only HTTP endpoints, header safety, and no shell
 /// interpreters in `Stdio` commands.
 pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError> {
     if cfg.name.trim().is_empty() || cfg.name.chars().any(char::is_control) {

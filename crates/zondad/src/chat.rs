@@ -1355,51 +1355,62 @@ fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
     if secrets.is_empty() || text.is_empty() {
         return;
     }
-    let mut out: Option<String> = None;
+
+    // Cache the next byte offset for each secret that occurs in `text` and prune absent secrets
+    // immediately so scrubbing stays O(|text| * |secrets|) rather than re-scanning quadratically.
+    let mut active: Vec<(&str, usize)> = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(secret.as_str()) {
+            active.push((secret.as_str(), pos));
+        }
+    }
+    if active.is_empty() {
+        return;
+    }
+
+    let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    while cursor < text.len() {
-        let Some(haystack) = text.get(cursor..) else {
-            break;
-        };
-        let mut best: Option<(usize, usize)> = None;
-        for secret in secrets {
-            if secret.is_empty() {
-                continue;
-            }
-            if let Some(rel_pos) = haystack.find(secret.as_str()) {
-                let replace_better = match best {
-                    None => true,
-                    Some((best_pos, best_len)) => {
-                        rel_pos < best_pos || (rel_pos == best_pos && secret.len() > best_len)
-                    }
-                };
-                if replace_better {
-                    best = Some((rel_pos, secret.len()));
-                }
+
+    while !active.is_empty() && cursor < text.len() {
+        let mut best_pos = usize::MAX;
+        let mut best_len = 0usize;
+        for &(secret, pos) in &active {
+            if pos < best_pos || (pos == best_pos && secret.len() > best_len) {
+                best_pos = pos;
+                best_len = secret.len();
             }
         }
-        let Some((rel_pos, match_len)) = best else {
-            if let Some(buf) = out.as_mut() {
-                buf.push_str(haystack);
-            }
+        if best_pos == usize::MAX {
             break;
-        };
-        let buf = out.get_or_insert_with(|| {
-            let mut s = String::with_capacity(text.len());
-            if let Some(prefix) = text.get(..cursor) {
-                s.push_str(prefix);
+        }
+
+        if let Some(before) = text.get(cursor..best_pos) {
+            out.push_str(before);
+        }
+        out.push_str(REDACTED_VALUE);
+        cursor = best_pos.saturating_add(best_len);
+
+        let tail = text.get(cursor..).unwrap_or("");
+        active.retain_mut(|(secret, next_pos)| {
+            if *next_pos >= cursor {
+                return true;
             }
-            s
+            if let Some(rel) = tail.find(*secret) {
+                *next_pos = cursor.saturating_add(rel);
+                true
+            } else {
+                false
+            }
         });
-        if let Some(before) = haystack.get(..rel_pos) {
-            buf.push_str(before);
-        }
-        buf.push_str(REDACTED_VALUE);
-        cursor = cursor.saturating_add(rel_pos).saturating_add(match_len);
     }
-    if let Some(replaced) = out {
-        *text = replaced;
+
+    if let Some(rest) = text.get(cursor..) {
+        out.push_str(rest);
     }
+    *text = out;
 }
 
 fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
@@ -1445,6 +1456,25 @@ fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
         if let Some(raw_out) = step.raw_output.as_mut() {
             scrub_json_value_secrets(raw_out, secrets);
         }
+    }
+}
+
+fn scrub_permission_request_secrets(
+    request: &mut zonda_acp::PermissionRequest,
+    secrets: &[String],
+) {
+    if secrets.is_empty() {
+        return;
+    }
+    scrub_string_secrets(&mut request.tool_call_id, secrets);
+    if let Some(title) = request.title.as_mut() {
+        scrub_string_secrets(title, secrets);
+    }
+    if let Some(kind) = request.kind.as_mut() {
+        scrub_string_secrets(kind, secrets);
+    }
+    for opt in &mut request.options {
+        scrub_string_secrets(&mut opt.name, secrets);
     }
 }
 
@@ -1922,6 +1952,7 @@ async fn drive_turn_stream(
                     }
                     AutoApproveOutcome::Ask => {}
                 }
+                scrub_permission_request_secrets(&mut request, &external_mcp_secrets);
                 let _ = ws_tx.send(WsServerMessage::PermissionRequest {
                     project_dir: project_dir.clone(),
                     thread_id: thread_id.clone(),
@@ -2404,5 +2435,68 @@ mod tests {
             AgentEvent::TurnFailed { error } => assert_eq!(error, "err [REDACTED]"),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn scrub_permission_request_secrets_redacts_metadata_while_preserving_ids() {
+        let secrets = vec!["api-secret-xyz".to_string()];
+        let mut request = zonda_acp::PermissionRequest {
+            request_id: "req-api-secret-xyz".to_string(),
+            tool_call_id: "call-api-secret-xyz".to_string(),
+            title: Some("Fetch https://api.example?token=api-secret-xyz".to_string()),
+            kind: Some("http-api-secret-xyz".to_string()),
+            options: vec![
+                zonda_acp::PermissionOption {
+                    option_id: "opt-allow-api-secret-xyz".to_string(),
+                    name: "Allow once for api-secret-xyz".to_string(),
+                    kind: zonda_acp::PermissionOptionKind::AllowOnce,
+                },
+                zonda_acp::PermissionOption {
+                    option_id: "opt-reject".to_string(),
+                    name: "Reject".to_string(),
+                    kind: zonda_acp::PermissionOptionKind::RejectOnce,
+                },
+            ],
+        };
+
+        scrub_permission_request_secrets(&mut request, &secrets);
+
+        assert_eq!(request.request_id, "req-api-secret-xyz");
+        assert_eq!(request.tool_call_id, "call-[REDACTED]");
+        assert_eq!(
+            request.title.as_deref(),
+            Some("Fetch https://api.example?token=[REDACTED]")
+        );
+        assert_eq!(request.kind.as_deref(), Some("http-[REDACTED]"));
+        assert_eq!(request.options[0].option_id, "opt-allow-api-secret-xyz");
+        assert_eq!(request.options[0].name, "Allow once for [REDACTED]");
+        assert_eq!(request.options[1].option_id, "opt-reject");
+        assert_eq!(request.options[1].name, "Reject");
+    }
+
+    #[test]
+    fn scrub_string_secrets_handles_large_repeated_input_with_many_secrets_linearly() {
+        let mut secrets: Vec<String> = (0..48)
+            .map(|i| format!("absent-secret-token-{i:02}-xxxxxxxx"))
+            .collect();
+        secrets.push("secret-alpha-1234".to_string());
+        secrets.push("secret-alpha-1234-extended".to_string());
+        secrets.push("secret-beta-5678".to_string());
+
+        let chunk = "prefix secret-alpha-1234-extended mid secret-alpha-1234 tail secret-beta-5678\n";
+        let expected_chunk = "prefix [REDACTED] mid [REDACTED] tail [REDACTED]\n";
+        let repeats = 4_000usize;
+        let mut text = chunk.repeat(repeats);
+        let expected = expected_chunk.repeat(repeats);
+
+        let started = std::time::Instant::now();
+        scrub_string_secrets(&mut text, &secrets);
+        let elapsed = started.elapsed();
+
+        assert_eq!(text, expected);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "scrub_string_secrets should finish near-linearly, took {elapsed:?}"
+        );
     }
 }

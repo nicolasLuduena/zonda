@@ -680,6 +680,7 @@ impl DaemonClient {
         let req = ExternalMcpUpsertRequest {
             server,
             config_dir: cfg_str,
+            preserve_existing_secrets: false,
         };
         self.request_json(Method::POST, "/v1/external-mcp/upsert", &req)
             .await

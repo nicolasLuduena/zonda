@@ -761,6 +761,7 @@ external-mcp-remove-btn = Eliminar
 external-mcp-close-btn = Cerrar
 external-mcp-loopback-label = Permitir HTTP inseguro en loopback
 external-mcp-err-secret-key-required = Ingresa un nombre de cabecera o variable de entorno cuando indiques un valor secreto.
+external-mcp-err-secret-value-required = Ingresa un valor o una referencia secreta para esta cabecera o variable de entorno.
 external-mcp-notice-saved = Servidor MCP externo guardado: { $name }
 external-mcp-notice-toggled = Servidor MCP externo actualizado: { $name }
 external-mcp-notice-removed = Servidor MCP externo eliminado: { $name }

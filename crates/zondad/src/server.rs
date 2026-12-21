@@ -2442,29 +2442,37 @@ struct ExternalMcpQuery {
     config_dir: Option<String>,
 }
 
+fn has_project_file_in_ancestors(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        !ancestor.as_os_str().is_empty() && ancestor.join(PROJECT_FILE_NAME).exists()
+    })
+}
+
 fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), DaemonError> {
-    if cfg_dir.join(PROJECT_FILE_NAME).exists()
-        || cfg_dir
-            .parent()
-            .is_some_and(|parent| parent.join(PROJECT_FILE_NAME).exists())
-    {
-        return Err(DaemonError::Acp(AcpError::InvalidExternalMcp {
+    let err = || {
+        DaemonError::Acp(AcpError::InvalidExternalMcp {
             field: "config_dir",
             reason: "External MCP configuration cannot be stored inside a Project directory"
                 .to_string(),
-        }));
+        })
+    };
+    let effective = if cfg_dir.is_absolute() {
+        cfg_dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(cfg_dir)
+    } else {
+        cfg_dir.to_path_buf()
+    };
+    if has_project_file_in_ancestors(&effective) {
+        return Err(err());
     }
-    if let Ok(canonical) = fs::canonicalize(cfg_dir)
-        && (canonical.join(PROJECT_FILE_NAME).exists()
-            || canonical
-                .parent()
-                .is_some_and(|parent| parent.join(PROJECT_FILE_NAME).exists()))
+    if let Some(existing_ancestor) = effective
+        .ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+        && let Ok(canonical) = fs::canonicalize(existing_ancestor)
+        && has_project_file_in_ancestors(&canonical)
     {
-        return Err(DaemonError::Acp(AcpError::InvalidExternalMcp {
-            field: "config_dir",
-            reason: "External MCP configuration cannot be stored inside a Project directory"
-                .to_string(),
-        }));
+        return Err(err());
     }
     Ok(())
 }
@@ -2536,14 +2544,22 @@ async fn handle_upsert_external_mcp(
     let req: ExternalMcpUpsertRequest = read_bounded_body_json(body).await?;
     req.server.validate().map_err(DaemonError::Acp)?;
     let server_to_upsert = req.server;
+    let preserve_existing_secrets = req.preserve_existing_secrets;
 
     let (server, servers) = mutate_external_mcp_registry(
         &state,
         req.config_dir.as_deref(),
         "upsert",
         move |registry| {
-            let redacted = server_to_upsert.redacted();
-            registry.upsert(server_to_upsert)?;
+            let redacted = if preserve_existing_secrets {
+                registry
+                    .upsert_preserving_secrets(server_to_upsert)?
+                    .redacted()
+            } else {
+                let redacted = server_to_upsert.redacted();
+                registry.upsert(server_to_upsert)?;
+                redacted
+            };
             Ok((redacted, registry.redacted_servers()))
         },
     )
@@ -3169,6 +3185,34 @@ mod tests {
             ensure_external_mcp_config_dir_not_project(&nested_zonda).is_err(),
             "Directory directly inside a Project folder must be rejected as External MCP config_dir"
         );
+
+        // Depth >= 2 existing and non-existent subdirectories inside a Project folder.
+        let deep_existing = canonical_proj.join("assets").join("mcp");
+        fs::create_dir_all(&deep_existing).expect("mkdir assets/mcp");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&deep_existing).is_err(),
+            "Existing depth >= 2 subdirectory inside a Project folder must be rejected"
+        );
+        let deep_nonexistent = canonical_proj
+            .join(".zonda")
+            .join("mcp")
+            .join("nested-nonexistent");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&deep_nonexistent).is_err(),
+            "Non-existent depth >= 2 subdirectory inside a Project folder must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_assets = tmp.path().join("sym-project-assets");
+            symlink(canonical_proj.join("assets"), &sym_assets).expect("symlink assets");
+            let through_symlink = sym_assets.join("nonexistent-mcp");
+            assert!(
+                ensure_external_mcp_config_dir_not_project(&through_symlink).is_err(),
+                "Non-existent child under symlink pointing into Project folder must be rejected"
+            );
+        }
 
         let user_cfg = tmp.path().join("user-config");
         fs::create_dir_all(&user_cfg).expect("mkdir user-config");

@@ -653,6 +653,8 @@ struct ExternalMcpUpsertBody<'a> {
     server: &'a ExternalMcpServerEntry,
     #[serde(skip_serializing_if = "Option::is_none")]
     config_dir: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preserve_existing_secrets: bool,
 }
 
 #[derive(Serialize)]
@@ -1585,6 +1587,18 @@ impl DaemonConnection {
         server: &ExternalMcpServerEntry,
         config_dir: Option<&Path>,
     ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        self.upsert_external_mcp_server_with_options(server, config_dir, false)
+            .await
+    }
+
+    /// Registers or updates an External MCP Server via `POST /v1/external-mcp/upsert`, optionally
+    /// preserving existing redacted headers/env entries when editing an existing server.
+    pub async fn upsert_external_mcp_server_with_options(
+        &self,
+        server: &ExternalMcpServerEntry,
+        config_dir: Option<&Path>,
+        preserve_existing_secrets: bool,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
         let cfg_str = match config_dir {
             Some(dir) => {
                 validate_no_traversal(dir)?;
@@ -1595,6 +1609,7 @@ impl DaemonConnection {
         let body = ExternalMcpUpsertBody {
             server,
             config_dir: cfg_str,
+            preserve_existing_secrets,
         };
         self.request_json(Method::POST, "/v1/external-mcp/upsert", &body)
             .await
@@ -4731,6 +4746,7 @@ pub enum BridgeCommand {
     FetchExternalMcpServers,
     UpsertExternalMcpServer {
         server: ExternalMcpServerEntry,
+        preserve_existing_secrets: bool,
     },
     ToggleExternalMcpServer {
         name: String,
@@ -6007,9 +6023,16 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::UpsertExternalMcpServer { server } => {
+        BridgeCommand::UpsertExternalMcpServer {
+            server,
+            preserve_existing_secrets,
+        } => {
             match c
-                .upsert_external_mcp_server(&server, Some(&paths.config_dir))
+                .upsert_external_mcp_server_with_options(
+                    &server,
+                    Some(&paths.config_dir),
+                    preserve_existing_secrets,
+                )
                 .await
             {
                 Ok(resp) => (

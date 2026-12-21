@@ -1045,6 +1045,8 @@ pub struct ExternalMcpUpsertRequest {
     pub server: ExternalMcpServer,
     #[serde(default)]
     pub config_dir: Option<String>,
+    #[serde(default)]
+    pub preserve_existing_secrets: bool,
 }
 
 /// Request payload for `POST /v1/external-mcp/toggle`.
