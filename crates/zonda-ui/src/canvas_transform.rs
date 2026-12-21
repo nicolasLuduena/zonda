@@ -487,7 +487,12 @@ impl CanvasManipulationState {
             return None;
         }
 
-        let Some(hit_id) = hit_test_layer_at_canvas_point(project, page, canvas_point) else {
+        let Some(hit_id) = hit_test_layer_at_canvas_point_in_composition(
+            project,
+            Some(composition_id),
+            page,
+            canvas_point,
+        ) else {
             self.selected_layer_id = None;
             return None;
         };
@@ -740,21 +745,33 @@ fn find_composition_id_for_page<'a>(project: &'a Project, page: &Page) -> Option
             return Some(comp_id.as_str());
         }
     }
-    let mut matched: Option<&'a str> = None;
+    let mut exact_match: Option<&'a str> = None;
+    for (comp_id, comp) in &project.compositions {
+        if let CompositionKind::Static { pages } = &comp.body
+            && pages.iter().any(|p| p == page)
+        {
+            if exact_match.is_some() {
+                return None;
+            }
+            exact_match = Some(comp_id.as_str());
+        }
+    }
+    if exact_match.is_some() {
+        return exact_match;
+    }
+
+    let mut id_match: Option<&'a str> = None;
     for (comp_id, comp) in &project.compositions {
         if let CompositionKind::Static { pages } = &comp.body
             && pages.iter().any(|p| p.id == page.id)
         {
-            if matched.is_some() {
-                if pages.iter().any(|p| p == page) {
-                    return Some(comp_id.as_str());
-                }
-            } else {
-                matched = Some(comp_id.as_str());
+            if id_match.is_some() {
+                return None;
             }
+            id_match = Some(comp_id.as_str());
         }
     }
-    matched
+    id_match
 }
 
 fn resolve_text_layer_with_bindings(
@@ -909,16 +926,9 @@ pub(crate) fn layer_natural_size_for_page(
             Some([media.width as f32, media.height as f32])
         }
         LayerKind::Text { .. } => {
-            if let Some(resolved) =
-                resolve_text_layer_with_bindings(project, composition_id, page_id, layer)
-            {
-                return measure_resolved_text_natural_size(
-                    &resolved.text,
-                    &resolved.language,
-                    &resolved.style,
-                );
-            }
-            layer_natural_size(project, layer)
+            let resolved =
+                resolve_text_layer_with_bindings(project, composition_id, page_id, layer)?;
+            measure_resolved_text_natural_size(&resolved.text, &resolved.language, &resolved.style)
         }
     }
 }
@@ -1239,12 +1249,21 @@ pub fn hit_test_layer_at_canvas_point(
     page: &Page,
     canvas_point: [f32; 2],
 ) -> Option<String> {
+    let comp_id = find_composition_id_for_page(project, page);
+    hit_test_layer_at_canvas_point_in_composition(project, comp_id, page, canvas_point)
+}
+
+fn hit_test_layer_at_canvas_point_in_composition(
+    project: &Project,
+    composition_id: Option<&str>,
+    page: &Page,
+    canvas_point: [f32; 2],
+) -> Option<String> {
     let [px, py] = canvas_point;
     if !px.is_finite() || !py.is_finite() {
         return None;
     }
 
-    let comp_id = find_composition_id_for_page(project, page);
     for layer in page.layers.iter().rev() {
         if !layer.visible || layer.locked {
             continue;
@@ -1252,7 +1271,8 @@ pub fn hit_test_layer_at_canvas_point(
         if layer.transform.validate().is_err() {
             continue;
         }
-        let Some([nw, nh]) = layer_natural_size_for_page(project, comp_id, &page.id, layer) else {
+        let Some([nw, nh]) = layer_natural_size_for_page(project, composition_id, &page.id, layer)
+        else {
             continue;
         };
         let Transform2D {
@@ -2057,5 +2077,293 @@ mod tests {
             manip.pointer_up("Scale bound text".to_string()),
             DragCommitOutcome::Commit { .. }
         ));
+    }
+
+    #[test]
+    fn variable_bound_zero_opacity_or_invalid_font_size_returns_none_and_skips_hit_test() {
+        use std::collections::BTreeMap;
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, Layer, LayerKind, LayerProperty,
+            LayerVariableBinding, Page, Project, TextAlignment, TextStyle, Variable, VariableId,
+            VariableValue,
+        };
+
+        let mut project = Project::new("Zero Opacity & Invalid Bound Style", "2026-12-20T00:00:00Z")
+            .expect("project");
+        let var_zero_opacity = VariableId::new("var_zero_opacity").expect("var id");
+        let var_zero_font = VariableId::new("var_zero_font").expect("var id");
+        let var_nan_font = VariableId::new("var_nan_font").expect("var id");
+        project.variables.insert(
+            var_zero_opacity.clone(),
+            Variable {
+                id: var_zero_opacity.clone(),
+                name: Some("Zero Opacity".to_string()),
+                value: VariableValue::Scalar(0.0),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_zero_font.clone(),
+            Variable {
+                id: var_zero_font.clone(),
+                name: Some("Zero Font Size".to_string()),
+                value: VariableValue::Scalar(0.0),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_nan_font.clone(),
+            Variable {
+                id: var_nan_font.clone(),
+                name: Some("NaN Font Size".to_string()),
+                value: VariableValue::Scalar(f32::NAN),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let make_text_layer = |id: &str| Layer {
+            id: id.to_string(),
+            name: id.to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 400.0,
+                y: 300.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "Visible Fallback".to_string(),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 36.0,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                },
+            },
+        };
+
+        let bottom_layer = make_text_layer("layer-bottom-ok");
+        let zero_opacity_layer = make_text_layer("layer-zero-opacity");
+        let zero_font_layer = make_text_layer("layer-zero-font");
+        let nan_font_layer = make_text_layer("layer-nan-font");
+
+        project.compositions.insert(
+            "comp-1".to_string(),
+            Composition {
+                id: "comp-1".to_string(),
+                name: "Comp 1".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Page 1".to_string(),
+                        width: 800,
+                        height: 600,
+                        background: ColorRgba::from_u8(10, 10, 10, 255),
+                        layers: vec![
+                            bottom_layer,
+                            zero_opacity_layer,
+                            zero_font_layer,
+                            nan_font_layer,
+                        ],
+                    }],
+                },
+            },
+        );
+
+        project.variable_bindings = vec![
+            LayerVariableBinding {
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-zero-opacity".to_string(),
+                property: LayerProperty::Opacity,
+                variable_id: var_zero_opacity,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-zero-font".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_zero_font,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-nan-font".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_nan_font,
+            },
+        ];
+
+        let page = match &project.compositions["comp-1"].body {
+            CompositionKind::Static { pages } => &pages[0],
+            CompositionKind::Timed { .. } => panic!("expected static"),
+        };
+
+        assert!(
+            layer_natural_size_for_page(&project, Some("comp-1"), &page.id, &page.layers[1])
+                .is_none(),
+            "Opacity = 0.0 variable binding must return None"
+        );
+        assert!(
+            layer_natural_size_for_page(&project, Some("comp-1"), &page.id, &page.layers[2])
+                .is_none(),
+            "TextFontSize = 0.0 variable binding must return None"
+        );
+        assert!(
+            layer_natural_size_for_page(&project, Some("comp-1"), &page.id, &page.layers[3])
+                .is_none(),
+            "TextFontSize = NaN variable binding must return None"
+        );
+
+        // Topmost invalid/zero-opacity layers must NOT intercept hits aimed at the layer beneath.
+        let center = [400.0, 300.0];
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, page, center),
+            Some("layer-bottom-ok".to_string())
+        );
+
+        let mut manip = CanvasManipulationState::new();
+        assert_eq!(
+            manip.pointer_down(&project, "comp-1", page, center),
+            Some("layer-bottom-ok".to_string())
+        );
+    }
+
+    #[test]
+    fn pointer_down_uses_explicit_composition_id_on_duplicated_pages_and_find_rejects_ambiguity() {
+        use std::collections::BTreeMap;
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, Layer, LayerKind, LayerProperty,
+            LayerVariableBinding, Page, Project, TextAlignment, TextStyle, Variable, VariableId,
+            VariableValue,
+        };
+
+        let mut project = Project::new("Duplicated Pages", "2026-12-20T00:00:00Z").expect("project");
+        let var_wide = VariableId::new("var_wide").expect("var id");
+        project.variables.insert(
+            var_wide.clone(),
+            Variable {
+                id: var_wide.clone(),
+                name: Some("Wide Headline".to_string()),
+                value: VariableValue::String("EXTRAORDINARILY WIDE BOUND HEADLINE".to_string()),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let template_page = Page {
+            id: "page-1".to_string(),
+            name: "Shared Page".to_string(),
+            width: 1200,
+            height: 800,
+            background: ColorRgba::from_u8(15, 20, 30, 255),
+            layers: vec![Layer {
+                id: "layer-title".to_string(),
+                name: "Title".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 600.0,
+                    y: 400.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Text {
+                    text: "Hi".to_string(),
+                    language: "en".to_string(),
+                    style: TextStyle {
+                        font_family: "Liberation Sans".to_string(),
+                        font_size: 40.0,
+                        font_weight: 700,
+                        color: ColorRgba::from_u8(255, 255, 255, 255),
+                        alignment: TextAlignment::Center,
+                        max_width: None,
+                    },
+                },
+            }],
+        };
+
+        project.compositions.insert(
+            "comp-a".to_string(),
+            Composition {
+                id: "comp-a".to_string(),
+                name: "Comp A".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![template_page.clone()],
+                },
+            },
+        );
+        project.compositions.insert(
+            "comp-b".to_string(),
+            Composition {
+                id: "comp-b".to_string(),
+                name: "Comp B".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![template_page.clone()],
+                },
+            },
+        );
+
+        // Only `comp-a` binds `TextContent` to the wide string.
+        project.variable_bindings.push(LayerVariableBinding {
+            composition_id: "comp-a".to_string(),
+            page_id: "page-1".to_string(),
+            layer_id: "layer-title".to_string(),
+            property: LayerProperty::TextContent,
+            variable_id: var_wide,
+        });
+
+        let cloned_page = template_page.clone();
+        // Ambiguous clone matches both comp-a and comp-b identically -> must return None.
+        assert_eq!(find_composition_id_for_page(&project, &cloned_page), None);
+
+        let layer = &cloned_page.layers[0];
+        let raw_size = layer_natural_size(&project, layer).expect("raw size");
+        let bound_size =
+            layer_natural_size_for_page(&project, Some("comp-a"), &cloned_page.id, layer)
+                .expect("bound size");
+        assert!(bound_size[0] > raw_size[0] * 4.0);
+
+        let wide_pt = [layer.transform.x + raw_size[0] * 0.5 + 80.0, layer.transform.y];
+        assert!(wide_pt[0] < layer.transform.x + bound_size[0] * 0.5);
+
+        // `pointer_down` receives `composition_id` explicitly, so `comp-a` hits the wide bound box
+        // even with a cloned page, whereas `comp-b` (unbound "Hi") misses at `wide_pt`.
+        let mut manip = CanvasManipulationState::new();
+        assert_eq!(
+            manip.pointer_down(&project, "comp-a", &cloned_page, wide_pt),
+            Some("layer-title".to_string())
+        );
+        assert_eq!(
+            manip.active_drag().expect("comp-a active drag").natural_size,
+            bound_size
+        );
+        let _ = manip.cancel_drag();
+
+        assert_eq!(
+            manip.pointer_down(&project, "comp-b", &cloned_page, wide_pt),
+            None
+        );
+
+        // Mutating comp-b's page name makes exact match uniquely identify comp-a's clone!
+        if let CompositionKind::Static { pages } = &mut project
+            .compositions
+            .get_mut("comp-b")
+            .expect("comp-b")
+            .body
+        {
+            pages[0].name = "Different Page Name".to_string();
+        }
+        assert_eq!(
+            find_composition_id_for_page(&project, &cloned_page),
+            Some("comp-a")
+        );
     }
 }

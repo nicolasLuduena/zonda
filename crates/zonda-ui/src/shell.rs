@@ -6489,6 +6489,7 @@ fn view_static_gpu_viewport(
             }),
     );
 
+    let mut overflow_badges: Vec<(String, String)> = Vec::new();
     if let Some((_, _, page)) = s.active_static_page()
         && let Some(vp) = s.static_viewport_transform()
     {
@@ -6534,25 +6535,7 @@ fn view_static_gpu_viewport(
                 let badge_text = s
                     .catalog
                     .lookup_args("canvas-text-overflow-badge", &badge_args);
-                let slot_w = vp.slot_rect[2].max(100.0);
-                let slot_h = vp.slot_rect[3].max(80.0);
-                let max_badge_w = (slot_w - 24.0).clamp(80.0, 220.0);
-                let badge_x = fx.clamp(6.0, (slot_w - max_badge_w - 6.0).max(6.0));
-                let badge_y = (fy - 22.0).clamp(28.0, (slot_h - 24.0).max(28.0));
-                viewport_layer = viewport_layer.child(
-                    el().key(text_overflow_badge_key(&text_ov.layer_id))
-                        .absolute(badge_x, badge_y)
-                        .px(6.0)
-                        .py(2.0)
-                        .fill(t.status_error_soft)
-                        .child(
-                            text(badge_text)
-                                .max_w(max_badge_w)
-                                .truncate()
-                                .font(DirectionCTheme::mono_tabular(9.5, 600.0))
-                                .color(t.text_primary),
-                        ),
-                );
+                overflow_badges.push((text_overflow_badge_key(&text_ov.layer_id), badge_text));
             }
         }
     }
@@ -6656,14 +6639,40 @@ fn view_static_gpu_viewport(
         );
     }
 
-    col()
+    let mut viewport_root = col()
         .key("slot-canvas-viewport")
         .w_full()
         .grow(1.0)
         .min_h(180.0)
         .fill(t.bg_canvas)
         .child(info_bar)
-        .child(gpu_stage)
+        .child(gpu_stage);
+
+    if !overflow_badges.is_empty() {
+        // Overflow captions sit in a plain-text line under the preview, never over the picture.
+        let mut overflow_row = row()
+            .key("canvas-text-overflow-strip")
+            .w_full()
+            .min_w(0.0)
+            .h(22.0)
+            .px(14.0)
+            .items_center()
+            .gap(12.0)
+            .clip_x();
+        for (badge_key, badge_text) in overflow_badges {
+            overflow_row = overflow_row.child(
+                text(badge_text)
+                    .key(badge_key)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.0, 400.0))
+                    .color(t.status_error),
+            );
+        }
+        viewport_root = viewport_root.child(overflow_row);
+    }
+
+    viewport_root
 }
 
 fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page]) -> El {

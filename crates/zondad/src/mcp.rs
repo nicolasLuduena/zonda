@@ -1287,39 +1287,53 @@ fn compute_target_layout_diagnostics(
         ..LayoutDiagnosticsConfig::default()
     };
 
-    let measure_text = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
-        measure_text_layout_bounds(text, language, style).map_err(|_| ProtoError::InvalidField {
-            field: "text.measured_size",
-            reason: "Parley text layout measurement failed",
-        })
-    };
-    let measure_caption = |caption: &zonda_doc::EvaluatedCaptionLayer| {
-        measure_caption_layout_bounds(caption).map_err(|_| ProtoError::InvalidField {
-            field: "caption.measured_size",
-            reason: "Parley caption layout measurement failed",
-        })
+    let mut text_measure_err: Option<String> = None;
+    let mut caption_measure_err: Option<String> = None;
+    let result = {
+        let measure_text = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
+            measure_text_layout_bounds(text, language, style).map_err(|err| {
+                text_measure_err = Some(format!("Parley text layout measurement failed: {err}"));
+                ProtoError::InvalidField {
+                    field: "text.measured_size",
+                    reason: "Parley text layout measurement failed",
+                }
+            })
+        };
+        let measure_caption = |caption: &zonda_doc::EvaluatedCaptionLayer| {
+            measure_caption_layout_bounds(caption).map_err(|err| {
+                caption_measure_err =
+                    Some(format!("Parley caption layout measurement failed: {err}"));
+                ProtoError::InvalidField {
+                    field: "caption.measured_size",
+                    reason: "Parley caption layout measurement failed",
+                }
+            })
+        };
+
+        match eval_target {
+            EvaluatedRenderTarget::StaticScene(scene) => {
+                evaluate_scene_layout_diagnostics_with_captions(
+                    scene,
+                    &config,
+                    measure_text,
+                    measure_caption,
+                )
+            }
+            EvaluatedRenderTarget::TimedFrame(frame) => {
+                evaluate_frame_layout_diagnostics_with_captions(
+                    frame,
+                    &config,
+                    measure_text,
+                    measure_caption,
+                )
+            }
+        }
     };
 
-    match eval_target {
-        EvaluatedRenderTarget::StaticScene(scene) => {
-            evaluate_scene_layout_diagnostics_with_captions(
-                scene,
-                &config,
-                measure_text,
-                measure_caption,
-            )
-        }
-        EvaluatedRenderTarget::TimedFrame(frame) => {
-            evaluate_frame_layout_diagnostics_with_captions(
-                frame,
-                &config,
-                measure_text,
-                measure_caption,
-            )
-        }
-    }
-    .map_err(|err| AcpError::HostRejected {
-        reason: err.to_string(),
+    result.map_err(|err| AcpError::HostRejected {
+        reason: text_measure_err
+            .or(caption_measure_err)
+            .unwrap_or_else(|| err.to_string()),
     })
 }
 
@@ -1590,12 +1604,12 @@ fn parse_render_frame_target(
             ))),
             None => {
                 if let Some(v) = obj.get("page_index").filter(|v| !v.is_null()) {
-                    reject_unknown_arg_keys(obj, &["page_index"])?;
+                    reject_unknown_arg_keys(obj, &["kind", "page_index"])?;
                     Ok(RenderFrameTarget::Page {
                         page_index: parse_non_negative_usize(v, "target.page_index")?,
                     })
                 } else if let Some(v) = obj.get("ticks").filter(|v| !v.is_null()) {
-                    reject_unknown_arg_keys(obj, &["ticks"])?;
+                    reject_unknown_arg_keys(obj, &["kind", "ticks"])?;
                     Ok(RenderFrameTarget::Tick {
                         ticks: parse_exact_ticks(v, "target.ticks")?,
                     })
@@ -3038,6 +3052,18 @@ mod tests {
         );
 
         let obj = json!({ "target": { "ticks": 0 } });
+        assert_eq!(
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
+            Some(RenderFrameTarget::Tick { ticks: 0 })
+        );
+
+        let obj = json!({ "target": { "kind": null, "page_index": 0 } });
+        assert_eq!(
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
+            Some(RenderFrameTarget::Page { page_index: 0 })
+        );
+
+        let obj = json!({ "target": { "kind": null, "ticks": 0 } });
         assert_eq!(
             parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 0 })

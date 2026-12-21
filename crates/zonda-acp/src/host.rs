@@ -859,7 +859,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RENDER_FRAME.to_string(),
-            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`) alongside the rendered image.".to_string(),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
             input_schema: render_frame_target_input_schema(
                 "Deliverable identifier to render.",
                 true,
@@ -1640,8 +1640,10 @@ mod tests {
             .expect("inspect_layout_diagnostics descriptor");
 
         assert!(
-            render.description.contains("diagnostics"),
-            "render_frame description must document automatic diagnostics: {}",
+            render.description.contains("diagnostics")
+                && render.description.contains("64")
+                && render.description.contains(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS),
+            "render_frame description must document automatic diagnostics cap and inspect_layout_diagnostics: {}",
             render.description
         );
         for key in ["target", "page_index", "ticks"] {
