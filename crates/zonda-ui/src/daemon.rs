@@ -1130,11 +1130,19 @@ struct SnapshotRestoreBody {
 }
 
 /// Target frame selector for snapshot-addressed `POST /v1/projects/render-frame`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
 pub enum SnapshotRenderTarget {
     Page { page_index: usize },
     Tick { ticks: i64 },
+}
+
+/// Cache and matching key for a rendered snapshot frame in viewport Compare mode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SnapshotFrameKey {
+    pub snapshot_id: String,
+    pub deliverable_id: String,
+    pub target: SnapshotRenderTarget,
 }
 
 #[derive(Debug, Serialize)]
@@ -1529,11 +1537,15 @@ impl DaemonConnection {
         let decoded = decode_png_bytes(&png_bytes).map_err(|err| DaemonError::MirrorApply {
             reason: err.to_string(),
         })?;
-        let (w, h) = (
-            decoded.width.max(resp.width.min(decoded.width)),
-            decoded.height.max(resp.height.min(decoded.height)),
-        );
-        Ok((w, h, decoded.pixels))
+        if decoded.width != resp.width || decoded.height != resp.height {
+            return Err(DaemonError::MirrorApply {
+                reason: format!(
+                    "decoded snapshot PNG dimensions {}x{} do not match reported {}x{}",
+                    decoded.width, decoded.height, resp.width, resp.height
+                ),
+            });
+        }
+        Ok((decoded.width, decoded.height, decoded.pixels))
     }
 
     /// Atomically undoes a mutating chat turn back to its pre-turn snapshot
@@ -4870,6 +4882,8 @@ pub enum BridgeEvent {
     SnapshotFrameRendered {
         project_dir: PathBuf,
         snapshot_id: String,
+        deliverable_id: String,
+        target: SnapshotRenderTarget,
         width: u32,
         height: u32,
         rgba: Vec<u8>,
@@ -4877,6 +4891,8 @@ pub enum BridgeEvent {
     SnapshotFrameRenderFailed {
         project_dir: PathBuf,
         snapshot_id: String,
+        deliverable_id: String,
+        target: SnapshotRenderTarget,
         reason: String,
     },
     ChatTurnUndone {
@@ -6393,6 +6409,8 @@ async fn handle_bridge_command(
                     BridgeEvent::SnapshotFrameRenderFailed {
                         project_dir: PathBuf::new(),
                         snapshot_id,
+                        deliverable_id,
+                        target,
                         reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
                     },
                     None,
@@ -6406,20 +6424,34 @@ async fn handle_bridge_command(
                     BridgeEvent::SnapshotFrameRendered {
                         project_dir,
                         snapshot_id,
+                        deliverable_id,
+                        target,
                         width,
                         height,
                         rgba,
                     },
                     None,
                 ),
-                Err(err) => (
-                    BridgeEvent::SnapshotFrameRenderFailed {
-                        project_dir,
-                        snapshot_id,
-                        reason: err.to_string(),
-                    },
-                    None,
-                ),
+                Err(err) => {
+                    let reason = err.to_string();
+                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
+                        *conn = None;
+                        *ws_stream = None;
+                        Some(reason.clone())
+                    } else {
+                        None
+                    };
+                    (
+                        BridgeEvent::SnapshotFrameRenderFailed {
+                            project_dir,
+                            snapshot_id,
+                            deliverable_id,
+                            target,
+                            reason,
+                        },
+                        transport_lost,
+                    )
+                }
             }
         }
         BridgeCommand::UndoChatTurn {

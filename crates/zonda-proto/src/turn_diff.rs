@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{AudioClip, Clip, CompositionKind, Layer, LayerProperty, Project, VariableId};
@@ -218,7 +218,7 @@ fn diff_maps<V: PartialEq>(
 }
 
 type LayerBindingMap<'a> = BTreeMap<LayerProperty, &'a VariableId>;
-type LayerOccurrences<'a> = BTreeMap<(String, String), (&'a Layer, LayerBindingMap<'a>)>;
+type LayerOccurrences<'a> = BTreeMap<(String, String), (usize, &'a Layer, LayerBindingMap<'a>)>;
 
 fn collect_layers<'a>(project: &'a Project) -> BTreeMap<String, LayerOccurrences<'a>> {
     let mut bindings_by_target: BTreeMap<(&'a str, &'a str, &'a str), LayerBindingMap<'a>> =
@@ -240,14 +240,15 @@ fn collect_layers<'a>(project: &'a Project) -> BTreeMap<String, LayerOccurrences
         match &comp.body {
             CompositionKind::Static { pages } => {
                 for page in pages {
-                    for layer in &page.layers {
+                    for (z_index, layer) in page.layers.iter().enumerate() {
                         let bindings = bindings_by_target
                             .get(&(comp_id.as_str(), page.id.as_str(), layer.id.as_str()))
                             .cloned()
                             .unwrap_or_default();
-                        out.entry(layer.id.clone())
-                            .or_default()
-                            .insert((comp_id.clone(), page.id.clone()), (layer, bindings));
+                        out.entry(layer.id.clone()).or_default().insert(
+                            (comp_id.clone(), page.id.clone()),
+                            (z_index, layer, bindings),
+                        );
                     }
                 }
             }
@@ -314,20 +315,7 @@ pub fn compute_turn_diff_summary(
     let layers = diff_maps(&collect_layers(before_project), &collect_layers(after_project));
     let clips = diff_maps(&collect_clips(before_project), &collect_clips(after_project));
     let variables = diff_variables(before_project, after_project);
-
-    // Ensure Copy Doc paths stay deterministic even if keys were inserted in arbitrary order.
-    let mut all_copy_keys: BTreeSet<&String> = BTreeSet::new();
-    all_copy_keys.extend(before_copy_docs.keys());
-    all_copy_keys.extend(after_copy_docs.keys());
-    let mut copy_docs = EntityDiffIds::default();
-    for path in all_copy_keys {
-        match (before_copy_docs.get(path), after_copy_docs.get(path)) {
-            (None, Some(_)) => copy_docs.added.push(path.clone()),
-            (Some(_), None) => copy_docs.removed.push(path.clone()),
-            (Some(b), Some(a)) if b != a => copy_docs.modified.push(path.clone()),
-            (Some(_), Some(_)) | (None, None) => {}
-        }
-    }
+    let copy_docs = diff_maps(before_copy_docs, after_copy_docs);
 
     TurnDiffSummary {
         deliverables,
@@ -335,5 +323,91 @@ pub fn compute_turn_diff_summary(
         clips,
         variables,
         copy_docs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zonda_doc::{ColorRgba, Composition, LayerKind, Page, TextAlignment, TextStyle, Transform2D};
+
+    fn make_text_layer(id: &str, text: &str) -> Layer {
+        Layer {
+            id: id.to_string(),
+            name: id.to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D::identity(),
+            content: LayerKind::Text {
+                text: text.to_string(),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "Inter".to_string(),
+                    font_size: 24.0,
+                    font_weight: 600,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Left,
+                    max_width: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn compute_turn_diff_summary_reports_reordered_layers_and_copy_doc_changes() {
+        let mut before = Project::new("Diff Test", "2026-12-20T00:00:00Z").expect("project");
+        before.compositions.insert(
+            "comp-1".to_string(),
+            Composition {
+                id: "comp-1".to_string(),
+                name: "Comp 1".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 320,
+                        height: 240,
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        layers: vec![
+                            make_text_layer("layer-a", "A"),
+                            make_text_layer("layer-b", "B"),
+                            make_text_layer("layer-c", "C"),
+                        ],
+                    }],
+                },
+            },
+        );
+
+        let mut after = before.clone();
+        if let Some(Composition {
+            body: CompositionKind::Static { pages },
+            ..
+        }) = after.compositions.get_mut("comp-1")
+        {
+            pages[0].layers.swap(0, 1);
+        }
+
+        let mut before_docs = BTreeMap::new();
+        before_docs.insert("docs/keep.md".to_string(), "same".to_string());
+        before_docs.insert("docs/edit.md".to_string(), "old".to_string());
+        before_docs.insert("docs/drop.md".to_string(), "bye".to_string());
+
+        let mut after_docs = BTreeMap::new();
+        after_docs.insert("docs/keep.md".to_string(), "same".to_string());
+        after_docs.insert("docs/edit.md".to_string(), "new".to_string());
+        after_docs.insert("docs/add.md".to_string(), "hi".to_string());
+
+        let summary = compute_turn_diff_summary(&before, &before_docs, &after, &after_docs);
+        assert_eq!(
+            summary.layers.modified,
+            vec!["layer-a".to_string(), "layer-b".to_string()],
+            "reordering layer-a and layer-b must mark both modified while leaving layer-c untouched"
+        );
+        assert!(summary.layers.added.is_empty());
+        assert!(summary.layers.removed.is_empty());
+        assert_eq!(summary.copy_docs.added, vec!["docs/add.md".to_string()]);
+        assert_eq!(summary.copy_docs.modified, vec!["docs/edit.md".to_string()]);
+        assert_eq!(summary.copy_docs.removed, vec!["docs/drop.md".to_string()]);
     }
 }

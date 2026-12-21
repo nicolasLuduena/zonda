@@ -43,7 +43,7 @@ use crate::copy_doc_editor::{
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
     CommandRegistryResponse, DaemonBridge, DaemonPaths, ReadOnlyMirror, RegistryEntry,
-    SnapshotRenderTarget, WorkspaceContextPayload,
+    SnapshotFrameKey, SnapshotRenderTarget, WorkspaceContextPayload,
 };
 use crate::deliverables::{
     DeliverableActionError, DeliverableCompositionKind, DeliverableListItem,
@@ -392,7 +392,8 @@ pub(crate) struct ShellState {
     pub(crate) time_travel: TimeTravelState,
     pub(crate) time_travel_label_input: TextEdit,
     pub(crate) turn_compare: TurnCompareState,
-    turn_compare_pixels: Option<(String, Pixels)>,
+    turn_compare_before_pixels: Option<(SnapshotFrameKey, Pixels)>,
+    turn_compare_after_pixels: Option<(SnapshotFrameKey, Pixels)>,
     video_viewport_rect: Option<[f32; 4]>,
     export_drawer: ExportDrawerState,
     export_starts_pending: usize,
@@ -643,7 +644,8 @@ impl ShellState {
             time_travel: TimeTravelState::new(),
             time_travel_label_input: TextEdit::default(),
             turn_compare: TurnCompareState::new(),
-            turn_compare_pixels: None,
+            turn_compare_before_pixels: None,
+            turn_compare_after_pixels: None,
             video_viewport_rect: None,
             export_drawer: ExportDrawerState::new(),
             export_starts_pending: 0,
@@ -1002,6 +1004,7 @@ impl ShellState {
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
                 self.restore_in_flight = false;
+                self.dismiss_turn_compare();
                 self.force_sync_copy_doc_draft_from_input();
             }
             BridgeEvent::ProjectsUpdated {
@@ -1260,6 +1263,7 @@ impl ShellState {
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.time_travel.set_error(None);
+                self.dismiss_turn_compare();
                 force_copy_sync = event_force_copy_sync;
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
@@ -1345,30 +1349,6 @@ impl ShellState {
                 command_registry,
                 snapshot_id,
             } => {
-                let prev_skills_ext = self
-                    .active_mirror
-                    .as_ref()
-                    .and_then(|m| m.project().ext.get("zonda.skills"))
-                    .cloned();
-                let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
-                self.transcript_panel.set_cut_pending(false);
-                self.pending_transcript_cut = None;
-                self.transcript_undo_pending = false;
-                self.transcript_panel.set_error(None);
-                self.transcript_panel.set_notice(None);
-                self.active_mirror = Some(mirror);
-                self.ws_live = ws_live;
-                self.command_registry = command_registry;
-                self.error_banner = None;
-                if prev_skills_ext != next_skills_ext
-                    && self.is_daemon_connected()
-                    && !self.skills_panel.is_reload_in_flight()
-                    && !self.skills_panel.has_pending_toggles()
-                {
-                    let req_gen = self.skills_panel.generation();
-                    self.bridge
-                        .send_async(BridgeCommand::FetchSkills { request_gen: req_gen });
-                }
                 let label = self
                     .time_travel
                     .snapshots()
@@ -1381,11 +1361,7 @@ impl ShellState {
                 let notice = self
                     .catalog
                     .lookup_args("time-travel-restored-notice", &args);
-                self.time_travel.set_notice(Some(notice));
-                self.pending_copy_notice = None;
-                self.copy_doc_tx_in_flight = false;
-                self.restore_in_flight = false;
-                self.dismiss_turn_compare();
+                self.apply_restored_mirror(mirror, ws_live, command_registry, notice, false);
                 force_copy_sync = true;
             }
             BridgeEvent::ChatTurnUndone {
@@ -1396,39 +1372,10 @@ impl ShellState {
                 turn_id: _,
                 restored_revision,
             } => {
-                let prev_skills_ext = self
-                    .active_mirror
-                    .as_ref()
-                    .and_then(|m| m.project().ext.get("zonda.skills"))
-                    .cloned();
-                let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
-                self.transcript_panel.set_cut_pending(false);
-                self.pending_transcript_cut = None;
-                self.transcript_undo_pending = false;
-                self.transcript_panel.set_error(None);
-                self.transcript_panel.set_notice(None);
-                self.active_mirror = Some(mirror);
-                self.ws_live = ws_live;
-                self.command_registry = command_registry;
-                self.error_banner = None;
-                self.chat.set_chat_error(None);
-                if prev_skills_ext != next_skills_ext
-                    && self.is_daemon_connected()
-                    && !self.skills_panel.is_reload_in_flight()
-                    && !self.skills_panel.has_pending_toggles()
-                {
-                    let req_gen = self.skills_panel.generation();
-                    self.bridge
-                        .send_async(BridgeCommand::FetchSkills { request_gen: req_gen });
-                }
                 let mut args = FluentArgs::new();
                 args.set("rev", restored_revision.to_string());
                 let notice = self.catalog.lookup_args("turn-receipt-undo-success", &args);
-                self.time_travel.set_notice(Some(notice));
-                self.pending_copy_notice = None;
-                self.copy_doc_tx_in_flight = false;
-                self.restore_in_flight = false;
-                self.dismiss_turn_compare();
+                self.apply_restored_mirror(mirror, ws_live, command_registry, notice, true);
                 force_copy_sync = true;
             }
             BridgeEvent::ExportJobsLoaded { jobs } => {
@@ -1682,6 +1629,8 @@ impl ShellState {
             BridgeEvent::SnapshotFrameRendered {
                 project_dir,
                 snapshot_id,
+                deliverable_id,
+                target,
                 width,
                 height,
                 rgba,
@@ -1690,30 +1639,58 @@ impl ShellState {
                     .active_mirror
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path());
-                let matches_compare = self.turn_compare.active().is_some_and(|session| {
-                    session.snapshot_link.pre_snapshot_id == snapshot_id
-                });
-                if matches_project && matches_compare {
-                    let pixels = Pixels::from_shared(width, height, Arc::from(rgba));
-                    self.turn_compare_pixels = Some((snapshot_id, pixels));
-                    self.turn_compare.set_loading(false);
-                    self.turn_compare.set_error(None);
+                let matches_target = self
+                    .active_compare_render_target()
+                    .is_some_and(|(d, t)| d == deliverable_id && t == target);
+                if matches_project
+                    && matches_target
+                    && let Some(session) = self.turn_compare.active()
+                {
+                    let is_before = session.snapshot_link.pre_snapshot_id == snapshot_id;
+                    let is_after = self.turn_compare_needs_after_snapshot(&session.snapshot_link)
+                        && session.snapshot_link.post_snapshot_id == snapshot_id;
+                    if is_before || is_after {
+                        let key = SnapshotFrameKey {
+                            snapshot_id,
+                            deliverable_id,
+                            target,
+                        };
+                        let pixels = Pixels::from_shared(width, height, Arc::from(rgba));
+                        if is_before {
+                            self.turn_compare_before_pixels = Some((key.clone(), pixels.clone()));
+                        }
+                        if is_after {
+                            self.turn_compare_after_pixels = Some((key, pixels));
+                        }
+                        let ready = self.is_turn_compare_ready();
+                        self.turn_compare.set_loading(!ready);
+                        if ready {
+                            self.turn_compare.set_error(None);
+                        }
+                    }
                 }
                 return;
             }
             BridgeEvent::SnapshotFrameRenderFailed {
                 project_dir,
                 snapshot_id,
+                deliverable_id,
+                target,
                 reason,
             } => {
                 let matches_project = self
                     .active_mirror
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path());
+                let matches_target = self
+                    .active_compare_render_target()
+                    .is_some_and(|(d, t)| d == deliverable_id && t == target);
                 let matches_compare = self.turn_compare.active().is_some_and(|session| {
                     session.snapshot_link.pre_snapshot_id == snapshot_id
+                        || (self.turn_compare_needs_after_snapshot(&session.snapshot_link)
+                            && session.snapshot_link.post_snapshot_id == snapshot_id)
                 });
-                if matches_project && matches_compare {
+                if matches_project && matches_target && matches_compare {
                     let localized = localize_client_error_reason(&self.catalog, &reason);
                     let mut args = FluentArgs::new();
                     args.set("reason", localized);
@@ -2358,9 +2335,14 @@ impl ShellState {
     }
 
     fn toggle_video_playback(&mut self) {
+        let mut started_playing = false;
         if let Some(video) = self.video_playback.as_mut() {
             video.toggle_play();
+            started_playing = video.is_playing();
             self.refresh_video_live_hud();
+        }
+        if started_playing {
+            self.dismiss_turn_compare();
         }
     }
 
@@ -2369,6 +2351,7 @@ impl ShellState {
             video.seek_to(mirror.project(), Ticks::ZERO);
             self.refresh_video_live_hud();
         }
+        self.refresh_turn_compare_for_active_target();
     }
 
     fn scrub_video_playhead(&mut self, fraction: f32, settle_headless: bool) {
@@ -2376,6 +2359,7 @@ impl ShellState {
             let _ = video.scrub_normalized(mirror.project(), fraction, settle_headless);
             self.refresh_video_live_hud();
         }
+        self.refresh_turn_compare_for_active_target();
     }
 
     pub(crate) fn select_deliverable(&mut self, deliverable_id: String) {
@@ -2396,6 +2380,7 @@ impl ShellState {
         self.transcript_panel.set_notice(None);
         self.refresh_active_canvas();
         self.sync_copy_doc_editor(false);
+        self.refresh_turn_compare_for_active_target();
     }
 
     pub(crate) fn active_deliverable_item(&self) -> Option<DeliverableListItem> {
@@ -2503,6 +2488,7 @@ impl ShellState {
             self.pending_layer_preview = None;
             self.layout.selection_mut().selected_layer_id = None;
             self.refresh_active_canvas();
+            self.refresh_turn_compare_for_active_target();
         }
         if self.canvas_manipulation.is_dragging() {
             self.restore_committed_canvas_scene();
@@ -2825,6 +2811,7 @@ impl ShellState {
         self.force_sync_copy_doc_draft_from_input();
         self.refresh_active_canvas();
         self.sync_copy_doc_editor(false);
+        self.refresh_turn_compare_for_active_target();
     }
 
     fn reset_canvas_viewport(&mut self) {
@@ -2967,6 +2954,18 @@ impl ShellState {
         }
     }
 
+    fn set_video_viewport_rect(&mut self, rect: [f32; 4]) -> bool {
+        if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            let changed = self
+                .video_viewport_rect
+                .is_none_or(|prev| prev.iter().zip(rect.iter()).any(|(a, b)| (a - b).abs() > 0.5));
+            self.video_viewport_rect = Some(rect);
+            changed
+        } else {
+            false
+        }
+    }
+
     fn active_static_page(&self) -> Option<(&zonda_doc::Project, &ActiveStaticCanvas, &Page)> {
         resolve_active_static_page(
             self.active_mirror.as_ref(),
@@ -3101,7 +3100,20 @@ impl ShellState {
     }
 
     fn handle_canvas_scale_handle_drag(&mut self, handle: ScaleHandle, d: &Drag) {
-        match d.phase {
+        self.handle_canvas_scale_handle_drag_phase(handle, d.phase, [d.dx, d.dy], d.cancelled());
+    }
+
+    fn handle_canvas_scale_handle_drag_phase(
+        &mut self,
+        handle: ScaleHandle,
+        phase: Phase,
+        delta_logical: [f32; 2],
+        cancelled: bool,
+    ) {
+        if self.turn_compare.is_active() {
+            return;
+        }
+        match phase {
             Phase::Down => {
                 if self.pending_layer_preview.is_some() {
                     return;
@@ -3138,10 +3150,10 @@ impl ShellState {
                     .begin_scale_handle_drag(proj, comp_id, page, &sel_id, handle, corner_pt);
             }
             Phase::Move => {
-                self.apply_canvas_drag_delta([d.dx, d.dy]);
+                self.apply_canvas_drag_delta(delta_logical);
             }
             Phase::Up => {
-                self.finish_canvas_drag([d.dx, d.dy], d.cancelled());
+                self.finish_canvas_drag(delta_logical, cancelled);
             }
         }
     }
@@ -3261,9 +3273,91 @@ impl ShellState {
         }
     }
 
+    fn apply_restored_mirror(
+        &mut self,
+        mirror: ReadOnlyMirror,
+        ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
+        notice: String,
+        clear_chat_error: bool,
+    ) {
+        let prev_skills_ext = self
+            .active_mirror
+            .as_ref()
+            .and_then(|m| m.project().ext.get("zonda.skills"))
+            .cloned();
+        let next_skills_ext = mirror.project().ext.get("zonda.skills").cloned();
+        self.transcript_panel.set_cut_pending(false);
+        self.pending_transcript_cut = None;
+        self.transcript_undo_pending = false;
+        self.transcript_panel.set_error(None);
+        self.transcript_panel.set_notice(None);
+        self.active_mirror = Some(mirror);
+        self.ws_live = ws_live;
+        self.command_registry = command_registry;
+        self.error_banner = None;
+        if clear_chat_error {
+            self.chat.set_chat_error(None);
+        }
+        if prev_skills_ext != next_skills_ext
+            && self.is_daemon_connected()
+            && !self.skills_panel.is_reload_in_flight()
+            && !self.skills_panel.has_pending_toggles()
+        {
+            let req_gen = self.skills_panel.generation();
+            self.bridge
+                .send_async(BridgeCommand::FetchSkills { request_gen: req_gen });
+        }
+        self.time_travel.set_notice(Some(notice));
+        self.pending_copy_notice = None;
+        self.copy_doc_tx_in_flight = false;
+        self.restore_in_flight = false;
+        self.dismiss_turn_compare();
+    }
+
     fn dismiss_turn_compare(&mut self) {
         self.turn_compare.dismiss();
-        self.turn_compare_pixels = None;
+        self.turn_compare_before_pixels = None;
+        self.turn_compare_after_pixels = None;
+    }
+
+    fn turn_compare_needs_after_snapshot(&self, link: &TurnSnapshotLink) -> bool {
+        self.active_mirror
+            .as_ref()
+            .is_some_and(|m| m.revision() != link.post_revision)
+    }
+
+    fn is_turn_compare_ready(&self) -> bool {
+        let Some(session) = self.turn_compare.active() else {
+            return false;
+        };
+        let Some((deliverable_id, target)) = self.active_compare_render_target() else {
+            return true;
+        };
+        let before_key = SnapshotFrameKey {
+            snapshot_id: session.snapshot_link.pre_snapshot_id.clone(),
+            deliverable_id: deliverable_id.clone(),
+            target,
+        };
+        let has_before = self
+            .turn_compare_before_pixels
+            .as_ref()
+            .is_some_and(|(k, _)| k == &before_key);
+        if !has_before {
+            return false;
+        }
+        if self.turn_compare_needs_after_snapshot(&session.snapshot_link) {
+            let after_key = SnapshotFrameKey {
+                snapshot_id: session.snapshot_link.post_snapshot_id.clone(),
+                deliverable_id,
+                target,
+            };
+            return self
+                .turn_compare_after_pixels
+                .as_ref()
+                .is_some_and(|(k, _)| k == &after_key);
+        }
+        true
     }
 
     fn video_viewport_transform(&self) -> Option<CanvasViewportTransform> {
@@ -3345,26 +3439,80 @@ impl ShellState {
         None
     }
 
-    fn request_compare_snapshot_frame(&mut self, snapshot_id: String) {
+    fn request_compare_frames_for_active_session(&mut self) {
+        let Some(link) = self
+            .turn_compare
+            .active()
+            .map(|session| session.snapshot_link.clone())
+        else {
+            return;
+        };
+        let Some((deliverable_id, target)) = self.active_compare_render_target() else {
+            self.turn_compare_before_pixels = None;
+            self.turn_compare_after_pixels = None;
+            self.turn_compare.set_loading(false);
+            return;
+        };
+        let needs_after = self.turn_compare_needs_after_snapshot(&link);
+        let before_key = SnapshotFrameKey {
+            snapshot_id: link.pre_snapshot_id.clone(),
+            deliverable_id: deliverable_id.clone(),
+            target,
+        };
+        let after_key = SnapshotFrameKey {
+            snapshot_id: link.post_snapshot_id.clone(),
+            deliverable_id: deliverable_id.clone(),
+            target,
+        };
+
+        // Drop any cached pixels that belong to another snapshot, Deliverable, page, or tick so
+        // stale imagery is never painted while replacement frames load.
         if self
-            .turn_compare_pixels
+            .turn_compare_before_pixels
             .as_ref()
-            .is_some_and(|(cached_id, _)| cached_id == &snapshot_id)
+            .is_some_and(|(k, _)| k != &before_key)
         {
+            self.turn_compare_before_pixels = None;
+        }
+        if !needs_after
+            || self
+                .turn_compare_after_pixels
+                .as_ref()
+                .is_some_and(|(k, _)| k != &after_key)
+        {
+            self.turn_compare_after_pixels = None;
+        }
+
+        let need_before_fetch = self.turn_compare_before_pixels.is_none();
+        let need_after_fetch = needs_after && self.turn_compare_after_pixels.is_none();
+
+        if !need_before_fetch && !need_after_fetch {
             self.turn_compare.set_loading(false);
             self.turn_compare.set_error(None);
             return;
         }
-        let Some((deliverable_id, target)) = self.active_compare_render_target() else {
-            self.turn_compare.set_loading(false);
-            return;
-        };
+
         self.turn_compare.set_loading(true);
-        self.bridge.send_async(BridgeCommand::RenderSnapshotFrame {
-            snapshot_id,
-            deliverable_id,
-            target,
-        });
+        if need_before_fetch {
+            self.bridge.send_async(BridgeCommand::RenderSnapshotFrame {
+                snapshot_id: link.pre_snapshot_id,
+                deliverable_id: deliverable_id.clone(),
+                target,
+            });
+        }
+        if need_after_fetch {
+            self.bridge.send_async(BridgeCommand::RenderSnapshotFrame {
+                snapshot_id: link.post_snapshot_id,
+                deliverable_id,
+                target,
+            });
+        }
+    }
+
+    fn refresh_turn_compare_for_active_target(&mut self) {
+        if self.turn_compare.is_active() {
+            self.request_compare_frames_for_active_session();
+        }
     }
 
     fn handle_compare_divider_drag(&mut self, d: &mut Drag) {
@@ -3477,6 +3625,7 @@ impl ShellState {
     }
 
     fn dispatch_media_bridge_command(&mut self, cmd: BridgeCommand) {
+        self.dismiss_turn_compare();
         self.error_banner = None;
         self.smart_media_panel.set_error(None);
         self.smart_media_panel.set_notice(None);
@@ -4165,7 +4314,11 @@ impl ShellState {
             self.copy_doc_editor
                 .set_draft_content(self.copy_doc_edit.text.clone());
             self.pending_copy_notice = None;
-            return had_banner;
+            let dismissed_compare = self.turn_compare.is_active();
+            if dismissed_compare {
+                self.dismiss_turn_compare();
+            }
+            return had_banner || dismissed_compare;
         }
         false
     }
@@ -4230,6 +4383,7 @@ impl ShellState {
                     expected_content,
                 });
                 self.copy_doc_tx_in_flight = true;
+                self.dismiss_turn_compare();
                 self.bridge
                     .send_async(BridgeCommand::DispatchTx { transaction: tx });
             }
@@ -4300,6 +4454,7 @@ impl ShellState {
                 self.pending_copy_notice = None;
                 self.pending_select_copy_doc_id = Some(doc.id);
                 self.copy_doc_tx_in_flight = true;
+                self.dismiss_turn_compare();
                 self.bridge
                     .send_async(BridgeCommand::DispatchTx { transaction: tx });
             }
@@ -4332,6 +4487,7 @@ impl ShellState {
         self.error_banner = None;
         self.pending_copy_notice = Some(PendingCopyNotice::TemplateInserted { template_name });
         self.copy_doc_tx_in_flight = true;
+        self.dismiss_turn_compare();
         self.bridge.send_async(BridgeCommand::InstantiateCopyTemplate {
             deliverable_id,
             template_id,
@@ -4820,6 +4976,7 @@ impl TranscriptHost for ShellState {
             video.seek_to_nonblocking(mirror.project(), seek_tick);
             self.refresh_video_live_hud();
         }
+        self.refresh_turn_compare_for_active_target();
     }
 
     fn transcript_toggle_span_extend(&mut self) {
@@ -5296,6 +5453,7 @@ impl ChatHost for ShellState {
         self.chat_pending_attachments = staged;
         self.chat.set_chat_error(None);
         self.chat.clear_staged_attachments();
+        self.dismiss_turn_compare();
         let existing_thread_id = self.chat.active_thread().map(|t| t.id.clone());
         let create_thread_id = if existing_thread_id.is_none() {
             self.chat.preferred_thread_id().map(ToOwned::to_owned)
@@ -5358,11 +5516,16 @@ impl ChatHost for ShellState {
         turn_id: String,
         link: TurnSnapshotLink,
     ) {
-        let pre_snapshot_id = link.pre_snapshot_id.clone();
         if self.turn_compare.toggle_turn(thread_id, turn_id, link) {
-            self.request_compare_snapshot_frame(pre_snapshot_id);
+            if let Some(video) = self.video_playback.as_mut()
+                && video.is_playing()
+            {
+                video.pause();
+                self.refresh_video_live_hud();
+            }
+            self.request_compare_frames_for_active_session();
         } else {
-            self.turn_compare_pixels = None;
+            self.dismiss_turn_compare();
         }
     }
 
@@ -6828,7 +6991,8 @@ fn view_static_gpu_viewport(
             .min_h(116.0)
             .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
                 if s.set_static_viewport_rect(rect)
-                    && s.canvas_manipulation.selected_layer_id().is_some()
+                    && (s.canvas_manipulation.selected_layer_id().is_some()
+                        || s.turn_compare.is_active())
                 {
                     tx.instant();
                 } else {
@@ -6841,7 +7005,8 @@ fn view_static_gpu_viewport(
             }),
     );
 
-    if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
+    if !s.turn_compare.is_active()
+        && let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
         && let Some((proj, _, page)) = s.active_static_page()
         && let Some(vp) = s.static_viewport_transform()
         && let Some(overlay) = compute_selected_layer_overlay(
@@ -6946,108 +7111,28 @@ fn view_static_gpu_viewport(
         );
     }
 
-    col()
+    let mut viewport_col = col()
         .key("slot-canvas-viewport")
         .w_full()
         .grow(1.0)
         .min_h(180.0)
         .fill(t.bg_canvas)
-        .child(info_bar)
-        .child(gpu_stage)
+        .child(info_bar);
+    if s.turn_compare.is_active() {
+        viewport_col = viewport_col.child(view_turn_compare_bar(s));
+    }
+    viewport_col.child(gpu_stage)
 }
 
-/// Non-destructive Before/After visual comparison overlay layered directly over the live GPU
-/// viewport, aligned with canvas zoom/pan and exposing a draggable split-wipe divider, a quick
-/// Before/After toggle button, and an Exit Compare button.
-fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransform>) -> El {
+/// Docked Before/After comparison bar placed above the preview surface (never floating over the
+/// artwork), separated by a subtle bottom hairline and exposing mode state, revision span,
+/// loading/error feedback, a quick Before/After toggle, and Exit Compare.
+fn view_turn_compare_bar(s: &ShellState) -> El {
     let t = s.theme;
     let kit = &s.kit;
     let Some(session) = s.turn_compare.active() else {
         return el().size(0.0, 0.0);
     };
-
-    let mut overlay = el()
-        .key(VIEWPORT_COMPARE_OVERLAY_KEY)
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full();
-
-    let (slot_w, maybe_layout) = match vp_opt {
-        Some(vp) => (
-            vp.slot_rect[2],
-            Some((
-                vp.slot_rect,
-                compute_compare_overlay_layout(&vp, session.mode, session.split_position),
-            )),
-        ),
-        None => (360.0, None),
-    };
-
-    if let Some((slot_rect, layout)) = maybe_layout {
-        let local_cx = layout.canvas_rect[0] - slot_rect[0];
-        let local_cy = layout.canvas_rect[1] - slot_rect[1];
-        let cw = layout.canvas_rect[2];
-        let ch = layout.canvas_rect[3];
-        let local_bx = layout.before_clip_rect[0] - slot_rect[0];
-        let local_by = layout.before_clip_rect[1] - slot_rect[1];
-        let bw = layout.before_clip_rect[2];
-        let bh = layout.before_clip_rect[3];
-
-        if bw > 0.5
-            && cw > 0.5
-            && ch > 0.5
-            && let Some((_, pixels)) = s
-                .turn_compare_pixels
-                .as_ref()
-                .filter(|(id, _)| id == &session.snapshot_link.pre_snapshot_id)
-        {
-            overlay = overlay.child(
-                el().key("viewport-compare-before-clip")
-                    .absolute(local_bx, local_by)
-                    .size(bw, bh)
-                    .clip_rounded(0.0)
-                    .child(
-                        el().key("viewport-compare-before-image")
-                            .absolute(local_cx - local_bx, local_cy - local_by)
-                            .size(cw, ch)
-                            .pixels_fit(pixels, SurfaceFit::Fill),
-                    ),
-            );
-        }
-
-        if session.mode == CompareViewMode::SplitWipe && ch > 0.5 {
-            let local_div_x = layout.divider_x - slot_rect[0];
-            let divider_line = el()
-                .w(2.0)
-                .h_full()
-                .fill(t.accent_amber);
-            overlay = overlay.child(
-                el().key(VIEWPORT_COMPARE_DIVIDER_KEY)
-                    .role("separator")
-                    .label(s.catalog.lookup("viewport-compare-split"))
-                    .cursor(Cursor::ResizeColumn)
-                    .absolute(local_div_x - 8.0, local_cy)
-                    .size(16.0, ch)
-                    .center()
-                    .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
-                        tx.instant();
-                        s.handle_compare_divider_drag(d);
-                    })
-                    .child(divider_line),
-            );
-        }
-    } else if session.mode == CompareViewMode::SplitWipe {
-        overlay = overlay.child(
-            el().key(VIEWPORT_COMPARE_DIVIDER_KEY)
-                .role("separator")
-                .label(s.catalog.lookup("viewport-compare-split"))
-                .cursor(Cursor::ResizeColumn)
-                .absolute((slot_w * session.split_position) - 8.0, 0.0)
-                .size(16.0, 120.0)
-                .center()
-                .child(el().w(2.0).h_full().fill(t.accent_amber)),
-        );
-    }
 
     let mode_label = s.catalog.lookup(session.mode.label_key());
     let mut rev_args = FluentArgs::new();
@@ -7077,40 +7162,35 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
         .build(kit)
         .key(VIEWPORT_COMPARE_EXIT_BTN_KEY);
 
-    let mut bar = row()
-        .key(VIEWPORT_COMPARE_BAR_KEY)
-        .absolute(8.0, 8.0)
-        .max_w((slot_w - 16.0).max(160.0))
-        .flex_wrap()
+    let mut left = row()
+        .min_w(0.0)
         .items_center()
         .gap(8.0)
-        .px(8.0)
-        .py(4.0)
-        .fill(t.bg_surface_raised)
-        .border(1.0, t.border_strong)
         .child(
             text(mode_label)
                 .key(VIEWPORT_COMPARE_MODE_LABEL_KEY)
+                .shrink_by(0.0)
                 .font(DirectionCTheme::sans(11.0, 600.0))
                 .color(t.accent_amber),
         )
         .child(
             text(rev_label)
+                .shrink_by(0.0)
                 .font(DirectionCTheme::mono_tabular(11.0, 500.0))
                 .color(t.text_secondary),
         );
 
     if let Some(err) = session.error.as_deref() {
-        bar = bar.child(
+        left = left.child(
             text(err.to_string())
-                .max_w(180.0)
+                .max_w(220.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(t.status_error),
         );
     } else if session.loading {
         let loading = s.catalog.lookup("viewport-compare-loading");
-        bar = bar.child(
+        left = left.child(
             text(loading)
                 .max_w(180.0)
                 .truncate()
@@ -7119,8 +7199,154 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
         );
     }
 
-    bar = bar.child(toggle_btn).child(exit_btn);
-    overlay.child(bar)
+    let right = row()
+        .items_center()
+        .gap(6.0)
+        .child(toggle_btn)
+        .child(exit_btn);
+
+    row()
+        .key(VIEWPORT_COMPARE_BAR_KEY)
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .px(12.0)
+        .py(4.0)
+        .fill(t.bg_surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .child(left)
+        .child(right)
+}
+
+/// Non-destructive Before/After visual comparison overlay layered directly over the live GPU
+/// viewport, strictly clipped to `slot_rect` and aligned with canvas zoom/pan.
+fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransform>) -> El {
+    let t = s.theme;
+    let Some(session) = s.turn_compare.active() else {
+        return el().size(0.0, 0.0);
+    };
+
+    let mut overlay = el()
+        .key(VIEWPORT_COMPARE_OVERLAY_KEY)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .clip_rounded(0.0);
+
+    let active_target = s.active_compare_render_target();
+    let needs_after_snapshot = s.turn_compare_needs_after_snapshot(&session.snapshot_link);
+
+    let (slot_w, maybe_layout) = match vp_opt {
+        Some(vp) => (
+            vp.slot_rect[2],
+            Some((
+                vp.slot_rect,
+                compute_compare_overlay_layout(&vp, session.mode, session.split_position),
+            )),
+        ),
+        None => (360.0, None),
+    };
+
+    if let Some((slot_rect, layout)) = maybe_layout {
+        let local_cx = layout.canvas_rect[0] - slot_rect[0];
+        let local_cy = layout.canvas_rect[1] - slot_rect[1];
+        let cw = layout.canvas_rect[2];
+        let ch = layout.canvas_rect[3];
+        let local_bx = layout.before_clip_rect[0] - slot_rect[0];
+        let local_by = layout.before_clip_rect[1] - slot_rect[1];
+        let bw = layout.before_clip_rect[2];
+        let bh = layout.before_clip_rect[3];
+        let local_ax = layout.after_clip_rect[0] - slot_rect[0];
+        let local_ay = layout.after_clip_rect[1] - slot_rect[1];
+        let aw = layout.after_clip_rect[2];
+        let ah = layout.after_clip_rect[3];
+
+        if let Some((ref deliverable_id, target)) = active_target {
+            if bw > 0.5
+                && cw > 0.5
+                && ch > 0.5
+                && let Some((_, pixels)) =
+                    s.turn_compare_before_pixels.as_ref().filter(|(k, _)| {
+                        k.snapshot_id == session.snapshot_link.pre_snapshot_id
+                            && k.deliverable_id == *deliverable_id
+                            && k.target == target
+                    })
+            {
+                overlay = overlay.child(
+                    el().key("viewport-compare-before-clip")
+                        .absolute(local_bx, local_by)
+                        .size(bw, bh)
+                        .clip_rounded(0.0)
+                        .child(
+                            el().key("viewport-compare-before-image")
+                                .absolute(local_cx - local_bx, local_cy - local_by)
+                                .size(cw, ch)
+                                .pixels_fit(pixels, SurfaceFit::Fill),
+                        ),
+                );
+            }
+
+            if needs_after_snapshot
+                && aw > 0.5
+                && cw > 0.5
+                && ch > 0.5
+                && let Some((_, pixels)) =
+                    s.turn_compare_after_pixels.as_ref().filter(|(k, _)| {
+                        k.snapshot_id == session.snapshot_link.post_snapshot_id
+                            && k.deliverable_id == *deliverable_id
+                            && k.target == target
+                    })
+            {
+                overlay = overlay.child(
+                    el().key("viewport-compare-after-clip")
+                        .absolute(local_ax, local_ay)
+                        .size(aw, ah)
+                        .clip_rounded(0.0)
+                        .child(
+                            el().key("viewport-compare-after-image")
+                                .absolute(local_cx - local_ax, local_cy - local_ay)
+                                .size(cw, ch)
+                                .pixels_fit(pixels, SurfaceFit::Fill),
+                        ),
+                );
+            }
+        }
+
+        if session.mode == CompareViewMode::SplitWipe && ch > 0.5 {
+            let local_div_x = layout.divider_x - slot_rect[0];
+            let divider_line = el().w(2.0).h_full().fill(t.accent_amber);
+            overlay = overlay.child(
+                el().key(VIEWPORT_COMPARE_DIVIDER_KEY)
+                    .role("separator")
+                    .label(s.catalog.lookup("viewport-compare-split"))
+                    .cursor(Cursor::ResizeColumn)
+                    .absolute(local_div_x - 8.0, local_cy)
+                    .size(16.0, ch)
+                    .center()
+                    .on_drag(|s: &mut ShellState, d: &mut Drag, tx: &mut Tx| {
+                        tx.instant();
+                        s.handle_compare_divider_drag(d);
+                    })
+                    .child(divider_line),
+            );
+        }
+    } else if session.mode == CompareViewMode::SplitWipe {
+        overlay = overlay.child(
+            el().key(VIEWPORT_COMPARE_DIVIDER_KEY)
+                .role("separator")
+                .label(s.catalog.lookup("viewport-compare-split"))
+                .cursor(Cursor::ResizeColumn)
+                .absolute((slot_w * session.split_position) - 8.0, 0.0)
+                .size(16.0, 120.0)
+                .center()
+                .child(el().w(2.0).h_full().fill(t.accent_amber)),
+        );
+    }
+
+    overlay
 }
 
 fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page]) -> El {
@@ -7514,8 +7740,7 @@ fn view_video_gpu_viewport(
             .min_w(0.0)
             .min_h(100.0)
             .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
-                s.video_viewport_rect = Some(rect);
-                if s.turn_compare.is_active() {
+                if s.set_video_viewport_rect(rect) && s.turn_compare.is_active() {
                     tx.instant();
                 } else {
                     tx.live_only();
@@ -7547,15 +7772,17 @@ fn view_video_gpu_viewport(
         );
     }
 
-    col()
+    let mut viewport_col = col()
         .key("slot-canvas-viewport")
         .w_full()
         .grow(1.0)
         .min_h(160.0)
         .fill(t.bg_canvas)
-        .child(info_bar)
-        .child(gpu_stage)
-        .child(hud_row)
+        .child(info_bar);
+    if s.turn_compare.is_active() {
+        viewport_col = viewport_col.child(view_turn_compare_bar(s));
+    }
+    viewport_col.child(gpu_stage).child(hud_row)
 }
 
 /// Lane color and its clip tint. Amber is reserved for the playhead and the selected clip, so
@@ -10210,5 +10437,250 @@ mod tests {
             reason: "offline".to_string(),
         });
         assert!(!state.copy_doc_tx_in_flight);
+    }
+
+    #[test]
+    fn viewport_rect_setters_avoid_steady_rebuild_loop_and_trigger_on_resize() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // Invalid/degenerate rects are rejected for both static and video viewports.
+        assert!(!state.set_static_viewport_rect([0.0, 0.0, 0.0, 100.0]));
+        assert!(!state.set_static_viewport_rect([f32::NAN, 0.0, 100.0, 100.0]));
+        assert!(!state.set_video_viewport_rect([0.0, 0.0, -10.0, 100.0]));
+        assert!(!state.set_video_viewport_rect([0.0, f32::INFINITY, 100.0, 100.0]));
+
+        // First valid rect reports changed; identical or sub-0.5 jitter does not; resize > 0.5 does.
+        assert!(state.set_video_viewport_rect([12.0, 48.0, 640.0, 360.0]));
+        assert!(!state.set_video_viewport_rect([12.0, 48.0, 640.0, 360.0]));
+        assert!(!state.set_video_viewport_rect([12.2, 48.2, 640.3, 360.1]));
+        assert!(state.set_video_viewport_rect([12.0, 48.0, 720.0, 360.0]));
+
+        assert!(state.set_static_viewport_rect([12.0, 48.0, 640.0, 360.0]));
+        assert!(!state.set_static_viewport_rect([12.0, 48.0, 640.0, 360.0]));
+        assert!(state.set_static_viewport_rect([12.0, 48.0, 800.0, 360.0]));
+    }
+
+    #[test]
+    fn turn_compare_dismisses_on_edits_disconnect_mirror_synced_and_blocks_scale_drag() {
+        let mirror = build_test_mirror(2, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        };
+
+        // 1. Typing in Copy Doc editor dismisses Compare and returns true to trigger view rebuild.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.copy_doc_edit.text = "Edited draft".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        assert!(state.sync_copy_doc_draft_from_input());
+        assert!(!state.turn_compare.is_active());
+
+        // 2. Saving Copy Doc dismisses Compare.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.trigger_save_copy_doc();
+        assert!(!state.turn_compare.is_active());
+        state.copy_doc_tx_in_flight = false;
+
+        // 3. Creating Copy Doc dismisses Compare.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.trigger_create_copy_doc();
+        assert!(!state.turn_compare.is_active());
+        state.copy_doc_tx_in_flight = false;
+
+        // 4. Submitting a chat prompt dismisses Compare.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.chat_input.text = "Make it brighter".to_string();
+        state.chat_submit_prompt();
+        assert!(!state.turn_compare.is_active());
+        state.chat_submit_pending = false;
+
+        // 5. MirrorSynced dismisses Compare.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: build_test_mirror(3, "Synced", "Script", false),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+            transcript_cut_request_id: None,
+        });
+        assert!(!state.turn_compare.is_active());
+
+        // 6. Disconnected dismisses Compare.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "lost".to_string(),
+        });
+        assert!(!state.turn_compare.is_active());
+
+        // 7. Scale-handle drags are blocked while Compare is active.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        let _ = rec.drain_commands();
+        state.handle_canvas_scale_handle_drag_phase(
+            ScaleHandle::BottomRight,
+            Phase::Down,
+            [20.0, 20.0],
+            false,
+        );
+        assert!(!state.canvas_manipulation.is_dragging());
+        assert!(rec.drain_commands().is_empty());
+    }
+
+    #[test]
+    fn turn_compare_older_turn_requests_both_snapshots_and_keys_pixels_by_target() {
+        // Mirror is at revision 5 with a 2-page static Composition while compared turn is Rev 1 -> 2.
+        let mut project = Project::new("Compare Target Test", "2026-12-20T00:00:00Z").expect("proj");
+        project.compositions.insert(
+            "comp-social".to_string(),
+            Composition {
+                id: "comp-social".to_string(),
+                name: "Carousel".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![
+                        Page {
+                            id: "page-1".to_string(),
+                            name: "Slide 1".to_string(),
+                            width: 320,
+                            height: 240,
+                            background: ColorRgba::from_u8(16, 24, 40, 255),
+                            layers: Vec::new(),
+                        },
+                        Page {
+                            id: "page-2".to_string(),
+                            name: "Slide 2".to_string(),
+                            width: 320,
+                            height: 240,
+                            background: ColorRgba::from_u8(40, 24, 16, 255),
+                            layers: Vec::new(),
+                        },
+                    ],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-social".to_string(),
+            Deliverable {
+                id: "deliv-social".to_string(),
+                name: "Carousel Post".to_string(),
+                composition_id: "comp-social".to_string(),
+                format: ExportFormat::Png,
+                width: 320,
+                height: 240,
+                copy_docs: Vec::new(),
+            },
+        );
+        let proj_dir = PathBuf::from("/tmp/zonda-compare-target-test");
+        let mirror = ReadOnlyMirror::from_parts(proj_dir.clone(), 5, project);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.refresh_active_canvas();
+        let _ = rec.drain_commands();
+
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        };
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        assert!(state.turn_compare.active().expect("active").loading);
+
+        let cmds = rec.drain_commands();
+        let requested_snaps: Vec<String> = cmds
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::RenderSnapshotFrame { snapshot_id, .. } => Some(snapshot_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requested_snaps,
+            vec!["snap-000001".to_string(), "snap-000002".to_string()],
+            "comparing an older turn must fetch both pre_snapshot_id and post_snapshot_id"
+        );
+
+        let (deliv_id, target) = state
+            .active_compare_render_target()
+            .expect("active compare render target");
+        assert_eq!(target, SnapshotRenderTarget::Page { page_index: 0 });
+
+        // Mismatched target frame must be ignored.
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000001".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target: SnapshotRenderTarget::Page { page_index: 99 },
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        assert!(state.turn_compare_before_pixels.is_none());
+        assert!(state.turn_compare.active().expect("active").loading);
+
+        // Matching Before frame arrives: still loading until After frame arrives for older turn.
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000001".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        assert!(state.turn_compare_before_pixels.is_some());
+        assert!(state.turn_compare.active().expect("active").loading);
+
+        // Matching After frame arrives: Compare is now ready.
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000002".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+        });
+        assert!(state.turn_compare_after_pixels.is_some());
+        assert!(!state.turn_compare.active().expect("active").loading);
+
+        // Navigating to Slide 2 clears stale page-0 pixels and re-requests page_index 1.
+        state.select_slide_page("page-2".to_string());
+        assert!(state.turn_compare_before_pixels.is_none());
+        assert!(state.turn_compare_after_pixels.is_none());
+        assert!(state.turn_compare.active().expect("active").loading);
+        let page2_targets: Vec<(String, SnapshotRenderTarget)> = rec
+            .drain_commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::RenderSnapshotFrame {
+                    snapshot_id,
+                    target,
+                    ..
+                } => Some((snapshot_id, target)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            page2_targets,
+            vec![
+                (
+                    "snap-000001".to_string(),
+                    SnapshotRenderTarget::Page { page_index: 1 }
+                ),
+                (
+                    "snap-000002".to_string(),
+                    SnapshotRenderTarget::Page { page_index: 1 }
+                ),
+            ]
+        );
     }
 }

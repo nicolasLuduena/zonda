@@ -24,6 +24,7 @@ use crate::chat::{
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_danger, zonda_button_primary, zonda_button_quiet, zonda_button_secondary,
+    zonda_button_toggle_selected,
     zonda_callout_banner, zonda_markdown_style, zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::theme::DirectionCTheme;
@@ -1971,34 +1972,22 @@ fn view_turn_receipt<S: ChatHost>(
     let turn_for_compare = turn.turn_id.clone();
     let link_for_compare = link.clone();
     let compare_btn = if is_comparing {
-        zonda_button_primary(receipt.compare_label, kit)
-            .help(receipt.compare_tooltip)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                tx.instant();
-                s.chat_toggle_compare_turn(
-                    thread_for_compare.clone(),
-                    turn_for_compare.clone(),
-                    link_for_compare.clone(),
-                );
-            })
-            .build(kit)
-            .key(format!("chat-turn-compare-btn-{turn_idx}"))
+        zonda_button_toggle_selected(receipt.compare_label, kit)
     } else {
         zonda_button_secondary(receipt.compare_label, kit)
-            .help(receipt.compare_tooltip)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                tx.instant();
-                s.chat_toggle_compare_turn(
-                    thread_for_compare.clone(),
-                    turn_for_compare.clone(),
-                    link_for_compare.clone(),
-                );
-            })
-            .build(kit)
-            .key(format!("chat-turn-compare-btn-{turn_idx}"))
-    };
+    }
+    .help(receipt.compare_tooltip)
+    .control_size(ControlSize::Small)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        tx.instant();
+        s.chat_toggle_compare_turn(
+            thread_for_compare.clone(),
+            turn_for_compare.clone(),
+            link_for_compare.clone(),
+        );
+    })
+    .build(kit)
+    .key(format!("chat-turn-compare-btn-{turn_idx}"));
 
     let thread_for_undo = thread_id;
     let turn_for_undo = turn.turn_id.clone();
@@ -2022,7 +2011,7 @@ fn view_turn_receipt<S: ChatHost>(
                 .key(format!("chat-turn-receipt-rev-{turn_idx}"))
                 .shrink_by(0.0)
                 .font(DirectionCTheme::mono_tabular(11.0, 600.0))
-                .color(t.accent_amber),
+                .color(t.text_secondary),
         )
         .child(
             text(receipt.summary_text)
@@ -2047,11 +2036,9 @@ fn view_turn_receipt<S: ChatHost>(
         .key(format!("chat-turn-receipt-{turn_idx}"))
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(8.0)
+        .pt(8.0)
         .gap(6.0)
-        .fill(t.bg_surface)
-        .border(1.0, t.border_subtle)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
         .child(meta_row)
         .child(actions_row)
 }

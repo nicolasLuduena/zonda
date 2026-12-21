@@ -2024,49 +2024,11 @@ async fn drive_turn_stream(
     // thread never remains stuck with a permanent `Running` turn on disk.
     let persist_error: Option<String> = {
         let _store_guard = runtime.store_lock.lock().await;
-        match store.load_thread(&thread_id) {
-            Ok(mut persisted) => {
-                let mut turn_to_save = turn;
-                upsert_turn(&mut persisted, turn_to_save.clone());
-                persisted.updated_at = now_rfc3339();
-
-                match store.save_thread(&persisted) {
-                    Ok(_) => None,
-                    Err(save_err) => {
-                        let reason = format!("failed to persist turn output: {save_err}");
-                        turn_to_save.status = TurnStatus::Failed;
-                        turn_to_save.stop_reason = Some(StopReason::Error);
-                        turn_to_save.error = Some(reason.clone());
-                        turn_to_save.assistant_text.clear();
-                        turn_to_save.thought_text = None;
-                        turn_to_save.steps.clear();
-                        if turn_to_save.completed_at.is_none() {
-                            turn_to_save.completed_at = Some(now_rfc3339());
-                        }
-                        upsert_turn(&mut persisted, turn_to_save.clone());
-                        persisted.updated_at = now_rfc3339();
-
-                        if store.save_thread(&persisted).is_err() {
-                            // If even the compact error message exceeded the 4 MiB boundary,
-                            // shorten prompt/error cleanly so the Failed state still persists.
-                            turn_to_save.error =
-                                Some("turn output exceeded chat file size limit".to_string());
-                            truncate_utf8_in_place(&mut turn_to_save.prompt, 128);
-                            upsert_turn(&mut persisted, turn_to_save);
-                            persisted.updated_at = now_rfc3339();
-                            let _ = store.save_thread(&persisted);
-                        }
-                        Some(reason)
-                    }
-                }
-            }
-            Err(load_err) => Some(format!(
-                "failed to reload chat thread for terminal save: {load_err}"
-            )),
-        }
+        persist_terminal_turn(&store, &thread_id, turn)
     };
 
     if let Some(err_msg) = persist_error {
+        turn_receipt = None;
         terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
         drop_session = true;
     }
@@ -2121,6 +2083,51 @@ async fn drive_turn_stream(
     }
 }
 
+fn persist_terminal_turn(store: &ChatStore, thread_id: &str, turn: ChatTurn) -> Option<String> {
+    match store.load_thread(thread_id) {
+        Ok(mut persisted) => {
+            let mut turn_to_save = turn;
+            upsert_turn(&mut persisted, turn_to_save.clone());
+            persisted.updated_at = now_rfc3339();
+
+            match store.save_thread(&persisted) {
+                Ok(_) => None,
+                Err(save_err) => {
+                    let reason = format!("failed to persist turn output: {save_err}");
+                    turn_to_save.status = TurnStatus::Failed;
+                    turn_to_save.stop_reason = Some(StopReason::Error);
+                    turn_to_save.error = Some(reason.clone());
+                    turn_to_save.assistant_text.clear();
+                    turn_to_save.thought_text = None;
+                    turn_to_save.steps.clear();
+                    if turn_to_save.completed_at.is_none() {
+                        turn_to_save.completed_at = Some(now_rfc3339());
+                    }
+                    upsert_turn(&mut persisted, turn_to_save.clone());
+                    persisted.updated_at = now_rfc3339();
+
+                    if store.save_thread(&persisted).is_err() {
+                        // If even the compact error message exceeded the 4 MiB boundary,
+                        // drop unbounded diff summaries and shorten prompt/error cleanly
+                        // so the Failed state still persists.
+                        turn_to_save.diff_summary = None;
+                        turn_to_save.error =
+                            Some("turn output exceeded chat file size limit".to_string());
+                        truncate_utf8_in_place(&mut turn_to_save.prompt, 128);
+                        upsert_turn(&mut persisted, turn_to_save);
+                        persisted.updated_at = now_rfc3339();
+                        let _ = store.save_thread(&persisted);
+                    }
+                    Some(reason)
+                }
+            }
+        }
+        Err(load_err) => Some(format!(
+            "failed to reload chat thread for terminal save: {load_err}"
+        )),
+    }
+}
+
 fn upsert_turn(thread: &mut ChatThread, turn: ChatTurn) {
     if let Some(slot) = thread.turns.iter_mut().find(|t| t.turn_id == turn.turn_id) {
         *slot = turn;
@@ -2146,4 +2153,80 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
         end = end.saturating_sub(1);
     }
     s.truncate(end);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zonda_acp::{ChatParseLimits, EntityDiffIds};
+
+    #[test]
+    fn persist_terminal_turn_clears_oversized_diff_summary_on_fallback_and_reports_error() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let limits = ChatParseLimits {
+            max_bytes: 2048,
+            ..ChatParseLimits::default()
+        };
+        let store = ChatStore::with_limits(tmp.path(), limits).expect("store");
+        let mut thread = ChatThread::new(
+            "thread-fallback".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+            AgentProfileKind::Mock,
+            Some("Fallback".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        let running_turn = ChatTurn {
+            turn_id: "turn-big".to_string(),
+            turn_index: 1,
+            prompt: "edit many layers".to_string(),
+            attachments: Vec::new(),
+            status: TurnStatus::Running,
+            stop_reason: None,
+            assistant_text: String::new(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: None,
+            snapshot_link: None,
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: None,
+        };
+        thread.turns.push(running_turn.clone());
+        store.save_thread(&thread).expect("seed running turn");
+
+        let mut oversized_turn = running_turn;
+        oversized_turn.status = TurnStatus::Completed;
+        oversized_turn.stop_reason = Some(StopReason::EndTurn);
+        oversized_turn.snapshot_link = Some(TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        });
+        oversized_turn.diff_summary = Some(TurnDiffSummary {
+            layers: EntityDiffIds {
+                added: (0..250).map(|i| format!("layer-{i:04}")).collect(),
+                modified: Vec::new(),
+                removed: Vec::new(),
+            },
+            ..TurnDiffSummary::default()
+        });
+
+        let persist_err = persist_terminal_turn(&store, "thread-fallback", oversized_turn);
+        assert!(
+            persist_err.is_some(),
+            "oversized turn must report persist_error so TurnReceiptUpdated is suppressed"
+        );
+
+        let reloaded = store
+            .load_thread("thread-fallback")
+            .expect("fallback failed turn must persist within byte cap");
+        let saved = &reloaded.turns[0];
+        assert_eq!(saved.status, TurnStatus::Failed);
+        assert_eq!(
+            saved.diff_summary, None,
+            "emergency fallback must clear unbounded diff_summary so Failed turn fits"
+        );
+    }
 }

@@ -299,6 +299,7 @@ impl ChatStore {
                 max: self.limits.max_turns,
             });
         }
+        validate_thread_snapshot_links(thread)?;
 
         let chats_dir = self.ensure_chats_dir_canonical()?;
         let file_name = format!("{}.json", thread.id);
@@ -365,6 +366,7 @@ impl ChatStore {
                 max: self.limits.max_turns,
             });
         }
+        validate_thread_snapshot_links(&thread)?;
 
         Ok(thread)
     }
@@ -479,6 +481,19 @@ impl ChatStore {
     }
 }
 
+fn validate_thread_snapshot_links(thread: &ChatThread) -> Result<(), AcpError> {
+    for turn in &thread.turns {
+        if let Some(link) = turn.snapshot_link.as_ref()
+            && let Err(err) = link.validate()
+        {
+            return Err(AcpError::HostRejected {
+                reason: format!("invalid snapshot_link on chat turn `{}`: {err}", turn.turn_id),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +508,79 @@ mod tests {
         assert!(validate_thread_id("../evil").is_err());
         assert!(validate_thread_id(".hidden").is_err());
         assert!(validate_thread_id("-bad").is_err());
+    }
+
+    #[test]
+    fn chat_store_rejects_invalid_snapshot_link_on_save_and_load() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = ChatStore::new(tmp.path()).expect("store");
+        let mut thread = ChatThread::new(
+            "thread-link-check".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+            AgentProfileKind::Mock,
+            Some("Link Check".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        thread.turns.push(ChatTurn {
+            turn_id: "turn-1".to_string(),
+            turn_index: 1,
+            prompt: "edit".to_string(),
+            attachments: Vec::new(),
+            status: TurnStatus::Completed,
+            stop_reason: Some(StopReason::EndTurn),
+            assistant_text: "done".to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: None,
+            snapshot_link: Some(TurnSnapshotLink {
+                pre_snapshot_id: "../escape".to_string(),
+                post_snapshot_id: "snap-000002".to_string(),
+                pre_revision: 1,
+                post_revision: 2,
+            }),
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: Some("2026-12-20T00:00:01Z".to_string()),
+        });
+
+        assert!(
+            store.save_thread(&thread).is_err(),
+            "save_thread must reject traversal snapshot_link"
+        );
+
+        // Save a valid thread, then tamper with the on-disk JSON to inject invalid snapshot links.
+        thread.turns[0].snapshot_link = Some(TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        });
+        let path = store.save_thread(&thread).expect("save valid thread");
+        assert!(store.load_thread("thread-link-check").is_ok());
+
+        for bad_link in [
+            TurnSnapshotLink {
+                pre_snapshot_id: "../escape".to_string(),
+                post_snapshot_id: "snap-000002".to_string(),
+                pre_revision: 1,
+                post_revision: 2,
+            },
+            TurnSnapshotLink {
+                pre_snapshot_id: "snap-000002".to_string(),
+                post_snapshot_id: "snap-000001".to_string(),
+                pre_revision: 5,
+                post_revision: 3,
+            },
+        ] {
+            let mut tampered = thread.clone();
+            tampered.turns[0].snapshot_link = Some(bad_link);
+            let raw = serde_json::to_string_pretty(&tampered).expect("serialize tampered");
+            fs::write(&path, raw).expect("write tampered json");
+            assert!(
+                store.load_thread("thread-link-check").is_err(),
+                "load_thread must reject tampered snapshot_link"
+            );
+        }
     }
 }

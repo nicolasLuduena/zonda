@@ -49,7 +49,7 @@ use zonda_engine::EngineError;
 use zonda_proto::{DocumentDiff, Transaction, validate_snapshot_id};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
-    YuvColorSpace, encode_png_bytes, yuv_layer_cache_key,
+    YuvColorSpace, decode_png_bytes, encode_png_bytes, yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 
@@ -941,23 +941,24 @@ impl AgentHost for DaemonAgentHost {
             self.state
                 .reload_session_and_notify(&canonical_dir, &mut session)
                 .map_err(map_daemon_error)?;
-            let project = if let Some(raw_snap_id) = request.snapshot_id.as_deref() {
-                let valid_id =
-                    validate_snapshot_id(raw_snap_id).map_err(|err| AcpError::HostRejected {
-                        reason: err.to_string(),
+            let (validated_snapshot_id, project) =
+                if let Some(raw_snap_id) = request.snapshot_id.as_deref() {
+                    let valid_id =
+                        validate_snapshot_id(raw_snap_id).map_err(|err| AcpError::HostRejected {
+                            reason: err.to_string(),
+                        })?;
+                    let loaded = session.engine.load_snapshot(valid_id).map_err(|err| match err {
+                        EngineError::SnapshotNotFound { snapshot_id } => AcpError::HostNotFound {
+                            reason: format!("snapshot `{snapshot_id}` not found"),
+                        },
+                        other => AcpError::HostRejected {
+                            reason: other.to_string(),
+                        },
                     })?;
-                let loaded = session.engine.load_snapshot(valid_id).map_err(|err| match err {
-                    EngineError::SnapshotNotFound { snapshot_id } => AcpError::HostNotFound {
-                        reason: format!("snapshot `{snapshot_id}` not found"),
-                    },
-                    other => AcpError::HostRejected {
-                        reason: other.to_string(),
-                    },
-                })?;
-                loaded.project
-            } else {
-                session.engine.project().clone()
-            };
+                    (Some(valid_id.to_string()), loaded.project)
+                } else {
+                    (None, session.engine.project().clone())
+                };
             drop(session);
 
             let Some(deliverable) = project.deliverables.get(&request.deliverable_id) else {
@@ -1051,7 +1052,60 @@ impl AgentHost for DaemonAgentHost {
             };
 
             // Pre-validate `.zonda/cache/qa` canonical boundary before doing GPU/FFmpeg work.
-            let _qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
+            let qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
+
+            // Snapshots are immutable in `.zonda/history.db`, so key snapshot QA PNGs
+            // deterministically and reuse an existing validated PNG on disk to prevent duplicate
+            // cache accumulation across repeated Compare requests.
+            let deterministic_file_name = validated_snapshot_id.as_deref().map(|snap_id| {
+                build_snapshot_qa_png_filename(
+                    snap_id,
+                    &request.deliverable_id,
+                    request.target,
+                    request.show_safe_zones,
+                )
+            });
+            if let Some(ref cached_file_name) = deterministic_file_name {
+                let maybe_existing = verify_existing_child_within_root(&qa_dir, cached_file_name)
+                    .map_err(|err| AcpError::HostRejected {
+                        reason: err.to_string(),
+                    })?;
+                if let Some(canonical_cached) = maybe_existing
+                    && canonical_cached.is_file()
+                    && let Ok(png_bytes) = read_bounded_file(
+                        &canonical_cached,
+                        ParseLimits {
+                            max_bytes: 16 * 1024 * 1024,
+                            max_depth: 16,
+                        },
+                    )
+                    && let Ok(decoded) = decode_png_bytes(&png_bytes)
+                {
+                    let sha256 = sha256_bytes(&png_bytes);
+                    let png_base64 = if png_bytes.len() <= MAX_INLINE_MCP_PNG_BYTES {
+                        Some(encode_base64_standard(&png_bytes))
+                    } else {
+                        None
+                    };
+                    return Ok(RenderFrameResult {
+                        project_dir: canonical_dir.to_string_lossy().into_owned(),
+                        deliverable_id: request.deliverable_id,
+                        composition_id,
+                        target: request.target,
+                        show_safe_zones: request.show_safe_zones,
+                        width: decoded.width,
+                        height: decoded.height,
+                        relative_path: format!(
+                            "{INTERNALS_DIR_NAME}/{CACHE_DIR_NAME}/{QA_CACHE_DIR_NAME}/{cached_file_name}"
+                        ),
+                        output_path: canonical_cached.to_string_lossy().into_owned(),
+                        mime_type: "image/png".to_string(),
+                        png_bytes: png_bytes.len(),
+                        sha256,
+                        png_base64,
+                    });
+                }
+            }
 
             let mut gpu_guard = self.state.offscreen_gpu.clone().lock_owned().await;
             let deliverable_id = request.deliverable_id.clone();
@@ -1146,7 +1200,9 @@ impl AgentHost for DaemonAgentHost {
                         reason: err.to_string(),
                     })?;
                 let qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
-                let file_name = build_qa_png_filename(&deliverable_id, target, show_safe_zones);
+                let file_name = deterministic_file_name.unwrap_or_else(|| {
+                    build_qa_png_filename(&deliverable_id, target, show_safe_zones)
+                });
                 let written_path =
                     write_atomic(&qa_dir, &file_name, &png_bytes).map_err(|err| {
                         AcpError::HostRejected {
@@ -2763,6 +2819,25 @@ fn sanitize_qa_slug(raw: &str) -> String {
     }
 }
 
+fn build_snapshot_qa_png_filename(
+    snapshot_id: &str,
+    deliverable_id: &str,
+    target: RenderFrameTarget,
+    show_safe_zones: bool,
+) -> String {
+    let snap_slug = sanitize_qa_slug(snapshot_id);
+    let deliv_slug = sanitize_qa_slug(deliverable_id);
+    let target_tag = match target {
+        RenderFrameTarget::Page { page_index } => format!("p{page_index}"),
+        RenderFrameTarget::Tick { ticks } => format!("t{ticks}"),
+    };
+    let guides_tag = if show_safe_zones { "safe" } else { "clean" };
+    let key_material = format!("{snapshot_id}\0{deliverable_id}\0{target_tag}\0{guides_tag}");
+    let digest = sha256_bytes(key_material.as_bytes());
+    let short_hash = &digest[..12.min(digest.len())];
+    format!("qa-snap-{snap_slug}-{deliv_slug}-{target_tag}-{guides_tag}-{short_hash}.png")
+}
+
 fn build_qa_png_filename(
     deliverable_id: &str,
     target: RenderFrameTarget,
@@ -2971,5 +3046,43 @@ mod tests {
             .is_ok(),
             "daemon bearer token may import arbitrary absolute local files"
         );
+    }
+
+    #[test]
+    fn snapshot_qa_png_filename_is_deterministic_and_avoids_slug_collisions() {
+        let a1 = build_snapshot_qa_png_filename(
+            "snap-000001",
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        let a2 = build_snapshot_qa_png_filename(
+            "snap-000001",
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        let b = build_snapshot_qa_png_filename(
+            "snap-000001",
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 1 },
+            false,
+        );
+        let c = build_snapshot_qa_png_filename(
+            "snap-000001",
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            true,
+        );
+        let d = build_snapshot_qa_png_filename(
+            "snap-000002",
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        assert_eq!(a1, a2, "identical snapshot render inputs must reuse filename");
+        assert_ne!(a1, b);
+        assert_ne!(a1, c);
+        assert_ne!(a1, d);
     }
 }

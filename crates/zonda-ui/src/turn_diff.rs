@@ -87,11 +87,6 @@ impl TurnCompareState {
         self.active.as_ref()
     }
 
-    /// Returns mutable access to the active comparison session, if any.
-    pub fn active_mut(&mut self) -> Option<&mut TurnCompareSession> {
-        self.active.as_mut()
-    }
-
     /// Returns the active compared turn ID, if any.
     pub fn active_turn_id(&self) -> Option<&str> {
         self.active.as_ref().map(|s| s.turn_id.as_str())
