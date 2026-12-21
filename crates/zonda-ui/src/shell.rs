@@ -24,8 +24,12 @@ use crate::brand_presets::{
 use crate::canvas_transform::{
     CanvasManipulationState, CanvasViewportTransform, DEFAULT_HANDLE_HIT_RADIUS, DragCommitOutcome,
     DragMode, SELECTION_BOUNDS_KEY, SELECTION_HANDLE_SIZE, SELECTION_READOUT_KEY, ScaleHandle,
-    ViewportEffectSiteMetrics, apply_preview_transform_to_scene, compute_layer_bounds,
-    compute_selected_layer_overlay, hit_test_scale_handle, layer_natural_size,
+    StaticTextMeasurements, TextSafeMarginStatus, ViewportEffectSiteMetrics,
+    apply_preview_transform_to_scene, compute_layer_bounds,
+    compute_selected_layer_overlay_with_size,
+    compute_text_safe_margin_overlays_from_measurements, hit_test_scale_handle,
+    layer_natural_size_for_page, measure_page_text_layers, text_overflow_badge_key,
+    text_safe_margin_frame_key,
 };
 use crate::chat::{
     BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatAttachmentBlockKind,
@@ -3431,7 +3435,8 @@ impl ShellState {
                                 if !layer.visible || layer.locked {
                                     return None;
                                 }
-                                let nat = layer_natural_size(proj, layer)?;
+                                let nat =
+                                    layer_natural_size_for_page(proj, Some(comp_id), &page.id, layer)?;
                                 let bounds = compute_layer_bounds(nat, layer.transform)?;
                                 let handle = hit_test_scale_handle(
                                     &bounds,
@@ -3614,7 +3619,9 @@ impl ShellState {
                 let Some(layer) = page.layers.iter().find(|l| l.id == sel_id) else {
                     return;
                 };
-                let Some(nat) = layer_natural_size(proj, layer) else {
+                let Some(nat) =
+                    layer_natural_size_for_page(proj, Some(comp_id), &page.id, layer)
+                else {
                     return;
                 };
                 let Some(bounds) = compute_layer_bounds(nat, layer.transform) else {
@@ -5837,18 +5844,29 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
     {
         let mod_held = ev.mods.cmd || ev.mods.ctrl || ev.mods.logo;
         if mod_held && !ev.mods.alt {
-            match &ev.key {
-                Key::Text(k) if k == "=" || k == "+" => {
+            let zoom_key = match &ev.key {
+                Key::Command(ch) => Some(*ch),
+                Key::Text(k) => {
+                    let mut chars = k.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Some(ch),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match zoom_key {
+                Some('=' | '+') => {
                     instant_tx!();
                     s.zoom_canvas_by(1.25);
                     return true;
                 }
-                Key::Text(k) if k == "-" || k == "_" => {
+                Some('-' | '_') => {
                     instant_tx!();
                     s.zoom_canvas_by(0.8);
                     return true;
                 }
-                Key::Text(k) if k == "0" => {
+                Some('0') => {
                     instant_tx!();
                     s.reset_canvas_viewport();
                     return true;
@@ -7504,7 +7522,12 @@ fn view_resources_pane(s: &ShellState, width: f32, overlays: &mut Vec<El>) -> El
         .child(scroll_body)
 }
 
-fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<El>) -> El {
+fn view_chat_pane(
+    s: &ShellState,
+    fixed_width: Option<f32>,
+    overlays: &mut Vec<El>,
+    text_metrics: &StaticTextMeasurements,
+) -> El {
     let t = s.theme;
     let mode = s.layout.mode();
     let pane_label = s.catalog.lookup(PaneSlot::Chat.title_key(mode));
@@ -7710,7 +7733,7 @@ fn view_chat_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<E
         if active_tab == ChatPaneTab::CopyDoc {
             content = content.child(view_copy_doc_editor_pane(s, mirror, overlays));
         } else {
-            content = content.child(view_inspector_pane(s, mirror));
+            content = content.child(view_inspector_pane(s, mirror, text_metrics));
         }
     } else {
         content = content.child(
@@ -7771,6 +7794,7 @@ fn view_static_gpu_viewport(
     s: &ShellState,
     active: &ActiveStaticCanvas,
     overlays: &mut Vec<El>,
+    text_metrics: &StaticTextMeasurements,
 ) -> El {
     let t = s.theme;
     let aria_label = s.catalog.lookup("viewport-gpu-aria-label");
@@ -7910,8 +7934,14 @@ fn view_static_gpu_viewport(
             .min_w(0.0)
             .min_h(116.0)
             .on_layout_tx(|s: &mut ShellState, rect: [f32; 4], tx: &mut Tx| {
+                let has_visible_text_layer = s.active_static_page().is_some_and(|(_, _, page)| {
+                    page.layers.iter().any(|layer| {
+                        layer.visible && matches!(layer.content, zonda_doc::LayerKind::Text { .. })
+                    })
+                });
                 if s.set_static_viewport_rect(rect)
-                    && s.canvas_manipulation.selected_layer_id().is_some()
+                    && (s.canvas_manipulation.selected_layer_id().is_some()
+                        || has_visible_text_layer)
                 {
                     tx.instant();
                 } else {
@@ -7923,6 +7953,57 @@ fn view_static_gpu_viewport(
                 tx.instant();
             }),
     );
+
+    let mut overflow_badges: Vec<(String, String)> = Vec::new();
+    if let Some((_, _, page)) = s.active_static_page()
+        && let Some(vp) = s.static_viewport_transform()
+    {
+        let selected_id = s.canvas_manipulation.selected_layer_id();
+        let override_pair = selected_id.and_then(|id| {
+            s.effective_selected_layer_transform(id)
+                .map(|tr| (id, tr))
+        });
+        let text_overlays = compute_text_safe_margin_overlays_from_measurements(
+            page,
+            selected_id,
+            override_pair,
+            &vp,
+            text_metrics,
+        );
+        for text_ov in text_overlays {
+            let [fx, fy, fw, fh] = text_ov.frame_slot_local;
+            let is_warning = text_ov.status == TextSafeMarginStatus::OverflowWarning;
+            let frame_label = if is_warning {
+                s.catalog.lookup("canvas-text-overflow-warning-label")
+            } else {
+                s.catalog.lookup("canvas-text-safe-margin-label")
+            };
+            let border_color = if is_warning {
+                t.status_error
+            } else {
+                t.status_ok
+            };
+            viewport_layer = viewport_layer.child(
+                el().key(text_safe_margin_frame_key(&text_ov.layer_id))
+                    .label(frame_label)
+                    .absolute(fx, fy)
+                    .size(fw.max(2.0), fh.max(2.0))
+                    .border(if is_warning { 2.0 } else { 1.0 }, border_color)
+                    .rotate(text_ov.rotation_deg.to_radians())
+                    .motion(Spring::NONE),
+            );
+
+            if is_warning {
+                let mut badge_args = FluentArgs::new();
+                badge_args.set("dx", text_ov.overflow_x_px.ceil() as i64);
+                badge_args.set("dy", text_ov.overflow_y_px.ceil() as i64);
+                let badge_text = s
+                    .catalog
+                    .lookup_args("canvas-text-overflow-badge", &badge_args);
+                overflow_badges.push((text_overflow_badge_key(&text_ov.layer_id), badge_text));
+            }
+        }
+    }
 
     if s.inpaint_mask.is_active()
         && let Some((proj, active_canvas, page)) = s.active_static_page()
@@ -7939,12 +8020,13 @@ fn view_static_gpu_viewport(
     } else if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
         && let Some((proj, _, page)) = s.active_static_page()
         && let Some(vp) = s.static_viewport_transform()
-        && let Some(overlay) = compute_selected_layer_overlay(
+        && let Some(overlay) = compute_selected_layer_overlay_with_size(
             proj,
             page,
             sel_id,
             s.effective_selected_layer_transform(sel_id),
             &vp,
+            text_metrics.get(sel_id).map(|m| m.natural_size),
         )
     {
         let [bx, by, bw, bh] = overlay.oriented_rect_slot_local;
@@ -8034,14 +8116,40 @@ fn view_static_gpu_viewport(
         );
     }
 
-    col()
+    let mut viewport_root = col()
         .key("slot-canvas-viewport")
         .w_full()
         .grow(1.0)
         .min_h(180.0)
         .fill(t.bg_canvas)
         .child(info_bar)
-        .child(gpu_stage)
+        .child(gpu_stage);
+
+    if !overflow_badges.is_empty() {
+        // Overflow captions sit in a plain-text line under the preview, never over the picture.
+        let mut overflow_row = row()
+            .key("canvas-text-overflow-strip")
+            .w_full()
+            .min_w(0.0)
+            .h(22.0)
+            .px(14.0)
+            .items_center()
+            .gap(12.0)
+            .clip_x();
+        for (badge_key, badge_text) in overflow_badges {
+            overflow_row = overflow_row.child(
+                text(badge_text)
+                    .key(badge_key)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.0, 400.0))
+                    .color(t.status_error),
+            );
+        }
+        viewport_root = viewport_root.child(overflow_row);
+    }
+
+    viewport_root
 }
 
 fn view_slide_strip(s: &ShellState, active: &ActiveStaticCanvas, pages: &[Page]) -> El {
@@ -9000,7 +9108,12 @@ fn view_video_transport_dock(
         .child(tracks_col)
 }
 
-fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec<El>) -> El {
+fn view_canvas_pane(
+    s: &ShellState,
+    fixed_width: Option<f32>,
+    overlays: &mut Vec<El>,
+    text_metrics: &StaticTextMeasurements,
+) -> El {
     let t = s.theme;
     // The pane has no visible title; its accessible name says what it currently holds.
     let pane_label = if s.active_static_canvas.is_some() {
@@ -9027,7 +9140,7 @@ fn view_canvas_pane(s: &ShellState, fixed_width: Option<f32>, overlays: &mut Vec
         )
     {
         pane = pane
-            .child(view_static_gpu_viewport(s, active, overlays))
+            .child(view_static_gpu_viewport(s, active, overlays, text_metrics))
             .child(view_slide_strip(s, active, pages));
     } else if let Some(video) = &s.video_playback {
         let resolved_pane_w = fixed_width.unwrap_or_else(|| s.layout.resolved_widths().center);
@@ -9139,11 +9252,29 @@ fn view_splitter(s: &ShellState, handle: SplitterHandle, width: f32) -> El {
         )
 }
 
+fn compute_active_page_text_metrics(s: &ShellState) -> StaticTextMeasurements {
+    let Some((proj, active, page)) = s.active_static_page() else {
+        return StaticTextMeasurements::new();
+    };
+    let selected_id = s.canvas_manipulation.selected_layer_id();
+    let override_pair = selected_id.and_then(|id| {
+        s.effective_selected_layer_transform(id)
+            .map(|tr| (id, tr))
+    });
+    measure_page_text_layers(
+        proj,
+        Some(active.composition_id.as_str()),
+        page,
+        override_pair,
+    )
+}
+
 fn view_slot_pane(
     s: &ShellState,
     slot: PaneSlot,
     fixed_width: Option<f32>,
     overlays: &mut Vec<El>,
+    text_metrics: &StaticTextMeasurements,
 ) -> El {
     match slot {
         PaneSlot::Resources => view_resources_pane(
@@ -9151,8 +9282,8 @@ fn view_slot_pane(
             fixed_width.unwrap_or_else(|| s.layout.resolved_widths().left),
             overlays,
         ),
-        PaneSlot::Chat => view_chat_pane(s, fixed_width, overlays),
-        PaneSlot::Canvas => view_canvas_pane(s, fixed_width, overlays),
+        PaneSlot::Chat => view_chat_pane(s, fixed_width, overlays, text_metrics),
+        PaneSlot::Canvas => view_canvas_pane(s, fixed_width, overlays, text_metrics),
     }
 }
 
@@ -9169,6 +9300,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let widths = s.layout.resolved_widths();
     let [left_slot, center_slot, right_slot] = s.layout.pane_order();
     let mut overlays: Vec<El> = Vec::new();
+    let text_metrics = compute_active_page_text_metrics(s);
 
     let body = row()
         .key("workspace-body")
@@ -9183,19 +9315,37 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 tx.live_only();
             }
         })
-        .child(view_slot_pane(s, left_slot, Some(widths.left), &mut overlays))
+        .child(view_slot_pane(
+            s,
+            left_slot,
+            Some(widths.left),
+            &mut overlays,
+            &text_metrics,
+        ))
         .child(view_splitter(
             s,
             SplitterHandle::LeftCenter,
             widths.splitter,
         ))
-        .child(view_slot_pane(s, center_slot, None, &mut overlays))
+        .child(view_slot_pane(
+            s,
+            center_slot,
+            None,
+            &mut overlays,
+            &text_metrics,
+        ))
         .child(view_splitter(
             s,
             SplitterHandle::CenterRight,
             widths.splitter,
         ))
-        .child(view_slot_pane(s, right_slot, Some(widths.right), &mut overlays));
+        .child(view_slot_pane(
+            s,
+            right_slot,
+            Some(widths.right),
+            &mut overlays,
+            &text_metrics,
+        ));
 
     let mut root = col()
         .key("zonda-shell-root")

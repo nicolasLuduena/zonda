@@ -10,7 +10,7 @@ pub use zonda_proto::{
     MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult, VideoGenRequest,
     VideoGenResult,
 };
-use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
+use zonda_proto::{DocumentDiff, InpaintEditRequest, LayoutDiagnostic, Transaction};
 
 use crate::error::AcpError;
 use crate::external_mcp::{
@@ -120,9 +120,11 @@ pub const MCP_TOOL_AUDIO_SYNTH: &str = "audio_synth";
 pub const MCP_TOOL_VIDEO_GEN: &str = "video_gen";
 /// Canonical MCP tool name for non-destructive masked image Erase or Generative Fill (`inpaint_edit`).
 pub const MCP_TOOL_INPAINT_EDIT: &str = "inpaint_edit";
+/// Canonical MCP tool name for render-free layout and text-overflow diagnostics inspection.
+pub const MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS: &str = "inspect_layout_diagnostics";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 43] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 44] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -166,6 +168,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 43] = [
     MCP_TOOL_AUDIO_SYNTH,
     MCP_TOOL_VIDEO_GEN,
     MCP_TOOL_INPAINT_EDIT,
+    MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -208,8 +211,9 @@ pub struct RenderFrameRequest {
 }
 
 /// Structured result returned by [`AgentHost::render_frame`] with canonical `.zonda/cache/qa/`
-/// path metadata and optional inline base64 PNG payload for MCP image responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// path metadata, optional inline base64 PNG payload for MCP image responses, and automatic
+/// structured layout diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderFrameResult {
     pub project_dir: String,
@@ -229,6 +233,32 @@ pub struct RenderFrameResult {
     /// Standard RFC 4648 base64-encoded PNG bytes for MCP `image` content blocks when within bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub png_base64: Option<String>,
+    /// Deterministic layout diagnostics computed automatically for the rendered Deliverable target.
+    #[serde(default)]
+    pub diagnostics: Vec<LayoutDiagnostic>,
+}
+
+/// Request payload for render-free [`AgentHost::inspect_layout_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectLayoutDiagnosticsRequest {
+    pub deliverable_id: String,
+    pub target: RenderFrameTarget,
+}
+
+/// Structured result returned by render-free [`AgentHost::inspect_layout_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectLayoutDiagnosticsResult {
+    pub project_dir: String,
+    pub deliverable_id: String,
+    pub composition_id: String,
+    pub target: RenderFrameTarget,
+    pub width: u32,
+    pub height: u32,
+    pub diagnostics: Vec<LayoutDiagnostic>,
+    pub truncated: bool,
+    pub total_count: usize,
 }
 
 /// Request payload for [`AgentHost::describe_commands`] (optional command name/category filter).
@@ -810,9 +840,19 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Computes deterministic, render-free layout diagnostics for a Deliverable Page or exact
+    /// timed `zonda-time` tick without invoking GPU rendering.
+    fn inspect_layout_diagnostics<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: InspectLayoutDiagnosticsRequest,
+    ) -> HostFuture<'a, InspectLayoutDiagnosticsResult> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 43 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 44 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -927,60 +967,11 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RENDER_FRAME.to_string(),
-            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_dir": {
-                        "type": "string",
-                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
-                    },
-                    "deliverable_id": {
-                        "type": "string",
-                        "description": "Deliverable identifier to render."
-                    },
-                    "target": {
-                        "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": { "type": "string", "const": "page" },
-                                    "page_index": { "type": "integer", "minimum": 0 }
-                                },
-                                "required": ["page_index"],
-                                "additionalProperties": false
-                            },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": { "type": "string", "const": "tick" },
-                                    "ticks": { "type": "integer", "minimum": 0 }
-                                },
-                                "required": ["ticks"],
-                                "additionalProperties": false
-                            }
-                        ]
-                    },
-                    "page_index": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
-                    },
-                    "ticks": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
-                    },
-                    "show_safe_zones": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
-                    }
-                },
-                "required": ["deliverable_id"],
-                "additionalProperties": false
-            }),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
+            input_schema: render_frame_target_input_schema(
+                "Deliverable identifier to render.",
+                true,
+            ),
         },
         McpToolDescriptor {
             name: MCP_TOOL_DESCRIBE_COMMANDS.to_string(),
@@ -1871,7 +1862,97 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "additionalProperties": false
             }),
         },
+        McpToolDescriptor {
+            name: MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS.to_string(),
+            description: "Fast, render-free layout and text-overflow diagnostics check for a static Deliverable Page (`page_index`) or timed Deliverable frame (`ticks`). Returns deterministic `text_overflow`, `out_of_bounds`, `safe_zone_violation`, and `text_shape_collision` findings identical to `render_frame` without invoking GPU rendering.".to_string(),
+            input_schema: render_frame_target_input_schema(
+                "Deliverable identifier to inspect.",
+                false,
+            ),
+        },
     ]
+}
+
+fn render_frame_target_schema_props() -> serde_json::Map<String, Value> {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "target".to_string(),
+        json!({
+            "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "const": "page" },
+                        "page_index": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["page_index"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "const": "tick" },
+                        "ticks": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["ticks"],
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
+    props.insert(
+        "page_index".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
+        }),
+    );
+    props.insert(
+        "ticks".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
+        }),
+    );
+    props
+}
+
+fn render_frame_target_input_schema(deliverable_description: &str, include_safe_zones: bool) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "project_dir".to_string(),
+        json!({
+            "type": "string",
+            "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+        }),
+    );
+    props.insert(
+        "deliverable_id".to_string(),
+        json!({
+            "type": "string",
+            "description": deliverable_description
+        }),
+    );
+    props.extend(render_frame_target_schema_props());
+    if include_safe_zones {
+        props.insert(
+            "show_safe_zones".to_string(),
+            json!({
+                "type": "boolean",
+                "default": false,
+                "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
+            }),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": ["deliverable_id"],
+        "additionalProperties": false
+    })
 }
 
 /// Constructs and validates the standard loopback HTTP [`McpServerConfig`] entry for Zonda's
@@ -2005,4 +2086,39 @@ fn validate_loopback_http_url(url: &str) -> Result<(), AcpError> {
         field: "mcp_server.url",
         reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_frame_and_inspect_layout_diagnostics_share_target_schema_and_document_diagnostics() {
+        let descriptors = zonda_mcp_tool_descriptors();
+        let render = descriptors
+            .iter()
+            .find(|d| d.name == MCP_TOOL_RENDER_FRAME)
+            .expect("render_frame descriptor");
+        let inspect = descriptors
+            .iter()
+            .find(|d| d.name == MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS)
+            .expect("inspect_layout_diagnostics descriptor");
+
+        assert!(
+            render.description.contains("diagnostics")
+                && render.description.contains("64")
+                && render.description.contains(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS),
+            "render_frame description must document automatic diagnostics cap and inspect_layout_diagnostics: {}",
+            render.description
+        );
+        for key in ["target", "page_index", "ticks"] {
+            assert_eq!(
+                render.input_schema["properties"][key],
+                inspect.input_schema["properties"][key],
+                "shared target schema property `{key}` must match across render_frame and inspect_layout_diagnostics"
+            );
+        }
+        assert!(render.input_schema["properties"]["show_safe_zones"].is_object());
+        assert!(inspect.input_schema["properties"]["show_safe_zones"].is_null());
+    }
 }

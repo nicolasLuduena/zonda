@@ -25,8 +25,8 @@ use crate::media_tool_general::{
 };
 use crate::shader_pack::{ShaderPackEntry, ShaderPackManifest};
 use crate::skill::{
-    LocalizedSkillVariant, MarkdownSkill, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER,
-    SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA,
+    LocalizedSkillVariant, MarkdownSkill, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_DESIGN_CHEAT_SHEET,
+    SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA,
 };
 use crate::social_copy::{
     CopyTemplate, CopyTemplateKind, PlatformCopyGuide, SocialCopyManifest,
@@ -529,10 +529,18 @@ const STARTER_SKILL_SOURCES: &[(&str, &[(&str, &str)])] = &[
             ("es", include_str!("../skills/es/visual-brand-qa.md")),
         ],
     ),
+    (
+        SKILL_ID_DESIGN_CHEAT_SHEET,
+        &[
+            ("en", include_str!("../skills/en/design-cheat-sheet.md")),
+            ("es", include_str!("../skills/es/design-cheat-sheet.md")),
+        ],
+    ),
 ];
 
-/// Constructs Zonda's four bundled Starter Markdown Skills (`hook-writer`, `repurposer`,
-/// `ad-variant-matrix`, `visual-brand-qa`) with generic BCP-47 locale variants (`en`, `es`).
+/// Constructs Zonda's five bundled Starter Markdown Skills (`hook-writer`, `repurposer`,
+/// `ad-variant-matrix`, `visual-brand-qa`, `design-cheat-sheet`) with generic BCP-47 locale
+/// variants (`en`, `es`).
 pub fn builtin_starter_skills() -> Result<Vec<MarkdownSkill>, PluginError> {
     let mut skills = Vec::with_capacity(STARTER_SKILL_SOURCES.len());
     for &(expected_id, locale_entries) in STARTER_SKILL_SOURCES {

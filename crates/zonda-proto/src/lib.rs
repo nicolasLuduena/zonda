@@ -15,6 +15,7 @@ mod diff;
 mod error;
 mod image_gen;
 mod inpaint;
+mod layout_diagnostics;
 mod matte;
 mod schema;
 mod transcript_delta;
@@ -49,6 +50,13 @@ pub use inpaint::{
     InpaintMode, MAX_INPAINT_BRUSH_STROKES, MAX_INPAINT_MASK_RECTS, MAX_INPAINT_PROMPT_BYTES,
     MAX_INPAINT_STROKE_POINTS, MAX_INPAINT_TOTAL_BRUSH_POINTS, NormalizedMaskPoint,
     NormalizedMaskRect,
+};
+pub use layout_diagnostics::{
+    CanvasEdge, DEFAULT_COLLISION_OVERLAP_RATIO, DEFAULT_TEXT_SAFE_MARGIN_RATIO, LayoutDiagnostic,
+    LayoutDiagnosticReport, LayoutDiagnosticsConfig, MAX_LAYOUT_DIAGNOSTICS, NormalizedZoneRect,
+    SafeZoneBounds, SafeZoneKind, evaluate_frame_layout_diagnostics,
+    evaluate_frame_layout_diagnostics_with_captions, evaluate_scene_layout_diagnostics,
+    evaluate_scene_layout_diagnostics_with_captions,
 };
 pub use matte::{
     MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult,

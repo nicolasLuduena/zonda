@@ -24,17 +24,17 @@ use zonda_acp::{
     MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
     MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE,
     MCP_TOOL_IMPORT_MEDIA, MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS,
-    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
-    MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS,
-    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
-    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
-    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN, MatteSegmentRequest,
-    MatteSegmentResult, OpenProjectHostRequest, RelinkMediaHostRequest,
-    RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
-    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext, VideoGenRequest,
-    zonda_mcp_tool_descriptors,
+    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT,
+    MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN,
+    InspectLayoutDiagnosticsRequest, InspectLayoutDiagnosticsResult, MatteSegmentRequest,
+    MatteSegmentResult, OpenProjectHostRequest, RelinkMediaHostRequest, RenderFrameRequest,
+    RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest, SwitchProjectHostRequest,
+    TranscribeMediaHostRequest, TurnSnapshotContext, VideoGenRequest, zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene, INTERNALS_DIR_NAME,
@@ -49,10 +49,16 @@ use zonda_plugin::{
     MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, SafeZoneGuides,
     ShaderFilterTarget, read_applied_platform_preset,
 };
-use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
+use zonda_proto::{
+    DocumentDiff, InpaintEditRequest, LayoutDiagnosticReport, LayoutDiagnosticsConfig,
+    NormalizedZoneRect, ProtoError, SafeZoneBounds, Transaction,
+    evaluate_frame_layout_diagnostics_with_captions,
+    evaluate_scene_layout_diagnostics_with_captions,
+};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
-    YuvColorSpace, encode_png_bytes, yuv_layer_cache_key,
+    YuvColorSpace, encode_png_bytes, measure_caption_layout_bounds, measure_text_layout_bounds,
+    yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 
@@ -988,6 +994,54 @@ impl AgentHost for DaemonAgentHost {
         })
     }
 
+    fn inspect_layout_diagnostics<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InspectLayoutDiagnosticsRequest,
+    ) -> HostFuture<'a, InspectLayoutDiagnosticsResult> {
+        Box::pin(async move {
+            validate_render_deliverable_id(&request.deliverable_id)?;
+
+            let raw = project_dir.to_string_lossy();
+            let (canonical_dir, session_lock) = self
+                .state
+                .get_or_open_session(&raw)
+                .await
+                .map_err(map_daemon_error)?;
+            let mut session = session_lock.lock().await;
+            self.state
+                .reload_session_and_notify(&canonical_dir, &mut session)
+                .map_err(map_daemon_error)?;
+            let project = session.engine.project().clone();
+            drop(session);
+
+            let deliverable_id = request.deliverable_id;
+            let target = request.target;
+            let (composition_id, eval_target) =
+                evaluate_deliverable_render_target(&project, &deliverable_id, target)?;
+
+            tokio::task::spawn_blocking(move || {
+                let report =
+                    compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
+                Ok(InspectLayoutDiagnosticsResult {
+                    project_dir: canonical_dir.to_string_lossy().into_owned(),
+                    deliverable_id,
+                    composition_id,
+                    target,
+                    width: report.canvas_width,
+                    height: report.canvas_height,
+                    diagnostics: report.diagnostics,
+                    truncated: report.truncated,
+                    total_count: report.total_count,
+                })
+            })
+            .await
+            .map_err(|err| AcpError::HostRejected {
+                reason: format!("inspect_layout_diagnostics worker task failed: {err}"),
+            })?
+        })
+    }
+
     fn media_job_status<'a>(
         &'a self,
         project_dir: &'a Path,
@@ -1160,77 +1214,11 @@ impl AgentHost for DaemonAgentHost {
             let project = session.engine.project().clone();
             drop(session);
 
-            let Some(deliverable) = project.deliverables.get(&request.deliverable_id) else {
-                return Err(AcpError::HostNotFound {
-                    reason: format!("deliverable `{}` not found", request.deliverable_id),
-                });
-            };
-            let Some(composition) = project.compositions.get(&deliverable.composition_id) else {
-                return Err(AcpError::HostNotFound {
-                    reason: format!("composition `{}` not found", deliverable.composition_id),
-                });
-            };
-            let composition_id = composition.id.clone();
-
-            let eval_target = match (&composition.body, request.target) {
-                (CompositionKind::Static { pages }, RenderFrameTarget::Page { page_index }) => {
-                    if page_index >= pages.len() {
-                        return Err(AcpError::HostRejected {
-                            reason: format!(
-                                "page_index {page_index} out of range for static composition `{composition_id}` ({} page(s))",
-                                pages.len()
-                            ),
-                        });
-                    }
-                    let scenes = eval_deliverable_pages(&project, &request.deliverable_id)
-                        .map_err(|err| AcpError::HostRejected {
-                            reason: err.to_string(),
-                        })?;
-                    let Some(scene) = scenes.into_iter().nth(page_index) else {
-                        return Err(AcpError::HostRejected {
-                            reason: format!(
-                                "page_index {page_index} missing from evaluated static composition `{composition_id}`"
-                            ),
-                        });
-                    };
-                    EvaluatedRenderTarget::StaticScene(scene)
-                }
-                (CompositionKind::Static { pages: _ }, RenderFrameTarget::Tick { ticks: _ }) => {
-                    return Err(AcpError::HostRejected {
-                        reason: format!(
-                            "deliverable `{}` binds static composition `{composition_id}`; specify `page_index` instead of `ticks`",
-                            request.deliverable_id
-                        ),
-                    });
-                }
-                (CompositionKind::Timed { timeline }, RenderFrameTarget::Tick { ticks }) => {
-                    if ticks < 0 || ticks >= timeline.duration.as_i64() {
-                        return Err(AcpError::HostRejected {
-                            reason: format!(
-                                "tick {ticks} out of range for timed composition `{composition_id}` duration [0, {})",
-                                timeline.duration.as_i64()
-                            ),
-                        });
-                    }
-                    let frame =
-                        eval_deliverable_at(&project, &request.deliverable_id, Ticks::new(ticks))
-                            .map_err(|err| AcpError::HostRejected {
-                            reason: err.to_string(),
-                        })?;
-                    EvaluatedRenderTarget::TimedFrame(frame)
-                }
-                (
-                    CompositionKind::Timed { timeline: _ },
-                    RenderFrameTarget::Page { page_index: _ },
-                ) => {
-                    return Err(AcpError::HostRejected {
-                        reason: format!(
-                            "deliverable `{}` binds timed composition `{composition_id}`; specify exact `zonda-time` `ticks` instead of `page_index`",
-                            request.deliverable_id
-                        ),
-                    });
-                }
-            };
+            let (composition_id, eval_target) = evaluate_deliverable_render_target(
+                &project,
+                &request.deliverable_id,
+                request.target,
+            )?;
 
             let guides = if request.show_safe_zones {
                 let zones = match read_applied_platform_preset(&project, &composition_id) {
@@ -1259,6 +1247,9 @@ impl AgentHost for DaemonAgentHost {
             let show_safe_zones = request.show_safe_zones;
 
             tokio::task::spawn_blocking(move || {
+                let report =
+                    compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
+
                 if gpu_guard.is_none() {
                     let gpu = OffscreenGpu::new().map_err(|err| AcpError::HostRejected {
                         reason: err.to_string(),
@@ -1387,6 +1378,7 @@ impl AgentHost for DaemonAgentHost {
                     png_bytes: png_bytes.len(),
                     sha256,
                     png_base64,
+                    diagnostics: report.diagnostics,
                 })
             })
             .await
@@ -1400,6 +1392,166 @@ impl AgentHost for DaemonAgentHost {
 enum EvaluatedRenderTarget {
     StaticScene(EvaluatedScene),
     TimedFrame(EvaluatedFrame),
+}
+
+fn evaluate_deliverable_render_target(
+    project: &zonda_doc::Project,
+    deliverable_id: &str,
+    target: RenderFrameTarget,
+) -> Result<(String, EvaluatedRenderTarget), AcpError> {
+    let Some(deliverable) = project.deliverables.get(deliverable_id) else {
+        return Err(AcpError::HostNotFound {
+            reason: format!("deliverable `{deliverable_id}` not found"),
+        });
+    };
+    let Some(composition) = project.compositions.get(&deliverable.composition_id) else {
+        return Err(AcpError::HostNotFound {
+            reason: format!("composition `{}` not found", deliverable.composition_id),
+        });
+    };
+    let composition_id = composition.id.clone();
+
+    let eval_target = match (&composition.body, target) {
+        (CompositionKind::Static { pages }, RenderFrameTarget::Page { page_index }) => {
+            if page_index >= pages.len() {
+                return Err(AcpError::HostRejected {
+                    reason: format!(
+                        "page_index {page_index} out of range for static composition `{composition_id}` ({} page(s))",
+                        pages.len()
+                    ),
+                });
+            }
+            let scenes =
+                eval_deliverable_pages(project, deliverable_id).map_err(|err| {
+                    AcpError::HostRejected {
+                        reason: err.to_string(),
+                    }
+                })?;
+            let Some(scene) = scenes.into_iter().nth(page_index) else {
+                return Err(AcpError::HostRejected {
+                    reason: format!(
+                        "page_index {page_index} missing from evaluated static composition `{composition_id}`"
+                    ),
+                });
+            };
+            EvaluatedRenderTarget::StaticScene(scene)
+        }
+        (CompositionKind::Static { pages: _ }, RenderFrameTarget::Tick { ticks: _ }) => {
+            return Err(AcpError::HostRejected {
+                reason: format!(
+                    "deliverable `{deliverable_id}` binds static composition `{composition_id}`; specify `page_index` instead of `ticks`"
+                ),
+            });
+        }
+        (CompositionKind::Timed { timeline }, RenderFrameTarget::Tick { ticks }) => {
+            if ticks < 0 || ticks >= timeline.duration.as_i64() {
+                return Err(AcpError::HostRejected {
+                    reason: format!(
+                        "tick {ticks} out of range for timed composition `{composition_id}` duration [0, {})",
+                        timeline.duration.as_i64()
+                    ),
+                });
+            }
+            let frame = eval_deliverable_at(project, deliverable_id, Ticks::new(ticks)).map_err(
+                |err| AcpError::HostRejected {
+                    reason: err.to_string(),
+                },
+            )?;
+            EvaluatedRenderTarget::TimedFrame(frame)
+        }
+        (CompositionKind::Timed { timeline: _ }, RenderFrameTarget::Page { page_index: _ }) => {
+            return Err(AcpError::HostRejected {
+                reason: format!(
+                    "deliverable `{deliverable_id}` binds timed composition `{composition_id}`; specify exact `zonda-time` `ticks` instead of `page_index`"
+                ),
+            });
+        }
+    };
+
+    Ok((composition_id, eval_target))
+}
+
+fn compute_target_layout_diagnostics(
+    project: &zonda_doc::Project,
+    composition_id: &str,
+    eval_target: &EvaluatedRenderTarget,
+) -> Result<LayoutDiagnosticReport, AcpError> {
+    let safe_zones = match read_applied_platform_preset(project, composition_id) {
+        Ok(Some(applied)) => Some(SafeZoneBounds {
+            action_safe: NormalizedZoneRect {
+                x: applied.safe_zones.action_safe.x,
+                y: applied.safe_zones.action_safe.y,
+                width: applied.safe_zones.action_safe.width,
+                height: applied.safe_zones.action_safe.height,
+            },
+            title_safe: NormalizedZoneRect {
+                x: applied.safe_zones.title_safe.x,
+                y: applied.safe_zones.title_safe.y,
+                width: applied.safe_zones.title_safe.width,
+                height: applied.safe_zones.title_safe.height,
+            },
+        }),
+        Ok(None) => None,
+        Err(err) => {
+            return Err(AcpError::HostRejected {
+                reason: err.to_string(),
+            });
+        }
+    };
+
+    let config = LayoutDiagnosticsConfig {
+        safe_zones,
+        ..LayoutDiagnosticsConfig::default()
+    };
+
+    let mut text_measure_err: Option<String> = None;
+    let mut caption_measure_err: Option<String> = None;
+    let result = {
+        let measure_text = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
+            measure_text_layout_bounds(text, language, style).map_err(|err| {
+                text_measure_err = Some(format!("Parley text layout measurement failed: {err}"));
+                ProtoError::InvalidField {
+                    field: "text.measured_size",
+                    reason: "Parley text layout measurement failed",
+                }
+            })
+        };
+        let measure_caption = |caption: &zonda_doc::EvaluatedCaptionLayer| {
+            measure_caption_layout_bounds(caption).map_err(|err| {
+                caption_measure_err =
+                    Some(format!("Parley caption layout measurement failed: {err}"));
+                ProtoError::InvalidField {
+                    field: "caption.measured_size",
+                    reason: "Parley caption layout measurement failed",
+                }
+            })
+        };
+
+        match eval_target {
+            EvaluatedRenderTarget::StaticScene(scene) => {
+                evaluate_scene_layout_diagnostics_with_captions(
+                    scene,
+                    &config,
+                    measure_text,
+                    measure_caption,
+                )
+            }
+            EvaluatedRenderTarget::TimedFrame(frame) => {
+                evaluate_frame_layout_diagnostics_with_captions(
+                    frame,
+                    &config,
+                    measure_text,
+                    measure_caption,
+                )
+            }
+        }
+    };
+
+    result.map_err(|err| AcpError::HostRejected {
+        reason: text_measure_err
+            .or(caption_measure_err)
+            .unwrap_or_else(|| err.to_string()),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1492,7 +1644,7 @@ pub(crate) async fn handle_mcp(
                     Ok(mcp_jsonrpc_ok(id, mcp_tool_ok(tool_payload)))
                 }
                 Ok(McpToolPayload::RenderFrame(rendered)) => {
-                    Ok(mcp_jsonrpc_ok(id, mcp_tool_render_frame_ok(rendered)))
+                    Ok(mcp_jsonrpc_ok(id, mcp_tool_render_frame_ok(*rendered)))
                 }
                 Err(McpCallFailure::UnknownTool(name)) => Ok(mcp_jsonrpc_error(
                     Some(id),
@@ -1512,7 +1664,7 @@ pub(crate) async fn handle_mcp(
 
 enum McpToolPayload {
     Structured(Value),
-    RenderFrame(RenderFrameResult),
+    RenderFrame(Box<RenderFrameResult>),
 }
 
 enum McpCallFailure {
@@ -1601,6 +1753,7 @@ fn parse_exact_ticks(val: &Value, field: &str) -> Result<i64, McpCallFailure> {
 }
 
 fn parse_render_frame_target(
+    tool_name: &str,
     args_obj: &serde_json::Map<String, Value>,
 ) -> Result<RenderFrameTarget, McpCallFailure> {
     let target_val = args_obj.get("target").filter(|v| !v.is_null());
@@ -1668,12 +1821,12 @@ fn parse_render_frame_target(
             ))),
             None => {
                 if let Some(v) = obj.get("page_index").filter(|v| !v.is_null()) {
-                    reject_unknown_arg_keys(obj, &["page_index"])?;
+                    reject_unknown_arg_keys(obj, &["kind", "page_index"])?;
                     Ok(RenderFrameTarget::Page {
                         page_index: parse_non_negative_usize(v, "target.page_index")?,
                     })
                 } else if let Some(v) = obj.get("ticks").filter(|v| !v.is_null()) {
-                    reject_unknown_arg_keys(obj, &["ticks"])?;
+                    reject_unknown_arg_keys(obj, &["kind", "ticks"])?;
                     Ok(RenderFrameTarget::Tick {
                         ticks: parse_exact_ticks(v, "target.ticks")?,
                     })
@@ -1693,9 +1846,9 @@ fn parse_render_frame_target(
             ticks: parse_exact_ticks(v, "ticks")?,
         })
     } else {
-        Err(McpCallFailure::ToolError(
-            "render_frame requires `target`, `page_index`, or `ticks`".to_string(),
-        ))
+        Err(McpCallFailure::ToolError(format!(
+            "{tool_name} requires `target`, `page_index`, or `ticks`"
+        )))
     }
 }
 
@@ -2113,7 +2266,7 @@ async fn dispatch_mcp_tool_call(
             )?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
-            let target = parse_render_frame_target(&args_obj)?;
+            let target = parse_render_frame_target(MCP_TOOL_RENDER_FRAME, &args_obj)?;
             let show_safe_zones = optional_bool_arg(&args_obj, "show_safe_zones")?.unwrap_or(false);
             let req = RenderFrameRequest {
                 deliverable_id,
@@ -2122,7 +2275,7 @@ async fn dispatch_mcp_tool_call(
             };
             host.render_frame(&project_dir, req)
                 .await
-                .map(McpToolPayload::RenderFrame)
+                .map(|rendered| McpToolPayload::RenderFrame(Box::new(rendered)))
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_DESCRIBE_COMMANDS => {
@@ -2783,6 +2936,33 @@ async fn dispatch_mcp_tool_call(
             .map(McpToolPayload::Structured)
             .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
+        MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "deliverable_id",
+                    "target",
+                    "page_index",
+                    "ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
+            let target = parse_render_frame_target(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS, &args_obj)?;
+            let req = InspectLayoutDiagnosticsRequest {
+                deliverable_id,
+                target,
+            };
+            let result = host
+                .inspect_layout_diagnostics(&project_dir, req)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let val = serde_json::to_value(result).map_err(|e| {
+                McpCallFailure::ToolError(format!("failed to serialize layout diagnostics: {e}"))
+            })?;
+            Ok(McpToolPayload::Structured(val))
+        }
         other => Err(McpCallFailure::UnknownTool(other.to_string())),
     }
 }
@@ -3070,6 +3250,7 @@ fn mcp_tool_render_frame_ok(result: RenderFrameResult) -> Value {
         png_bytes,
         sha256,
         png_base64,
+        diagnostics,
     } = result;
 
     let structured = json!({
@@ -3086,6 +3267,7 @@ fn mcp_tool_render_frame_ok(result: RenderFrameResult) -> Value {
         "png_bytes": png_bytes,
         "sha256": sha256,
         "inline_image_omitted": png_base64.is_none(),
+        "diagnostics": diagnostics,
     });
     let text = serde_json::to_string_pretty(&structured).unwrap_or_else(|_| "{}".to_string());
 
@@ -3276,39 +3458,69 @@ mod tests {
     fn parse_render_frame_target_validates_strictly() {
         let obj = json!({ "target": { "kind": "page", "page_index": 2 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 2 })
         );
 
         let obj = json!({ "target": { "kind": "tick", "ticks": 352_800_000_i64 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 352_800_000 })
         );
 
         let obj = json!({ "target": { "page_index": 0 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 0 })
         );
 
         let obj = json!({ "target": { "ticks": 0 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
+            Some(RenderFrameTarget::Tick { ticks: 0 })
+        );
+
+        let obj = json!({ "target": { "kind": null, "page_index": 0 } });
+        assert_eq!(
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
+            Some(RenderFrameTarget::Page { page_index: 0 })
+        );
+
+        let obj = json!({ "target": { "kind": null, "ticks": 0 } });
+        assert_eq!(
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 0 })
         );
 
         let obj = json!({ "page_index": 1 });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 1 })
         );
 
         let obj = json!({ "ticks": 705_600_000_i64 });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 705_600_000 })
         );
+
+        // Missing target must name the specific MCP tool in the error message.
+        let empty = json!({});
+        let err = parse_render_frame_target(
+            MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
+            empty.as_object().expect("obj"),
+        )
+        .expect_err("missing target must fail");
+        match err {
+            McpCallFailure::ToolError(msg) => {
+                assert!(
+                    msg.contains(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS)
+                        && !msg.contains(MCP_TOOL_RENDER_FRAME),
+                    "expected tool-specific error message, got: {msg}"
+                );
+            }
+            _ => panic!("expected ToolError"),
+        }
 
         // Reject floats, negatives, conflicts, unknown keys, missing targets.
         for bad in [
@@ -3323,7 +3535,8 @@ mod tests {
             json!({ "target": "page:0" }),
         ] {
             assert!(
-                parse_render_frame_target(bad.as_object().expect("obj")).is_err(),
+                parse_render_frame_target(MCP_TOOL_RENDER_FRAME, bad.as_object().expect("obj"))
+                    .is_err(),
                 "expected error for `{bad}`"
             );
         }
@@ -3374,5 +3587,154 @@ mod tests {
             .is_ok(),
             "daemon bearer token may import arbitrary absolute local files"
         );
+    }
+
+    #[test]
+    fn compute_target_layout_diagnostics_rejects_line_amplification_and_preserves_render_error() {
+        use zonda_doc::{
+            CaptionAnimationMode, ColorRgba, EvaluatedCaptionLayer, EvaluatedLayer,
+            EvaluatedTextLayer, Project, TextAlignment, TextStyle, Transform2D,
+        };
+
+        let project = Project::new("Diag Bounds", "2026-01-01T00:00:00Z").expect("project");
+
+        let make_caption_frame = |full_text: String, max_width: Option<f32>| {
+            EvaluatedRenderTarget::TimedFrame(EvaluatedFrame {
+                time: Ticks::new(50),
+                composition_id: "comp-1".to_string(),
+                page_id: None,
+                canvas_width: 1080,
+                canvas_height: 1920,
+                output_width: 1080,
+                output_height: 1920,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+                    track_id: "track-cap".to_string(),
+                    active_clip_id: Some("clip-cap".to_string()),
+                    active_word_index: None,
+                    full_text,
+                    language: "en".to_string(),
+                    mode: CaptionAnimationMode::Pop,
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 32.0,
+                    alignment: TextAlignment::Center,
+                    max_width,
+                    base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                    active_color: ColorRgba::from_u8(255, 220, 0, 255),
+                    spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+                    background_pill: None,
+                    outline: None,
+                    shadow: None,
+                    words: Vec::new(),
+                    transform: Transform2D {
+                        x: 540.0,
+                        y: 960.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })],
+            })
+        };
+
+        let make_text_scene = |text: String| {
+            EvaluatedRenderTarget::StaticScene(EvaluatedScene {
+                time_ticks: 0,
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                canvas_width: 1080,
+                canvas_height: 1080,
+                output_width: 1080,
+                output_height: 1080,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![EvaluatedLayer::Text(EvaluatedTextLayer {
+                    layer_id: "txt-1".to_string(),
+                    text,
+                    language: "en".to_string(),
+                    style: TextStyle {
+                        font_family: "Liberation Sans".to_string(),
+                        font_size: 32.0,
+                        font_weight: 400,
+                        color: ColorRgba::from_u8(255, 255, 255, 255),
+                        alignment: TextAlignment::Left,
+                        max_width: Some(400.0),
+                    },
+                    transform: Transform2D {
+                        x: 540.0,
+                        y: 540.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })],
+            })
+        };
+
+        // 1. Pre-shaping explicit line-break amplification payloads on the MCP caption path must
+        //    all be rejected cleanly before Parley shaping.
+        for (label, payload) in [
+            ("lf_32768", "a\n".repeat(32_768)),
+            ("cr_3000", "a\r".repeat(3_000)),
+            ("ls_3000", "a\u{2028}".repeat(3_000)),
+            ("ps_3000", "a\u{2029}".repeat(3_000)),
+        ] {
+            let err = compute_target_layout_diagnostics(
+                &project,
+                "comp-1",
+                &make_caption_frame(payload.clone(), Some(400.0)),
+            )
+            .expect_err("MCP caption path must reject line-break amplification");
+            match err {
+                AcpError::HostRejected { reason } => {
+                    assert!(
+                        reason.contains("MAX_TEXT_LINES") || reason.contains("2048"),
+                        "caption `{label}` rejection should mention line limit, got: {reason}"
+                    );
+                }
+                other => panic!("expected AcpError::HostRejected for `{label}`, got {other:?}"),
+            }
+
+            // 2. Text layer path must also reject pre-shaping AND preserve the concrete
+            //    `RenderError` reason (`2048` lines) into `AcpError::HostRejected { reason }`.
+            let txt_err = compute_target_layout_diagnostics(
+                &project,
+                "comp-1",
+                &make_text_scene(payload),
+            )
+            .expect_err("MCP text path must reject line-break amplification");
+            match txt_err {
+                AcpError::HostRejected { reason } => {
+                    assert!(
+                        reason.contains("Parley text layout measurement failed")
+                            && reason.contains("2048"),
+                        "text `{label}` rejection must preserve concrete RenderError reason, got: {reason}"
+                    );
+                }
+                other => {
+                    panic!("expected AcpError::HostRejected for text `{label}`, got {other:?}")
+                }
+            }
+        }
+
+        // 3. Wrapped caption exceeding 2_048 lines inside Parley preserves the concrete
+        //    `RenderError::TextLayoutExceededLimits` reason through `caption_measure_err`.
+        let wrapped_caption_err = compute_target_layout_diagnostics(
+            &project,
+            "comp-1",
+            &make_caption_frame("a ".repeat(2_200), Some(1.0)),
+        )
+        .expect_err("wrapped caption > 2048 lines must fail");
+        match wrapped_caption_err {
+            AcpError::HostRejected { reason } => {
+                assert!(
+                    reason.contains("Parley caption layout measurement failed")
+                        && reason.contains("2048"),
+                    "wrapped caption rejection must preserve concrete RenderError reason, got: {reason}"
+                );
+            }
+            other => panic!("expected AcpError::HostRejected for wrapped caption, got {other:?}"),
+        }
     }
 }

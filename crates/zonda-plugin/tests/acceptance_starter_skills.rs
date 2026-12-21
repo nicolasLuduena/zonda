@@ -6,8 +6,9 @@ use zonda_doc::{Project, init_project_in_dir, save_project_dir};
 use zonda_plugin::{
     BUILTIN_STARTER_SKILL_IDS, DEFAULT_MAX_SKILL_BYTES, GlobalSkillsState, MarkdownSkill,
     PLUGINS_DIR_NAME, PluginError, PluginParseLimits, PluginRegistry, PluginWarningCode,
-    ProjectSkillsExt, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER,
-    SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME, SKILLS_EXT_NAMESPACE, SKILLS_STATE_FILE_NAME,
+    ProjectSkillsExt, SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_DESIGN_CHEAT_SHEET,
+    SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME,
+    SKILLS_EXT_NAMESPACE, SKILLS_STATE_FILE_NAME,
     SkillSource, build_set_project_skill_enabled_transaction, read_project_skills_ext,
 };
 
@@ -28,8 +29,8 @@ fn discovers_four_builtin_starter_skills_in_en_and_es_with_provenance() {
     );
 
     let all_skills = registry.skills();
-    assert_eq!(all_skills.len(), 4);
-    assert_eq!(registry.active_skills().len(), 4);
+    assert_eq!(all_skills.len(), 5);
+    assert_eq!(registry.active_skills().len(), 5);
 
     for expected_id in BUILTIN_STARTER_SKILL_IDS {
         let resolved = registry
@@ -72,6 +73,7 @@ fn discovers_four_builtin_starter_skills_in_en_and_es_with_provenance() {
     assert!(registry.skill(SKILL_ID_REPURPOSER).is_some());
     assert!(registry.skill(SKILL_ID_AD_VARIANT_MATRIX).is_some());
     assert!(registry.skill(SKILL_ID_VISUAL_BRAND_QA).is_some());
+    assert!(registry.skill(SKILL_ID_DESIGN_CHEAT_SHEET).is_some());
 }
 
 #[test]
@@ -215,7 +217,8 @@ fn persisted_global_and_project_disable_flags_control_active_skills() {
             .is_some()
     );
     assert!(reg_global.active_skill(SKILL_ID_VISUAL_BRAND_QA).is_some());
-    assert_eq!(reg_global.active_skills().len(), 2);
+    assert!(reg_global.active_skill(SKILL_ID_DESIGN_CHEAT_SHEET).is_some());
+    assert_eq!(reg_global.active_skills().len(), 3);
 
     // 2. Per-project override in `zonda.json` `ext["zonda.skills"].disabled` disables `visual-brand-qa`
     //    and explicitly re-enables `repurposer` without mutating global state.
@@ -278,7 +281,11 @@ fn persisted_global_and_project_disable_flags_control_active_skills() {
         .collect();
     assert_eq!(
         active_ids,
-        vec![SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_REPURPOSER]
+        vec![
+            SKILL_ID_AD_VARIANT_MATRIX,
+            SKILL_ID_DESIGN_CHEAT_SHEET,
+            SKILL_ID_REPURPOSER
+        ]
     );
 }
 

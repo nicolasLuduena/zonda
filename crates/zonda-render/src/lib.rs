@@ -31,6 +31,6 @@ pub use renderer::{
 };
 pub use text::{
     MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics,
-    measure_text_layout_bounds,
+    measure_caption_layout_bounds, measure_text_layout_bounds,
 };
 pub use wgsl_runtime::validate_runtime_wgsl;

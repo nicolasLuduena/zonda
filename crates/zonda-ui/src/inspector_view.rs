@@ -5,12 +5,40 @@ use zonda_doc::{
 };
 use zonda_proto::{Command, MatteApplyMode, MatteSegmentRequest, ShapeStrokeUpdate, Transaction};
 
+use crate::canvas_transform::{StaticTextMeasurements, evaluate_single_text_layer_overflow};
 use crate::daemon::ReadOnlyMirror;
 use crate::i18n::FluentArgs;
 use crate::playback::{format_frame_rate, format_timecode};
 use crate::shell::{ShellState, display_project_path_for_inspector};
 use crate::theme::{DirectionCTheme, doc_color_to_rune};
 use crate::timeline::{TimelineLaneKind, build_timeline_snapshot, resolve_selected_clip};
+
+/// Stable Rune element key for the Inspector text-overflow warning badge.
+pub const INSPECTOR_TEXT_OVERFLOW_BADGE_KEY: &str = "inspector-text-overflow-badge";
+
+/// Compact pixel overflow summary surfaced in the Inspector for an overflowing Text layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextOverflowSummary {
+    pub overflow_x_px: f32,
+    pub overflow_y_px: f32,
+}
+
+/// Evaluates whether `layer` (with `effective_transform`) currently triggers a `TextOverflow`
+/// diagnostic on `page`, resolving any bound `Project` Variables.
+pub fn detect_text_layer_overflow(
+    project: &Project,
+    page: &Page,
+    layer: &Layer,
+    effective_transform: Transform2D,
+) -> Option<TextOverflowSummary> {
+    let measured =
+        evaluate_single_text_layer_overflow(project, None, page, layer, effective_transform)?;
+    let (overflow_x_px, overflow_y_px) = measured.overflow?;
+    Some(TextOverflowSummary {
+        overflow_x_px,
+        overflow_y_px,
+    })
+}
 
 const MIN_SCALE: f32 = 0.05;
 const MAX_SCALE: f32 = 64.0;
@@ -366,7 +394,11 @@ fn format_hex_rgba(c: ColorRgba) -> String {
 
 /// Renders the selection-driven Inspector pane, preserving the canonical `active-project-card`
 /// summary below the contextual Layer / Clip / Page inspector.
-pub(crate) fn view_inspector_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El {
+pub(crate) fn view_inspector_pane(
+    s: &ShellState,
+    mirror: &ReadOnlyMirror,
+    text_metrics: &StaticTextMeasurements,
+) -> El {
     let t = s.theme;
     let proj = mirror.project();
 
@@ -377,7 +409,14 @@ pub(crate) fn view_inspector_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El
         .gap(14.0);
 
     if let Some((comp_id, page, layer)) = resolve_selected_static_layer(s) {
-        root = root.child(view_layer_inspector(s, proj, comp_id, page, layer));
+        root = root.child(view_layer_inspector(
+            s,
+            proj,
+            comp_id,
+            page,
+            layer,
+            text_metrics,
+        ));
     } else if let Some(clip_panel) = view_selected_clip_inspector(s, proj) {
         root = root.child(clip_panel);
     } else if let Some(ctx_panel) = view_active_context_inspector(s, proj) {
@@ -451,6 +490,7 @@ fn view_layer_inspector(
     comp_id: &str,
     page: &Page,
     layer: &Layer,
+    text_metrics: &StaticTextMeasurements,
 ) -> El {
     let t = s.theme;
     let editable = !layer.locked;
@@ -754,8 +794,15 @@ fn view_layer_inspector(
             let fs_dec = (style.font_size - STEP_FONT_SIZE_PT).max(MIN_FONT_SIZE);
             let fs_inc = (style.font_size + STEP_FONT_SIZE_PT).min(MAX_FONT_SIZE);
             let swatch_color = doc_color_to_rune(style.color);
+            let overflow_summary = text_metrics
+                .get(&layer.id)
+                .and_then(|measured| measured.overflow)
+                .map(|(overflow_x_px, overflow_y_px)| TextOverflowSummary {
+                    overflow_x_px,
+                    overflow_y_px,
+                });
 
-            let text_group = col()
+            let mut text_group = col()
                 .key("inspector-text-group")
                 .w_full()
                 .min_w(0.0)
@@ -765,7 +812,45 @@ fn view_layer_inspector(
                 .child(section_heading(
                     s.catalog.lookup("inspector-text-heading"),
                     t,
-                ))
+                ));
+
+            if let Some(summary) = overflow_summary {
+                let mut detail_args = FluentArgs::new();
+                detail_args.set("dx", summary.overflow_x_px.ceil() as i64);
+                detail_args.set("dy", summary.overflow_y_px.ceil() as i64);
+                let badge_title = s.catalog.lookup("inspector-text-overflow-badge");
+                let badge_detail = s
+                    .catalog
+                    .lookup_args("inspector-text-overflow-detail", &detail_args);
+                text_group = text_group.child(
+                    col()
+                        .key(INSPECTOR_TEXT_OVERFLOW_BADGE_KEY)
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .fill(t.status_error_soft)
+                        .gap(2.0)
+                        .child(
+                            text(badge_title)
+                                .w_full()
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::sans(11.0, 600.0))
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(badge_detail)
+                                .w_full()
+                                .min_w(0.0)
+                                .truncate()
+                                .font(DirectionCTheme::sans(11.0, 400.0))
+                                .color(t.text_primary),
+                        ),
+                );
+            }
+
+            let text_group = text_group
                 .child(kv_row(
                     s.catalog.lookup("inspector-font-family-label"),
                     style.font_family.clone(),
@@ -848,6 +933,7 @@ fn view_layer_inspector(
                                 .w_full()
                                 .min_w(0.0)
                                 .wrap()
+                                .wrap_anywhere()
                                 .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                                 .color(t.accent_blush),
                         ),

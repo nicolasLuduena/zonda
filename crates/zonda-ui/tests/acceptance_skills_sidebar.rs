@@ -1027,12 +1027,13 @@ async fn daemon_connection_and_bridge_list_toggle_and_reload_skills_live() {
         .await
         .expect("list_skills default");
     assert_eq!(en_cat.warning_count, 0);
-    assert_eq!(en_cat.skills.len(), 4);
+    assert_eq!(en_cat.skills.len(), 5);
     for id in [
         "hook-writer",
         "repurposer",
         "ad-variant-matrix",
         "visual-brand-qa",
+        "design-cheat-sheet",
     ] {
         let item = en_cat
             .skills
@@ -1079,7 +1080,7 @@ async fn daemon_connection_and_bridge_list_toggle_and_reload_skills_live() {
         .await
         .expect("reload_skills");
     assert_eq!(reloaded.warning_count, 0);
-    assert_eq!(reloaded.skills.len(), 5);
+    assert_eq!(reloaded.skills.len(), 6);
     assert_eq!(
         reloaded
             .skills
@@ -1250,7 +1251,7 @@ async fn daemon_connection_and_bridge_list_toggle_and_reload_skills_live() {
             skills_catalog: Some(cat),
             ..
         }) => {
-            assert_eq!(cat.skills.len(), 5);
+            assert_eq!(cat.skills.len(), 6);
             assert!(cat.skills.iter().any(|s| s.id == "launch-checklist"));
         }
         other => panic!("expected Connected with populated skills_catalog, got {other:?}"),
@@ -1268,7 +1269,7 @@ async fn daemon_connection_and_bridge_list_toggle_and_reload_skills_live() {
         }) => {
             assert_eq!(request_gen, 7);
             assert_eq!(project_dir.as_deref(), Some(proj_dir.as_path()));
-            assert_eq!(catalog.skills.len(), 5);
+            assert_eq!(catalog.skills.len(), 6);
         }
         other => panic!("FetchSkills must return BridgeEvent::SkillsLoaded, got {other:?}"),
     }
@@ -1477,6 +1478,9 @@ fn headless_skills_sidebar_provenance_toggle_live_reload_palette_es_and_goldens(
         "skill-item-ad-variant-matrix",
         "skill-toggle-ad-variant-matrix",
         "skill-source-ad-variant-matrix",
+        "skill-item-design-cheat-sheet",
+        "skill-toggle-design-cheat-sheet",
+        "skill-source-design-cheat-sheet",
         "skill-item-hook-writer",
         "skill-toggle-hook-writer",
         "skill-source-hook-writer",
