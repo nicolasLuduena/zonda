@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,10 +72,11 @@ use crate::layout::{
     ChatPaneTab, DEFAULT_WINDOW_WIDTH, PaneSlot, ResourceSection, SplitterHandle, WorkspaceLayout,
     WorkspaceMode,
 };
+use crate::image_gen::{ImageGenDrawerState, view_image_gen_drawer_with_overlays};
 use crate::media::{SmartMediaPanelState, media_kind_label_key, validate_media_input_path};
 use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
-    PaletteAction, PaletteMatch, PaletteState, build_palette_items_with_snapshots,
+    PaletteAction, PaletteMatch, PaletteState, build_palette_items_for_workspace,
     format_shortcut_display,
 };
 use crate::palette_view::{PaletteHost, view_command_palette_overlay};
@@ -393,6 +394,10 @@ pub(crate) struct ShellState {
     pub(crate) providers_drawer: ProvidersDrawerState,
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
+    pub(crate) image_gen_drawer: ImageGenDrawerState,
+    pub(crate) media_tools_pending_projects: VecDeque<Option<PathBuf>>,
+    pub(crate) image_gen_prompt_edit: TextEdit,
+    pub(crate) image_gen_negative_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
     next_untitled_index: u32,
     error_banner: Option<String>,
@@ -645,6 +650,10 @@ impl ShellState {
             providers_drawer: ProvidersDrawerState::new(),
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
+            image_gen_drawer: ImageGenDrawerState::new(),
+            media_tools_pending_projects: VecDeque::new(),
+            image_gen_prompt_edit: TextEdit::default(),
+            image_gen_negative_edit: TextEdit::default(),
             media_jobs: MediaJobsState::new(),
             next_untitled_index: 1,
             error_banner: None,
@@ -930,6 +939,9 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.image_gen_drawer.clear_for_project_switch();
+                    self.image_gen_prompt_edit = TextEdit::default();
+                    self.image_gen_negative_edit = TextEdit::default();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -968,8 +980,15 @@ impl ShellState {
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
+                if new_dir.is_some() {
+                    self.request_media_tools_refresh();
+                }
             }
             BridgeEvent::Disconnected { reason } => {
+                self.image_gen_drawer.clear_for_project_switch();
+                self.image_gen_prompt_edit = TextEdit::default();
+                self.image_gen_negative_edit = TextEdit::default();
+                self.media_tools_pending_projects.clear();
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 self.chat_pending_attachments.clear();
@@ -1051,6 +1070,14 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.image_gen_drawer.clear_for_project_switch();
+                    self.image_gen_prompt_edit = TextEdit::default();
+                    self.image_gen_negative_edit = TextEdit::default();
+                    if self.active_mirror.is_some()
+                        && matches!(self.status, DaemonStatus::Connected { .. })
+                    {
+                        self.request_media_tools_refresh();
+                    }
                     if self.providers_drawer.is_open()
                         && self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
@@ -1162,6 +1189,9 @@ impl ShellState {
                         .finish_reload_catalog(project_dir.as_deref(), None);
                 }
                 self.error_banner = None;
+                if matches!(self.status, DaemonStatus::Connected { .. }) {
+                    self.request_media_tools_refresh();
+                }
             }
             BridgeEvent::SkillsLoaded {
                 project_dir,
@@ -1465,6 +1495,36 @@ impl ShellState {
                     .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
                 {
                     self.media_jobs.upsert_job(job);
+                }
+                return;
+            }
+            BridgeEvent::MediaToolsLoaded { tools } => {
+                let current_dir = self
+                    .active_mirror
+                    .as_ref()
+                    .map(|m| m.project_dir().to_path_buf());
+                let is_stale = self
+                    .media_tools_pending_projects
+                    .pop_front()
+                    .is_some_and(|expected_dir| expected_dir != current_dir);
+                if !is_stale {
+                    self.image_gen_drawer.set_tools(tools);
+                    if self.palette.is_open() {
+                        self.refresh_palette_items();
+                    }
+                }
+                return;
+            }
+            BridgeEvent::ImageGenStarted { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    self.media_jobs.upsert_job(job);
+                    self.image_gen_drawer.set_error_message(None);
+                    let notice = self.catalog.lookup("image-gen-started-notice");
+                    self.image_gen_drawer.set_status_message(Some(notice));
                 }
                 return;
             }
@@ -1864,6 +1924,19 @@ impl ShellState {
                         .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
                     return;
                 }
+                if kind == BridgeActionErrorKind::ListMediaTools {
+                    let current_dir = self
+                        .active_mirror
+                        .as_ref()
+                        .map(|m| m.project_dir().to_path_buf());
+                    let is_stale = self
+                        .media_tools_pending_projects
+                        .pop_front()
+                        .is_some_and(|expected_dir| expected_dir != current_dir);
+                    if is_stale {
+                        return;
+                    }
+                }
                 let key = match kind {
                     BridgeActionErrorKind::CreateProject => "switcher-create-failed",
                     BridgeActionErrorKind::OpenProject => "switcher-open-failed",
@@ -1888,15 +1961,24 @@ impl ShellState {
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
                     BridgeActionErrorKind::Secrets => "providers-secrets-failed",
-                    BridgeActionErrorKind::MediaJob => "media-jobs-action-failed",
+                    BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools => {
+                        "media-jobs-action-failed"
+                    }
                 };
                 let msg = self.catalog.lookup_args(key, &args);
-                if matches!(
-                    kind,
-                    BridgeActionErrorKind::Secrets | BridgeActionErrorKind::MediaJob
-                ) {
+                if kind == BridgeActionErrorKind::Secrets
+                    || (kind == BridgeActionErrorKind::MediaJob && self.providers_drawer.is_open())
+                {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
+                }
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools
+                ) && self.image_gen_drawer.is_open()
+                {
+                    self.image_gen_drawer.set_status_message(None);
+                    self.image_gen_drawer.set_error_message(Some(msg.clone()));
                 }
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
@@ -3440,6 +3522,9 @@ impl ShellState {
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
         let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
@@ -3472,6 +3557,11 @@ impl ShellState {
         if self.time_travel.is_open() {
             self.time_travel.close();
         }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        self.providers_drawer.set_status_message(None);
+        self.providers_drawer.set_error_message(None);
         self.providers_drawer.open();
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             self.bridge.send_async(BridgeCommand::ListSecrets);
@@ -3524,6 +3614,96 @@ impl ShellState {
         self.providers_drawer.set_error_message(None);
         self.bridge
             .send_async(BridgeCommand::CancelMediaJob { job_id });
+    }
+
+    fn request_media_tools_refresh(&mut self) {
+        let project_dir = self
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
+        self.media_tools_pending_projects.push_back(project_dir);
+        self.bridge.send_async(BridgeCommand::ListMediaTools);
+    }
+
+    pub(crate) fn open_image_gen_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        self.image_gen_drawer.set_status_message(None);
+        self.image_gen_drawer.set_error_message(None);
+        self.image_gen_drawer.open();
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.request_media_tools_refresh();
+        }
+    }
+
+    pub(crate) fn close_image_gen_drawer(&mut self) {
+        self.image_gen_drawer.close();
+    }
+
+    pub(crate) fn toggle_image_gen_drawer(&mut self) {
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        } else {
+            self.open_image_gen_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_start_image_gen(&mut self) {
+        self.image_gen_drawer
+            .set_prompt_input(self.image_gen_prompt_edit.text.clone());
+        self.image_gen_drawer
+            .set_negative_prompt_input(self.image_gen_negative_edit.text.clone());
+
+        let active_placement = self.active_image_gen_placement();
+        match self.image_gen_drawer.build_request(active_placement) {
+            Ok(request) => {
+                self.image_gen_drawer.set_error_message(None);
+                self.image_gen_drawer.set_status_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::StartImageGen { request });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.image_gen_drawer.set_status_message(None);
+                self.image_gen_drawer.set_error_message(Some(msg));
+            }
+        }
+    }
+
+    fn active_image_gen_placement(&self) -> Option<zonda_proto::ImageGenPlacement> {
+        let mirror = self.active_mirror.as_ref()?;
+        let project = mirror.project();
+        let deliverable_id = self
+            .layout
+            .selection()
+            .selected_deliverable_id
+            .clone()
+            .or_else(|| project.deliverables.keys().next().cloned())?;
+        let deliv = project.deliverables.get(&deliverable_id)?;
+        let comp = project.compositions.get(&deliv.composition_id)?;
+        let zonda_doc::CompositionKind::Static { pages } = &comp.body else {
+            return None;
+        };
+        let page_index = self
+            .selected_page_id
+            .as_deref()
+            .and_then(|pid| pages.iter().position(|p| p.id == pid))
+            .unwrap_or(0);
+        Some(zonda_proto::ImageGenPlacement {
+            deliverable_id,
+            page_index,
+            layer_name: None,
+        })
     }
 
     fn trigger_start_planned_exports(&mut self) {
@@ -3589,12 +3769,13 @@ impl ShellState {
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        build_palette_items_with_snapshots(
+        build_palette_items_for_workspace(
             &self.catalog,
             self.command_registry.as_ref(),
             &self.recent_projects,
             active_dir,
             self.time_travel.snapshots(),
+            self.image_gen_drawer.has_configured_tools(),
         )
     }
 
@@ -3620,6 +3801,9 @@ impl ShellState {
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3844,6 +4028,9 @@ impl ShellState {
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
         }
         self.time_travel.open();
         self.time_travel.set_notice(None);
@@ -4215,6 +4402,7 @@ impl ShellState {
         if !self.palette.is_open()
             && !self.time_travel.is_open()
             && !self.export_drawer.is_open()
+            && !self.image_gen_drawer.is_open()
             && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
             && is_copy_doc_save_shortcut(ev)
         {
@@ -4322,6 +4510,9 @@ impl ShellState {
             }
             PaletteAction::OpenProviders => {
                 self.open_providers_drawer();
+            }
+            PaletteAction::OpenImageGen => {
+                self.open_image_gen_drawer();
             }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();
@@ -4446,6 +4637,15 @@ fn is_providers_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("k")))
 }
 
+fn is_image_gen_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('g')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("g")))
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
@@ -4453,6 +4653,8 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.providers_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
@@ -4463,6 +4665,8 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.providers_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
         && !ev.mods.shift
@@ -4492,6 +4696,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_providers_shortcut(ev) {
         tx.instant();
         s.toggle_providers_drawer();
+        return true;
+    }
+    if s.image_gen_drawer.is_open() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.close_image_gen_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_image_gen_shortcut(ev) {
+        tx.instant();
+        s.toggle_image_gen_drawer();
         return true;
     }
     if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
@@ -4525,6 +4739,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Undo/Redo through `zondad` when enabled in the command registry.
     if !s.palette.is_open()
         && !s.export_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -4545,6 +4760,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && !s.chat_composer_ui.has_open_popover()
         && (s.active_static_canvas.is_some() || s.video_playback.is_some())
     {
@@ -4588,6 +4804,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open()
         && !s.time_travel.is_open()
         && !s.export_drawer.is_open()
+        && !s.image_gen_drawer.is_open()
         && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd
@@ -8100,6 +8317,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         view_providers_drawer_with_overlays(s, &s.kit, &mut overlays);
     }
 
+    if s.image_gen_drawer.is_open() {
+        view_image_gen_drawer_with_overlays(s, &s.kit, &mut overlays);
+    }
+
     if s.palette.is_open() {
         let _ = view_command_palette_overlay(s, &mut overlays);
     }
@@ -9861,5 +10082,168 @@ mod tests {
         state.open_providers_drawer();
         assert!(state.providers_drawer.is_open());
         assert!(!state.palette.is_open());
+    }
+
+    #[test]
+    fn image_gen_errors_do_not_leak_into_providers_drawer_and_clear_on_switch_or_disconnect() {
+        let mirror = build_test_mirror(1, "Alpha", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // 1. A MediaJob error while Generate Image drawer is open must NOT leak into Providers & Keys.
+        state.open_image_gen_drawer();
+        assert!(state.image_gen_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "tool rejected prompt".to_string(),
+        });
+        assert!(state.image_gen_drawer.error_message().is_some());
+        assert_eq!(
+            state.providers_drawer.error_message(),
+            None,
+            "MediaJob failure while Generate Image is open must not leak into Providers & Keys"
+        );
+
+        // Switching to Providers & Keys clears any stale banners cleanly.
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert_eq!(state.providers_drawer.error_message(), None);
+
+        // 2. Disconnecting wipes Generate Image drawer tools, drafts, and banners.
+        state.open_image_gen_drawer();
+        state.image_gen_drawer.set_tools(vec![crate::daemon::MediaToolSummary {
+            id: "mock.img".to_string(),
+            name: "Mock Image".to_string(),
+            kind: "image_gen".to_string(),
+            backend_kind: "subprocess".to_string(),
+        }]);
+        state.image_gen_prompt_edit.text = "draft prompt".to_string();
+        state.image_gen_negative_edit.text = "draft negative".to_string();
+        state.image_gen_drawer.set_status_message(Some("Started".to_string()));
+        state.image_gen_drawer.set_error_message(Some("Error".to_string()));
+
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon stopped".to_string(),
+        });
+        assert!(!state.image_gen_drawer.has_configured_tools());
+        assert!(state.image_gen_prompt_edit.text.is_empty());
+        assert!(state.image_gen_negative_edit.text.is_empty());
+        assert_eq!(state.image_gen_drawer.status_message(), None);
+        assert_eq!(state.image_gen_drawer.error_message(), None);
+
+        // 3. Stale `ImageGenStarted` and stale `MediaToolsLoaded` for a previous project must be ignored.
+        let mirror_b = build_test_mirror(2, "Beta", "Script", false);
+        let beta_dir = mirror_b.project_dir().to_path_buf();
+        let (mut state2, _rec2) = build_test_shell("en", mirror_b);
+        state2.open_image_gen_drawer();
+        state2.image_gen_prompt_edit.text = "alpha draft".to_string();
+        state2.image_gen_negative_edit.text = "alpha neg".to_string();
+
+        // Simulate a pending ListMediaTools issued while project Alpha was active (replacing the
+        // refresh queued by open_image_gen_drawer above).
+        state2.media_tools_pending_projects.clear();
+        state2
+            .media_tools_pending_projects
+            .push_back(Some(PathBuf::from("/tmp/old-project-alpha")));
+        state2.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "stale.alpha.tool".to_string(),
+                name: "Stale Alpha Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert!(
+            !state2.image_gen_drawer.has_configured_tools(),
+            "stale MediaToolsLoaded for an older project must not overwrite active project tools"
+        );
+
+        // Matching project MediaToolsLoaded applies cleanly.
+        state2
+            .media_tools_pending_projects
+            .push_back(Some(beta_dir.clone()));
+        state2.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "beta.tool".to_string(),
+                name: "Beta Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert_eq!(state2.image_gen_drawer.selected_tool_id(), Some("beta.tool"));
+
+        // Stale ImageGenStarted for an older project must neither record the job nor show a banner.
+        state2.apply_bridge_event(BridgeEvent::ImageGenStarted {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "media-job-stale".to_string(),
+                project_dir: "/tmp/old-project-alpha".to_string(),
+                tool_id: "stale.alpha.tool".to_string(),
+                tool_kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Queued,
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:00Z".to_string(),
+            },
+        });
+        assert_eq!(state2.image_gen_drawer.status_message(), None);
+
+        // Connected event switching to a different project clears Generate Image drawer & edits.
+        state2.apply_bridge_event(BridgeEvent::Connected {
+            pid: 1,
+            port: 0,
+            ws_live: true,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(!state2.image_gen_drawer.has_configured_tools());
+        assert!(state2.image_gen_prompt_edit.text.is_empty());
+        assert!(state2.image_gen_negative_edit.text.is_empty());
+
+        // 4. A failed `ListMediaTools` for Project A must pop its FIFO entry (and suppress stale
+        //    banners) so Project B's subsequent `MediaToolsLoaded` is NOT dropped.
+        let mirror_c = build_test_mirror(3, "Gamma", "Script", false);
+        let gamma_dir = mirror_c.project_dir().to_path_buf();
+        let (mut state3, _rec3) = build_test_shell("en", mirror_c);
+        state3.open_image_gen_drawer();
+        state3.media_tools_pending_projects.clear();
+        state3
+            .media_tools_pending_projects
+            .push_back(Some(PathBuf::from("/tmp/old-project-a")));
+        state3
+            .media_tools_pending_projects
+            .push_back(Some(gamma_dir));
+
+        state3.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::ListMediaTools,
+            reason: "project A plugin scan failed".to_string(),
+        });
+        assert_eq!(
+            state3.image_gen_drawer.error_message(),
+            None,
+            "stale ListMediaTools error from Project A must be suppressed on Project B"
+        );
+        assert_eq!(
+            state3.error_banner, None,
+            "stale ListMediaTools error from Project A must not set global error_banner on Project B"
+        );
+
+        state3.apply_bridge_event(BridgeEvent::MediaToolsLoaded {
+            tools: vec![crate::daemon::MediaToolSummary {
+                id: "gamma.tool".to_string(),
+                name: "Gamma Tool".to_string(),
+                kind: "image_gen".to_string(),
+                backend_kind: "subprocess".to_string(),
+            }],
+        });
+        assert_eq!(
+            state3.image_gen_drawer.selected_tool_id(),
+            Some("gamma.tool"),
+            "Project B's MediaToolsLoaded must apply cleanly after Project A's ListMediaTools error popped"
+        );
     }
 }

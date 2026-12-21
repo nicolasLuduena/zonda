@@ -20,19 +20,19 @@ use zonda_acp::{
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
     ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
     CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
-    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
-    MCP_TOOL_DESCRIBE_COMMANDS,
+    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImageGenPlacement,
+    ImageGenRequest, ImageGenResult, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest,
+    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
+    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER,
+    MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_PROJECT,
+    MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS,
     MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
-    MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
+    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
     RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderedSessionContext,
@@ -530,6 +530,37 @@ impl AgentHost for FullStubHost {
             }))
         })
     }
+
+    fn generate_image<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        request: ImageGenRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, ImageGenResult> {
+        Box::pin(async move {
+            Ok(ImageGenResult {
+                job_id: "mjob-stub-1".to_string(),
+                tool_id: request
+                    .tool_id
+                    .unwrap_or_else(|| "mock.image.stub".to_string()),
+                asset_id: "media-gen-stub".to_string(),
+                relative_path: "assets/gen-stub.png".to_string(),
+                width: request.width.unwrap_or(1024),
+                height: request.height.unwrap_or(1024),
+                sha256: "a".repeat(64),
+                layer_id: request
+                    .placement
+                    .as_ref()
+                    .map(|_| "layer-gen-stub".to_string()),
+                deliverable_id: request
+                    .placement
+                    .as_ref()
+                    .map(|p| p.deliverable_id.clone()),
+                page_id: request.placement.as_ref().map(|_| "page-1".to_string()),
+                revision: request.placement.as_ref().map(|_| 1),
+            })
+        })
+    }
 }
 
 struct MinimalHost;
@@ -661,6 +692,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_DELETE_PROJECT,
             MCP_TOOL_MEDIA_JOB_STATUS,
             MCP_TOOL_MEDIA_JOB_CANCEL,
+            MCP_TOOL_GENERATE_IMAGE,
         ]
     );
 
@@ -695,14 +727,15 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "delete_project",
         "media_job_status",
         "media_job_cancel",
+        "generate_image",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 38);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 39);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 38);
+    assert_eq!(descriptors.len(), 39);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -759,6 +792,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("delete_project", &["project_dir", "confirm_title"]),
         ("media_job_status", &[]),
         ("media_job_cancel", &["job_id"]),
+        ("generate_image", &["prompt"]),
     ];
 
     for desc in &descriptors {
@@ -849,6 +883,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "probe_media",
         "transcribe_media",
         "start_media_job",
+        "image_gen",
     ] {
         assert!(
             media_tools.contains(expected),
@@ -990,6 +1025,20 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("delete_project", &["project_dir", "confirm_title"]),
         ("media_job_status", &["job_id"]),
         ("media_job_cancel", &["job_id"]),
+        (
+            "generate_image",
+            &[
+                "tool_id",
+                "prompt",
+                "negative_prompt",
+                "width",
+                "height",
+                "aspect_ratio",
+                "seed",
+                "reference_asset_ids",
+                "placement",
+            ],
+        ),
     ];
     for (name, expected_props) in expected_properties {
         let props = by_name(name).input_schema["properties"]
@@ -1653,6 +1702,32 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
     assert_eq!(value["method"], "delete_project");
     assert_eq!(value["request"]["confirm_title"], "Launch Spot");
 
+    let generated = host
+        .generate_image(
+            dir,
+            ImageGenRequest {
+                tool_id: Some("mock.image.stub".to_string()),
+                prompt: "studio hero poster".to_string(),
+                negative_prompt: None,
+                width: Some(512),
+                height: Some(512),
+                aspect_ratio: None,
+                seed: Some(7),
+                reference_asset_ids: Vec::new(),
+                placement: Some(ImageGenPlacement {
+                    deliverable_id: "deliv-main".to_string(),
+                    page_index: 0,
+                    layer_name: Some("Generated Hero".to_string()),
+                }),
+            },
+            Some(turn_ctx()),
+        )
+        .await
+        .expect("generate_image");
+    assert_eq!(generated.asset_id, "media-gen-stub");
+    assert_eq!(generated.layer_id.as_deref(), Some("layer-gen-stub"));
+    assert_eq!(generated.deliverable_id.as_deref(), Some("deliv-main"));
+
     // Existing minimal implementations remain source-compatible and new methods fail closed.
     let minimal: Arc<dyn AgentHost> = Arc::new(MinimalHost);
     let err = minimal
@@ -1727,6 +1802,29 @@ async fn agent_host_is_object_safe_and_full_stub_overrides_all_new_capabilities(
             "unexpected default lifecycle error: {err:?}"
         );
     }
+
+    let img_err = minimal
+        .generate_image(
+            dir,
+            ImageGenRequest {
+                tool_id: None,
+                prompt: "stub".to_string(),
+                negative_prompt: None,
+                width: None,
+                height: None,
+                aspect_ratio: Some("1:1".to_string()),
+                seed: None,
+                reference_asset_ids: Vec::new(),
+                placement: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("default generate_image must fail closed");
+    assert!(
+        matches!(img_err, AcpError::HostRejected { ref reason } if reason.contains("capability not implemented")),
+        "unexpected default generate_image error: {img_err:?}"
+    );
 }
 
 fn workspace_input(workspace_context: Option<ActiveWorkspaceContext>) -> SessionContextInput {

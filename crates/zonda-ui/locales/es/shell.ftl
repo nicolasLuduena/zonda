@@ -766,3 +766,26 @@ media-job-cancel-button = Cancelar trabajo
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Trabajos Multimedia ({ $count })
 media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
+
+# Generación de imágenes IA (image_gen), botón en Medios y Paleta de comandos
+image-gen-open-button = Generar imagen
+image-gen-drawer-title = Generar imagen
+image-gen-drawer-close = Cerrar
+image-gen-tool-label = Generador de imágenes
+image-gen-prompt-label = Descripción (prompt)
+image-gen-prompt-placeholder = Describe la imagen que quieres generar…
+image-gen-negative-prompt-label = Prompt negativo (opcional)
+image-gen-aspect-ratio-label = Relación de aspecto
+image-gen-place-on-page-label = Colocar en la página activa
+image-gen-submit-button = Generar imagen
+image-gen-setup-hint-title = Ningún generador de imágenes configurado
+image-gen-setup-hint-body = Agrega un manifiesto de generador de imágenes local o con tu propia clave en tu carpeta de complementos y guarda tu clave API en Proveedores y Claves.
+image-gen-open-providers-button = Abrir Proveedores y Claves
+image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
+image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
+image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
+image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
+image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el destino antes de generar.
+image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
+image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
+image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves

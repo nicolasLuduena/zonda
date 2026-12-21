@@ -16,6 +16,9 @@ pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
 /// Command Palette item ID for opening the Providers & API Keys drawer.
 pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
 
+/// Command Palette item ID for opening the Generate Image (`image_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_IMAGE_ID: &str = "media.generate_image";
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -32,6 +35,7 @@ pub enum PaletteAction {
     ReloadPlugins,
     ToggleSafeZones,
     OpenProviders,
+    OpenImageGen,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -75,6 +79,27 @@ pub fn build_palette_items_with_snapshots(
     recent_projects: &[RegistryEntry],
     active_project_dir: Option<&Path>,
     snapshots: &[TimeTravelSnapshot],
+) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(
+        catalog,
+        registry,
+        recent_projects,
+        active_project_dir,
+        snapshots,
+        false,
+    )
+}
+
+/// Merges `zondad`'s advertised command registry, searchable Projects, Time Travel Snapshots, and
+/// local BCP-47 UI actions into localized Command Palette entries, adapting the Generate Image
+/// subtitle to whether at least one `image_gen` Media Tool is configured.
+pub fn build_palette_items_for_workspace(
+    catalog: &I18nCatalog,
+    registry: Option<&CommandRegistryResponse>,
+    recent_projects: &[RegistryEntry],
+    active_project_dir: Option<&Path>,
+    snapshots: &[TimeTravelSnapshot],
+    has_image_gen_tools: bool,
 ) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let active_dir_str = active_project_dir.map(|p| p.to_string_lossy().into_owned());
@@ -485,6 +510,31 @@ pub fn build_palette_items_with_snapshots(
             ],
             enabled: registry.is_some(),
             action: PaletteAction::OpenProviders,
+        });
+        let image_gen_subtitle_key = if has_image_gen_tools {
+            "image-gen-palette-subtitle-ready"
+        } else {
+            "image-gen-palette-subtitle-setup"
+        };
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_IMAGE_ID.to_string(),
+            title: catalog.lookup("image-gen-open-button"),
+            category: catalog.lookup("cmd-category-plugins"),
+            subtitle: Some(catalog.lookup(image_gen_subtitle_key)),
+            shortcut: Some(format_shortcut_display("Mod+Shift+G")),
+            keywords: vec![
+                "generate".to_string(),
+                "image".to_string(),
+                "ai".to_string(),
+                "image_gen".to_string(),
+                "picture".to_string(),
+                "media".to_string(),
+                "generar".to_string(),
+                "imagen".to_string(),
+                "ia".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::OpenImageGen,
         });
     }
 

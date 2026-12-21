@@ -207,6 +207,48 @@ impl MediaToolManifest {
             }
         }
 
+        match kind {
+            MediaToolKind::ImageGen => {
+                match output_format {
+                    MediaToolOutputFormat::BinaryArtifact => {}
+                    MediaToolOutputFormat::WhisperJson => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.output_format",
+                            reason: "image_gen media tools require binary_artifact output_format",
+                        });
+                    }
+                }
+                match backend {
+                    Some(MediaToolBackend::HttpAsync(cfg)) => {
+                        if !crate::media_tool_general::is_supported_image_gen_extension(
+                            &cfg.result.output_extension,
+                        ) {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.result.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !crate::media_tool_general::is_supported_image_gen_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    None => {}
+                }
+            }
+            MediaToolKind::Transcribe
+            | MediaToolKind::MatteSegment
+            | MediaToolKind::AudioSynth
+            | MediaToolKind::VideoGen
+            | MediaToolKind::InpaintEdit => {}
+        }
+
         Ok(())
     }
 
