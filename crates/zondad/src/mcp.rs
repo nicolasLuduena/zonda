@@ -2936,7 +2936,7 @@ fn build_qa_png_filename(
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode_base64_standard(input: &[u8]) -> String {
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     let (chunks, rem) = input.as_chunks::<3>();
     for &[a, b, c] in chunks {

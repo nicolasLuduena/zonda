@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
@@ -66,13 +66,13 @@ impl MatteForegroundHint {
                         reason: "height must be finite and within (0.0, 1.0]",
                     });
                 }
-                if x + width > 1.0 {
+                if width > 1.0 - x {
                     return Err(ProtoError::InvalidField {
                         field: "foreground_hint.width",
                         reason: "x + width must not exceed 1.0",
                     });
                 }
-                if y + height > 1.0 {
+                if height > 1.0 - y {
                     return Err(ProtoError::InvalidField {
                         field: "foreground_hint.height",
                         reason: "y + height must not exceed 1.0",
@@ -131,7 +131,34 @@ fn validate_cutout_relative_path(path: &str) -> Result<(), ProtoError> {
             reason: "relative_path must live under assets/",
         });
     };
-    if rest.trim().is_empty() || rest.starts_with('/') {
+    if rest.trim().is_empty()
+        || rest.starts_with('/')
+        || rest.ends_with('/')
+        || rest.contains("//")
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ProtoError::InvalidField {
+            field: "matte_segment_result.relative_path",
+            reason: "relative_path must contain only normal path segments under assets/",
+        });
+    }
+    let mut component_count = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {
+                component_count = component_count.saturating_add(1);
+            }
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ProtoError::InvalidField {
+                    field: "matte_segment_result.relative_path",
+                    reason: "relative_path must contain only normal path segments under assets/",
+                });
+            }
+        }
+    }
+    if component_count < 2 {
         return Err(ProtoError::InvalidField {
             field: "matte_segment_result.relative_path",
             reason: "relative_path must name a file under assets/",
@@ -336,5 +363,55 @@ impl MatteSegmentResult {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_hint_rejects_ulp_overflow_at_unit_boundary() {
+        let edge_x = MatteForegroundHint::Box {
+            x: 1.0,
+            y: 0.0,
+            width: 1e-17,
+            height: 0.5,
+        };
+        assert!(edge_x.validate().is_err());
+
+        let edge_y = MatteForegroundHint::Box {
+            x: 0.0,
+            y: 1.0,
+            width: 0.5,
+            height: 1e-17,
+        };
+        assert!(edge_y.validate().is_err());
+    }
+
+    #[test]
+    fn result_relative_path_rejects_curdir_and_trailing_slash() {
+        for bad in ["assets/.", "assets/./cutout.png", "assets/dir/", "assets//a.png"] {
+            let res = MatteSegmentResult {
+                job_id: "media-job-1".to_string(),
+                tool_id: "tool.matte".to_string(),
+                source_asset_id: "media-1".to_string(),
+                output_asset_id: "media-2".to_string(),
+                relative_path: bad.to_string(),
+                width: 16,
+                height: 16,
+                sha256: "a".repeat(64),
+                apply_mode: MatteApplyMode::ImportOnly,
+                composition_id: None,
+                page_id: None,
+                target_layer_id: None,
+                created_layer_id: None,
+                revision: Some(1),
+            };
+            assert!(
+                res.validate().is_err(),
+                "relative_path `{bad}` must fail validation"
+            );
+        }
     }
 }

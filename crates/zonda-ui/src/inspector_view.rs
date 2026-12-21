@@ -55,6 +55,15 @@ impl RemoveBackgroundActionState {
     }
 }
 
+/// Maps a [`MatteApplyMode`] exhaustively to its Fluent `.ftl` label key.
+pub const fn matte_apply_mode_label_key(mode: MatteApplyMode) -> &'static str {
+    match mode {
+        MatteApplyMode::ImportOnly => "matte-segment-import-only-label",
+        MatteApplyMode::ReplaceLayerAsset => "matte-segment-replace-layer-label",
+        MatteApplyMode::AddLayerAbove => "matte-segment-add-layer-above-label",
+    }
+}
+
 /// Evaluates availability of the Layer Inspector "Remove Background" trigger for `layer`.
 pub fn evaluate_remove_background_action(
     layer: &Layer,

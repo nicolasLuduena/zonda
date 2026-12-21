@@ -194,13 +194,39 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     decode_image_bytes_bounded(bytes)
 }
 
-/// Validates that `path` points to a non-empty, bounded RGBA PNG file (PNG color type 6 with alpha
-/// channel) whose dimensions are within `1..=MAX_CANVAS_DIMENSION` and whose full PNG stream
-/// decodes cleanly without corruption or decompression-bomb overflow.
+/// Validates that `path` points to a non-empty, bounded RGBA PNG regular file (rejecting symlinks,
+/// FIFOs, and non-regular files before opening; requiring PNG color type 6 with alpha channel,
+/// dimensions within `1..=MAX_CANVAS_DIMENSION`, and a clean bounded full PNG decode).
 ///
 /// Opens `path` strictly read-only and never mutates it on disk.
 pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32), RenderError> {
     let limit = max_bytes.min(MAX_COPY_IMPORT_BYTES);
+    let lstat = std::fs::symlink_metadata(path).map_err(|source| RenderError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if lstat.file_type().is_symlink() {
+        return Err(RenderError::ImageDecode {
+            message: format!("symlinks are not permitted for RGBA PNG file {}", path.display()),
+        });
+    }
+    if !lstat.file_type().is_file() {
+        return Err(RenderError::ImageDecode {
+            message: format!("expected regular PNG file at {}", path.display()),
+        });
+    }
+    if lstat.len() == 0 {
+        return Err(RenderError::ImageDecode {
+            message: "RGBA PNG file is empty".to_string(),
+        });
+    }
+    if lstat.len() > limit {
+        return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
+            actual: lstat.len(),
+            max: limit,
+        }));
+    }
+
     let file = File::open(path).map_err(|source| RenderError::Io {
         path: path.to_path_buf(),
         source,
@@ -216,7 +242,7 @@ pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32),
     }
     if meta.len() == 0 {
         return Err(RenderError::ImageDecode {
-            message: "matte_segment output PNG file is empty".to_string(),
+            message: "RGBA PNG file is empty".to_string(),
         });
     }
     if meta.len() > limit {
@@ -235,7 +261,7 @@ pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32),
         })?;
     if bytes.is_empty() {
         return Err(RenderError::ImageDecode {
-            message: "matte_segment output PNG file is empty".to_string(),
+            message: "RGBA PNG file is empty".to_string(),
         });
     }
     if (bytes.len() as u64) > limit {
@@ -249,12 +275,12 @@ pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32),
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     let Some(header) = bytes.get(..33) else {
         return Err(RenderError::ImageDecode {
-            message: "matte_segment output is truncated or not a valid PNG".to_string(),
+            message: "PNG file is truncated or invalid".to_string(),
         });
     };
     if header.get(0..8) != Some(PNG_SIG.as_slice()) {
         return Err(RenderError::ImageDecode {
-            message: "matte_segment output is not a PNG file".to_string(),
+            message: "file is not a valid PNG image".to_string(),
         });
     }
     let ihdr_len = u32::from_be_bytes([
@@ -265,7 +291,7 @@ pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32),
     ]);
     if ihdr_len != 13 || header.get(12..16) != Some(b"IHDR".as_slice()) {
         return Err(RenderError::ImageDecode {
-            message: "matte_segment PNG missing valid IHDR header chunk".to_string(),
+            message: "PNG missing valid IHDR header chunk".to_string(),
         });
     }
     let width = u32::from_be_bytes([
@@ -287,7 +313,7 @@ pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32),
     if color_type != 6 {
         return Err(RenderError::ImageDecode {
             message: format!(
-                "matte_segment output PNG must be RGBA with alpha channel (color type 6), found color type {color_type}"
+                "PNG must be RGBA with alpha channel (color type 6), found color type {color_type}"
             ),
         });
     }
@@ -301,11 +327,11 @@ pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32),
     reader.limits(limits);
 
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
-        message: format!("matte_segment output PNG failed to decode: {err}"),
+        message: format!("PNG failed to decode: {err}"),
     })?;
     if !decoded.color().has_alpha() {
         return Err(RenderError::ImageDecode {
-            message: "matte_segment decoded PNG does not contain an alpha channel".to_string(),
+            message: "decoded PNG does not contain an alpha channel".to_string(),
         });
     }
     if decoded.width() != width || decoded.height() != height {
@@ -498,5 +524,60 @@ mod tests {
         .expect("valid buffer");
         let rgb = rgba8_to_rgb8_over_white(&img).expect("flatten");
         assert_eq!(rgb, vec![255, 255, 255, 100, 50, 200]);
+    }
+
+    #[test]
+    fn validate_rgba_png_file_accepts_rgba_and_rejects_rgb_empty_and_symlinks() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Valid RGBA PNG (color type 6) passes.
+        let rgba_img =
+            RgbaImageBuffer::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 0]).expect("valid buffer");
+        let rgba_bytes = encode_png_bytes(&rgba_img).expect("encode rgba png");
+        let rgba_path = dir.path().join("valid_rgba.png");
+        std::fs::write(&rgba_path, &rgba_bytes).expect("write rgba png");
+        assert_eq!(
+            validate_rgba_png_file(&rgba_path, MAX_COPY_IMPORT_BYTES).expect("valid rgba"),
+            (2, 1)
+        );
+
+        // 2. Opaque RGB PNG (color type 2) is rejected with a generic message.
+        let mut rgb_bytes = Vec::new();
+        let rgb_enc = PngEncoder::new_with_quality(
+            &mut rgb_bytes,
+            CompressionType::Default,
+            FilterType::Adaptive,
+        );
+        rgb_enc
+            .write_image(&[255, 0, 0, 0, 255, 0], 2, 1, ColorType::Rgb8.into())
+            .expect("encode rgb png");
+        let rgb_path = dir.path().join("opaque_rgb.png");
+        std::fs::write(&rgb_path, &rgb_bytes).expect("write rgb png");
+        let rgb_err = validate_rgba_png_file(&rgb_path, MAX_COPY_IMPORT_BYTES)
+            .expect_err("rgb png must fail");
+        let rgb_msg = rgb_err.to_string();
+        assert!(rgb_msg.contains("color type 2"), "unexpected err: {rgb_msg}");
+        assert!(
+            !rgb_msg.contains("matte_segment"),
+            "generic render validator should not leak feature-specific wording: {rgb_msg}"
+        );
+
+        // 3. Empty file is rejected cleanly.
+        let empty_path = dir.path().join("empty.png");
+        std::fs::write(&empty_path, []).expect("write empty");
+        assert!(validate_rgba_png_file(&empty_path, MAX_COPY_IMPORT_BYTES).is_err());
+
+        // 4. Symlinks are rejected before File::open on Unix.
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link_rgba.png");
+            std::os::unix::fs::symlink(&rgba_path, &link_path).expect("create symlink");
+            let sym_err = validate_rgba_png_file(&link_path, MAX_COPY_IMPORT_BYTES)
+                .expect_err("symlink must fail");
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "expected symlink rejection error, got: {sym_err}"
+            );
+        }
     }
 }

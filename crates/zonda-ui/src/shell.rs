@@ -395,6 +395,7 @@ pub(crate) struct ShellState {
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
+    matte_start_in_flight: bool,
     next_untitled_index: u32,
     error_banner: Option<String>,
     pub(crate) headless: bool,
@@ -647,6 +648,7 @@ impl ShellState {
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
             media_jobs: MediaJobsState::new(),
+            matte_start_in_flight: false,
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -931,6 +933,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.matte_start_in_flight = false;
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -992,6 +995,7 @@ impl ShellState {
                 self.skills_panel.reset_for_disconnect();
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                self.matte_start_in_flight = false;
                 self.media_requests_in_flight = 0;
                 self.media_pending_import_path = None;
                 self.media_pending_relink_path = None;
@@ -1052,6 +1056,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.matte_start_in_flight = false;
                     if self.providers_drawer.is_open()
                         && self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
@@ -1465,6 +1470,9 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
                 {
+                    if job.tool_kind == "matte_segment" {
+                        self.matte_start_in_flight = false;
+                    }
                     self.media_jobs.upsert_job(job);
                 }
                 return;
@@ -1892,6 +1900,9 @@ impl ShellState {
                     BridgeActionErrorKind::MediaJob => "media-jobs-action-failed",
                 };
                 let msg = self.catalog.lookup_args(key, &args);
+                if matches!(kind, BridgeActionErrorKind::MediaJob) {
+                    self.matte_start_in_flight = false;
+                }
                 if matches!(
                     kind,
                     BridgeActionErrorKind::Secrets | BridgeActionErrorKind::MediaJob
@@ -3536,14 +3547,21 @@ impl ShellState {
     }
 
     pub(crate) fn has_active_matte_segment_job(&self) -> bool {
-        self.media_jobs
-            .active_jobs()
-            .iter()
-            .any(|job| job.tool_kind == "matte_segment")
+        self.matte_start_in_flight
+            || self
+                .media_jobs
+                .active_jobs()
+                .iter()
+                .any(|job| job.tool_kind == "matte_segment")
     }
 
     pub(crate) fn trigger_start_matte_segment(&mut self, request: zonda_proto::MatteSegmentRequest) {
+        if self.has_active_matte_segment_job() {
+            self.error_banner = Some(self.catalog.lookup("matte-segment-running-hint"));
+            return;
+        }
         self.error_banner = None;
+        self.matte_start_in_flight = true;
         self.bridge
             .send_async(BridgeCommand::StartMatteSegmentJob { request });
     }
@@ -3551,6 +3569,10 @@ impl ShellState {
     fn trigger_remove_background_for_selected_layer(&mut self) {
         if !self.has_matte_segment_tool() {
             self.error_banner = Some(self.catalog.lookup("matte-segment-setup-hint"));
+            return;
+        }
+        if self.has_active_matte_segment_job() {
+            self.error_banner = Some(self.catalog.lookup("matte-segment-running-hint"));
             return;
         }
         let req = self.selected_static_layer_id().and_then(|sel_id| {
@@ -9907,5 +9929,101 @@ mod tests {
         state.open_providers_drawer();
         assert!(state.providers_drawer.is_open());
         assert!(!state.palette.is_open());
+    }
+
+    #[test]
+    fn matte_segment_start_in_flight_deduplicates_and_clears_across_lifecycle_events() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let project_dir = mirror.project_dir().to_string_lossy().into_owned();
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // 1. Without a configured matte_segment tool, palette action surfaces setup hint and sends nothing.
+        assert!(!state.has_matte_segment_tool());
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(state.catalog.lookup("matte-segment-setup-hint").as_str())
+        );
+
+        // 2. Starting a matte job marks `matte_start_in_flight` and blocks a duplicate trigger.
+        let req = zonda_proto::MatteSegmentRequest {
+            asset_id: Some("img-1".to_string()),
+            layer_id: Some("layer-1".to_string()),
+            composition_id: Some("comp-social".to_string()),
+            page_id: Some("page-1".to_string()),
+            tool_id: None,
+            apply_mode: zonda_proto::MatteApplyMode::ReplaceLayerAsset,
+            foreground_hint: None,
+        };
+        assert!(!state.has_active_matte_segment_job());
+        state.trigger_start_matte_segment(req.clone());
+        assert!(state.has_active_matte_segment_job());
+        assert_eq!(rec.drain_commands().len(), 1);
+
+        state.trigger_start_matte_segment(req.clone());
+        assert!(
+            rec.drain_commands().is_empty(),
+            "duplicate start must be ignored while matte_start_in_flight is set"
+        );
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(state.catalog.lookup("matte-segment-running-hint").as_str())
+        );
+
+        // 3. ActionError(MediaJob) clears the in-flight guard so the user can retry.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "daemon rejected".to_string(),
+        });
+        assert!(!state.has_active_matte_segment_job());
+
+        // 4. Receiving MediaJobUpdated for matte_segment hands off from in-flight to tracked job state.
+        state.trigger_start_matte_segment(req);
+        assert!(state.matte_start_in_flight);
+        assert_eq!(rec.drain_commands().len(), 1);
+
+        state.apply_bridge_event(BridgeEvent::MediaJobUpdated {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "job-matte-1".to_string(),
+                project_dir: project_dir.clone(),
+                tool_id: "user.rembg".to_string(),
+                tool_kind: "matte_segment".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Running { progress: 0.5 },
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:01Z".to_string(),
+            },
+        });
+        assert!(!state.matte_start_in_flight);
+        assert!(
+            state.has_active_matte_segment_job(),
+            "running matte_segment job keeps active guard true"
+        );
+
+        // 5. Completing the job clears the active guard.
+        state.apply_bridge_event(BridgeEvent::MediaJobUpdated {
+            job: crate::daemon::MediaJobRecord {
+                job_id: "job-matte-1".to_string(),
+                project_dir,
+                tool_id: "user.rembg".to_string(),
+                tool_kind: "matte_segment".to_string(),
+                backend_kind: "subprocess".to_string(),
+                state: crate::daemon::MediaJobState::Succeeded {
+                    asset_id: "cutout-1".to_string(),
+                    relative_path: "assets/cutout-1.png".to_string(),
+                },
+                created_at: "2026-12-21T00:00:00Z".to_string(),
+                updated_at: "2026-12-21T00:00:02Z".to_string(),
+            },
+        });
+        assert!(!state.has_active_matte_segment_job());
+
+        // 6. Disconnect also resets `matte_start_in_flight`.
+        state.matte_start_in_flight = true;
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "offline".to_string(),
+        });
+        assert!(!state.matte_start_in_flight);
     }
 }
