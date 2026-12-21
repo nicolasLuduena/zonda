@@ -773,3 +773,4 @@ copy-doc-generate-voiceover-btn = Generar locución
 copy-doc-generate-voiceover-tooltip = Sintetizar audio de locución desde este documento
 audio-synth-completed-notice = Locución generada en { $path }.
 audio-synth-failed-notice = Error al generar la locución: { $reason }
+copy-doc-err-invalid-voiceover-request = Los parámetros de locución no son válidos para este documento.

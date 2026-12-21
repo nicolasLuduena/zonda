@@ -2193,7 +2193,7 @@ impl DaemonConnection {
         if let Some(dir) = config_dir {
             validate_no_traversal(dir)?;
         }
-        request.validate().map_err(|err| DaemonError::Transport {
+        request.validate().map_err(|err| DaemonError::MirrorApply {
             reason: err.to_string(),
         })?;
         let body = AudioSynthBody {
@@ -5335,8 +5335,46 @@ impl DaemonBridge {
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
 
+                    let (audio_synth_done_tx, mut audio_synth_done_rx) =
+                        tokio_mpsc::unbounded_channel::<AudioSynthTaskCompletion>();
+
                     loop {
                         tokio::select! {
+                            maybe_done = audio_synth_done_rx.recv() => {
+                                let Some(done) = maybe_done else {
+                                    continue;
+                                };
+                                let (response_ev, transport_lost) = finalize_audio_synth_task(
+                                    &mut conn,
+                                    &paths,
+                                    done.project_dir,
+                                    done.outcome,
+                                    &mut active_mirror,
+                                    &mut ws_stream,
+                                    &mut recent_local_tx_echoes,
+                                )
+                                .await;
+                                if let Some(disconnected_reason) = transport_lost {
+                                    push_event(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        BridgeEvent::Disconnected {
+                                            reason: disconnected_reason,
+                                        },
+                                    );
+                                }
+                                if let Some(reply_tx) = done.reply {
+                                    match reply_tx.try_send(response_ev) {
+                                        Ok(()) => {}
+                                        Err(mpsc::TrySendError::Full(unsent))
+                                        | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                                            push_event(&inbox_bg, &waker_bg, unsent);
+                                        }
+                                    }
+                                } else {
+                                    push_event(&inbox_bg, &waker_bg, response_ev);
+                                }
+                            }
                             maybe_req = rx.recv() => {
                                 let Some(req) = maybe_req else {
                                     break;
@@ -5410,6 +5448,19 @@ impl DaemonBridge {
                                         task,
                                         Arc::clone(&inbox_bg),
                                         Arc::clone(&waker_bg),
+                                        req.reply,
+                                    );
+                                    continue;
+                                }
+                                if let BridgeCommand::AudioSynth { request } = req.cmd {
+                                    spawn_audio_synth_task(
+                                        conn.clone(),
+                                        active_mirror
+                                            .as_ref()
+                                            .map(|m| m.project_dir().to_path_buf()),
+                                        paths.config_dir.clone(),
+                                        request,
+                                        audio_synth_done_tx.clone(),
                                         req.reply,
                                     );
                                     continue;
@@ -7420,11 +7471,66 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::AudioSynth { request } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
+        BridgeCommand::AudioSynth { .. } => {
+            // Handled asynchronously via `spawn_audio_synth_task` in the bridge select loop so
+            // long-running TTS synthesis never stalls WebSocket progress events or `CancelMediaJob`.
+            (
+                BridgeEvent::ActionError {
+                    kind: BridgeActionErrorKind::MediaJob,
+                    reason: "audio_synth command must execute on background task".to_string(),
+                },
+                None,
+            )
+        }
+    }
+}
+
+struct AudioSynthTaskCompletion {
+    project_dir: Option<PathBuf>,
+    outcome: Result<AudioSynthResponse, DaemonError>,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+}
+
+/// Runs `POST /v1/media-tools/audio-synth` on its own background Tokio task so the single-task
+/// bridge loop stays responsive to WebSocket `MediaJobEvent` progress updates and `CancelMediaJob`.
+fn spawn_audio_synth_task(
+    conn: Option<DaemonConnection>,
+    project_dir: Option<PathBuf>,
+    config_dir: PathBuf,
+    request: AudioSynthRequest,
+    done_tx: tokio_mpsc::UnboundedSender<AudioSynthTaskCompletion>,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+) {
+    tokio::spawn(async move {
+        let outcome = match (conn, project_dir.as_deref()) {
+            (Some(c), Some(dir)) => c.audio_synth(dir, &request, Some(&config_dir)).await,
+            (None, _) => Err(DaemonError::MirrorApply {
+                reason: "zondad is not connected".to_string(),
+            }),
+            (_, None) => Err(DaemonError::MirrorApply {
+                reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+            }),
+        };
+        let _ = done_tx.send(AudioSynthTaskCompletion {
+            project_dir,
+            outcome,
+            reply,
+        });
+    });
+}
+
+async fn finalize_audio_synth_task(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    project_dir: Option<PathBuf>,
+    outcome: Result<AudioSynthResponse, DaemonError>,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+    recent_local_tx_echoes: &mut VecDeque<LocalTxEcho>,
+) -> (BridgeEvent, Option<String>) {
+    match outcome {
+        Ok(resp) => {
+            let Some(project_dir) = project_dir else {
                 return (
                     BridgeEvent::ActionError {
                         kind: BridgeActionErrorKind::MediaJob,
@@ -7433,52 +7539,68 @@ async fn handle_bridge_command(
                     None,
                 );
             };
-            match c
-                .audio_synth(&project_dir, &request, Some(&paths.config_dir))
+            let Some(c) = conn.as_ref() else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: "zondad is not connected".to_string(),
+                    },
+                    None,
+                );
+            };
+            let tx = TxResult {
+                project_dir: resp.project_dir.clone(),
+                base_revision: resp.base_revision,
+                revision: resp.revision,
+                diff: resp.diff,
+            };
+            let is_still_active = active_mirror
+                .as_ref()
+                .is_some_and(|m| m.project_dir() == project_dir.as_path());
+            let synced_mirror = if is_still_active {
+                match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
+                    Ok(fresh) => fresh,
+                    Err(baseline_err) => {
+                        return bridge_action_error(
+                            conn,
+                            ws_stream,
+                            BridgeActionErrorKind::MediaJob,
+                            baseline_err,
+                        );
+                    }
+                }
+            } else {
+                match ReadOnlyMirror::baseline(c, &project_dir).await {
+                    Ok(fresh) => fresh,
+                    Err(baseline_err) => {
+                        return bridge_action_error(
+                            conn,
+                            ws_stream,
+                            BridgeActionErrorKind::MediaJob,
+                            baseline_err,
+                        );
+                    }
+                }
+            };
+            record_local_tx_echo(
+                recent_local_tx_echoes,
+                (project_dir.clone(), tx.base_revision, tx.revision),
+            );
+            let command_registry = c
+                .list_commands(Some(&project_dir), Some(&paths.config_dir))
                 .await
-            {
-                Ok(resp) => {
-                    let tx = TxResult {
-                        project_dir: resp.project_dir.clone(),
-                        base_revision: resp.base_revision,
-                        revision: resp.revision,
-                        diff: resp.diff,
-                    };
-                    let synced_mirror =
-                        match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
-                            Ok(fresh) => fresh,
-                            Err(baseline_err) => {
-                                return bridge_action_error(
-                                    conn,
-                                    ws_stream,
-                                    BridgeActionErrorKind::MediaJob,
-                                    baseline_err,
-                                );
-                            }
-                        };
-                    record_local_tx_echo(
-                        recent_local_tx_echoes,
-                        (project_dir.clone(), tx.base_revision, tx.revision),
-                    );
-                    let command_registry = c
-                        .list_commands(Some(&project_dir), Some(&paths.config_dir))
-                        .await
-                        .ok();
-                    (
-                        BridgeEvent::AudioSynthCompleted {
-                            mirror: synced_mirror,
-                            ws_live: ws_stream.is_some(),
-                            command_registry,
-                            result: resp.result,
-                        },
-                        None,
-                    )
-                }
-                Err(err) => {
-                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
-                }
-            }
+                .ok();
+            (
+                BridgeEvent::AudioSynthCompleted {
+                    mirror: synced_mirror,
+                    ws_live: ws_stream.is_some(),
+                    command_registry,
+                    result: resp.result,
+                },
+                None,
+            )
         }
+        Err(err) => bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err),
     }
 }
 
@@ -8462,5 +8584,58 @@ mod tests {
         .await
         .expect_err("transport error must propagate");
         assert!(matches!(transport_err, DaemonError::Transport { .. }));
+    }
+
+    #[tokio::test]
+    async fn audio_synth_client_validation_error_preserves_daemon_connection() {
+        let conn = DaemonConnection::from_discovery(DiscoveryRecord {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            pid: 1,
+            port: 1,
+            token: "a".repeat(64),
+        });
+        let invalid_req = AudioSynthRequest {
+            text: None,
+            copy_doc_path: None,
+            language: "en".to_string(),
+            tool_id: None,
+            voice_id: None,
+            speed: None,
+            deliverable_id: None,
+            track_id: None,
+            timeline_start_ticks: None,
+        };
+        let err = conn
+            .audio_synth(Path::new("/tmp/zonda-proj"), &invalid_req, None)
+            .await
+            .expect_err("invalid AudioSynthRequest must fail client-side");
+        assert!(
+            matches!(err, DaemonError::MirrorApply { .. }),
+            "client-side validation must return MirrorApply (not Transport), got {err:?}"
+        );
+
+        let mut conn_slot = Some(conn);
+        let mut ws_slot = None;
+        let (ev, transport_lost) = bridge_action_error(
+            &mut conn_slot,
+            &mut ws_slot,
+            BridgeActionErrorKind::MediaJob,
+            err,
+        );
+        assert!(matches!(
+            ev,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::MediaJob,
+                ..
+            }
+        ));
+        assert!(
+            transport_lost.is_none(),
+            "client-side validation error must not signal transport loss"
+        );
+        assert!(
+            conn_slot.is_some(),
+            "client-side validation error must not tear down healthy DaemonConnection"
+        );
     }
 }

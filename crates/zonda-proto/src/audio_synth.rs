@@ -222,6 +222,12 @@ fn validate_voice_id(voice_id: &str) -> Result<(), ProtoError> {
             reason: "voice_id cannot contain path separators or traversal segments",
         });
     }
+    if voice_id.contains("${") {
+        return Err(ProtoError::InvalidField {
+            field: "audio_synth.voice_id",
+            reason: "voice_id cannot contain secret or environment variable template references",
+        });
+    }
     Ok(())
 }
 

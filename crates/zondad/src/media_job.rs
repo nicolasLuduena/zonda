@@ -681,7 +681,7 @@ async fn run_media_job_worker(
                     reason: sanitized.clone(),
                 });
                 if let Some(c) = audio_synth {
-                    let _ = c.tx.send(Err(DaemonError::Transport { reason: sanitized }));
+                    let _ = c.tx.send(Err(sanitize_audio_synth_error(err, sanitized)));
                 }
             }
             return;
@@ -1075,12 +1075,25 @@ async fn execute_http_async_job(
         }
     };
 
+    let submit_url = if cfg.submit.url.contains("{voice_id}") {
+        let raw_voice = params
+            .get("voice_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        validate_remote_job_id(raw_voice)?;
+        let expanded = cfg.submit.url.replace("{voice_id}", raw_voice);
+        validate_http_endpoint_url(&expanded, http_policy)?;
+        expanded
+    } else {
+        cfg.submit.url.clone()
+    };
+
     if ctx.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
     let submit_bytes = match send_bounded_http_request(
-        &cfg.submit.url,
+        &submit_url,
         HttpUrlMode::ManifestEndpoint,
         cfg.submit.method,
         &submit_headers,
@@ -1259,41 +1272,23 @@ async fn execute_http_async_job(
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
-async fn import_and_commit_generated_artifact(
-    ctx: &MediaJobRunContext,
-    tool: &MediaToolManifest,
-    backend_kind: MediaToolBackendKind,
-    params: &BTreeMap<String, Value>,
-    redactions: &[String],
+async fn import_generated_media_with_rollback(
+    canonical_dir: &Path,
     temp_artifact_path: &Path,
-) -> Result<(String, String), DaemonError> {
-    let raw_dir = ctx.canonical_dir.to_string_lossy();
-    let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
-    let mut session = session_lock.lock().await;
-    ctx.state
-        .reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
-    let ext = temp_artifact_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("bin");
-    let asset_file_name = format!("{asset_id}.{ext}");
-
-    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
-    let dir_for_import = canonical_dir.clone();
+    asset_id: String,
+    asset_file_name: String,
+) -> Result<(SmartMedia, Option<PathBuf>), DaemonError> {
+    let existing_assets_before = snapshot_existing_asset_files(canonical_dir);
+    let dir_for_import = canonical_dir.to_path_buf();
     let src_for_import = temp_artifact_path.to_path_buf();
-    let id_for_import = asset_id.clone();
-    let file_name_for_import = asset_file_name.clone();
 
     let imported: SmartMedia = tokio::task::spawn_blocking(move || {
         smart_media_import(
             &dir_for_import,
             &src_for_import,
-            &id_for_import,
+            &asset_id,
             ImportOptions {
-                asset_file_name: Some(file_name_for_import),
+                asset_file_name: Some(asset_file_name),
                 is_ai_generated: true,
             },
         )
@@ -1316,40 +1311,87 @@ async fn import_and_commit_generated_artifact(
         MediaStorage::PathReference => None,
     };
 
+    Ok((imported, newly_created_asset))
+}
+
+fn build_provenance_ext_command(
+    project: &zonda_doc::Project,
+    imported: &SmartMedia,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    sanitized_params: BTreeMap<String, Value>,
+) -> Result<ProtoCommand, DaemonError> {
+    let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
+        schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+        entries: BTreeMap::new(),
+    });
+    let entry = MediaProvenanceEntry {
+        asset_id: imported.id.clone(),
+        relative_path: imported.asset_path.clone(),
+        tool_id: tool.id.clone(),
+        tool_kind: tool.kind,
+        backend_kind,
+        created_at: now_rfc3339(),
+        sanitized_params,
+        asset_sha256: imported.sha256.clone(),
+    };
+    entry.validate()?;
+    provenance.entries.insert(imported.id.clone(), entry);
+    provenance.validate()?;
+    let prov_value = serde_json::to_value(&provenance)
+        .map_err(|source| DaemonError::MalformedJson { source })?;
+    Ok(ProtoCommand::SetProjectExt {
+        namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+        value: Some(prov_value),
+    })
+}
+
+async fn import_and_commit_generated_artifact(
+    ctx: &MediaJobRunContext,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    params: &BTreeMap<String, Value>,
+    redactions: &[String],
+    temp_artifact_path: &Path,
+) -> Result<(String, String), DaemonError> {
+    let raw_dir = ctx.canonical_dir.to_string_lossy();
+    let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
+    let mut session = session_lock.lock().await;
+    ctx.state
+        .reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
+    let ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin");
+    let asset_file_name = format!("{asset_id}.{ext}");
+
+    let (imported, newly_created_asset) = import_generated_media_with_rollback(
+        &canonical_dir,
+        temp_artifact_path,
+        asset_id,
+        asset_file_name,
+    )
+    .await?;
+
     let build_tx = || -> Result<Transaction, DaemonError> {
-        let mut provenance = read_media_provenance_ext(session.engine.project())?
-            .unwrap_or(MediaProvenanceExt {
-                schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
-                entries: BTreeMap::new(),
-            });
-
         let sanitized_params = sanitize_provenance_params(params, redactions);
-        let entry = MediaProvenanceEntry {
-            asset_id: imported.id.clone(),
-            relative_path: imported.asset_path.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: tool.kind,
+        let prov_cmd = build_provenance_ext_command(
+            session.engine.project(),
+            &imported,
+            tool,
             backend_kind,
-            created_at: now_rfc3339(),
             sanitized_params,
-            asset_sha256: imported.sha256.clone(),
-        };
-        entry.validate()?;
-        provenance.entries.insert(imported.id.clone(), entry);
-        provenance.validate()?;
-        let prov_value = serde_json::to_value(&provenance)
-            .map_err(|source| DaemonError::MalformedJson { source })?;
-
+        )?;
         Transaction::new(
             format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
             vec![
                 ProtoCommand::AddSmartMedia {
                     media: imported.clone(),
                 },
-                ProtoCommand::SetProjectExt {
-                    namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                    value: Some(prov_value),
-                },
+                prov_cmd,
             ],
         )
         .map_err(DaemonError::Proto)
@@ -1389,6 +1431,12 @@ fn clean_f32_json_value(value: f32) -> Value {
 fn sanitize_audio_synth_error(err: DaemonError, sanitized: String) -> DaemonError {
     match err {
         DaemonError::InvalidMediaToolRequest { .. }
+        | DaemonError::InvalidSecretRequest { .. }
+        | DaemonError::MissingSecretReference { .. }
+        | DaemonError::MediaToolTimeout { .. }
+        | DaemonError::MediaToolOutputTooLarge { .. }
+        | DaemonError::PayloadTooLarge { .. }
+        | DaemonError::TooManyActiveMediaJobs { .. }
         | DaemonError::Doc(_)
         | DaemonError::Proto(_)
         | DaemonError::Engine(_)
@@ -1499,10 +1547,53 @@ pub(crate) async fn run_audio_synth_for_state(
 ) -> Result<AudioSynthResponse, DaemonError> {
     request.validate()?;
 
+    // Open/resolve canonical project directory and read any referenced Copy Doc with an explicit
+    // `MAX_AUDIO_SYNTH_TEXT_BYTES` pre-read ceiling on a blocking thread BEFORE acquiring
+    // `registry_lock` so large `docs/*.md` files cannot amplify memory or stall other requests.
+    let (canonical_dir, session_lock) = state.get_or_open_session(project_dir).await?;
+    let (resolved_text, source_copy_doc_path) = match (&request.text, &request.copy_doc_path) {
+        (Some(inline), None) => (inline.clone(), None),
+        (None, Some(rel_path)) => {
+            let normalized = zonda_doc::validate_copy_doc_path(rel_path)?;
+            let dir_for_read = canonical_dir.clone();
+            let norm_for_read = normalized.clone();
+            let content = tokio::task::spawn_blocking(move || -> Result<String, DaemonError> {
+                let resolved_path = zonda_doc::resolve_copy_doc_path(&dir_for_read, &norm_for_read)?;
+                let limits = zonda_doc::ParseLimits {
+                    max_bytes: MAX_AUDIO_SYNTH_TEXT_BYTES,
+                    max_depth: zonda_doc::DEFAULT_MAX_JSON_DEPTH,
+                };
+                let bytes = zonda_doc::read_bounded_file(&resolved_path, limits)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|source| DaemonError::InvalidUtf8 { source })?;
+                if text.trim().is_empty() {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc is empty and cannot be synthesized to voiceover audio",
+                    });
+                }
+                if text.contains('\0') {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc content cannot contain NUL bytes",
+                    });
+                }
+                Ok(text.to_string())
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("Copy Doc read task failed: {err}"),
+            })??;
+            (content, Some(normalized))
+        }
+        _ => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "exactly one of `text` or `copy_doc_path` is required",
+            });
+        }
+    };
+
     let completion_rx = {
         // Coordinate job registration with `delete_project_tool` under `registry_lock`.
         let _reg_guard = state.registry_lock.lock().await;
-        let (canonical_dir, session_lock) = state.get_or_open_session(project_dir).await?;
         let cfg_dir = match config_dir {
             Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
             None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
@@ -1538,35 +1629,6 @@ pub(crate) async fn run_audio_synth_for_state(
                     .ok_or(DaemonError::InvalidMediaToolRequest {
                         reason: "no `audio_synth` Media Tool plugin is configured",
                     })?
-            }
-        };
-
-        let (resolved_text, source_copy_doc_path) = match (&request.text, &request.copy_doc_path) {
-            (Some(inline), None) => (inline.clone(), None),
-            (None, Some(rel_path)) => {
-                let normalized = zonda_doc::validate_copy_doc_path(rel_path)?;
-                let content = zonda_doc::read_copy_doc(&canonical_dir, &normalized)?;
-                if content.trim().is_empty() {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "Copy Doc is empty and cannot be synthesized to voiceover audio",
-                    });
-                }
-                if content.contains('\0') {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "Copy Doc content cannot contain NUL bytes",
-                    });
-                }
-                if content.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
-                    return Err(DaemonError::InvalidMediaToolRequest {
-                        reason: "Copy Doc exceeds MAX_AUDIO_SYNTH_TEXT_BYTES",
-                    });
-                }
-                (content, Some(normalized))
-            }
-            _ => {
-                return Err(DaemonError::InvalidMediaToolRequest {
-                    reason: "exactly one of `text` or `copy_doc_path` is required",
-                });
             }
         };
 
@@ -1654,40 +1716,13 @@ async fn import_and_commit_audio_synth_artifact(
     let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
     let asset_file_name = format!("{asset_id}.{ext}");
 
-    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
-    let dir_for_import = canonical_dir.clone();
-    let src_for_import = temp_artifact_path.to_path_buf();
-    let id_for_import = asset_id.clone();
-    let file_name_for_import = asset_file_name.clone();
-
-    let mut imported: SmartMedia = tokio::task::spawn_blocking(move || {
-        smart_media_import(
-            &dir_for_import,
-            &src_for_import,
-            &id_for_import,
-            ImportOptions {
-                asset_file_name: Some(file_name_for_import),
-                is_ai_generated: true,
-            },
-        )
-    })
-    .await
-    .map_err(|err| DaemonError::Transport {
-        reason: format!("Smart Media import task failed: {err}"),
-    })?
-    .map_err(DaemonError::Media)?;
-
-    let newly_created_asset = match imported.storage {
-        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
-            let candidate = canonical_dir.join(&imported.asset_path);
-            let existed = existing_assets_before.contains(&candidate)
-                || fs::canonicalize(&candidate)
-                    .ok()
-                    .is_some_and(|canon| existing_assets_before.contains(&canon));
-            if existed { None } else { Some(candidate) }
-        }
-        MediaStorage::PathReference => None,
-    };
+    let (mut imported, newly_created_asset) = import_generated_media_with_rollback(
+        &canonical_dir,
+        temp_artifact_path,
+        asset_id,
+        asset_file_name,
+    )
+    .await?;
 
     if imported.kind != MediaKind::Audio {
         if let Some(created) = newly_created_asset.as_deref() {
@@ -1708,15 +1743,10 @@ async fn import_and_commit_audio_synth_artifact(
 
     let build_tx = || -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
         let project = session.engine.project();
-        let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
-            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
-            entries: BTreeMap::new(),
-        });
-
         let mut sanitized_params = BTreeMap::new();
         sanitized_params.insert(
             "language".to_string(),
-            Value::String(redact_secrets_in_text(&spec.request.language, redactions)),
+            sanitize_json_value(&Value::String(spec.request.language.clone()), redactions, 0),
         );
         sanitized_params.insert(
             "duration_ticks".to_string(),
@@ -1725,7 +1755,7 @@ async fn import_and_commit_audio_synth_artifact(
         if let Some(voice_id) = &spec.request.voice_id {
             sanitized_params.insert(
                 "voice_id".to_string(),
-                Value::String(redact_secrets_in_text(voice_id, redactions)),
+                sanitize_json_value(&Value::String(voice_id.clone()), redactions, 0),
             );
         }
         if let Some(speed) = spec.request.speed {
@@ -1738,30 +1768,19 @@ async fn import_and_commit_audio_synth_artifact(
             );
         }
 
-        let entry = MediaProvenanceEntry {
-            asset_id: imported.id.clone(),
-            relative_path: imported.asset_path.clone(),
-            tool_id: tool.id.clone(),
-            tool_kind: MediaToolKind::AudioSynth,
+        let prov_cmd = build_provenance_ext_command(
+            project,
+            &imported,
+            tool,
             backend_kind,
-            created_at: now_rfc3339(),
             sanitized_params,
-            asset_sha256: imported.sha256.clone(),
-        };
-        entry.validate()?;
-        provenance.entries.insert(imported.id.clone(), entry);
-        provenance.validate()?;
-        let prov_value = serde_json::to_value(&provenance)
-            .map_err(|source| DaemonError::MalformedJson { source })?;
+        )?;
 
         let mut commands = vec![
             ProtoCommand::AddSmartMedia {
                 media: imported.clone(),
             },
-            ProtoCommand::SetProjectExt {
-                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                value: Some(prov_value),
-            },
+            prov_cmd,
         ];
 
         let placement_meta = if let Some(deliv_id) = spec.request.deliverable_id.as_deref() {

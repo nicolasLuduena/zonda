@@ -313,19 +313,19 @@ pub fn build_copy_doc_audio_synth_request(
 ) -> Result<AudioSynthRequest, String> {
     let deliv_id = editor
         .active_deliverable_id()
-        .ok_or_else(|| "no active Deliverable selected for voiceover synthesis".to_string())?;
+        .ok_or_else(|| "copy-doc-err-no-active-doc".to_string())?;
     let copy_doc_id = editor
         .active_copy_doc_id()
-        .ok_or_else(|| "no active Copy Doc selected for voiceover synthesis".to_string())?;
+        .ok_or_else(|| "copy-doc-err-no-active-doc".to_string())?;
     let deliverable = project
         .deliverables
         .get(deliv_id)
-        .ok_or_else(|| format!("active Deliverable `{deliv_id}` not found"))?;
+        .ok_or_else(|| "copy-doc-err-deliverable-not-found".to_string())?;
     let doc = deliverable
         .copy_docs
         .iter()
         .find(|d| d.id == copy_doc_id)
-        .ok_or_else(|| format!("active Copy Doc `{copy_doc_id}` not found"))?;
+        .ok_or_else(|| "copy-doc-err-no-active-doc".to_string())?;
 
     let (text, copy_doc_path) = if editor.is_dirty() {
         (Some(editor.draft_content().to_string()), None)
@@ -340,6 +340,10 @@ pub fn build_copy_doc_audio_synth_request(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_language)
         .to_string();
+
+    if validate_bcp47_language_tag(&language).is_err() {
+        return Err("copy-doc-err-invalid-language".to_string());
+    }
 
     let is_timed = project
         .compositions
@@ -363,7 +367,8 @@ pub fn build_copy_doc_audio_synth_request(
         track_id,
         timeline_start_ticks,
     };
-    req.validate().map_err(|err| err.to_string())?;
+    req.validate()
+        .map_err(|_| "copy-doc-err-invalid-voiceover-request".to_string())?;
     Ok(req)
 }
 
@@ -1702,7 +1707,7 @@ pub(crate) fn view_copy_doc_editor_pane(
         let vo_label = catalog.lookup("copy-doc-generate-voiceover-btn");
         let vo_tooltip = catalog.lookup("copy-doc-generate-voiceover-tooltip");
         let vo_visible = vo_label.clone();
-        let can_synth = has_active_doc;
+        let can_synth = has_active_doc && !s.audio_synth_in_flight;
         let mut vo_btn = if can_synth {
             zonda_button_secondary(vo_label, &s.kit)
         } else {

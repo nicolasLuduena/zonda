@@ -368,6 +368,7 @@ pub(crate) struct ShellState {
     pending_select_copy_doc_id: Option<String>,
     pending_copy_notice: Option<PendingCopyNotice>,
     copy_doc_tx_in_flight: bool,
+    pub(crate) audio_synth_in_flight: bool,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
@@ -620,6 +621,7 @@ impl ShellState {
             pending_select_copy_doc_id: None,
             pending_copy_notice: None,
             copy_doc_tx_in_flight: false,
+            audio_synth_in_flight: false,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
@@ -910,6 +912,7 @@ impl ShellState {
                 self.pending_transcript_cut = None;
                 self.transcript_undo_pending = false;
                 self.copy_doc_tx_in_flight = false;
+                self.audio_synth_in_flight = false;
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -1000,6 +1003,7 @@ impl ShellState {
                 self.pending_select_copy_doc_id = None;
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
+                self.audio_synth_in_flight = false;
                 self.restore_in_flight = false;
                 self.force_sync_copy_doc_draft_from_input();
             }
@@ -1082,6 +1086,7 @@ impl ShellState {
                     self.pending_select_copy_doc_id = None;
                     self.pending_copy_notice = None;
                     self.copy_doc_tx_in_flight = false;
+                    self.audio_synth_in_flight = false;
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
@@ -1261,6 +1266,7 @@ impl ShellState {
                 }
                 self.transcript_undo_pending = false;
                 self.copy_doc_tx_in_flight = false;
+                self.audio_synth_in_flight = false;
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -1389,6 +1395,7 @@ impl ShellState {
                 self.time_travel.set_notice(Some(notice));
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
+                self.audio_synth_in_flight = false;
                 self.restore_in_flight = false;
                 force_copy_sync = true;
             }
@@ -1474,6 +1481,7 @@ impl ShellState {
                 command_registry,
                 result,
             } => {
+                self.audio_synth_in_flight = false;
                 let is_stale = self
                     .active_mirror
                     .as_ref()
@@ -1830,12 +1838,16 @@ impl ShellState {
                     self.restore_in_flight = false;
                 }
                 let was_copy_doc_tx_in_flight = self.copy_doc_tx_in_flight;
+                let was_audio_synth_in_flight = self.audio_synth_in_flight;
                 if matches!(
                     kind,
                     BridgeActionErrorKind::Transaction
                         | BridgeActionErrorKind::InstantiateCopyTemplate
                 ) {
                     self.copy_doc_tx_in_flight = false;
+                }
+                if kind == BridgeActionErrorKind::MediaJob {
+                    self.audio_synth_in_flight = false;
                 }
                 let localized_reason = if matches!(
                     kind,
@@ -1924,7 +1936,16 @@ impl ShellState {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
                 }
-                self.error_banner = Some(msg.clone());
+                if kind == BridgeActionErrorKind::MediaJob && was_audio_synth_in_flight {
+                    let vo_msg = self
+                        .catalog
+                        .lookup_args("audio-synth-failed-notice", &args);
+                    self.copy_doc_editor.set_status_notice(None);
+                    self.copy_doc_editor.set_error_message(Some(vo_msg.clone()));
+                    self.error_banner = Some(vo_msg);
+                } else {
+                    self.error_banner = Some(msg.clone());
+                }
                 self.time_travel.set_notice(None);
                 if matches!(
                     kind,
@@ -4159,6 +4180,9 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_generate_voiceover(&mut self) {
+        if self.audio_synth_in_flight {
+            return;
+        }
         self.force_sync_copy_doc_draft_from_input();
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
@@ -4181,13 +4205,16 @@ impl ShellState {
                 self.error_banner = None;
                 self.copy_doc_editor.set_error_message(None);
                 self.copy_doc_editor.set_status_notice(None);
+                self.audio_synth_in_flight = true;
                 self.bridge
                     .send_async(BridgeCommand::AudioSynth { request });
             }
-            Err(reason) => {
+            Err(err_key) => {
+                let localized_reason = self.localize_copy_doc_error(&err_key);
                 let mut args = FluentArgs::new();
-                args.set("reason", reason);
+                args.set("reason", localized_reason);
                 let msg = self.catalog.lookup_args("audio-synth-failed-notice", &args);
+                self.copy_doc_editor.set_status_notice(None);
                 self.copy_doc_editor.set_error_message(Some(msg.clone()));
                 self.error_banner = Some(msg);
             }
@@ -9926,5 +9953,51 @@ mod tests {
         state.open_providers_drawer();
         assert!(state.providers_drawer.is_open());
         assert!(!state.palette.is_open());
+    }
+
+    #[test]
+    fn audio_synth_in_flight_blocks_double_trigger_localizes_es_errors_and_routes_daemon_errors() {
+        let mirror = build_test_mirror(1, "Initial voiceover line", "Script", false);
+        let (mut state, mut rec) = build_test_shell("es", mirror);
+        let _ = rec.drain_commands();
+
+        // 1. Triggering Generate Voiceover sets in-flight flag and blocks immediate double-click.
+        state.trigger_generate_voiceover();
+        assert!(state.audio_synth_in_flight);
+        assert_eq!(rec.drain_commands().len(), 1);
+        state.trigger_generate_voiceover();
+        assert!(
+            rec.drain_commands().is_empty(),
+            "second trigger while audio_synth_in_flight must be ignored"
+        );
+
+        // 2. Daemon MediaJob ActionError clears in-flight and routes localized message into Copy Doc editor.
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "provider timeout".to_string(),
+        });
+        assert!(!state.audio_synth_in_flight);
+        let err = state
+            .copy_doc_editor
+            .error_message()
+            .expect("Copy Doc editor must receive voiceover error");
+        assert!(
+            err.contains("Error al generar la locución") && err.contains("provider timeout"),
+            "expected Spanish audio-synth-failed-notice, got: {err}"
+        );
+
+        // 3. Pre-validation error with no active Copy Doc stays 100% Spanish (zero hardcoded English).
+        state.copy_doc_editor.clear_for_project_switch();
+        state.trigger_generate_voiceover();
+        assert!(!state.audio_synth_in_flight);
+        let no_doc_err = state
+            .copy_doc_editor
+            .error_message()
+            .expect("Copy Doc editor error when no doc active");
+        assert!(
+            no_doc_err.contains("Error al generar la locución")
+                && !no_doc_err.contains("no active"),
+            "Spanish locale must never leak English error copy, got: {no_doc_err}"
+        );
     }
 }
