@@ -30,7 +30,7 @@ use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
     CompositionKind, Deliverable, DocError, INTERNALS_DIR_NAME, Layer, LayerKind,
     MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, PROJECT_FILE_NAME, Page, Project, SmartMedia,
-    Transform2D, resolve_smart_media_path, validate_identifier, validate_json_depth,
+    Transform2D, resolve_smart_media_path, sha256_bytes, validate_identifier, validate_json_depth,
     validate_label, validate_no_traversal,
 };
 use zonda_media::{ImportOptions, smart_media_import};
@@ -1385,13 +1385,20 @@ pub(crate) fn resolve_image_gen_placement<'a>(
     Ok((deliverable, page))
 }
 
+struct ValidatedImageGenRaster {
+    width: u32,
+    height: u32,
+    ext: &'static str,
+    sha256: String,
+}
+
 /// Validates that an `image_gen` output file is a regular non-symlink file within byte limits
 /// and fully decodes as a PNG, JPEG, or WebP raster image within `1..=MAX_CANVAS_DIMENSION` and
-/// bounded decoder memory limits. Returns `(width, height, canonical_raster_ext)`.
+/// bounded decoder memory limits. Returns verified dimensions, canonical extension, and SHA-256.
 fn validate_image_gen_raster_file(
     path: &Path,
     max_artifact_bytes: usize,
-) -> Result<(u32, u32, &'static str), DaemonError> {
+) -> Result<ValidatedImageGenRaster, DaemonError> {
     validate_no_traversal(path)?;
     let sym_meta = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
         path: path.to_path_buf(),
@@ -1445,8 +1452,16 @@ fn validate_image_gen_raster_file(
         });
     }
 
-    validate_raster_image_bytes(&bytes).map_err(|_| DaemonError::InvalidMediaToolRequest {
-        reason: "image_gen output is not a valid decodable raster image (PNG, JPG, or WebP) within dimension and memory limits",
+    let (width, height, ext) =
+        validate_raster_image_bytes(&bytes).map_err(|_| DaemonError::InvalidMediaToolRequest {
+            reason: "image_gen output is not a valid decodable raster image (PNG, JPG, or WebP) within dimension and memory limits",
+        })?;
+    let sha256 = sha256_bytes(&bytes);
+    Ok(ValidatedImageGenRaster {
+        width,
+        height,
+        ext,
+        sha256,
     })
 }
 
@@ -1480,17 +1495,17 @@ async fn import_and_commit_generated_artifact(
     let placement = spec.placement.as_ref();
     let turn_context = spec.turn_context.as_ref();
 
-    let validated_raster_ext = match tool.kind {
+    let validated_raster = match tool.kind {
         MediaToolKind::ImageGen => {
             let path_for_check = temp_artifact_path.to_path_buf();
-            let (_w, _h, ext) = tokio::task::spawn_blocking(move || {
+            let validated = tokio::task::spawn_blocking(move || {
                 validate_image_gen_raster_file(&path_for_check, max_artifact_bytes)
             })
             .await
             .map_err(|err| DaemonError::Transport {
                 reason: format!("image_gen raster validation task failed: {err}"),
             })??;
-            Some(ext)
+            Some(validated)
         }
         MediaToolKind::Transcribe
         | MediaToolKind::MatteSegment
@@ -1506,7 +1521,7 @@ async fn import_and_commit_generated_artifact(
         .reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
-    let ext = validated_raster_ext.unwrap_or_else(|| {
+    let ext = validated_raster.as_ref().map(|v| v.ext).unwrap_or_else(|| {
         temp_artifact_path
             .extension()
             .and_then(|e| e.to_str())
@@ -1550,15 +1565,26 @@ async fn import_and_commit_generated_artifact(
         MediaStorage::PathReference => None,
     };
 
-    if tool.kind == MediaToolKind::ImageGen
-        && (imported.kind != MediaKind::Image || imported.storage != MediaStorage::CopiedAsset)
-    {
-        if let Some(created) = newly_created_asset.as_deref() {
-            rollback_imported_asset_file(&canonical_dir, created);
+    if let Some(validated) = &validated_raster {
+        if imported.kind != MediaKind::Image || imported.storage != MediaStorage::CopiedAsset {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "image_gen output must import as a copied image Smart Media asset",
+            });
         }
-        return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "image_gen output must import as a copied image Smart Media asset",
-        });
+        if imported.sha256 != validated.sha256
+            || imported.width != validated.width
+            || imported.height != validated.height
+        {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "image_gen output changed between validation and Smart Media import",
+            });
+        }
     }
 
     struct PlacedLayerMeta {
@@ -3785,26 +3811,28 @@ mod tests {
         let png_path = tmp.path().join("sample.png");
         let png_bytes = zonda_render::encode_png_bytes(&img).expect("encode png");
         fs::write(&png_path, &png_bytes).expect("write png");
-        let (pw, ph, pext) =
-            validate_image_gen_raster_file(&png_path, 64 * 1024).expect("valid png must pass");
-        assert_eq!((pw, ph, pext), (16, 12, "png"));
+        let pv = validate_image_gen_raster_file(&png_path, 64 * 1024).expect("valid png must pass");
+        assert_eq!((pv.width, pv.height, pv.ext), (16, 12, "png"));
+        assert_eq!(pv.sha256, sha256_bytes(&png_bytes));
 
         // 2. Real encoded JPEG passes full pixel decode.
         let jpg_path = tmp.path().join("sample.jpg");
         let jpg_bytes =
             zonda_render::encode_jpg_bytes(&img, zonda_render::DEFAULT_JPG_QUALITY).expect("jpg");
         fs::write(&jpg_path, &jpg_bytes).expect("write jpg");
-        let (jw, jh, jext) =
+        let jv =
             validate_image_gen_raster_file(&jpg_path, 64 * 1024).expect("valid jpeg must pass");
-        assert_eq!((jw, jh, jext), (16, 12, "jpg"));
+        assert_eq!((jv.width, jv.height, jv.ext), (16, 12, "jpg"));
+        assert_eq!(jv.sha256, sha256_bytes(&jpg_bytes));
 
         // 3. Real encoded WebP passes full pixel decode.
         let webp_path = tmp.path().join("sample.webp");
         let webp_bytes = zonda_render::encode_webp_bytes(&img).expect("encode webp");
         fs::write(&webp_path, &webp_bytes).expect("write webp");
-        let (ww, wh, wext) =
+        let wv =
             validate_image_gen_raster_file(&webp_path, 64 * 1024).expect("valid webp must pass");
-        assert_eq!((ww, wh, wext), (16, 12, "webp"));
+        assert_eq!((wv.width, wv.height, wv.ext), (16, 12, "webp"));
+        assert_eq!(wv.sha256, sha256_bytes(&webp_bytes));
 
         // 4. Header-only scanless JPEG, bitstream-less WebP, and corrupt-IDAT PNG are REJECTED.
         let scanless_jpg_path = tmp.path().join("scanless.jpg");

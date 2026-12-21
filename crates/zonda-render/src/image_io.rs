@@ -196,6 +196,8 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
 
 /// Maximum uncompressed RGBA8 byte allocation permitted when decoding an image (256 MiB / 64M pixels).
 const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of RIFF chunks inspected in a static WebP container.
+const MAX_WEBP_RIFF_CHUNKS: usize = 64;
 
 fn validate_decoded_rgba_dimensions(width: u32, height: u32) -> Result<(), RenderError> {
     if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
@@ -206,6 +208,258 @@ fn validate_decoded_rgba_dimensions(width: u32, height: u32) -> Result<(), Rende
         .saturating_mul(4);
     if rgba_bytes > MAX_IMAGE_DECODE_ALLOC_BYTES {
         return Err(RenderError::InvalidDimensions { width, height });
+    }
+    Ok(())
+}
+
+/// Strictly validates a static WebP RIFF container before invoking `image-webp`'s decoder.
+///
+/// Rejects animated WebP containers (`VP8X` animation bit, `ANIM`, `ANMF`), missing/duplicate
+/// image bitstreams, malformed/truncated/trailing RIFF chunks, and bitstream dimensions that
+/// disagree with the container header or exceed [`MAX_IMAGE_DECODE_ALLOC_BYTES`] — preventing
+/// pre-decode OOM bombs and animated `ANMF`/`ALPH` decoder panics.
+fn validate_static_webp_container(
+    bytes: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+) -> Result<(), RenderError> {
+    let invalid = |msg: &str| RenderError::ImageDecode {
+        message: msg.to_string(),
+    };
+
+    validate_decoded_rgba_dimensions(expected_w, expected_h)?;
+
+    if bytes.len() < 12
+        || bytes.get(0..4) != Some(b"RIFF")
+        || bytes.get(8..12) != Some(b"WEBP")
+    {
+        return Err(invalid("invalid WebP RIFF header"));
+    }
+
+    let riff_size_slice = bytes
+        .get(4..8)
+        .ok_or_else(|| invalid("truncated WebP RIFF size"))?;
+    let riff_size_arr: [u8; 4] = riff_size_slice
+        .try_into()
+        .map_err(|_| invalid("invalid WebP RIFF size"))?;
+    let riff_size = u32::from_le_bytes(riff_size_arr);
+    if riff_size < 4 {
+        return Err(invalid("WebP RIFF payload too small"));
+    }
+    let riff_size_usize =
+        usize::try_from(riff_size).map_err(|_| invalid("WebP RIFF size overflow"))?;
+    let riff_end = 8usize
+        .checked_add(riff_size_usize)
+        .ok_or_else(|| invalid("WebP RIFF end overflow"))?;
+    if riff_end > bytes.len() {
+        return Err(invalid("truncated WebP RIFF payload"));
+    }
+
+    let mut offset = 12usize;
+    let mut chunk_count = 0usize;
+    let mut seen_vp8x = false;
+    let mut vp8x_has_alpha = false;
+    let mut seen_alph = false;
+    let mut image_chunk_count = 0usize;
+    let mut image_is_lossless = false;
+
+    while offset < riff_end {
+        chunk_count = chunk_count.saturating_add(1);
+        if chunk_count > MAX_WEBP_RIFF_CHUNKS {
+            return Err(invalid("WebP container exceeds maximum allowed RIFF chunk count"));
+        }
+
+        let header_end = offset
+            .checked_add(8)
+            .ok_or_else(|| invalid("WebP chunk header overflow"))?;
+        if header_end > riff_end {
+            return Err(invalid("truncated WebP chunk header"));
+        }
+        let fourcc = bytes
+            .get(offset..offset + 4)
+            .ok_or_else(|| invalid("truncated WebP chunk FourCC"))?;
+        let len_slice = bytes
+            .get(offset + 4..header_end)
+            .ok_or_else(|| invalid("truncated WebP chunk length"))?;
+        let len_arr: [u8; 4] = len_slice
+            .try_into()
+            .map_err(|_| invalid("invalid WebP chunk length"))?;
+        let chunk_len = usize::try_from(u32::from_le_bytes(len_arr))
+            .map_err(|_| invalid("WebP chunk length overflow"))?;
+
+        let payload_end = header_end
+            .checked_add(chunk_len)
+            .ok_or_else(|| invalid("WebP chunk payload overflow"))?;
+        if payload_end > riff_end {
+            return Err(invalid("truncated WebP chunk payload"));
+        }
+        let payload = bytes
+            .get(header_end..payload_end)
+            .ok_or_else(|| invalid("truncated WebP chunk payload slice"))?;
+
+        let padded_len = chunk_len
+            .checked_add(chunk_len & 1)
+            .ok_or_else(|| invalid("WebP chunk padding overflow"))?;
+        let next_offset = header_end
+            .checked_add(padded_len)
+            .ok_or_else(|| invalid("WebP next chunk offset overflow"))?;
+        if next_offset > bytes.len() {
+            return Err(invalid("truncated WebP chunk padding byte"));
+        }
+
+        match fourcc {
+            b"ANIM" | b"ANMF" => {
+                return Err(invalid("animated WebP images are not supported"));
+            }
+            b"VP8X" => {
+                if seen_vp8x || chunk_count != 1 || image_chunk_count > 0 || seen_alph {
+                    return Err(invalid("duplicate or misplaced WebP VP8X chunk"));
+                }
+                if payload.len() != 10 {
+                    return Err(invalid("invalid WebP VP8X chunk length"));
+                }
+                let flags = *payload
+                    .first()
+                    .ok_or_else(|| invalid("truncated WebP VP8X flags"))?;
+                if (flags & 0x02) != 0 {
+                    return Err(invalid("animated WebP images are not supported"));
+                }
+                vp8x_has_alpha = (flags & 0x10) != 0;
+
+                let dims = payload
+                    .get(4..10)
+                    .ok_or_else(|| invalid("truncated WebP VP8X dimensions"))?;
+                let d0 = u32::from(*dims.first().ok_or_else(|| invalid("VP8X dim"))?);
+                let d1 = u32::from(*dims.get(1).ok_or_else(|| invalid("VP8X dim"))?);
+                let d2 = u32::from(*dims.get(2).ok_or_else(|| invalid("VP8X dim"))?);
+                let d3 = u32::from(*dims.get(3).ok_or_else(|| invalid("VP8X dim"))?);
+                let d4 = u32::from(*dims.get(4).ok_or_else(|| invalid("VP8X dim"))?);
+                let d5 = u32::from(*dims.get(5).ok_or_else(|| invalid("VP8X dim"))?);
+                let canvas_w = (d0 | (d1 << 8) | (d2 << 16))
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("WebP VP8X width overflow"))?;
+                let canvas_h = (d3 | (d4 << 8) | (d5 << 16))
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("WebP VP8X height overflow"))?;
+                validate_decoded_rgba_dimensions(canvas_w, canvas_h)?;
+                if canvas_w != expected_w || canvas_h != expected_h {
+                    return Err(RenderError::InvalidDimensions {
+                        width: canvas_w,
+                        height: canvas_h,
+                    });
+                }
+                seen_vp8x = true;
+            }
+            b"ALPH" => {
+                if !seen_vp8x || !vp8x_has_alpha || seen_alph || image_chunk_count > 0 {
+                    return Err(invalid("misplaced or unexpected WebP ALPH chunk"));
+                }
+                let header = *payload
+                    .first()
+                    .ok_or_else(|| invalid("empty WebP ALPH chunk"))?;
+                let compression = header & 0x03;
+                match compression {
+                    0 => {
+                        let expected_alpha_bytes = u64::from(expected_w)
+                            .saturating_mul(u64::from(expected_h))
+                            .saturating_add(1);
+                        if (payload.len() as u64) != expected_alpha_bytes {
+                            return Err(invalid("WebP uncompressed ALPH payload length mismatch"));
+                        }
+                    }
+                    1 => {
+                        if payload.len() < 2 {
+                            return Err(invalid("truncated WebP lossless ALPH payload"));
+                        }
+                    }
+                    _ => {
+                        return Err(invalid("unsupported WebP ALPH compression method"));
+                    }
+                }
+                seen_alph = true;
+            }
+            b"VP8 " => {
+                image_chunk_count = image_chunk_count.saturating_add(1);
+                if image_chunk_count > 1 {
+                    return Err(invalid("multiple image chunks in static WebP container"));
+                }
+                if payload.len() < 10 {
+                    return Err(invalid("truncated WebP VP8 bitstream header"));
+                }
+                let frame_tag_0 = *payload
+                    .first()
+                    .ok_or_else(|| invalid("truncated VP8 frame tag"))?;
+                if (frame_tag_0 & 0x01) != 0 {
+                    return Err(invalid("WebP VP8 frame is not a keyframe"));
+                }
+                if payload.get(3..6) != Some(&[0x9D, 0x01, 0x2A]) {
+                    return Err(invalid("invalid WebP VP8 keyframe start code"));
+                }
+                let w_bytes: [u8; 2] = payload
+                    .get(6..8)
+                    .ok_or_else(|| invalid("truncated VP8 width"))?
+                    .try_into()
+                    .map_err(|_| invalid("invalid VP8 width"))?;
+                let h_bytes: [u8; 2] = payload
+                    .get(8..10)
+                    .ok_or_else(|| invalid("truncated VP8 height"))?
+                    .try_into()
+                    .map_err(|_| invalid("invalid VP8 height"))?;
+                let vp8_w = u32::from(u16::from_le_bytes(w_bytes) & 0x3FFF);
+                let vp8_h = u32::from(u16::from_le_bytes(h_bytes) & 0x3FFF);
+                validate_decoded_rgba_dimensions(vp8_w, vp8_h)?;
+                if vp8_w != expected_w || vp8_h != expected_h {
+                    return Err(RenderError::InvalidDimensions {
+                        width: vp8_w,
+                        height: vp8_h,
+                    });
+                }
+            }
+            b"VP8L" => {
+                image_chunk_count = image_chunk_count.saturating_add(1);
+                if image_chunk_count > 1 {
+                    return Err(invalid("multiple image chunks in static WebP container"));
+                }
+                if seen_alph {
+                    return Err(invalid("WebP ALPH chunk is invalid with VP8L bitstream"));
+                }
+                if payload.len() < 5 {
+                    return Err(invalid("truncated WebP VP8L bitstream header"));
+                }
+                if payload.first().copied() != Some(0x2F) {
+                    return Err(invalid("invalid WebP VP8L signature byte"));
+                }
+                let bits_arr: [u8; 4] = payload
+                    .get(1..5)
+                    .ok_or_else(|| invalid("truncated VP8L dimensions"))?
+                    .try_into()
+                    .map_err(|_| invalid("invalid VP8L dimensions"))?;
+                let bits = u32::from_le_bytes(bits_arr);
+                let vp8l_w = (bits & 0x3FFF) + 1;
+                let vp8l_h = ((bits >> 14) & 0x3FFF) + 1;
+                validate_decoded_rgba_dimensions(vp8l_w, vp8l_h)?;
+                if vp8l_w != expected_w || vp8l_h != expected_h {
+                    return Err(RenderError::InvalidDimensions {
+                        width: vp8l_w,
+                        height: vp8l_h,
+                    });
+                }
+                image_is_lossless = true;
+            }
+            _ => {}
+        }
+
+        offset = next_offset;
+    }
+
+    if offset != bytes.len() {
+        return Err(invalid("WebP container has trailing bytes past RIFF size"));
+    }
+    if image_chunk_count != 1 {
+        return Err(invalid("WebP container missing static image bitstream chunk"));
+    }
+    if seen_alph && image_is_lossless {
+        return Err(invalid("WebP ALPH chunk is invalid with VP8L bitstream"));
     }
     Ok(())
 }
@@ -244,7 +498,8 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
     }
 
     let header_reader = bounded_image_reader(bytes)?;
-    let canonical_ext = match header_reader.format() {
+    let format = header_reader.format();
+    let canonical_ext = match format {
         Some(ImageFormat::Png) => "png",
         Some(ImageFormat::Jpeg) => "jpg",
         Some(ImageFormat::WebP) => "webp",
@@ -260,6 +515,9 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
             message: err.to_string(),
         })?;
     validate_decoded_rgba_dimensions(hdr_w, hdr_h)?;
+    if format == Some(ImageFormat::WebP) {
+        validate_static_webp_container(bytes, hdr_w, hdr_h)?;
+    }
 
     let reader = bounded_image_reader(bytes)?;
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
@@ -314,12 +572,17 @@ pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, 
 }
 
 fn decode_image_bytes_bounded(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
-    let (hdr_w, hdr_h) = bounded_image_reader(bytes)?
+    let header_reader = bounded_image_reader(bytes)?;
+    let format = header_reader.format();
+    let (hdr_w, hdr_h) = header_reader
         .into_dimensions()
         .map_err(|err| RenderError::ImageDecode {
             message: err.to_string(),
         })?;
     validate_decoded_rgba_dimensions(hdr_w, hdr_h)?;
+    if format == Some(ImageFormat::WebP) {
+        validate_static_webp_container(bytes, hdr_w, hdr_h)?;
+    }
 
     let reader = bounded_image_reader(bytes)?;
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
@@ -551,5 +814,149 @@ mod tests {
             ),
             "decode_image_bytes must reject 16384x16384 grayscale PNG before pixel decode"
         );
+    }
+
+    #[test]
+    fn webp_pre_decode_validator_blocks_vp8x_oom_bomb_animated_anmf_panic_and_malformed_chunks() {
+        fn build_riff_webp(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(b"WEBP");
+            for (fourcc, payload) in chunks {
+                body.extend_from_slice(*fourcc);
+                body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                body.extend_from_slice(payload);
+                if (payload.len() & 1) == 1 {
+                    body.push(0);
+                }
+            }
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+
+        fn vp8x_payload(flags: u8, width: u32, height: u32) -> [u8; 10] {
+            let wm1 = width - 1;
+            let hm1 = height - 1;
+            [
+                flags,
+                0,
+                0,
+                0,
+                (wm1 & 0xFF) as u8,
+                ((wm1 >> 8) & 0xFF) as u8,
+                ((wm1 >> 16) & 0xFF) as u8,
+                (hm1 & 0xFF) as u8,
+                ((hm1 >> 8) & 0xFF) as u8,
+                ((hm1 >> 16) & 0xFF) as u8,
+            ]
+        }
+
+        fn vp8_keyframe_header(width: u16, height: u16) -> [u8; 10] {
+            let w_le = (width & 0x3FFF).to_le_bytes();
+            let h_le = (height & 0x3FFF).to_le_bytes();
+            [0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, w_le[0], w_le[1], h_le[0], h_le[1]]
+        }
+
+        // 1. Valid static WebP (lossless VP8L from encoder) passes both paths cleanly.
+        let valid_img = RgbaImageBuffer::new(
+            4,
+            4,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 0, 255, 255,
+                0, 255, 255, 255, 128, 128, 128, 255, 0, 0, 0, 255, 10, 20, 30, 255, 40, 50, 60,
+                255, 70, 80, 90, 255, 100, 110, 120, 255, 130, 140, 150, 255, 160, 170, 180, 255,
+                190, 200, 210, 255, 220, 230, 240, 255,
+            ],
+        )
+        .expect("valid 4x4");
+        let valid_webp = encode_webp_bytes(&valid_img).expect("encode webp");
+        assert_eq!(
+            validate_raster_image_bytes(&valid_webp).expect("valid static webp must pass"),
+            (4, 4, "webp")
+        );
+        assert_eq!(
+            decode_image_bytes(&valid_webp).expect("decode valid static webp"),
+            valid_img
+        );
+
+        // 2. Static VP8X (1x1) + VP8 keyframe (16383x16383) OOM bomb MUST fail pre-decode without
+        //    allocating 384 MiB inside `image-webp`.
+        let oom_bomb = build_riff_webp(&[
+            (b"VP8X", &vp8x_payload(0x00, 1, 1)),
+            (b"VP8 ", &vp8_keyframe_header(16383, 16383)),
+        ]);
+        assert!(
+            matches!(
+                validate_raster_image_bytes(&oom_bomb),
+                Err(RenderError::InvalidDimensions {
+                    width: 16383,
+                    height: 16383
+                })
+            ),
+            "VP8X 1x1 + VP8 16383x16383 OOM bomb must be rejected pre-decode"
+        );
+        assert!(
+            matches!(
+                decode_image_bytes(&oom_bomb),
+                Err(RenderError::InvalidDimensions {
+                    width: 16383,
+                    height: 16383
+                })
+            ),
+            "decode_image_bytes must reject VP8X 1x1 + VP8 16383x16383 OOM bomb pre-decode"
+        );
+
+        // 3. Animated WebP (VP8X 1x1 + ANIM + ANMF 1x1 + ALPH 1x1 + VP8 2x2) MUST fail pre-decode
+        //    cleanly without panicking inside `image-webp`.
+        let mut anmf_payload = Vec::new();
+        anmf_payload.extend_from_slice(&[0u8; 16]); // 16-byte ANMF header (x=0,y=0,w=1,h=1,dur=0,flags=0)
+        anmf_payload.extend_from_slice(b"ALPH");
+        anmf_payload.extend_from_slice(&2u32.to_le_bytes());
+        anmf_payload.extend_from_slice(&[0x00, 0xFF]); // raw 1x1 alpha
+        let vp8_2x2 = vp8_keyframe_header(2, 2);
+        anmf_payload.extend_from_slice(b"VP8 ");
+        anmf_payload.extend_from_slice(&(vp8_2x2.len() as u32).to_le_bytes());
+        anmf_payload.extend_from_slice(&vp8_2x2);
+        let animated_panic_payload = build_riff_webp(&[
+            (b"VP8X", &vp8x_payload(0x12, 1, 1)), // Animation (0x02) + Alpha (0x10)
+            (b"ANIM", &[0, 0, 0, 0, 0, 0]),
+            (b"ANMF", &anmf_payload),
+        ]);
+        assert!(
+            validate_raster_image_bytes(&animated_panic_payload).is_err(),
+            "animated WebP ANMF/ALPH payload must be rejected cleanly without panicking"
+        );
+        assert!(
+            decode_image_bytes(&animated_panic_payload).is_err(),
+            "decode_image_bytes must reject animated WebP ANMF/ALPH payload without panicking"
+        );
+
+        // 4. Truncated, odd-padded-overflow, trailing-garbage, and missing-bitstream RIFF payloads
+        //    must all return Err cleanly without panicking.
+        let truncated_chunk = [
+            b'R', b'I', b'F', b'F', 20, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b' ',
+            0xFF, 0xFF, 0xFF, 0x7F,
+        ];
+        assert!(validate_raster_image_bytes(&truncated_chunk).is_err());
+        assert!(decode_image_bytes(&truncated_chunk).is_err());
+
+        let header_only_vp8x = build_riff_webp(&[(b"VP8X", &vp8x_payload(0x00, 4, 4))]);
+        assert!(validate_raster_image_bytes(&header_only_vp8x).is_err());
+        assert!(decode_image_bytes(&header_only_vp8x).is_err());
+
+        let mut trailing_garbage = valid_webp.clone();
+        trailing_garbage.extend_from_slice(b"JUNK\x04\x00\x00\x00ABCD");
+        assert!(validate_raster_image_bytes(&trailing_garbage).is_err());
+        assert!(decode_image_bytes(&trailing_garbage).is_err());
+
+        let alph_with_vp8l = build_riff_webp(&[
+            (b"VP8X", &vp8x_payload(0x10, 1, 1)),
+            (b"ALPH", &[0x00, 0xFF]),
+            (b"VP8L", &[0x2F, 0x00, 0x00, 0x00, 0x00]),
+        ]);
+        assert!(validate_raster_image_bytes(&alph_with_vp8l).is_err());
+        assert!(decode_image_bytes(&alph_with_vp8l).is_err());
     }
 }
