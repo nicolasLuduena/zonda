@@ -783,14 +783,14 @@ fn adversarial_invalid_transforms_nonfinite_measurements_and_bounded_truncation(
         MAX_LAYOUT_DIAGNOSTICS
     );
 
-    // 5. ADR-0001 firewall: `zonda-doc` Core must stay free of platform/marketing nouns and Parley.
+    // 5. Layer firewall: `zonda-doc` Core must stay free of platform/marketing nouns and Parley.
     let doc_cargo = fs::read_to_string(repo_root().join("crates").join("zonda-doc").join("Cargo.toml"))
         .expect("read zonda-doc Cargo.toml")
         .to_ascii_lowercase();
     for forbidden in ["parley", "wgpu", "zonda-render", "zonda-plugin", "rune"] {
         assert!(
             !doc_cargo.contains(forbidden),
-            "ADR-0001 violation: `{forbidden}` found in crates/zonda-doc/Cargo.toml"
+            "Layer firewall violation: `{forbidden}` found in crates/zonda-doc/Cargo.toml"
         );
     }
     let doc_src = repo_root().join("crates").join("zonda-doc").join("src");
@@ -809,7 +809,7 @@ fn adversarial_invalid_transforms_nonfinite_measurements_and_bounded_truncation(
             for forbidden in ["platform_preset", "title_safe", "action_safe", "parley", "wgpu"] {
                 assert!(
                     !lower.contains(forbidden),
-                    "ADR-0001 violation: `{forbidden}` leaked into {} (`{trimmed}`)",
+                    "Layer firewall violation: `{forbidden}` leaked into {} (`{trimmed}`)",
                     path.display()
                 );
             }
