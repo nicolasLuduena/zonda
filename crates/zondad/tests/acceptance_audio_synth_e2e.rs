@@ -9,8 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream as StdTcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -392,36 +390,27 @@ async fn send_raw_http(
 
 static NEXT_MCP_ID: AtomicU64 = AtomicU64::new(1);
 
-fn post_mcp_json(port: u16, token: &str, payload: &Value) -> (u16, Value) {
+async fn post_mcp_json(port: u16, token: &str, payload: &Value) -> (u16, Value) {
     let body = serde_json::to_string(payload).expect("serialize MCP payload");
-    let raw = format!(
-        "POST /v1/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let mut stream = StdTcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("read timeout");
-    stream.write_all(raw.as_bytes()).expect("write request");
-    stream.flush().expect("flush");
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
-    let (head, resp_body) = response
-        .split_once("\r\n\r\n")
-        .unwrap_or((response.as_str(), ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("expected HTTP status line, got:\n{response}"));
-    let parsed: Value = serde_json::from_str(resp_body).unwrap_or_else(|err| {
-        panic!("expected JSON MCP response (status {status}): {err}\nbody: {resp_body}")
+    let host = format!("127.0.0.1:{port}");
+    let (status, resp_body) = send_raw_http(
+        port,
+        Method::POST,
+        "/v1/mcp",
+        &host,
+        Some(token),
+        None,
+        &body,
+    )
+    .await;
+    let status_u16 = status.as_u16();
+    let parsed: Value = serde_json::from_str(&resp_body).unwrap_or_else(|err| {
+        panic!("expected JSON MCP response (status {status_u16}): {err}\nbody: {resp_body}")
     });
-    (status, parsed)
+    (status_u16, parsed)
 }
 
-fn mcp_ok(port: u16, token: &str, name: &str, arguments: Value) -> Value {
+async fn mcp_ok(port: u16, token: &str, name: &str, arguments: Value) -> Value {
     let id = NEXT_MCP_ID.fetch_add(1, Ordering::Relaxed);
     let (status, response) = post_mcp_json(
         port,
@@ -432,7 +421,8 @@ fn mcp_ok(port: u16, token: &str, name: &str, arguments: Value) -> Value {
             "method": "tools/call",
             "params": { "name": name, "arguments": arguments }
         }),
-    );
+    )
+    .await;
     assert_eq!(status, 200, "MCP call `{name}` HTTP status must be 200");
     assert!(
         response.get("error").is_none(),
@@ -1169,7 +1159,8 @@ async fn audio_synth_http_async_byok_mcp_direct_and_mock_acp_agent_e2e() {
         &token,
         MCP_TOOL_RELOAD_PLUGINS,
         json!({ "project_dir": project_str }),
-    );
+    )
+    .await;
     let mcp_raw = mcp_ok(
         port,
         &token,
@@ -1180,7 +1171,8 @@ async fn audio_synth_http_async_byok_mcp_direct_and_mock_acp_agent_e2e() {
             "language": "pt-BR",
             "tool_id": "mock.tts.http-b64"
         }),
-    );
+    )
+    .await;
     let mcp_result: AudioSynthResult =
         serde_json::from_value(mcp_raw).expect("MCP structuredContent must decode as AudioSynthResult");
     mcp_result.validate().expect("MCP AudioSynthResult validates");
@@ -1192,7 +1184,8 @@ async fn audio_synth_http_async_byok_mcp_direct_and_mock_acp_agent_e2e() {
         &token,
         MCP_TOOL_MEDIA_JOB_STATUS,
         json!({ "project_dir": project_str, "job_id": mcp_result.job_id }),
-    );
+    )
+    .await;
     assert_eq!(
         job_status["job"]["state"]["state"].as_str(),
         Some("succeeded")
