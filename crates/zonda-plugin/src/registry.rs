@@ -27,6 +27,7 @@ use crate::caption_style::{
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
 use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
+use crate::media_tool_general::HttpEndpointPolicy;
 use crate::shader_pack::{
     ApplyClipTransitionOptions, ApplyShaderFilterOptions, SHADER_PACK_MANIFEST_FILE_NAME,
     ShaderPackEntry, ShaderPackManifest, build_apply_clip_transition_commands,
@@ -195,7 +196,8 @@ impl PluginRegistry {
         Self::discover_with_limits(global_config_dir, project_dir, PluginParseLimits::default())
     }
 
-    /// Discovers declarative plugins with explicit pre-decode resource [`PluginParseLimits`].
+    /// Discovers declarative plugins with explicit pre-decode resource [`PluginParseLimits`] and
+    /// strict default [`HttpEndpointPolicy::strict`].
     ///
     /// Explicit path traversal (`..`) in `global_config_dir` or `project_dir` returns `Err`.
     /// Untrusted or malformed plugin files inside discovered `plugins/` directories emit structured
@@ -204,6 +206,22 @@ impl PluginRegistry {
         global_config_dir: Option<&Path>,
         project_dir: Option<&Path>,
         limits: PluginParseLimits,
+    ) -> Result<Self, PluginError> {
+        Self::discover_with_policy(
+            global_config_dir,
+            project_dir,
+            limits,
+            HttpEndpointPolicy::strict(),
+        )
+    }
+
+    /// Discovers declarative plugins with explicit pre-decode resource [`PluginParseLimits`] and
+    /// host [`HttpEndpointPolicy`].
+    pub fn discover_with_policy(
+        global_config_dir: Option<&Path>,
+        project_dir: Option<&Path>,
+        limits: PluginParseLimits,
+        http_policy: HttpEndpointPolicy,
     ) -> Result<Self, PluginError> {
         if let Some(dir) = global_config_dir {
             validate_no_traversal(dir).map_err(|_| PluginError::PathTraversal {
@@ -272,13 +290,18 @@ impl PluginRegistry {
         //    `~/.config/zonda/caption-styles.json`, and skills (`~/.config/zonda/skills/`).
         if let Some(cfg_dir) = global_config_dir {
             registry.scan_global_caption_styles_file(cfg_dir, limits);
-            registry.scan_parent_plugins_dir(cfg_dir, PluginSource::Global, limits);
+            registry.scan_parent_plugins_dir(cfg_dir, PluginSource::Global, limits, http_policy);
             registry.scan_global_skills_dir(cfg_dir, limits);
         }
 
         // 3. Project-local plugins (`<project>/plugins/`) and skills (`<project>/plugins/skills/`, highest precedence).
         if let Some(proj_dir) = project_dir {
-            registry.scan_parent_plugins_dir(proj_dir, PluginSource::ProjectLocal, limits);
+            registry.scan_parent_plugins_dir(
+                proj_dir,
+                PluginSource::ProjectLocal,
+                limits,
+                http_policy,
+            );
             registry.scan_project_skills_dir(proj_dir, limits);
         }
 
@@ -934,6 +957,7 @@ impl PluginRegistry {
         parent_dir: &Path,
         source: PluginSource,
         limits: PluginParseLimits,
+        http_policy: HttpEndpointPolicy,
     ) {
         let canonical_parent = match fs::canonicalize(parent_dir) {
             Ok(path) => path,
@@ -1096,7 +1120,13 @@ impl PluginRegistry {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
                 if is_json {
-                    self.load_manifest_file(&canonical_entry, project_root, source, limits);
+                    self.load_manifest_file(
+                        &canonical_entry,
+                        project_root,
+                        source,
+                        limits,
+                        http_policy,
+                    );
                 }
             } else if canonical_entry.is_dir() {
                 if source == PluginSource::ProjectLocal && entry_name == SKILLS_DIR_NAME {
@@ -1129,7 +1159,12 @@ impl PluginRegistry {
                             }
                             if manifest_path.is_file() {
                                 if manifest_file_name == MEDIA_TOOL_MANIFEST_FILE_NAME {
-                                    self.load_media_tool_file(&manifest_path, source, limits);
+                                    self.load_media_tool_file(
+                                        &manifest_path,
+                                        source,
+                                        limits,
+                                        http_policy,
+                                    );
                                 } else if manifest_file_name == BRAND_KIT_MANIFEST_FILE_NAME {
                                     self.load_brand_kit_file(
                                         &manifest_path,
@@ -1154,6 +1189,7 @@ impl PluginRegistry {
                                         project_root,
                                         source,
                                         limits,
+                                        http_policy,
                                     );
                                 }
                             } else {
@@ -1211,6 +1247,7 @@ impl PluginRegistry {
         project_root: Option<&Path>,
         source: PluginSource,
         limits: PluginParseLimits,
+        http_policy: HttpEndpointPolicy,
     ) {
         let doc_limits = ParseLimits {
             max_bytes: limits.max_bytes,
@@ -1241,7 +1278,7 @@ impl PluginRegistry {
         };
 
         if looks_like_media_tool_manifest(&bytes, limits) {
-            match MediaToolManifest::from_json_bytes_with_limits(&bytes, limits) {
+            match MediaToolManifest::from_json_bytes_with_policy(&bytes, limits, http_policy) {
                 Ok(tool) => {
                     let plugin_id = tool.id.clone();
                     self.register_media_tool(tool, plugin_id, source);
@@ -1377,6 +1414,7 @@ impl PluginRegistry {
         manifest_path: &Path,
         source: PluginSource,
         limits: PluginParseLimits,
+        http_policy: HttpEndpointPolicy,
     ) {
         let doc_limits = ParseLimits {
             max_bytes: limits.max_bytes,
@@ -1406,7 +1444,7 @@ impl PluginRegistry {
             }
         };
 
-        match MediaToolManifest::from_json_bytes_with_limits(&bytes, limits) {
+        match MediaToolManifest::from_json_bytes_with_policy(&bytes, limits, http_policy) {
             Ok(tool) => {
                 let plugin_id = tool.id.clone();
                 self.register_media_tool(tool, plugin_id, source);
@@ -2130,6 +2168,8 @@ impl PluginRegistry {
 struct TopLevelMediaToolProbe {
     #[serde(default)]
     binary: Option<serde_json::Value>,
+    #[serde(default)]
+    backend: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -2177,7 +2217,7 @@ fn looks_like_media_tool_manifest(bytes: &[u8], limits: PluginParseLimits) -> bo
         return false;
     };
     serde_json::from_str::<TopLevelMediaToolProbe>(text)
-        .map(|probe| probe.binary.is_some())
+        .map(|probe| probe.binary.is_some() || probe.backend.is_some())
         .unwrap_or(false)
 }
 

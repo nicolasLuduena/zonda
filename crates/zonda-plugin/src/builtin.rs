@@ -220,6 +220,7 @@ pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
         max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     }
 }
 

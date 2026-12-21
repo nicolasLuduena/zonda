@@ -83,6 +83,10 @@ use crate::playback::{
     ActiveVideoViewportSnapshot, VideoPlaybackController, ViewRebuildCounter, WakeupSlot,
     format_frame_rate, format_timecode, seconds_to_ticks,
 };
+use crate::providers::{
+    MediaJobsState, ProvidersDrawerState, view_media_jobs_top_indicator,
+    view_providers_drawer_with_overlays,
+};
 use crate::safe_zones::{
     ResolvedSafeZonePreset, build_guide_overlay_config, resolve_composition_safe_zones,
     view_safe_zone_indicator, view_safe_zone_toggle_button_with_overlays,
@@ -386,6 +390,10 @@ pub(crate) struct ShellState {
     pub(crate) time_travel_label_input: TextEdit,
     export_drawer: ExportDrawerState,
     export_starts_pending: usize,
+    pub(crate) providers_drawer: ProvidersDrawerState,
+    pub(crate) providers_key_edit: TextEdit,
+    pub(crate) providers_value_edit: TextEdit,
+    pub(crate) media_jobs: MediaJobsState,
     next_untitled_index: u32,
     error_banner: Option<String>,
     pub(crate) headless: bool,
@@ -634,6 +642,10 @@ impl ShellState {
             time_travel_label_input: TextEdit::default(),
             export_drawer: ExportDrawerState::new(),
             export_starts_pending: 0,
+            providers_drawer: ProvidersDrawerState::new(),
+            providers_key_edit: TextEdit::default(),
+            providers_value_edit: TextEdit::default().secure(),
+            media_jobs: MediaJobsState::new(),
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -917,6 +929,7 @@ impl ShellState {
                     self.pending_copy_notice = None;
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
+                    self.media_jobs.clear_for_project_switch();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -1037,6 +1050,13 @@ impl ShellState {
                 if project_changed {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
+                    self.media_jobs.clear_for_project_switch();
+                    if self.providers_drawer.is_open()
+                        && self.active_mirror.is_some()
+                        && matches!(self.status, DaemonStatus::Connected { .. })
+                    {
+                        self.bridge.send_async(BridgeCommand::ListMediaJobs);
+                    }
                     if self.export_drawer.is_open()
                         && let Some(mirror) = &self.active_mirror
                     {
@@ -1396,6 +1416,55 @@ impl ShellState {
                         self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
                     }
                     self.export_drawer.upsert_job(job);
+                }
+                return;
+            }
+            BridgeEvent::SecretsLoaded { secrets } => {
+                self.providers_drawer.set_secrets(secrets);
+                return;
+            }
+            BridgeEvent::SecretSaved { key, secrets } => {
+                self.providers_drawer.set_secrets(secrets);
+                self.providers_drawer.set_error_message(None);
+                let mut args = FluentArgs::new();
+                args.set("key", key);
+                let notice = self
+                    .catalog
+                    .lookup_args("providers-key-saved-notice", &args);
+                self.providers_drawer.set_status_message(Some(notice));
+                return;
+            }
+            BridgeEvent::SecretDeleted {
+                key,
+                deleted: _,
+                secrets,
+            } => {
+                self.providers_drawer.set_secrets(secrets);
+                self.providers_drawer.set_error_message(None);
+                let mut args = FluentArgs::new();
+                args.set("key", key);
+                let notice = self
+                    .catalog
+                    .lookup_args("providers-key-deleted-notice", &args);
+                self.providers_drawer.set_status_message(Some(notice));
+                return;
+            }
+            BridgeEvent::MediaJobsLoaded { jobs } => {
+                if let Some(active_dir) = self.active_mirror.as_ref().map(|m| m.project_dir()) {
+                    let has_foreign = jobs.iter().any(|j| Path::new(&j.project_dir) != active_dir);
+                    if !has_foreign {
+                        self.media_jobs.replace_jobs(jobs);
+                    }
+                }
+                return;
+            }
+            BridgeEvent::MediaJobUpdated { job } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| Path::new(&job.project_dir) == m.project_dir())
+                {
+                    self.media_jobs.upsert_job(job);
                 }
                 return;
             }
@@ -1818,8 +1887,17 @@ impl ShellState {
                     BridgeActionErrorKind::ImportMedia => "media-import-failed",
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
+                    BridgeActionErrorKind::Secrets => "providers-secrets-failed",
+                    BridgeActionErrorKind::MediaJob => "media-jobs-action-failed",
                 };
                 let msg = self.catalog.lookup_args(key, &args);
+                if matches!(
+                    kind,
+                    BridgeActionErrorKind::Secrets | BridgeActionErrorKind::MediaJob
+                ) {
+                    self.providers_drawer.set_status_message(None);
+                    self.providers_drawer.set_error_message(Some(msg.clone()));
+                }
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
                 if matches!(
@@ -3359,6 +3437,9 @@ impl ShellState {
         if self.time_travel.is_open() {
             self.time_travel.close();
         }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
         let active_deliv = self.layout.selection().selected_deliverable_id.clone();
         let project_ref = self.active_mirror.as_ref().map(ReadOnlyMirror::project);
         self.export_drawer
@@ -3379,6 +3460,70 @@ impl ShellState {
         } else {
             self.open_export_drawer();
         }
+    }
+
+    pub(crate) fn open_providers_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        self.providers_drawer.open();
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.bridge.send_async(BridgeCommand::ListSecrets);
+            if self.active_mirror.is_some() {
+                self.bridge.send_async(BridgeCommand::ListMediaJobs);
+            }
+        }
+    }
+
+    pub(crate) fn close_providers_drawer(&mut self) {
+        self.providers_drawer.close();
+        self.providers_value_edit = TextEdit::default().secure();
+    }
+
+    pub(crate) fn toggle_providers_drawer(&mut self) {
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        } else {
+            self.open_providers_drawer();
+        }
+    }
+
+    pub(crate) fn trigger_save_provider_secret(&mut self) {
+        self.providers_drawer
+            .set_key_input(self.providers_key_edit.text.clone());
+        self.providers_drawer
+            .set_value_input(self.providers_value_edit.text.clone());
+        self.providers_value_edit = TextEdit::default().secure();
+        match self.providers_drawer.take_pending_secret() {
+            Ok((key, value)) => {
+                self.providers_key_edit = TextEdit::default();
+                self.providers_drawer.set_error_message(None);
+                self.bridge
+                    .send_async(BridgeCommand::SetSecret { key, value });
+            }
+            Err(err_key) => {
+                let msg = self.catalog.lookup(err_key);
+                self.providers_drawer.set_status_message(None);
+                self.providers_drawer.set_error_message(Some(msg));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_delete_provider_secret(&mut self, key: String) {
+        self.providers_drawer.set_error_message(None);
+        self.bridge.send_async(BridgeCommand::DeleteSecret { key });
+    }
+
+    pub(crate) fn trigger_cancel_media_job(&mut self, job_id: String) {
+        self.providers_drawer.set_error_message(None);
+        self.bridge
+            .send_async(BridgeCommand::CancelMediaJob { job_id });
     }
 
     fn trigger_start_planned_exports(&mut self) {
@@ -3466,12 +3611,15 @@ impl ShellState {
         false
     }
 
-    fn open_palette(&mut self, tx: &mut Tx) {
+    fn open_palette_state(&mut self) {
         if self.export_drawer.is_open() {
             self.close_export_drawer();
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
         }
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             if self.command_registry.is_some() {
@@ -3488,6 +3636,10 @@ impl ShellState {
         self.palette_input = TextEdit::default();
         let items = self.build_current_palette_items();
         self.palette.open(items);
+    }
+
+    fn open_palette(&mut self, tx: &mut Tx) {
+        self.open_palette_state();
         tx.focus(PALETTE_INPUT_KEY, false);
     }
 
@@ -3689,6 +3841,9 @@ impl ShellState {
         }
         if self.export_drawer.is_open() {
             self.close_export_drawer();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
         }
         self.time_travel.open();
         self.time_travel.set_notice(None);
@@ -4165,6 +4320,9 @@ impl ShellState {
                     self.toggle_safe_zones();
                 }
             }
+            PaletteAction::OpenProviders => {
+                self.open_providers_drawer();
+            }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();
                 args.set("id", id);
@@ -4279,6 +4437,15 @@ fn is_export_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("e")))
 }
 
+fn is_providers_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('k')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("k")))
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
@@ -4315,6 +4482,16 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && s.time_travel.is_open() && matches!(&ev.key, Key::Escape) {
         tx.instant();
         s.time_travel.close();
+        return true;
+    }
+    if s.providers_drawer.is_open() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.close_providers_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_providers_shortcut(ev) {
+        tx.instant();
+        s.toggle_providers_drawer();
         return true;
     }
     if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
@@ -5431,6 +5608,9 @@ fn view_top_bar(s: &ShellState) -> El {
         .gap(12.0);
     if let Some(updater_chip) = view_updater_chip(s) {
         right_group = right_group.child(updater_chip);
+    }
+    if let Some(media_jobs_chip) = view_media_jobs_top_indicator(s) {
+        right_group = right_group.child(media_jobs_chip);
     }
     let right_group = right_group
         .child(status_chip)
@@ -7916,6 +8096,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         let _ = view_export_drawer_with_overlays(&vm, cb, &s.kit, &mut overlays);
     }
 
+    if s.providers_drawer.is_open() {
+        view_providers_drawer_with_overlays(s, &s.kit, &mut overlays);
+    }
+
     if s.palette.is_open() {
         let _ = view_command_palette_overlay(s, &mut overlays);
     }
@@ -9639,5 +9823,43 @@ mod tests {
             reason: "offline".to_string(),
         });
         assert!(!state.copy_doc_tx_in_flight);
+    }
+
+    #[test]
+    fn drawers_and_palette_mutually_close_providers_drawer_and_clear_secret_edit() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // 1. Opening Export closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        state.providers_value_edit.text = "sk-unsent-secret-1".to_string();
+        assert!(state.providers_drawer.is_open());
+        state.open_export_drawer();
+        assert!(state.export_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 2. Opening Time Travel closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        assert!(!state.export_drawer.is_open());
+        state.providers_value_edit.text = "sk-unsent-secret-2".to_string();
+        state.open_time_travel_drawer(false, None);
+        assert!(state.time_travel.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 3. Opening Command Palette closes Providers drawer and clears unsent secret buffer.
+        state.open_providers_drawer();
+        assert!(!state.time_travel.is_open());
+        state.providers_value_edit.text = "sk-unsent-secret-3".to_string();
+        state.open_palette_state();
+        assert!(state.palette.is_open());
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.providers_value_edit.text.is_empty());
+
+        // 4. Opening Providers drawer closes Command Palette.
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert!(!state.palette.is_open());
     }
 }

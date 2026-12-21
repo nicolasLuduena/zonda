@@ -28,6 +28,7 @@ mod media_view;
 pub mod palette;
 mod palette_view;
 pub mod playback;
+pub mod providers;
 pub mod safe_zones;
 pub mod shell;
 pub mod skills;

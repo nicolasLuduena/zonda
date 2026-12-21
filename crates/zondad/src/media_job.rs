@@ -1,0 +1,3195 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::task::JoinHandle;
+use zonda_doc::{
+    DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, SmartMedia,
+    resolve_smart_media_path, validate_identifier, validate_json_depth, validate_no_traversal,
+};
+use zonda_media::{ImportOptions, smart_media_import};
+use zonda_plugin::{
+    HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
+    MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
+    MediaToolBackendKind, MediaToolKind, MediaToolManifest, ParsedHttpEndpointUrl,
+    SubprocessBackendConfig, is_forbidden_endpoint_ip, is_sensitive_key_name,
+    parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
+    validate_http_download_url, validate_http_endpoint_url,
+};
+use zonda_proto::{Command as ProtoCommand, Transaction};
+
+use crate::error::DaemonError;
+use crate::media_tool::ensure_checked_subdir;
+use crate::protocol::{
+    MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
+    WsServerMessage,
+};
+use crate::secrets::{UserSecretStore, redact_secrets_in_text};
+use crate::server::{
+    AppState, rollback_imported_asset_file, snapshot_existing_asset_files,
+};
+use crate::time::now_rfc3339;
+use crate::tx_commit::commit_with_turn_context;
+
+const MAX_TRACKED_PROJECTS: usize = 64;
+const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
+const MAX_ACTIVE_MEDIA_JOBS: usize = 8;
+const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
+const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_JSON_RESPONSE_DEPTH: usize = 64;
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
+const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
+const CACHE_DIR_NAME: &str = "cache";
+const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
+
+static TEMP_ARTIFACT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Typed identifier for a tracked asynchronous Media Job managed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MediaJobId(pub String);
+
+impl MediaJobId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for MediaJobId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for MediaJobId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for MediaJobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Lifecycle state of a tracked asynchronous Media Job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaJobState {
+    Queued,
+    Running {
+        progress: f32,
+    },
+    Succeeded {
+        asset_id: String,
+        relative_path: String,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+impl MediaJobState {
+    pub const fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled
+        )
+    }
+}
+
+/// Tracked snapshot of a single asynchronous Media Job managed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobRecord {
+    pub job_id: MediaJobId,
+    pub project_dir: String,
+    pub tool_id: String,
+    pub tool_kind: MediaToolKind,
+    pub backend_kind: MediaToolBackendKind,
+    pub state: MediaJobState,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+struct TrackedMediaJobEntry {
+    record: MediaJobRecord,
+    cancel_tx: watch::Sender<bool>,
+    task_handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct MediaJobStore {
+    by_project: BTreeMap<PathBuf, Vec<TrackedMediaJobEntry>>,
+}
+
+impl MediaJobStore {
+    fn active_job_count(&self) -> usize {
+        self.by_project
+            .values()
+            .flat_map(|jobs| jobs.iter())
+            .filter(|e| !e.record.state.is_terminal())
+            .count()
+    }
+
+    fn insert_job(&mut self, project_dir: PathBuf, entry: TrackedMediaJobEntry) {
+        if !self.by_project.contains_key(&project_dir)
+            && self.by_project.len() >= MAX_TRACKED_PROJECTS
+            && let Some(evict_key) = self
+                .by_project
+                .iter()
+                .filter(|(_, jobs)| jobs.iter().all(|e| e.record.state.is_terminal()))
+                .min_by_key(|(_, jobs)| {
+                    jobs.last()
+                        .map(|j| j.record.updated_at.as_str())
+                        .unwrap_or("")
+                })
+                .map(|(k, _)| k.clone())
+        {
+            let _ = self.by_project.remove(&evict_key);
+        }
+
+        let jobs = self.by_project.entry(project_dir).or_default();
+        if jobs.len() >= MAX_TRACKED_JOBS_PER_PROJECT {
+            if let Some(evict_idx) = jobs.iter().position(|e| e.record.state.is_terminal()) {
+                let _ = jobs.remove(evict_idx);
+            } else if !jobs.is_empty() {
+                let _ = jobs.remove(0);
+            }
+        }
+        jobs.push(entry);
+    }
+
+    fn find(&self, project_dir: &Path, job_id: &str) -> Option<&TrackedMediaJobEntry> {
+        self.by_project
+            .get(project_dir)?
+            .iter()
+            .find(|e| e.record.job_id.as_str() == job_id)
+    }
+
+    fn find_mut(&mut self, project_dir: &Path, job_id: &str) -> Option<&mut TrackedMediaJobEntry> {
+        self.by_project
+            .get_mut(project_dir)?
+            .iter_mut()
+            .find(|e| e.record.job_id.as_str() == job_id)
+    }
+}
+
+/// Manages asynchronous, tracked Media Tool jobs (`Subprocess` and `HttpAsync`) for `zondad`,
+/// streaming progress and terminal events over WebSocket and committing imported Smart Media
+/// plus sanitized provenance atomically through `zonda-engine`.
+pub struct MediaJobManager {
+    store: Arc<StdMutex<MediaJobStore>>,
+    worker_permits: Arc<Semaphore>,
+    next_job_id: AtomicU64,
+    ws_sequence: Arc<AtomicU64>,
+}
+
+impl Default for MediaJobManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaJobManager {
+    pub fn new() -> Self {
+        Self {
+            store: Arc::new(StdMutex::new(MediaJobStore::default())),
+            worker_permits: Arc::new(Semaphore::new(MAX_ACTIVE_MEDIA_JOBS)),
+            next_job_id: AtomicU64::new(1),
+            ws_sequence: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Validates a Media Tool job start request, registers a `Queued` job, broadcasts its initial
+    /// WebSocket event, and spawns the background execution + Smart Media import worker.
+    pub(crate) fn start_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        req: &MediaJobStartRequest,
+        input_media_path: Option<PathBuf>,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        let http_policy = state.http_policy;
+        tool.validate_with_policy(http_policy)?;
+
+        let permit = Arc::clone(&self.worker_permits)
+            .try_acquire_owned()
+            .map_err(|_| DaemonError::TooManyActiveMediaJobs {
+                limit: MAX_ACTIVE_MEDIA_JOBS,
+            })?;
+
+        let now = now_rfc3339();
+        let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+        let job_num = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let job_id = MediaJobId(format!("media-job-{job_num}"));
+        let record = MediaJobRecord {
+            job_id: job_id.clone(),
+            project_dir: project_dir_str.clone(),
+            tool_id: tool.id.clone(),
+            tool_kind: tool.kind,
+            backend_kind: tool.backend_kind(),
+            state: MediaJobState::Queued,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let params = req.params.clone();
+
+        let store_bg = Arc::clone(&self.store);
+        let ws_seq_bg = Arc::clone(&self.ws_sequence);
+        let ws_tx_bg = state.ws_tx.clone();
+        let ws_tx_initial = state.ws_tx.clone();
+        let dir_bg = canonical_dir.clone();
+        let job_id_bg = job_id;
+
+        {
+            let mut store = lock_store(&self.store);
+            if store.active_job_count() >= MAX_ACTIVE_MEDIA_JOBS {
+                return Err(DaemonError::TooManyActiveMediaJobs {
+                    limit: MAX_ACTIVE_MEDIA_JOBS,
+                });
+            }
+
+            let handle = tokio::spawn(async move {
+                let _permit = permit;
+                let ctx = MediaJobRunContext {
+                    state,
+                    store: store_bg,
+                    ws_tx: ws_tx_bg,
+                    ws_sequence: ws_seq_bg,
+                    canonical_dir: dir_bg,
+                    cfg_dir,
+                    job_id: job_id_bg,
+                    cancel_rx,
+                };
+                run_media_job_worker(ctx, tool, params, input_media_path).await;
+            });
+
+            store.insert_job(
+                canonical_dir,
+                TrackedMediaJobEntry {
+                    record: record.clone(),
+                    cancel_tx,
+                    task_handle: Some(handle),
+                },
+            );
+            emit_media_job_ws(&ws_tx_initial, &self.ws_sequence, &record);
+        }
+
+        Ok(MediaJobResponse {
+            project_dir: project_dir_str,
+            job: record,
+        })
+    }
+
+    /// Lists all tracked Media Jobs for `canonical_dir` in reverse chronological order (newest first).
+    pub fn list_jobs(&self, canonical_dir: &Path) -> MediaJobListResponse {
+        let store = lock_store(&self.store);
+        let mut jobs: Vec<MediaJobRecord> = store
+            .by_project
+            .get(canonical_dir)
+            .map(|entries| entries.iter().map(|e| e.record.clone()).collect())
+            .unwrap_or_default();
+        jobs.reverse();
+        MediaJobListResponse {
+            project_dir: canonical_dir.to_string_lossy().into_owned(),
+            jobs,
+        }
+    }
+
+    /// Fetches a single tracked Media Job by `job_id` for `canonical_dir`.
+    pub fn get_job(
+        &self,
+        canonical_dir: &Path,
+        job_id: &str,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        validate_media_job_id(job_id)?;
+        let store = lock_store(&self.store);
+        let entry = store
+            .find(canonical_dir, job_id)
+            .ok_or_else(|| DaemonError::MediaJobNotFound {
+                job_id: job_id.to_string(),
+            })?;
+        Ok(MediaJobResponse {
+            project_dir: canonical_dir.to_string_lossy().into_owned(),
+            job: entry.record.clone(),
+        })
+    }
+
+    /// Cancels an active (`Queued` or `Running`) Media Job, immediately cancelling queued jobs
+    /// and waking running workers to kill subprocesses or abort HTTP polling.
+    pub fn cancel_job(
+        &self,
+        canonical_dir: &Path,
+        job_id: &str,
+        ws_tx: &broadcast::Sender<WsServerMessage>,
+    ) -> Result<MediaJobCancelResponse, DaemonError> {
+        validate_media_job_id(job_id)?;
+
+        let (cancelled, record) = {
+            let mut store = lock_store(&self.store);
+            let entry = store
+                .find_mut(canonical_dir, job_id)
+                .ok_or_else(|| DaemonError::MediaJobNotFound {
+                    job_id: job_id.to_string(),
+                })?;
+
+            if entry.record.state.is_terminal() {
+                (false, entry.record.clone())
+            } else {
+                let _ = entry.cancel_tx.send(true);
+                if matches!(entry.record.state, MediaJobState::Queued) {
+                    if let Some(handle) = entry.task_handle.take() {
+                        handle.abort();
+                    }
+                    entry.record.state = MediaJobState::Cancelled;
+                    entry.record.updated_at = now_rfc3339();
+                    emit_media_job_ws(ws_tx, &self.ws_sequence, &entry.record);
+                    (true, entry.record.clone())
+                } else {
+                    (true, entry.record.clone())
+                }
+            }
+        };
+
+        Ok(MediaJobCancelResponse {
+            project_dir: canonical_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+            cancelled,
+            job: record,
+        })
+    }
+
+    /// Returns `true` if `canonical_dir` currently has any active (`Queued` or `Running`) media job.
+    pub fn has_active_job_for_project(&self, canonical_dir: &Path) -> bool {
+        let store = lock_store(&self.store);
+        store
+            .by_project
+            .get(canonical_dir)
+            .is_some_and(|entries| entries.iter().any(|e| !e.record.state.is_terminal()))
+    }
+
+    /// Removes terminal tracked media job records for a project that has been moved to trash.
+    pub fn clear_terminal_jobs_for_project(&self, canonical_dir: &Path) {
+        let mut store = lock_store(&self.store);
+        if let Some(entries) = store.by_project.get_mut(canonical_dir) {
+            entries.retain(|e| !e.record.state.is_terminal());
+            if entries.is_empty() {
+                let _ = store.by_project.remove(canonical_dir);
+            }
+        }
+    }
+
+    /// Cancels all active Media Jobs during graceful daemon shutdown.
+    pub fn cancel_all(&self) {
+        let mut store = lock_store(&self.store);
+        let now = now_rfc3339();
+        for entry in store.by_project.values_mut().flatten() {
+            if entry.record.state.is_terminal() {
+                continue;
+            }
+            let _ = entry.cancel_tx.send(true);
+            if matches!(entry.record.state, MediaJobState::Queued) {
+                if let Some(handle) = entry.task_handle.take() {
+                    handle.abort();
+                }
+                entry.record.state = MediaJobState::Cancelled;
+                entry.record.updated_at = now.clone();
+            }
+        }
+    }
+}
+
+struct MediaJobRunContext {
+    state: AppState,
+    store: Arc<StdMutex<MediaJobStore>>,
+    ws_tx: broadcast::Sender<WsServerMessage>,
+    ws_sequence: Arc<AtomicU64>,
+    canonical_dir: PathBuf,
+    cfg_dir: PathBuf,
+    job_id: MediaJobId,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+fn update_running_progress(
+    store: &Arc<StdMutex<MediaJobStore>>,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ws_sequence: &Arc<AtomicU64>,
+    canonical_dir: &Path,
+    job_id: &str,
+    progress: f32,
+) -> bool {
+    let clamped = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut store = lock_store(store);
+    let Some(entry) = store.find_mut(canonical_dir, job_id) else {
+        return false;
+    };
+    if entry.record.state.is_terminal() {
+        return false;
+    }
+    if let MediaJobState::Running { progress: prev } = entry.record.state
+        && clamped < prev
+    {
+        return true;
+    }
+    entry.record.state = MediaJobState::Running { progress: clamped };
+    entry.record.updated_at = now_rfc3339();
+    emit_media_job_ws(ws_tx, ws_sequence, &entry.record);
+    true
+}
+
+impl MediaJobRunContext {
+    fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    fn cancel_watcher(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+
+    /// Transitions the job into `Running` (or updates progress) atomically under the job store
+    /// lock. Returns `false` if the job was already cancelled, removed, or otherwise terminal.
+    fn set_running(&self, progress: f32) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        update_running_progress(
+            &self.store,
+            &self.ws_tx,
+            &self.ws_sequence,
+            &self.canonical_dir,
+            self.job_id.as_str(),
+            progress,
+        )
+    }
+
+    fn finish_terminal(&self, state: MediaJobState) {
+        let mut store = lock_store(&self.store);
+        let Some(entry) = store.find_mut(&self.canonical_dir, self.job_id.as_str()) else {
+            return;
+        };
+        if entry.record.state.is_terminal() {
+            return;
+        }
+        entry.record.state = state;
+        entry.record.updated_at = now_rfc3339();
+        emit_media_job_ws(&self.ws_tx, &self.ws_sequence, &entry.record);
+    }
+}
+
+enum ExecutionOutcome {
+    Artifact(TempArtifactGuard),
+    Cancelled,
+}
+
+struct TempArtifactGuard {
+    path: PathBuf,
+}
+
+impl TempArtifactGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempArtifactGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+async fn run_media_job_worker(
+    ctx: MediaJobRunContext,
+    tool: MediaToolManifest,
+    params: BTreeMap<String, Value>,
+    input_media_path: Option<PathBuf>,
+) {
+    if ctx.is_cancelled() {
+        ctx.finish_terminal(MediaJobState::Cancelled);
+        return;
+    }
+
+    let secret_store = match UserSecretStore::load_from_config_dir(&ctx.cfg_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            ctx.finish_terminal(MediaJobState::Failed {
+                reason: err.to_string(),
+            });
+            return;
+        }
+    };
+    let mut redactions = secret_store.all_secret_values_for_redaction();
+
+    if !ctx.set_running(0.0) {
+        ctx.finish_terminal(MediaJobState::Cancelled);
+        return;
+    }
+
+    let backend = tool.effective_backend();
+    let backend_kind = backend.kind();
+    let exec_result = match backend {
+        MediaToolBackend::Subprocess(cfg) => {
+            execute_subprocess_job(
+                &ctx,
+                &tool.id,
+                &cfg,
+                &params,
+                input_media_path.as_deref(),
+                &secret_store,
+                &mut redactions,
+            )
+            .await
+        }
+        MediaToolBackend::HttpAsync(cfg) => {
+            execute_http_async_job(&ctx, &cfg, &params, &secret_store, &mut redactions).await
+        }
+    };
+
+    let artifact_guard = match exec_result {
+        Ok(ExecutionOutcome::Artifact(guard)) => guard,
+        Ok(ExecutionOutcome::Cancelled) => {
+            ctx.finish_terminal(MediaJobState::Cancelled);
+            return;
+        }
+        Err(err) => {
+            if ctx.is_cancelled() {
+                ctx.finish_terminal(MediaJobState::Cancelled);
+            } else {
+                let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+            }
+            return;
+        }
+    };
+
+    if ctx.is_cancelled() {
+        drop(artifact_guard);
+        ctx.finish_terminal(MediaJobState::Cancelled);
+        return;
+    }
+
+    match import_and_commit_generated_artifact(
+        &ctx,
+        &tool,
+        backend_kind,
+        &params,
+        &redactions,
+        artifact_guard.path(),
+    )
+    .await
+    {
+        Ok((asset_id, relative_path)) => {
+            drop(artifact_guard);
+            ctx.finish_terminal(MediaJobState::Succeeded {
+                asset_id,
+                relative_path,
+            });
+        }
+        Err(err) => {
+            drop(artifact_guard);
+            let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+            ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+        }
+    }
+}
+
+async fn execute_subprocess_job(
+    ctx: &MediaJobRunContext,
+    tool_id: &str,
+    cfg: &SubprocessBackendConfig,
+    params: &BTreeMap<String, Value>,
+    input_media_path: Option<&Path>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+) -> Result<ExecutionOutcome, DaemonError> {
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+
+    let ext = cfg.output_extension.as_deref().unwrap_or("bin");
+    let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, ext)?;
+    let uses_output_file = cfg
+        .args_template
+        .iter()
+        .any(|a| a.contains("{output_path}") || a.contains("{output_prefix}"));
+
+    let argv = render_general_subprocess_argv(
+        &cfg.args_template,
+        params,
+        input_media_path,
+        artifact_guard.path(),
+    )?;
+
+    let mut resolved_env: Vec<(String, String)> = Vec::with_capacity(cfg.env.len());
+    let mut env_lookup = |name: &str| env::var(name).ok();
+    for (k, raw_val) in &cfg.env {
+        let (resolved, secrets) =
+            secret_store.resolve_template_tracking(raw_val, &mut env_lookup)?;
+        push_unique_redactions(redactions, secrets);
+        resolved_env.push((k.clone(), resolved));
+    }
+
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+
+    let mut cmd = Command::new(&cfg.binary);
+    cmd.args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &resolved_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| DaemonError::Io {
+        path: PathBuf::from(&cfg.binary),
+        source,
+    })?;
+
+    let mut stdout_pipe = child.stdout.take().ok_or_else(|| DaemonError::Transport {
+        reason: format!("media tool `{tool_id}` stdout pipe unavailable"),
+    })?;
+    let mut stderr_pipe = child.stderr.take().ok_or_else(|| DaemonError::Transport {
+        reason: format!("media tool `{tool_id}` stderr pipe unavailable"),
+    })?;
+
+    let store_progress = Arc::clone(&ctx.store);
+    let ws_tx_progress = ctx.ws_tx.clone();
+    let ws_seq_progress = Arc::clone(&ctx.ws_sequence);
+    let dir_progress = ctx.canonical_dir.clone();
+    let job_id_progress = ctx.job_id.clone();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        let mut line_buf = Vec::new();
+        let mut line_truncated = false;
+        let mut captured = Vec::new();
+
+        let process_line = |raw_line: &[u8], captured: &mut Vec<u8>| {
+            let line_str = String::from_utf8_lossy(raw_line);
+            let trimmed = line_str.trim();
+            if let Some(rest) = trimmed.strip_prefix("ZONDA_PROGRESS:")
+                && let Ok(val) = rest.trim().parse::<f32>()
+                && val.is_finite()
+            {
+                let _ = update_running_progress(
+                    &store_progress,
+                    &ws_tx_progress,
+                    &ws_seq_progress,
+                    &dir_progress,
+                    job_id_progress.as_str(),
+                    val,
+                );
+            } else if captured.len() < MAX_STDERR_CAPTURE_BYTES {
+                let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                if remaining > 0
+                    && let Some(slice) = raw_line.get(..raw_line.len().min(remaining))
+                {
+                    captured.extend_from_slice(slice);
+                }
+                if captured.len() < MAX_STDERR_CAPTURE_BYTES {
+                    captured.push(b'\n');
+                }
+            }
+        };
+
+        loop {
+            match stderr_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let bytes = chunk.get(..n).unwrap_or(&[]);
+                    for &b in bytes {
+                        if b == b'\n' {
+                            process_line(&line_buf, &mut captured);
+                            line_buf.clear();
+                            line_truncated = false;
+                        } else if !line_truncated {
+                            if line_buf.len() < MAX_STDERR_LINE_BYTES {
+                                line_buf.push(b);
+                            } else {
+                                line_truncated = true;
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !line_buf.is_empty() {
+            process_line(&line_buf, &mut captured);
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
+    });
+
+    let max_output_bytes = cfg.max_output_bytes;
+    let tool_id_owned = tool_id.to_string();
+    let binary_path = PathBuf::from(&cfg.binary);
+
+    let read_stdout_fut = async {
+        let mut stdout_buf = Vec::new();
+        let mut chunk = [0u8; STDOUT_READ_CHUNK_BYTES];
+        loop {
+            let n = stdout_pipe
+                .read(&mut chunk)
+                .await
+                .map_err(|source| DaemonError::Io {
+                    path: binary_path.clone(),
+                    source,
+                })?;
+            if n == 0 {
+                break;
+            }
+            if uses_output_file {
+                continue;
+            }
+            if stdout_buf.len().saturating_add(n) > max_output_bytes {
+                return Err(DaemonError::MediaToolOutputTooLarge {
+                    tool_id: tool_id_owned.clone(),
+                    max_bytes: max_output_bytes,
+                });
+            }
+            if let Some(slice) = chunk.get(..n) {
+                stdout_buf.extend_from_slice(slice);
+            }
+        }
+        Ok(stdout_buf)
+    };
+
+    let timeout_sleep = tokio::time::sleep(Duration::from_millis(cfg.timeout_ms));
+    tokio::pin!(timeout_sleep);
+    let mut cancel_rx = ctx.cancel_watcher();
+
+    let wait_outcome = tokio::select! {
+        biased;
+        () = wait_for_cancel(&mut cancel_rx) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Ok(ExecutionOutcome::Cancelled);
+        }
+        () = &mut timeout_sleep => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(DaemonError::MediaToolTimeout {
+                tool_id: tool_id.to_string(),
+                timeout_ms: cfg.timeout_ms,
+            });
+        }
+        res = async {
+            let stdout_bytes = read_stdout_fut.await?;
+            let status = child.wait().await.map_err(|source| DaemonError::Io {
+                path: PathBuf::from(&cfg.binary),
+                source,
+            })?;
+            Ok::<(Vec<u8>, std::process::ExitStatus), DaemonError>((stdout_bytes, status))
+        } => res,
+    };
+
+    let (stdout_bytes, status) = match wait_outcome {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(err);
+        }
+    };
+
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+    if !status.success() {
+        return Err(DaemonError::MediaToolFailed {
+            tool_id: tool_id.to_string(),
+            exit_code: status.code(),
+            stderr: stderr_text,
+        });
+    }
+
+    if uses_output_file {
+        let out_path = artifact_guard.path().to_path_buf();
+        let tid = tool_id.to_string();
+        let verified_len = tokio::task::spawn_blocking(move || {
+            verify_bounded_artifact_file(&out_path, &tid, max_output_bytes)
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("subprocess output verification task failed: {err}"),
+        })??;
+        if verified_len == 0 {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "media tool produced an empty output artifact",
+            });
+        }
+    } else {
+        if stdout_bytes.is_empty() {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "media tool produced empty stdout artifact",
+            });
+        }
+        let out_path = artifact_guard.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&out_path, &stdout_bytes).map_err(|source| DaemonError::Io {
+                path: out_path,
+                source,
+            })
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("write subprocess stdout artifact failed: {err}"),
+        })??;
+    }
+
+    Ok(ExecutionOutcome::Artifact(artifact_guard))
+}
+
+async fn execute_http_async_job(
+    ctx: &MediaJobRunContext,
+    cfg: &HttpAsyncBackendConfig,
+    params: &BTreeMap<String, Value>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+) -> Result<ExecutionOutcome, DaemonError> {
+    let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
+    let http_policy = ctx.state.http_policy;
+
+    let submit_headers = resolve_headers(&cfg.submit.headers, secret_store, redactions)?;
+    let submit_body = render_body_template(&cfg.submit.body_template, params, secret_store, redactions)?;
+    let submit_body_bytes = match cfg.submit.method {
+        HttpMethod::Get => None,
+        HttpMethod::Post | HttpMethod::Put => {
+            let encoded = serde_json::to_vec(&submit_body)
+                .map_err(|source| DaemonError::MalformedJson { source })?;
+            if encoded.len() > MAX_HTTP_BODY_BYTES {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "rendered HTTP submit body exceeds maximum allowed byte size",
+                });
+            }
+            Some(encoded)
+        }
+    };
+
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+
+    let submit_bytes = match send_bounded_http_request(
+        &cfg.submit.url,
+        HttpUrlMode::ManifestEndpoint,
+        cfg.submit.method,
+        &submit_headers,
+        submit_body_bytes,
+        remaining_until(deadline)?,
+        cfg.max_response_bytes,
+        http_policy,
+        ctx.cancel_watcher(),
+    )
+    .await?
+    {
+        HttpTransferOutcome::Body(bytes) => bytes,
+        HttpTransferOutcome::Cancelled => return Ok(ExecutionOutcome::Cancelled),
+    };
+
+    let submit_json = parse_bounded_json(&submit_bytes)?;
+
+    let final_json = if let Some(poll_spec) = &cfg.poll {
+        let poll_url = if poll_spec.url_template.contains("{job_id}") {
+            let job_id_path = cfg.submit.job_id_path.as_deref().ok_or(
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "HttpAsync poll spec requires submit.job_id_path when poll.url_template contains {job_id}",
+                },
+            )?;
+            let remote_job_id = extract_json_string(&submit_json, job_id_path).ok_or(
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "submit response missing string job_id at submit.job_id_path",
+                },
+            )?;
+            validate_remote_job_id(&remote_job_id)?;
+            poll_spec.url_template.replace("{job_id}", &remote_job_id)
+        } else {
+            poll_spec.url_template.clone()
+        };
+        validate_http_endpoint_url(&poll_url, http_policy)?;
+        let poll_headers = resolve_headers(&poll_spec.headers, secret_store, redactions)?;
+
+        let mut settled_json: Option<Value> = None;
+        for attempt in 1..=poll_spec.max_attempts {
+            if ctx.is_cancelled() {
+                return Ok(ExecutionOutcome::Cancelled);
+            }
+            let poll_bytes = match send_bounded_http_request(
+                &poll_url,
+                HttpUrlMode::ManifestEndpoint,
+                poll_spec.method,
+                &poll_headers,
+                None,
+                remaining_until(deadline)?,
+                cfg.max_response_bytes,
+                http_policy,
+                ctx.cancel_watcher(),
+            )
+            .await?
+            {
+                HttpTransferOutcome::Body(bytes) => bytes,
+                HttpTransferOutcome::Cancelled => return Ok(ExecutionOutcome::Cancelled),
+            };
+
+            let poll_json = parse_bounded_json(&poll_bytes)?;
+            if let Some(progress_path) = &poll_spec.progress_path
+                && let Some(raw_progress) = extract_json_f32(&poll_json, progress_path)
+            {
+                let normalized = if raw_progress > 1.0 && raw_progress <= 100.0 {
+                    raw_progress / 100.0
+                } else {
+                    raw_progress
+                };
+                if !ctx.set_running(normalized) {
+                    return Ok(ExecutionOutcome::Cancelled);
+                }
+            }
+
+            let status_str = extract_json_string(&poll_json, &poll_spec.status_path).ok_or(
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "poll response missing string status at poll.status_path",
+                },
+            )?;
+            if poll_spec.succeeded_values.iter().any(|s| s == &status_str) {
+                settled_json = Some(poll_json);
+                break;
+            }
+            if poll_spec.failed_values.iter().any(|s| s == &status_str) {
+                let err_detail = poll_spec
+                    .error_path
+                    .as_deref()
+                    .and_then(|p| extract_json_string(&poll_json, p))
+                    .unwrap_or_else(|| format!("provider reported failed status `{status_str}`"));
+                return Err(DaemonError::Transport { reason: err_detail });
+            }
+
+            if attempt == poll_spec.max_attempts {
+                return Err(DaemonError::Transport {
+                    reason: format!(
+                        "HttpAsync polling exceeded maximum attempts ({})",
+                        poll_spec.max_attempts
+                    ),
+                });
+            }
+
+            let sleep_dur = Duration::from_millis(poll_spec.interval_ms).min(remaining_until(deadline)?);
+            let mut cancel_rx = ctx.cancel_watcher();
+            tokio::select! {
+                biased;
+                () = wait_for_cancel(&mut cancel_rx) => {
+                    return Ok(ExecutionOutcome::Cancelled);
+                }
+                () = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+
+        settled_json.ok_or_else(|| DaemonError::Transport {
+            reason: "HttpAsync polling did not produce a terminal response".to_string(),
+        })?
+    } else {
+        submit_json
+    };
+
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+
+    let artifact_bytes = if let Some(url_path) = &cfg.result.result_url_path
+        && let Some(result_url) = extract_json_string(&final_json, url_path)
+    {
+        validate_http_download_url(&result_url, http_policy)?;
+        match send_bounded_http_request(
+            &result_url,
+            HttpUrlMode::PresignedDownload,
+            HttpMethod::Get,
+            &[],
+            None,
+            remaining_until(deadline)?,
+            cfg.max_download_bytes,
+            http_policy,
+            ctx.cancel_watcher(),
+        )
+        .await?
+        {
+            HttpTransferOutcome::Body(bytes) => bytes,
+            HttpTransferOutcome::Cancelled => return Ok(ExecutionOutcome::Cancelled),
+        }
+    } else if let Some(b64_path) = &cfg.result.result_base64_path
+        && let Some(raw_b64) = extract_json_string(&final_json, b64_path)
+    {
+        decode_base64_bounded(&raw_b64, cfg.max_download_bytes)?
+    } else {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "provider result missing configured result_url_path / result_base64_path",
+        });
+    };
+
+    if artifact_bytes.is_empty() {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "downloaded media artifact is empty",
+        });
+    }
+
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+
+    let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, &cfg.result.output_extension)?;
+    let out_path = artifact_guard.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        fs::write(&out_path, &artifact_bytes).map_err(|source| DaemonError::Io {
+            path: out_path,
+            source,
+        })
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("failed to write temporary artifact: {err}"),
+    })??;
+
+    Ok(ExecutionOutcome::Artifact(artifact_guard))
+}
+
+async fn import_and_commit_generated_artifact(
+    ctx: &MediaJobRunContext,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    params: &BTreeMap<String, Value>,
+    redactions: &[String],
+    temp_artifact_path: &Path,
+) -> Result<(String, String), DaemonError> {
+    let raw_dir = ctx.canonical_dir.to_string_lossy();
+    let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
+    let mut session = session_lock.lock().await;
+    ctx.state
+        .reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
+    let ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin");
+    let asset_file_name = format!("{asset_id}.{ext}");
+
+    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
+    let dir_for_import = canonical_dir.clone();
+    let src_for_import = temp_artifact_path.to_path_buf();
+    let id_for_import = asset_id.clone();
+    let file_name_for_import = asset_file_name.clone();
+
+    let imported: SmartMedia = tokio::task::spawn_blocking(move || {
+        smart_media_import(
+            &dir_for_import,
+            &src_for_import,
+            &id_for_import,
+            ImportOptions {
+                asset_file_name: Some(file_name_for_import),
+                is_ai_generated: true,
+            },
+        )
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("Smart Media import task failed: {err}"),
+    })?
+    .map_err(DaemonError::Media)?;
+
+    let newly_created_asset = match imported.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            let candidate = canonical_dir.join(&imported.asset_path);
+            let existed = existing_assets_before.contains(&candidate)
+                || fs::canonicalize(&candidate)
+                    .ok()
+                    .is_some_and(|canon| existing_assets_before.contains(&canon));
+            if existed { None } else { Some(candidate) }
+        }
+        MediaStorage::PathReference => None,
+    };
+
+    let build_tx = || -> Result<Transaction, DaemonError> {
+        let mut provenance = read_media_provenance_ext(session.engine.project())?
+            .unwrap_or(MediaProvenanceExt {
+                schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+                entries: BTreeMap::new(),
+            });
+
+        let sanitized_params = sanitize_provenance_params(params, redactions);
+        let entry = MediaProvenanceEntry {
+            asset_id: imported.id.clone(),
+            relative_path: imported.asset_path.clone(),
+            tool_id: tool.id.clone(),
+            tool_kind: tool.kind,
+            backend_kind,
+            created_at: now_rfc3339(),
+            sanitized_params,
+            asset_sha256: imported.sha256.clone(),
+        };
+        entry.validate()?;
+        provenance.entries.insert(imported.id.clone(), entry);
+        provenance.validate()?;
+        let prov_value = serde_json::to_value(&provenance)
+            .map_err(|source| DaemonError::MalformedJson { source })?;
+
+        Transaction::new(
+            format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
+            vec![
+                ProtoCommand::AddSmartMedia {
+                    media: imported.clone(),
+                },
+                ProtoCommand::SetProjectExt {
+                    namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+                    value: Some(prov_value),
+                },
+            ],
+        )
+        .map_err(DaemonError::Proto)
+    };
+
+    let tx = match build_tx() {
+        Ok(tx) => tx,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) =
+        commit_with_turn_context(&ctx.state, &canonical_dir, &mut session, tx, None).await
+    {
+        if let Some(created) = newly_created_asset.as_deref() {
+            rollback_imported_asset_file(&canonical_dir, created);
+        }
+        return Err(err);
+    }
+
+    Ok((imported.id, imported.asset_path))
+}
+
+fn allocate_unique_generated_asset_id(
+    tool_id: &str,
+    existing: &BTreeMap<String, SmartMedia>,
+) -> String {
+    let mut slug = String::new();
+    for ch in tool_id.chars() {
+        if slug.len() >= 24 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "tool" } else { slug };
+
+    for attempt in 1u64..=10_000 {
+        let mut nonce = [0u8; 4];
+        let _ = getrandom::fill(&mut nonce);
+        let hex = u32::from_le_bytes(nonce);
+        let candidate = format!("gen-{slug}-{attempt}-{hex:08x}");
+        if !existing.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    format!("gen-{slug}-{}", TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn sanitize_provenance_params(
+    params: &BTreeMap<String, Value>,
+    redactions: &[String],
+) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for (k, v) in params {
+        if is_sensitive_key_name(k) {
+            continue;
+        }
+        out.insert(k.clone(), sanitize_json_value(v, redactions, 0));
+    }
+    out
+}
+
+fn sanitize_json_value(value: &Value, redactions: &[String], depth: usize) -> Value {
+    if depth > 16 {
+        return Value::String("[TRUNCATED]".to_string());
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(s) => {
+            if s.contains("${secret:") || s.contains("${env:") {
+                Value::String("[REDACTED]".to_string())
+            } else {
+                Value::String(redact_secrets_in_text(s, redactions))
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|i| sanitize_json_value(i, redactions, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut next = serde_json::Map::new();
+            for (k, v) in map {
+                if !is_sensitive_key_name(k) {
+                    next.insert(k.clone(), sanitize_json_value(v, redactions, depth + 1));
+                }
+            }
+            Value::Object(next)
+        }
+    }
+}
+
+fn push_unique_redactions(redactions: &mut Vec<String>, secrets: Vec<String>) {
+    for secret in secrets {
+        if !redactions.contains(&secret) {
+            redactions.push(secret);
+        }
+    }
+}
+
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut total = 0usize;
+    for b in s.bytes() {
+        let escaped = match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        total = total.saturating_add(escaped);
+    }
+    total
+}
+
+fn consume_byte_budget(
+    budget: &mut usize,
+    bytes: usize,
+    reason: &'static str,
+) -> Result<(), DaemonError> {
+    if bytes > *budget {
+        return Err(DaemonError::InvalidMediaToolRequest { reason });
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
+fn account_json_value_bytes(
+    val: &Value,
+    budget: &mut usize,
+    depth: usize,
+    reason: &'static str,
+) -> Result<(), DaemonError> {
+    if depth > 32 {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "body_template nesting depth exceeded",
+        });
+    }
+    match val {
+        Value::Null => consume_byte_budget(budget, 4, reason),
+        Value::Bool(b) => consume_byte_budget(budget, if *b { 4 } else { 5 }, reason),
+        Value::Number(n) => consume_byte_budget(budget, n.to_string().len(), reason),
+        Value::String(s) => {
+            consume_byte_budget(budget, json_escaped_str_len(s).saturating_add(2), reason)
+        }
+        Value::Array(items) => {
+            consume_byte_budget(budget, items.len().saturating_add(2), reason)?;
+            for item in items {
+                account_json_value_bytes(item, budget, depth + 1, reason)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            consume_byte_budget(budget, 2, reason)?;
+            for (k, v) in map {
+                consume_byte_budget(budget, json_escaped_str_len(k).saturating_add(4), reason)?;
+                account_json_value_bytes(v, budget, depth + 1, reason)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn format_json_scalar_bounded(
+    val: &Value,
+    max_bytes: usize,
+    reason: &'static str,
+) -> Result<String, DaemonError> {
+    match val {
+        Value::String(s) => {
+            if s.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(s.clone())
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            if s.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(s)
+        }
+        Value::Bool(b) => {
+            let s = if *b { "true" } else { "false" };
+            if s.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(s.to_string())
+        }
+        Value::Null => Ok(String::new()),
+        Value::Array(_) | Value::Object(_) => {
+            let mut probe = max_bytes;
+            account_json_value_bytes(val, &mut probe, 0, reason)?;
+            let serialized =
+                serde_json::to_string(val).map_err(|source| DaemonError::MalformedJson { source })?;
+            if serialized.len() > max_bytes {
+                return Err(DaemonError::InvalidMediaToolRequest { reason });
+            }
+            Ok(serialized)
+        }
+    }
+}
+
+fn push_bounded_argv_chunk(
+    arg: &mut OsString,
+    chunk: &OsStr,
+    arg_budget: &mut usize,
+    total_budget: &mut usize,
+) -> Result<(), DaemonError> {
+    let len = chunk.len();
+    consume_byte_budget(
+        arg_budget,
+        len,
+        "rendered subprocess argument exceeds maximum byte length",
+    )?;
+    consume_byte_budget(
+        total_budget,
+        len,
+        "rendered subprocess argv exceeds maximum total byte length",
+    )?;
+    arg.push(chunk);
+    Ok(())
+}
+
+fn render_general_subprocess_argv(
+    template: &[String],
+    params: &BTreeMap<String, Value>,
+    input_media_path: Option<&Path>,
+    output_path: &Path,
+) -> Result<Vec<OsString>, DaemonError> {
+    validate_no_traversal(output_path)?;
+    if let Some(inp) = input_media_path {
+        validate_no_traversal(inp)?;
+    }
+
+    let output_prefix = output_path.with_extension("");
+    let mut total_budget = MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES;
+    let mut rendered = Vec::with_capacity(template.len());
+    for entry in template {
+        if entry.contains("${secret:") || entry.contains("${env:") {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "${secret:...} and ${env:...} references are forbidden in subprocess args_template; pass them via backend.env",
+            });
+        }
+        let mut arg_budget = MAX_RENDERED_SUBPROCESS_ARG_BYTES;
+        if entry == "{output_path}" {
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                output_path.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{output_prefix}" {
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                output_prefix.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{input_path}" || entry == "{media_path}" {
+            let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {input_path} but no media_id was provided",
+            })?;
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                inp.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
+
+        let mut arg = OsString::new();
+        let mut rest = entry.as_str();
+        while let Some(open_idx) = rest.find('{') {
+            let is_dollar_ref = open_idx > 0 && rest.as_bytes().get(open_idx - 1) == Some(&b'$');
+            if is_dollar_ref {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "${secret:...} and ${env:...} references are forbidden in subprocess args_template; pass them via backend.env",
+                });
+            }
+            if let Some(prefix) = rest.get(..open_idx) {
+                push_bounded_argv_chunk(
+                    &mut arg,
+                    OsStr::new(prefix),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?;
+            }
+            let after_open = rest.get(open_idx + 1..).unwrap_or("");
+            let Some(close_rel) = after_open.find('}') else {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "unclosed placeholder in args_template",
+                });
+            };
+            let key = after_open.get(..close_rel).unwrap_or("");
+            match key {
+                "output_path" => push_bounded_argv_chunk(
+                    &mut arg,
+                    output_path.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?,
+                "output_prefix" => push_bounded_argv_chunk(
+                    &mut arg,
+                    output_prefix.as_os_str(),
+                    &mut arg_budget,
+                    &mut total_budget,
+                )?,
+                "input_path" | "media_path" => {
+                    let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "tool args_template requires {input_path} but no media_id was provided",
+                    })?;
+                    push_bounded_argv_chunk(
+                        &mut arg,
+                        inp.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
+                }
+                other => {
+                    if let Some(val) = params.get(other) {
+                        let max_piece = arg_budget.min(total_budget);
+                        let formatted = format_json_scalar_bounded(
+                            val,
+                            max_piece,
+                            "rendered subprocess argument exceeds maximum byte length",
+                        )?;
+                        if formatted.contains('\0') {
+                            return Err(DaemonError::InvalidMediaToolRequest {
+                                reason: "parameter value cannot contain NUL bytes",
+                            });
+                        }
+                        push_bounded_argv_chunk(
+                            &mut arg,
+                            OsStr::new(&formatted),
+                            &mut arg_budget,
+                            &mut total_budget,
+                        )?;
+                    }
+                }
+            }
+            rest = after_open.get(close_rel + 1..).unwrap_or("");
+        }
+        push_bounded_argv_chunk(
+            &mut arg,
+            OsStr::new(rest),
+            &mut arg_budget,
+            &mut total_budget,
+        )?;
+        rendered.push(arg);
+    }
+    Ok(rendered)
+}
+
+fn resolve_headers(
+    headers: &BTreeMap<String, String>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+) -> Result<Vec<(String, String)>, DaemonError> {
+    let mut env_lookup = |name: &str| env::var(name).ok();
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, raw_v) in headers {
+        let (resolved, secrets) =
+            secret_store.resolve_template_tracking(raw_v, &mut env_lookup)?;
+        if resolved.contains('\r') || resolved.contains('\n') || resolved.contains('\0') {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "resolved HTTP header value contains forbidden CR/LF/NUL characters",
+            });
+        }
+        push_unique_redactions(redactions, secrets);
+        out.push((k.clone(), resolved));
+    }
+    Ok(out)
+}
+
+fn render_body_template(
+    template: &Value,
+    params: &BTreeMap<String, Value>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+) -> Result<Value, DaemonError> {
+    let mut budget = MAX_HTTP_BODY_BYTES;
+    render_body_template_inner(template, params, secret_store, redactions, 0, &mut budget)
+}
+
+fn render_body_template_inner(
+    template: &Value,
+    params: &BTreeMap<String, Value>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Value, DaemonError> {
+    const BODY_LIMIT_ERR: &str = "rendered HTTP body template exceeds maximum allowed byte size";
+
+    if depth > 32 {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "body_template nesting depth exceeded",
+        });
+    }
+    match template {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            account_json_value_bytes(template, budget, depth, BODY_LIMIT_ERR)?;
+            Ok(template.clone())
+        }
+        Value::String(s) => {
+            // Exact standalone `{param}` preserves typed JSON values (numbers, booleans, arrays, objects).
+            if !s.starts_with("${")
+                && let Some(param_name) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
+                && !param_name.contains('{')
+                && !param_name.contains('}')
+                && let Some(val) = params.get(param_name)
+            {
+                account_json_value_bytes(val, budget, depth, BODY_LIMIT_ERR)?;
+                return Ok(val.clone());
+            }
+
+            // Single left-to-right pass resolves `${secret:...}` / `${env:...}` and `{param}`
+            // without ever re-scanning resolved secret or parameter values.
+            consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
+            let mut env_lookup = |name: &str| env::var(name).ok();
+            let mut out = String::with_capacity(s.len().min(*budget));
+            let mut rest = s.as_str();
+            while let Some(open) = rest.find('{') {
+                let is_dollar_ref = open > 0 && rest.as_bytes().get(open - 1) == Some(&b'$');
+                let prefix_end = if is_dollar_ref { open - 1 } else { open };
+                if let Some(prefix) = rest.get(..prefix_end) {
+                    consume_byte_budget(budget, json_escaped_str_len(prefix), BODY_LIMIT_ERR)?;
+                    out.push_str(prefix);
+                }
+                let after = rest.get(open + 1..).unwrap_or("");
+                let Some(close) = after.find('}') else {
+                    if is_dollar_ref {
+                        return Err(DaemonError::InvalidSecretRequest {
+                            reason: "unclosed `${...}` reference in template",
+                        });
+                    }
+                    consume_byte_budget(budget, 1, BODY_LIMIT_ERR)?;
+                    out.push('{');
+                    rest = after;
+                    continue;
+                };
+                let key = after.get(..close).unwrap_or("");
+                if is_dollar_ref {
+                    let raw_ref = format!("${{{key}}}");
+                    let (resolved, secrets) =
+                        secret_store.resolve_template_tracking(&raw_ref, &mut env_lookup)?;
+                    push_unique_redactions(redactions, secrets);
+                    consume_byte_budget(budget, json_escaped_str_len(&resolved), BODY_LIMIT_ERR)?;
+                    out.push_str(&resolved);
+                } else if let Some(val) = params.get(key) {
+                    if let Value::String(param_str) = val {
+                        consume_byte_budget(
+                            budget,
+                            json_escaped_str_len(param_str),
+                            BODY_LIMIT_ERR,
+                        )?;
+                        out.push_str(param_str);
+                    } else {
+                        let formatted = format_json_scalar_bounded(val, *budget, BODY_LIMIT_ERR)?;
+                        consume_byte_budget(
+                            budget,
+                            json_escaped_str_len(&formatted),
+                            BODY_LIMIT_ERR,
+                        )?;
+                        out.push_str(&formatted);
+                    }
+                }
+                rest = after.get(close + 1..).unwrap_or("");
+            }
+            consume_byte_budget(budget, json_escaped_str_len(rest), BODY_LIMIT_ERR)?;
+            out.push_str(rest);
+            Ok(Value::String(out))
+        }
+        Value::Array(items) => {
+            consume_byte_budget(budget, items.len().saturating_add(2), BODY_LIMIT_ERR)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(render_body_template_inner(
+                    item,
+                    params,
+                    secret_store,
+                    redactions,
+                    depth + 1,
+                    budget,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                consume_byte_budget(
+                    budget,
+                    json_escaped_str_len(k).saturating_add(4),
+                    BODY_LIMIT_ERR,
+                )?;
+                out.insert(
+                    k.clone(),
+                    render_body_template_inner(
+                        v,
+                        params,
+                        secret_store,
+                        redactions,
+                        depth + 1,
+                        budget,
+                    )?,
+                );
+            }
+            Ok(Value::Object(out))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpUrlMode {
+    ManifestEndpoint,
+    PresignedDownload,
+}
+
+enum HttpTransferOutcome {
+    Body(Vec<u8>),
+    Cancelled,
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn resolve_validated_socket_addr(
+    host: &str,
+    port: u16,
+    policy: HttpEndpointPolicy,
+) -> Result<SocketAddr, DaemonError> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("DNS resolution failed for `{host}`: {err}"),
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(DaemonError::Transport {
+            reason: format!("DNS resolution returned zero addresses for `{host}`"),
+        });
+    }
+    for addr in &addrs {
+        if is_forbidden_endpoint_ip(addr.ip(), policy) {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "resolved endpoint IP address is blocked by SSRF policy",
+            });
+        }
+    }
+    addrs.into_iter().next().ok_or_else(|| DaemonError::Transport {
+        reason: "no validated socket address available".to_string(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bounded_http_request(
+    url: &str,
+    url_mode: HttpUrlMode,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    max_response_bytes: usize,
+    policy: HttpEndpointPolicy,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<HttpTransferOutcome, DaemonError> {
+    send_bounded_http_request_with_tls(
+        url,
+        url_mode,
+        method,
+        headers,
+        body,
+        timeout,
+        max_response_bytes,
+        policy,
+        cancel_rx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bounded_http_request_with_tls(
+    url: &str,
+    url_mode: HttpUrlMode,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    max_response_bytes: usize,
+    policy: HttpEndpointPolicy,
+    mut cancel_rx: watch::Receiver<bool>,
+    custom_tls_config: Option<Arc<rustls::ClientConfig>>,
+) -> Result<HttpTransferOutcome, DaemonError> {
+    if *cancel_rx.borrow() {
+        return Ok(HttpTransferOutcome::Cancelled);
+    }
+    let parsed = match url_mode {
+        HttpUrlMode::ManifestEndpoint => parse_validated_http_endpoint_url(url, policy)?,
+        HttpUrlMode::PresignedDownload => parse_validated_download_url(url, policy)?,
+    };
+
+    let transfer_fut = async move {
+        let validated_addr =
+            resolve_validated_socket_addr(&parsed.host, parsed.port, policy).await?;
+        if parsed.is_https {
+            let tls_cfg = match custom_tls_config {
+                Some(cfg) => cfg,
+                None => shared_tls_client_config()?,
+            };
+            let tls_stream = connect_async_tls(validated_addr, &parsed.host, tls_cfg).await?;
+            send_hyper_on_io(tls_stream, &parsed, method, headers, body, max_response_bytes).await
+        } else {
+            let stream =
+                TcpStream::connect(validated_addr)
+                    .await
+                    .map_err(|err| DaemonError::Transport {
+                        reason: format!("HTTP connect failed: {err}"),
+                    })?;
+            send_hyper_on_io(stream, &parsed, method, headers, body, max_response_bytes).await
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(&mut cancel_rx) => Ok(HttpTransferOutcome::Cancelled),
+        res = tokio::time::timeout(timeout, transfer_fut) => {
+            match res {
+                Ok(Ok(bytes)) => Ok(HttpTransferOutcome::Body(bytes)),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(DaemonError::Transport {
+                    reason: format!("HTTP request timed out after {} ms", timeout.as_millis()),
+                }),
+            }
+        }
+    }
+}
+
+async fn send_hyper_on_io<I>(
+    io: I,
+    parsed: &ParsedHttpEndpointUrl,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, DaemonError>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("HTTP handshake failed: {err}"),
+        })?;
+    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
+    let http_method = match method {
+        HttpMethod::Get => Method::GET,
+        HttpMethod::Post => Method::POST,
+        HttpMethod::Put => Method::PUT,
+    };
+
+    let mut builder = Request::builder()
+        .method(http_method)
+        .uri(&parsed.path_and_query)
+        .header(HOST, &parsed.host_header);
+
+    let has_content_type = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if body.is_some() && !has_content_type {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+
+    for (name, val) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ) {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "HTTP framing headers (Host, Content-Length, Transfer-Encoding, Connection) cannot be supplied by manifests",
+            });
+        }
+        let h_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            DaemonError::InvalidMediaToolRequest {
+                reason: "invalid HTTP header name",
+            }
+        })?;
+        let h_val = HeaderValue::from_str(val).map_err(|_| {
+            DaemonError::InvalidMediaToolRequest {
+                reason: "invalid HTTP header value",
+            }
+        })?;
+        builder = builder.header(h_name, h_val);
+    }
+
+    let req = builder
+        .body(Full::new(Bytes::from(body.unwrap_or_default())))
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("failed to build HTTP request: {err}"),
+        })?;
+
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("HTTP request failed: {err}"),
+        })?;
+    let status = resp.status();
+
+    let collected = Limited::new(resp.into_body(), max_response_bytes)
+        .collect()
+        .await
+        .map_err(|err| {
+            if err.is::<http_body_util::LengthLimitError>() {
+                DaemonError::PayloadTooLarge {
+                    actual: max_response_bytes.saturating_add(1),
+                    max: max_response_bytes,
+                }
+            } else {
+                DaemonError::Transport {
+                    reason: format!("failed to read HTTP response body: {err}"),
+                }
+            }
+        })?;
+    let bytes = collected.to_bytes().to_vec();
+
+    if !status.is_success() {
+        let excerpt = String::from_utf8_lossy(
+            bytes.get(..bytes.len().min(512)).unwrap_or(bytes.as_slice()),
+        )
+        .into_owned();
+        return Err(DaemonError::HttpStatus {
+            status: status.as_u16(),
+            message: excerpt,
+        });
+    }
+    Ok(bytes)
+}
+
+fn shared_tls_client_config() -> Result<Arc<rustls::ClientConfig>, DaemonError> {
+    static TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let res = TLS_CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        if roots.is_empty() {
+            let details = if native.errors.is_empty() {
+                "no native root certificates found".to_string()
+            } else {
+                native
+                    .errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            return Err(format!("TLS root certificate store is empty: {details}"));
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol config error: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    });
+    match res {
+        Ok(cfg) => Ok(Arc::clone(cfg)),
+        Err(msg) => Err(DaemonError::Transport {
+            reason: msg.clone(),
+        }),
+    }
+}
+
+/// Async TLS client stream adapting `tokio::net::TcpStream` + `rustls::ClientConnection` to
+/// `tokio::io::{AsyncRead, AsyncWrite}` so production HTTPS shares `hyper`'s HTTP/1.1 framing,
+/// wall-clock timeout, and immediate task cancellation.
+struct AsyncRustlsClientStream {
+    tcp: TcpStream,
+    conn: rustls::ClientConnection,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+}
+
+async fn connect_async_tls(
+    addr: SocketAddr,
+    host: &str,
+    tls_cfg: Arc<rustls::ClientConfig>,
+) -> Result<AsyncRustlsClientStream, DaemonError> {
+    let mut tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("HTTPS connect failed: {err}"),
+        })?;
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| DaemonError::InvalidMediaToolRequest {
+            reason: "invalid TLS server name",
+        })?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name).map_err(|err| {
+        DaemonError::Transport {
+            reason: format!("TLS client init failed: {err}"),
+        }
+    })?;
+
+    let mut enc_buf = Vec::new();
+    let mut read_buf = [0u8; 8192];
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            enc_buf.clear();
+            let _ = conn.write_tls(&mut enc_buf).map_err(|err| DaemonError::Transport {
+                reason: format!("TLS handshake write error: {err}"),
+            })?;
+            if !enc_buf.is_empty() {
+                tcp.write_all(&enc_buf)
+                    .await
+                    .map_err(|err| DaemonError::Transport {
+                        reason: format!("TLS handshake TCP write failed: {err}"),
+                    })?;
+            }
+        }
+        if conn.wants_read() {
+            let n = tcp
+                .read(&mut read_buf)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS handshake TCP read failed: {err}"),
+                })?;
+            if n == 0 {
+                return Err(DaemonError::Transport {
+                    reason: "TLS handshake failed: peer closed connection unexpectedly".to_string(),
+                });
+            }
+            let mut slice = read_buf.get(..n).unwrap_or(&[]);
+            while !slice.is_empty() {
+                let consumed = conn.read_tls(&mut slice).map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS handshake decode error: {err}"),
+                })?;
+                if consumed == 0 {
+                    break;
+                }
+                let _ = conn.process_new_packets().map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS handshake verification failed: {err}"),
+                })?;
+            }
+        }
+    }
+    while conn.wants_write() {
+        enc_buf.clear();
+        let _ = conn.write_tls(&mut enc_buf).map_err(|err| DaemonError::Transport {
+            reason: format!("TLS post-handshake write error: {err}"),
+        })?;
+        if !enc_buf.is_empty() {
+            tcp.write_all(&enc_buf)
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("TLS post-handshake TCP write failed: {err}"),
+                })?;
+        }
+    }
+
+    Ok(AsyncRustlsClientStream {
+        tcp,
+        conn,
+        write_buf: Vec::new(),
+        write_pos: 0,
+    })
+}
+
+impl AsyncRustlsClientStream {
+    fn poll_drain_tls_writes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            while self.write_pos < self.write_buf.len() {
+                let remaining = self.write_buf.get(self.write_pos..).unwrap_or(&[]);
+                match Pin::new(&mut self.tcp).poll_write(cx, remaining) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS peer closed during write",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.write_pos = self.write_pos.saturating_add(n);
+                    }
+                }
+            }
+            self.write_buf.clear();
+            self.write_pos = 0;
+            if self.conn.wants_write() {
+                self.conn.write_tls(&mut self.write_buf)?;
+            } else {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
+impl AsyncRead for AsyncRustlsClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        let mut plain = [0u8; 8192];
+        loop {
+            let max_plain = buf.remaining().min(plain.len());
+            let dst = plain.get_mut(..max_plain).unwrap_or(&mut []);
+            match this.conn.reader().read(dst) {
+                Ok(n) => {
+                    if n > 0
+                        && let Some(slice) = plain.get(..n)
+                    {
+                        buf.put_slice(slice);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+
+            if this.write_pos < this.write_buf.len() || this.conn.wants_write() {
+                match this.poll_drain_tls_writes(cx) {
+                    // Fall through to `tcp.poll_read` when writes are backpressured so an early
+                    // server response (e.g. 401/413) can still be read without stalling.
+                    Poll::Pending => {}
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+
+            let mut enc = [0u8; 8192];
+            let mut enc_buf = ReadBuf::new(&mut enc);
+            match Pin::new(&mut this.tcp).poll_read(cx, &mut enc_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {
+                    let filled = enc_buf.filled();
+                    if filled.is_empty() {
+                        // TCP EOF arrived before a TLS close_notify alert. Surface UnexpectedEof
+                        // so close-delimited responses cannot be silently truncated; complete
+                        // Content-Length and chunked responses finish at their HTTP frame boundary.
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TLS peer closed without close_notify",
+                        )));
+                    }
+                    let mut slice = filled;
+                    while !slice.is_empty() {
+                        let consumed = this.conn.read_tls(&mut slice)?;
+                        if consumed == 0 {
+                            break;
+                        }
+                        this.conn
+                            .process_new_packets()
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for AsyncRustlsClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+
+        let written = this.conn.writer().write(buf)?;
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(written)),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.conn.writer().flush()?;
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.conn.send_close_notify();
+        match this.poll_drain_tls_writes(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
+    }
+}
+
+fn parse_bounded_json(bytes: &[u8]) -> Result<Value, DaemonError> {
+    validate_json_depth(bytes, MAX_JSON_RESPONSE_DEPTH)?;
+    let text = std::str::from_utf8(bytes).map_err(|source| DaemonError::InvalidUtf8 { source })?;
+    serde_json::from_str(text).map_err(|source| DaemonError::MalformedJson { source })
+}
+
+fn extract_json_value<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = root;
+    for seg in path.split('.') {
+        match current {
+            Value::Object(map) => {
+                current = map.get(seg)?;
+            }
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                current = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+fn extract_json_string(root: &Value, path: &str) -> Option<String> {
+    match extract_json_value(root, path)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_json_f32(root: &Value, path: &str) -> Option<f32> {
+    extract_json_value(root, path)?.as_f64().map(|v| v as f32)
+}
+
+fn validate_remote_job_id(id: &str) -> Result<(), DaemonError> {
+    if id.is_empty()
+        || id.len() > 256
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "provider returned unsafe remote job_id (allowed characters: [A-Za-z0-9._-])",
+        });
+    }
+    Ok(())
+}
+
+
+fn remaining_until(deadline: Instant) -> Result<Duration, DaemonError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(DaemonError::Transport {
+            reason: "media job timed out".to_string(),
+        });
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, DaemonError> {
+    let stripped = input
+        .split_once(";base64,")
+        .map_or(input, |(_, data)| data);
+    let compact: Vec<u8> = stripped
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty() || !compact.len().is_multiple_of(4) {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "invalid base64 payload in provider result",
+        });
+    }
+    let estimated_max = (compact.len() / 4).saturating_mul(3);
+    if estimated_max.saturating_sub(2) > max_bytes {
+        return Err(DaemonError::PayloadTooLarge {
+            actual: estimated_max,
+            max: max_bytes,
+        });
+    }
+
+    let mut out = Vec::with_capacity(estimated_max.min(max_bytes));
+    let (quads, _) = compact.as_chunks::<4>();
+    let mut chunks = quads.iter().peekable();
+    while let Some(&[c0, c1, c2, c3]) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        let v0 = b64_val(c0)?;
+        let v1 = b64_val(c1)?;
+        let b0 = (v0 << 2) | (v1 >> 4);
+        push_bounded(&mut out, b0, max_bytes)?;
+
+        if c2 == b'=' {
+            if !is_last || c3 != b'=' {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "invalid base64 padding",
+                });
+            }
+            break;
+        }
+        let v2 = b64_val(c2)?;
+        let b1 = (v1 << 4) | (v2 >> 2);
+        push_bounded(&mut out, b1, max_bytes)?;
+
+        if c3 == b'=' {
+            if !is_last {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "invalid base64 padding",
+                });
+            }
+            break;
+        }
+        let v3 = b64_val(c3)?;
+        let b2 = (v2 << 6) | v3;
+        push_bounded(&mut out, b2, max_bytes)?;
+    }
+    Ok(out)
+}
+
+fn b64_val(b: u8) -> Result<u8, DaemonError> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(DaemonError::InvalidMediaToolRequest {
+            reason: "invalid base64 character",
+        }),
+    }
+}
+
+fn push_bounded(out: &mut Vec<u8>, byte: u8, max_bytes: usize) -> Result<(), DaemonError> {
+    if out.len() >= max_bytes {
+        return Err(DaemonError::PayloadTooLarge {
+            actual: out.len().saturating_add(1),
+            max: max_bytes,
+        });
+    }
+    out.push(byte);
+    Ok(())
+}
+
+
+fn allocate_temp_artifact_path(
+    canonical_project_dir: &Path,
+    ext: &str,
+) -> Result<TempArtifactGuard, DaemonError> {
+    // Verify the project directory and its `zonda.json` still exist on disk before creating
+    // `.zonda/cache/media_jobs`, so a cancelled or racing job can never recreate a ghost project
+    // directory after `delete_project`.
+    let dir_meta = fs::symlink_metadata(canonical_project_dir).map_err(|source| DaemonError::Io {
+        path: canonical_project_dir.to_path_buf(),
+        source,
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: canonical_project_dir.to_path_buf(),
+        }));
+    }
+    if !dir_meta.is_dir() {
+        return Err(DaemonError::Doc(DocError::NotADirectory {
+            path: canonical_project_dir.to_path_buf(),
+        }));
+    }
+    let manifest_path = canonical_project_dir.join(PROJECT_FILE_NAME);
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|source| DaemonError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    if manifest_meta.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: manifest_path,
+        }));
+    }
+    if !manifest_meta.is_file() {
+        return Err(DaemonError::NotAFile {
+            path: manifest_path,
+        });
+    }
+
+    let internals = ensure_checked_subdir(canonical_project_dir, INTERNALS_DIR_NAME)?;
+    let cache_dir = ensure_checked_subdir(&internals, CACHE_DIR_NAME)?;
+    let jobs_dir = ensure_checked_subdir(&cache_dir, MEDIA_JOBS_CACHE_DIR_NAME)?;
+
+    let safe_ext: String = ext
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    let safe_ext = if safe_ext.is_empty() {
+        "bin".to_string()
+    } else {
+        safe_ext.to_ascii_lowercase()
+    };
+
+    let pid = std::process::id();
+    let seq = TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 4];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let suffix = u32::from_le_bytes(rand_bytes);
+    let path = jobs_dir.join(format!("artifact-{pid}-{seq}-{suffix:08x}.{safe_ext}"));
+    validate_no_traversal(&path)?;
+    Ok(TempArtifactGuard { path })
+}
+
+fn verify_bounded_artifact_file(
+    path: &Path,
+    tool_id: &str,
+    max_bytes: usize,
+) -> Result<u64, DaemonError> {
+    let lstat = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if lstat.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: path.to_path_buf(),
+        }));
+    }
+    if !lstat.is_file() {
+        return Err(DaemonError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if lstat.len() > max_bytes as u64 {
+        return Err(DaemonError::MediaToolOutputTooLarge {
+            tool_id: tool_id.to_string(),
+            max_bytes,
+        });
+    }
+    // Verify readable bytes do not exceed max_bytes.
+    let mut file = File::open(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut total = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes as u64 {
+            return Err(DaemonError::MediaToolOutputTooLarge {
+                tool_id: tool_id.to_string(),
+                max_bytes,
+            });
+        }
+    }
+    Ok(total)
+}
+
+/// Resolves an optional input `media_id` from `project` into its canonical source file path
+/// without mutating it.
+pub(crate) fn resolve_optional_input_media(
+    canonical_dir: &Path,
+    project: &zonda_doc::Project,
+    media_id: Option<&str>,
+) -> Result<Option<PathBuf>, DaemonError> {
+    let Some(mid) = media_id else {
+        return Ok(None);
+    };
+    validate_identifier(mid, "media_id")?;
+    let media = project.media.get(mid).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "smart_media",
+            id: mid.to_string(),
+        })
+    })?;
+    let resolved = resolve_smart_media_path(canonical_dir, media)?;
+    Ok(Some(resolved))
+}
+
+fn lock_store(store: &StdMutex<MediaJobStore>) -> std::sync::MutexGuard<'_, MediaJobStore> {
+    match store.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn emit_media_job_ws(
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ws_sequence: &AtomicU64,
+    record: &MediaJobRecord,
+) {
+    let sequence = ws_sequence.fetch_add(1, Ordering::Relaxed);
+    let _ = ws_tx.send(WsServerMessage::MediaJobEvent {
+        project_dir: record.project_dir.clone(),
+        sequence,
+        job: record.clone(),
+    });
+}
+
+fn validate_media_job_id(job_id: &str) -> Result<(), DaemonError> {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "invalid media job_id",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    // Test-only ECDSA P-256 CA + end-entity loopback certificate chain (IP:127.0.0.1, DNS:localhost),
+    // valid 2020-01-01..2099-01-01, used solely for hermetic in-process TLS tests.
+    const TEST_CA_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x40, 0x30, 0x81, 0xe6, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x30,
+        0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x16, 0x31, 0x14, 0x30,
+        0x12, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0b, 0x5a, 0x6f, 0x6e, 0x64, 0x61, 0x54, 0x65, 0x73,
+        0x74, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x16, 0x31, 0x14, 0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x0c, 0x0b, 0x5a, 0x6f, 0x6e, 0x64, 0x61, 0x54, 0x65, 0x73, 0x74, 0x43, 0x41, 0x30, 0x59, 0x30,
+        0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+        0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x7e, 0x41, 0xc3, 0x99, 0x05, 0x46, 0x7f, 0x06,
+        0xf2, 0x94, 0x7f, 0x5a, 0x89, 0x54, 0x2f, 0x95, 0xd2, 0xa2, 0x33, 0xe3, 0x5a, 0x9a, 0x36, 0x4d,
+        0xe4, 0xa6, 0xb8, 0xe9, 0xd5, 0x84, 0x85, 0x59, 0x28, 0x84, 0x19, 0x22, 0x3c, 0x09, 0xd2, 0xf2,
+        0xd8, 0x31, 0x8d, 0x39, 0xfd, 0xda, 0xa2, 0xc7, 0x1a, 0xd3, 0x46, 0xfd, 0x75, 0x5b, 0x33, 0x17,
+        0x72, 0x6c, 0xae, 0x55, 0x4f, 0xcc, 0xd5, 0xe6, 0xa3, 0x23, 0x30, 0x21, 0x30, 0x0f, 0x06, 0x03,
+        0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0e, 0x06,
+        0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06, 0x30, 0x0a, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00, 0x30, 0x46, 0x02, 0x21,
+        0x00, 0xb4, 0x21, 0x5a, 0xd0, 0x23, 0xeb, 0xc8, 0xd6, 0x4a, 0x09, 0x52, 0x2b, 0xf2, 0x50, 0x22,
+        0x44, 0x1b, 0xe9, 0x79, 0x0f, 0xfa, 0x43, 0xe6, 0x98, 0xcc, 0x03, 0x64, 0xb0, 0x22, 0x48, 0xa1,
+        0xe8, 0x02, 0x21, 0x00, 0xe0, 0x3d, 0xab, 0xd8, 0xe4, 0x28, 0x11, 0x38, 0x07, 0x80, 0x95, 0x08,
+        0x66, 0x2f, 0xf9, 0xa3, 0xc1, 0x60, 0x7f, 0xc3, 0x12, 0xd9, 0x0a, 0xfb, 0xb6, 0x48, 0x90, 0x52,
+        0x1a, 0x47, 0xce, 0x80,
+    ];
+    const TEST_LOOPBACK_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x6c, 0x30, 0x82, 0x01, 0x12, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x02,
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x16, 0x31, 0x14,
+        0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0b, 0x5a, 0x6f, 0x6e, 0x64, 0x61, 0x54, 0x65,
+        0x73, 0x74, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31, 0x30, 0x31, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04,
+        0x03, 0x0c, 0x09, 0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30, 0x2e, 0x31, 0x30, 0x59, 0x30, 0x13,
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xe5, 0xb7, 0x57, 0x79, 0xd9, 0xf5, 0x1f, 0x82, 0xc5,
+        0x39, 0x7d, 0x29, 0xf3, 0x94, 0x36, 0x01, 0xc7, 0x0d, 0xd6, 0xb6, 0xb5, 0x16, 0x0f, 0xff, 0x50,
+        0x09, 0xa1, 0xc4, 0xb5, 0x25, 0xff, 0xdc, 0x6b, 0x78, 0xe1, 0x18, 0x8d, 0xd5, 0x7c, 0x83, 0x0d,
+        0xff, 0x97, 0xeb, 0x7f, 0x84, 0x87, 0xf5, 0xf1, 0xf3, 0x32, 0x6e, 0xcf, 0x0d, 0x7d, 0x14, 0x43,
+        0xd3, 0x96, 0x53, 0xfb, 0xa7, 0xf6, 0x11, 0xa3, 0x51, 0x30, 0x4f, 0x30, 0x0c, 0x06, 0x03, 0x55,
+        0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25,
+        0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x1a,
+        0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x13, 0x30, 0x11, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01, 0x82,
+        0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x2d, 0x4d, 0xd0,
+        0xae, 0x84, 0x6e, 0xe4, 0x53, 0xcf, 0x4f, 0xb0, 0x44, 0x01, 0xf1, 0x42, 0x97, 0x58, 0xdb, 0x7a,
+        0x12, 0x3f, 0xe5, 0x17, 0x8f, 0x07, 0x91, 0x8d, 0x37, 0x6c, 0x3a, 0xb5, 0xda, 0x02, 0x21, 0x00,
+        0xbc, 0xc1, 0x40, 0x4c, 0xf9, 0xbf, 0x48, 0x74, 0xec, 0xac, 0x73, 0x44, 0xf5, 0xc7, 0xb1, 0x1a,
+        0x04, 0xff, 0x51, 0x6c, 0x85, 0x8a, 0x78, 0x3b, 0xe7, 0x6c, 0x18, 0x9c, 0xba, 0xfe, 0x39, 0xbb,
+    ];
+    const TEST_LOOPBACK_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+        0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+        0x01, 0x01, 0x04, 0x20, 0xe0, 0x15, 0x4c, 0x34, 0xd3, 0xa8, 0xf7, 0xbc, 0xd7, 0xdf, 0x07, 0x14,
+        0x5b, 0x5c, 0xc6, 0x77, 0x42, 0xbb, 0x0f, 0x0c, 0xcf, 0x18, 0x4d, 0x17, 0x3c, 0x7a, 0x96, 0xee,
+        0x14, 0xd1, 0x87, 0xf3, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xe5, 0xb7, 0x57, 0x79, 0xd9, 0xf5,
+        0x1f, 0x82, 0xc5, 0x39, 0x7d, 0x29, 0xf3, 0x94, 0x36, 0x01, 0xc7, 0x0d, 0xd6, 0xb6, 0xb5, 0x16,
+        0x0f, 0xff, 0x50, 0x09, 0xa1, 0xc4, 0xb5, 0x25, 0xff, 0xdc, 0x6b, 0x78, 0xe1, 0x18, 0x8d, 0xd5,
+        0x7c, 0x83, 0x0d, 0xff, 0x97, 0xeb, 0x7f, 0x84, 0x87, 0xf5, 0xf1, 0xf3, 0x32, 0x6e, 0xcf, 0x0d,
+        0x7d, 0x14, 0x43, 0xd3, 0x96, 0x53, 0xfb, 0xa7, 0xf6, 0x11,
+    ];
+
+    fn test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let ca_cert = CertificateDer::from(TEST_CA_CERT_DER.to_vec());
+        let leaf_cert = CertificateDer::from(TEST_LOOPBACK_CERT_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_LOOPBACK_KEY_DER.to_vec()));
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert], key)
+            .expect("server cert");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert).expect("add test CA root cert");
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("client protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (Arc::new(server_cfg), Arc::new(client_cfg))
+    }
+
+    async fn spawn_raw_tls_server(
+        server_cfg: Arc<rustls::ServerConfig>,
+        raw_response: Vec<u8>,
+        send_close_notify: bool,
+        drip_delay: Option<Duration>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut conn = rustls::ServerConnection::new(server_cfg).expect("server conn");
+            let mut enc = Vec::new();
+            let mut buf = [0u8; 4096];
+            while conn.is_handshaking() {
+                if conn.wants_read() {
+                    let Ok(n) = tcp.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let mut slice = &buf[..n];
+                    while !slice.is_empty() {
+                        if conn.read_tls(&mut slice).is_err() || conn.process_new_packets().is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                while conn.wants_write() {
+                    enc.clear();
+                    if conn.write_tls(&mut enc).is_err() || tcp.write_all(&enc).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            // Read request headers until \r\n\r\n.
+            let mut req_buf = Vec::new();
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut plain = [0u8; 1024];
+                match conn.reader().read(&mut plain) {
+                    Ok(n) if n > 0 => req_buf.extend_from_slice(&plain[..n]),
+                    _ => {
+                        let Ok(n) = tcp.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        let mut slice = &buf[..n];
+                        while !slice.is_empty() {
+                            if conn.read_tls(&mut slice).is_err()
+                                || conn.process_new_packets().is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(delay) = drip_delay {
+                for b in raw_response {
+                    if conn.writer().write_all(&[b]).is_err() {
+                        return;
+                    }
+                    while conn.wants_write() {
+                        enc.clear();
+                        if conn.write_tls(&mut enc).is_err() || tcp.write_all(&enc).await.is_err() {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            } else {
+                let _ = conn.writer().write_all(&raw_response);
+                if send_close_notify {
+                    conn.send_close_notify();
+                }
+                while conn.wants_write() {
+                    enc.clear();
+                    if conn.write_tls(&mut enc).is_err() || tcp.write_all(&enc).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn https_async_tls_handles_no_close_notify_chunked_truncation_slowloris_and_cancel() {
+        let (server_cfg, client_cfg) = test_tls_configs();
+        let policy = HttpEndpointPolicy::allow_loopback_for_tests();
+
+        // 1. Content-Length response where server drops TCP without TLS close_notify.
+        let body = br#"{"ok":true,"source":"tls-no-close-notify"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes();
+        let addr = spawn_raw_tls_server(Arc::clone(&server_cfg), resp, false, None).await;
+        let (_tx, rx) = watch::channel(false);
+        let outcome = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/submit", addr.port()),
+            HttpUrlMode::ManifestEndpoint,
+            HttpMethod::Post,
+            &[],
+            Some(br#"{"prompt":"hi"}"#.to_vec()),
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("HTTPS Content-Length response without close_notify must succeed");
+        match outcome {
+            HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, body),
+            HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
+        }
+
+        // 1b. Close-delimited HTTPS response WITHOUT close_notify MUST fail (prevents silent TLS truncation).
+        let close_delimited_trunc =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial-no-close-notify".to_vec();
+        let addr1b = spawn_raw_tls_server(
+            Arc::clone(&server_cfg),
+            close_delimited_trunc,
+            false,
+            None,
+        )
+        .await;
+        let (_tx1b, rx1b) = watch::channel(false);
+        let err1b = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/close-delimited", addr1b.port()),
+            HttpUrlMode::PresignedDownload,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx1b,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await;
+        assert!(
+            err1b.is_err(),
+            "close-delimited HTTPS response without TLS close_notify must fail"
+        );
+
+        // 1c. Close-delimited HTTPS response WITH TLS close_notify succeeds cleanly (and presigned query passes download mode).
+        let close_delimited_ok =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\ncomplete-artifact".to_vec();
+        let addr1c =
+            spawn_raw_tls_server(Arc::clone(&server_cfg), close_delimited_ok, true, None).await;
+        let (_tx1c, rx1c) = watch::channel(false);
+        let outcome1c = send_bounded_http_request_with_tls(
+            &format!(
+                "https://127.0.0.1:{}/out.png?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&X-Amz-Security-Token=tok123",
+                addr1c.port()
+            ),
+            HttpUrlMode::PresignedDownload,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx1c,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("close-delimited HTTPS response with close_notify and presigned query must succeed");
+        match outcome1c {
+            HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, b"complete-artifact"),
+            HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
+        }
+
+        // 2. Chunked Transfer-Encoding response over HTTPS.
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec();
+        let addr2 = spawn_raw_tls_server(Arc::clone(&server_cfg), chunked, true, None).await;
+        let (_tx2, rx2) = watch::channel(false);
+        let outcome2 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/chunked", addr2.port()),
+            HttpUrlMode::ManifestEndpoint,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx2,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("chunked HTTPS response must succeed");
+        match outcome2 {
+            HttpTransferOutcome::Body(bytes) => assert_eq!(bytes, b"hello world"),
+            HttpTransferOutcome::Cancelled => panic!("unexpected cancel"),
+        }
+
+        // 3. Truncated Content-Length body must fail instead of returning partial bytes.
+        let truncated =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec();
+        let addr3 = spawn_raw_tls_server(Arc::clone(&server_cfg), truncated, false, None).await;
+        let (_tx3, rx3) = watch::channel(false);
+        let err3 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/trunc", addr3.port()),
+            HttpUrlMode::ManifestEndpoint,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(5),
+            4096,
+            policy,
+            rx3,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await;
+        assert!(err3.is_err(), "truncated HTTPS response must fail");
+
+        // 4. Slowloris server dripping 1 byte every 30ms is bounded by wall-clock timeout.
+        let slow = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n01234567890123456789012345678901234567890123456789".to_vec();
+        let addr4 = spawn_raw_tls_server(
+            Arc::clone(&server_cfg),
+            slow,
+            true,
+            Some(Duration::from_millis(30)),
+        )
+        .await;
+        let (_tx4, rx4) = watch::channel(false);
+        let start = Instant::now();
+        let err4 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/slow", addr4.port()),
+            HttpUrlMode::ManifestEndpoint,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_millis(120),
+            4096,
+            policy,
+            rx4,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await;
+        assert!(err4.is_err(), "slowloris HTTPS server must time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wall-clock timeout must abort promptly"
+        );
+
+        // 5. Watch-channel cancellation fired mid-flight aborts HTTPS request immediately.
+        let slow2 = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n01234567890123456789012345678901234567890123456789".to_vec();
+        let addr5 = spawn_raw_tls_server(
+            Arc::clone(&server_cfg),
+            slow2,
+            true,
+            Some(Duration::from_millis(40)),
+        )
+        .await;
+        let (tx5, rx5) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx5.send(true);
+        });
+        let outcome5 = send_bounded_http_request_with_tls(
+            &format!("https://127.0.0.1:{}/v1/cancel", addr5.port()),
+            HttpUrlMode::ManifestEndpoint,
+            HttpMethod::Get,
+            &[],
+            None,
+            Duration::from_secs(10),
+            4096,
+            policy,
+            rx5,
+            Some(Arc::clone(&client_cfg)),
+        )
+        .await
+        .expect("cancelled HTTPS request returns Cancelled");
+        assert!(matches!(outcome5, HttpTransferOutcome::Cancelled));
+    }
+
+    #[test]
+    fn render_body_template_rejects_oversized_amplification() {
+        let store = UserSecretStore::new();
+        let mut params = BTreeMap::new();
+        params.insert("p".to_string(), json!("A".repeat(4096)));
+        let amplified_template = json!({
+            "payload": "{p}".repeat(500)
+        });
+        let mut redactions = Vec::new();
+        let err = render_body_template(&amplified_template, &params, &store, &mut redactions);
+        assert!(
+            matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+            "amplified HTTP body template must fail cleanly, got {err:?}"
+        );
+
+        // Standalone huge array/object parameter is also bounded before cloning.
+        let mut big_params = BTreeMap::new();
+        big_params.insert("big".to_string(), json!("B".repeat(MAX_HTTP_BODY_BYTES + 16)));
+        let standalone_template = json!({ "data": "{big}" });
+        let err2 = render_body_template(&standalone_template, &big_params, &store, &mut redactions);
+        assert!(matches!(
+            err2,
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+
+        // Control characters like `\x01` escape to 6 bytes (`\u0001`) in JSON and must be counted
+        // by escaped length against `MAX_HTTP_BODY_BYTES` before `serde_json::to_vec`.
+        let ctrl_count = (MAX_HTTP_BODY_BYTES / 6) + 128; // ~175 KiB raw, > 1 MiB JSON-escaped
+        let ctrl_str = "\x01".repeat(ctrl_count);
+        assert!(ctrl_str.len() < MAX_HTTP_BODY_BYTES);
+        let mut ctrl_params = BTreeMap::new();
+        ctrl_params.insert("ctrl".to_string(), json!(ctrl_str));
+
+        let err_ctrl_standalone = render_body_template(
+            &json!({ "data": "{ctrl}" }),
+            &ctrl_params,
+            &store,
+            &mut redactions,
+        );
+        assert!(
+            matches!(
+                err_ctrl_standalone,
+                Err(DaemonError::InvalidMediaToolRequest { .. })
+            ),
+            "standalone control-char param exceeding JSON-escaped cap must fail, got {err_ctrl_standalone:?}"
+        );
+
+        let err_ctrl_interp = render_body_template(
+            &json!({ "data": "prefix-{ctrl}" }),
+            &ctrl_params,
+            &store,
+            &mut redactions,
+        );
+        assert!(
+            matches!(
+                err_ctrl_interp,
+                Err(DaemonError::InvalidMediaToolRequest { .. })
+            ),
+            "interpolated control-char param exceeding JSON-escaped cap must fail, got {err_ctrl_interp:?}"
+        );
+
+        // Verify `json_escaped_str_len` matches `serde_json` escaping exactly.
+        let sample = "a\"b\\c\n\r\t\x08\x0c\x01\x1f\u{00e9}";
+        let serialized = serde_json::to_string(sample).expect("serialize sample");
+        assert_eq!(json_escaped_str_len(sample) + 2, serialized.len());
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_rejects_amplification_and_env_refs() {
+        let out_path = Path::new("/tmp/zonda-out.png");
+
+        // 1. Rejects `${env:...}` and `${secret:...}` defensively at render time.
+        let empty_params = BTreeMap::new();
+        for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
+            let tpl = vec![forbidden.to_string()];
+            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path);
+            assert!(
+                matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
+                "subprocess argv render must reject `{forbidden}`, got {err:?}"
+            );
+        }
+
+        // 2. Single argument amplification exceeds per-arg 64 KiB cap cleanly.
+        let mut params = BTreeMap::new();
+        params.insert("p".to_string(), json!("X".repeat(2048)));
+        let single_arg_amp = vec!["{p}".repeat(40)];
+        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, out_path);
+        assert!(matches!(
+            err_arg,
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+
+        // 3. Total argv amplification across multiple valid-sized args exceeds 256 KiB cap cleanly.
+        let mut params_total = BTreeMap::new();
+        params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
+        let multi_arg_amp = vec!["{chunk}".to_string(); 10];
+        let err_total =
+            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, out_path);
+        assert!(matches!(
+            err_total,
+            Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn render_body_template_single_pass_preserves_braces_in_secrets_and_params() {
+        let mut store = UserSecretStore::new();
+        store
+            .set_secret("BRACE_SECRET", "tok-{prompt}-end")
+            .expect("set brace secret");
+        let mut params = BTreeMap::new();
+        params.insert("prompt".to_string(), json!("hello ${secret:BRACE_SECRET}"));
+        let template = json!({
+            "auth": "${secret:BRACE_SECRET}",
+            "combined": "p={prompt} s=${secret:BRACE_SECRET}"
+        });
+        let mut redactions = Vec::new();
+        let rendered =
+            render_body_template(&template, &params, &store, &mut redactions).expect("render");
+        assert_eq!(rendered["auth"], json!("tok-{prompt}-end"));
+        assert_eq!(
+            rendered["combined"],
+            json!("p=hello ${secret:BRACE_SECRET} s=tok-{prompt}-end")
+        );
+    }
+
+    #[test]
+    fn validate_remote_job_id_rejects_url_injection_characters() {
+        for bad in [
+            "",
+            "..",
+            "a..b",
+            "id?foo=bar",
+            "id#frag",
+            "evil@host",
+            "id%2fescape",
+            "id:8080",
+            "a/b",
+            "a\\b",
+            "has space",
+        ] {
+            assert!(
+                validate_remote_job_id(bad).is_err(),
+                "unsafe job_id must be rejected: {bad:?}"
+            );
+        }
+        assert!(validate_remote_job_id("job_123.abc-456").is_ok());
+    }
+
+    #[test]
+    fn cancelled_queued_job_never_transitions_running_or_creates_ghost_project_dir() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("project-to-delete");
+        fs::create_dir_all(&project_dir).expect("mkdir project");
+        fs::write(project_dir.join(PROJECT_FILE_NAME), "{}").expect("write zonda.json");
+
+        let manager = MediaJobManager::new();
+        let (ws_tx, _ws_rx) = broadcast::channel(16);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let now = now_rfc3339();
+        let job_id = MediaJobId("media-job-queued-1".to_string());
+
+        {
+            let mut store = lock_store(&manager.store);
+            store.insert_job(
+                project_dir.clone(),
+                TrackedMediaJobEntry {
+                    record: MediaJobRecord {
+                        job_id: job_id.clone(),
+                        project_dir: project_dir.to_string_lossy().into_owned(),
+                        tool_id: "user.test.tool".to_string(),
+                        tool_kind: MediaToolKind::ImageGen,
+                        backend_kind: MediaToolBackendKind::Subprocess,
+                        state: MediaJobState::Queued,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    },
+                    cancel_tx,
+                    task_handle: None,
+                },
+            );
+        }
+
+        // Cancel while Queued: transitions to Cancelled immediately and signals cancel_rx.
+        let cancel_resp = manager
+            .cancel_job(&project_dir, job_id.as_str(), &ws_tx)
+            .expect("cancel queued job");
+        assert!(cancel_resp.cancelled);
+        assert!(matches!(cancel_resp.job.state, MediaJobState::Cancelled));
+        assert!(*cancel_rx.borrow());
+        assert!(!manager.has_active_job_for_project(&project_dir));
+
+        // A racing worker calling `update_running_progress(0.0)` must observe `false` and abort
+        // before touching the project directory.
+        assert!(
+            !update_running_progress(
+                &manager.store,
+                &ws_tx,
+                &manager.ws_sequence,
+                &project_dir,
+                job_id.as_str(),
+                0.0,
+            ),
+            "cancelled queued job must reject transition to Running"
+        );
+        assert!(matches!(
+            manager
+                .get_job(&project_dir, job_id.as_str())
+                .expect("get cancelled job")
+                .job
+                .state,
+            MediaJobState::Cancelled
+        ));
+
+        // Simulate `delete_project_tool`: remove project dir and clear terminal job records.
+        fs::remove_dir_all(&project_dir).expect("remove deleted project dir");
+        manager.clear_terminal_jobs_for_project(&project_dir);
+
+        assert!(
+            !update_running_progress(
+                &manager.store,
+                &ws_tx,
+                &manager.ws_sequence,
+                &project_dir,
+                job_id.as_str(),
+                0.0,
+            ),
+            "cleared job must also reject transition to Running"
+        );
+
+        // Even if `allocate_temp_artifact_path` were invoked directly after deletion (or on a dir
+        // lacking `zonda.json`), it must fail without creating `.zonda/cache/media_jobs` or a
+        // ghost project directory.
+        assert!(
+            allocate_temp_artifact_path(&project_dir, "png").is_err(),
+            "allocate_temp_artifact_path must fail for deleted project dir"
+        );
+        assert!(
+            !project_dir.exists(),
+            "deleted project dir must never be recreated as a ghost directory"
+        );
+        assert!(
+            !project_dir
+                .join(INTERNALS_DIR_NAME)
+                .join(CACHE_DIR_NAME)
+                .join(MEDIA_JOBS_CACHE_DIR_NAME)
+                .exists(),
+            ".zonda/cache/media_jobs must never be created"
+        );
+
+        let empty_dir = tmp.path().join("not-a-project");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty_dir");
+        assert!(
+            allocate_temp_artifact_path(&empty_dir, "png").is_err(),
+            "allocate_temp_artifact_path must require existing zonda.json"
+        );
+        assert!(
+            !empty_dir.join(INTERNALS_DIR_NAME).exists(),
+            ".zonda must not be created when zonda.json is missing"
+        );
+    }
+}

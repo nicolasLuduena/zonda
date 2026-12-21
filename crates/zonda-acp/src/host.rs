@@ -98,9 +98,13 @@ pub const MCP_TOOL_OPEN_PROJECT: &str = "open_project";
 pub const MCP_TOOL_SWITCH_PROJECT: &str = "switch_project";
 /// Canonical MCP tool name for non-destructively trashing an idle registered Zonda Project.
 pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
+/// Canonical MCP tool name for inspecting one or all tracked asynchronous Media Jobs.
+pub const MCP_TOOL_MEDIA_JOB_STATUS: &str = "media_job_status";
+/// Canonical MCP tool name for cancelling a tracked asynchronous Media Job.
+pub const MCP_TOOL_MEDIA_JOB_CANCEL: &str = "media_job_cancel";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 36] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 38] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -137,6 +141,8 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 36] = [
     MCP_TOOL_OPEN_PROJECT,
     MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_DELETE_PROJECT,
+    MCP_TOOL_MEDIA_JOB_STATUS,
+    MCP_TOOL_MEDIA_JOB_CANCEL,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -709,9 +715,27 @@ pub trait AgentHost: Send + Sync {
     fn delete_project<'a>(&'a self, _request: DeleteProjectHostRequest) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Gets one Media Job or lists all tracked Media Jobs for the Project.
+    fn media_job_status<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _job_id: Option<&'a str>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
+    /// Cancels a tracked asynchronous Media Job.
+    fn media_job_cancel<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _job_id: &'a str,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 36 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 38 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -791,14 +815,20 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RUN_MEDIA_TOOL.to_string(),
-            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`); source media files are never mutated.".to_string(),
+            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`, `start_media_job`); source media files are never mutated.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_dir": { "type": "string" },
                     "tool_name": {
                         "type": "string",
-                        "enum": ["list_media", "verify_media", "probe_media", "transcribe_media"]
+                        "enum": [
+                            "list_media",
+                            "verify_media",
+                            "probe_media",
+                            "transcribe_media",
+                            "start_media_job"
+                        ]
                     },
                     "args": { "type": "object" }
                 },
@@ -1375,6 +1405,38 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["project_dir", "confirm_title"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_MEDIA_JOB_STATUS.to_string(),
+            description: "Inspect a single tracked asynchronous Media Job by `job_id`, or list all tracked Media Jobs for the Project (including progress, state, and imported Smart Media `asset_id` / `relative_path`).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "job_id": {
+                        "type": "string",
+                        "description": "Optional tracked Media Job identifier; omit to list all Media Jobs for the Project."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_MEDIA_JOB_CANCEL.to_string(),
+            description: "Cancel an active (`queued` or `running`) tracked asynchronous Media Job for the Project.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "job_id": {
+                        "type": "string",
+                        "description": "Tracked Media Job identifier to cancel."
+                    }
+                },
+                "required": ["job_id"],
                 "additionalProperties": false
             }),
         },

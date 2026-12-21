@@ -30,7 +30,8 @@ use zonda_acp::{
     MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
     MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
@@ -658,6 +659,8 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
             MCP_TOOL_OPEN_PROJECT,
             MCP_TOOL_SWITCH_PROJECT,
             MCP_TOOL_DELETE_PROJECT,
+            MCP_TOOL_MEDIA_JOB_STATUS,
+            MCP_TOOL_MEDIA_JOB_CANCEL,
         ]
     );
 
@@ -690,14 +693,16 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "open_project",
         "switch_project",
         "delete_project",
+        "media_job_status",
+        "media_job_cancel",
     ];
-    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 36);
+    assert_eq!(ZONDA_MCP_TOOL_NAMES.len(), 38);
     assert_eq!(&ZONDA_MCP_TOOL_NAMES[8..], &expected_strings[..]);
 
     let descriptors = zonda_mcp_tool_descriptors();
     let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ZONDA_MCP_TOOL_NAMES);
-    assert_eq!(descriptors.len(), 36);
+    assert_eq!(descriptors.len(), 38);
 
     let required_by_name: &[(&str, &[&str])] = &[
         ("inspect_project", &[]),
@@ -752,6 +757,8 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("open_project", &["project_dir"]),
         ("switch_project", &["project_dir"]),
         ("delete_project", &["project_dir", "confirm_title"]),
+        ("media_job_status", &[]),
+        ("media_job_cancel", &["job_id"]),
     ];
 
     for desc in &descriptors {
@@ -841,6 +848,7 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         "verify_media",
         "probe_media",
         "transcribe_media",
+        "start_media_job",
     ] {
         assert!(
             media_tools.contains(expected),
@@ -980,6 +988,8 @@ fn zonda_mcp_tool_constants_and_descriptors_match_the_35_tool_contract() {
         ("open_project", &["project_dir"]),
         ("switch_project", &["project_dir"]),
         ("delete_project", &["project_dir", "confirm_title"]),
+        ("media_job_status", &["job_id"]),
+        ("media_job_cancel", &["job_id"]),
     ];
     for (name, expected_props) in expected_properties {
         let props = by_name(name).input_schema["properties"]

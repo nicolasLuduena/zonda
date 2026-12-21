@@ -13,6 +13,9 @@ use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
 /// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
 pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
 
+/// Command Palette item ID for opening the Providers & API Keys drawer.
+pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -28,6 +31,7 @@ pub enum PaletteAction {
     ApplyPlatformPreset { preset_id: String },
     ReloadPlugins,
     ToggleSafeZones,
+    OpenProviders,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -279,11 +283,11 @@ pub fn build_palette_items_with_snapshots(
     // Core local UI viewport overlay action: Toggle Platform Preset Safe-Zone Guides (U4e).
     // Placed with core studio commands before dynamic per-pack rows; omitted when connected to
     // zondad with no active project so the empty-workspace palette stays clean.
-    let include_safe_zone_toggle = match registry {
+    let include_workspace_actions = match registry {
         Some(reg) => active_project_dir.is_some() || reg.active_project.is_some(),
         None => true,
     };
-    if include_safe_zone_toggle
+    if include_workspace_actions
         && !items
             .iter()
             .any(|item| item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID)
@@ -452,6 +456,35 @@ pub fn build_palette_items_with_snapshots(
             keywords,
             enabled: true,
             action: PaletteAction::SwitchLocale { tag },
+        });
+    }
+
+    // 5. Local studio drawer action: Providers & API Keys. Included offline and whenever a
+    // Project is open (omitted only when connected with no active project so the empty-workspace
+    // palette snapshot remains clean; Mod+Shift+K still opens the drawer in all states).
+    if include_workspace_actions {
+        items.push(PaletteItem {
+            id: PALETTE_CMD_OPEN_PROVIDERS_ID.to_string(),
+            title: catalog.lookup("providers-open-button"),
+            category: catalog.lookup("cmd-category-plugins"),
+            subtitle: Some(catalog.lookup("providers-drawer-title")),
+            shortcut: Some(format_shortcut_display("Mod+Shift+K")),
+            keywords: vec![
+                "providers".to_string(),
+                "keys".to_string(),
+                "api".to_string(),
+                "secret".to_string(),
+                "secrets".to_string(),
+                "byok".to_string(),
+                "media".to_string(),
+                "jobs".to_string(),
+                "proveedores".to_string(),
+                "claves".to_string(),
+                "secretos".to_string(),
+                "trabajos".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::OpenProviders,
         });
     }
 
