@@ -2964,7 +2964,7 @@ struct SecretsQuery {
     config_dir: Option<String>,
 }
 
-/// Resolves the User Secret Store directory for `/v1/secrets*`, refusing Project folders (ADR-0005).
+/// Resolves the User Secret Store directory for `/v1/secrets*`, refusing Project folders.
 fn resolve_secrets_config_dir(
     state: &AppState,
     req_override: Option<&str>,

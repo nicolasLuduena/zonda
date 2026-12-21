@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -620,7 +621,7 @@ fn parse_validated_http_url_inner(
         });
     }
 
-    if !allow_url_credentials && percent_decode_lossy(url).contains("${") {
+    if !allow_url_credentials && percent_decode(url).contains("${") {
         return Err(PluginError::InvalidField {
             field: "http.url",
             reason: "${...} references are not resolved in endpoint URLs; pass secrets via headers or body_template",
@@ -671,15 +672,13 @@ fn parse_validated_http_url_inner(
     };
 
     let rest = after_scheme.get(authority_end..).unwrap_or("");
-    let (without_fragment, fragment) = rest.split_once('#').unwrap_or((rest, ""));
-    if !allow_url_credentials {
-        let (path, query) = without_fragment
-            .split_once('?')
-            .unwrap_or((without_fragment, ""));
-        validate_url_segments_no_raw_credentials(path)?;
-        validate_url_query_no_raw_credentials(query)?;
-        // Fragments are never sent, but the manifest holding them is persisted in the Project.
-        validate_url_segments_no_raw_credentials(fragment)?;
+    let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
+    // `rest` includes the fragment: it is never sent, but the manifest is saved in the Project.
+    if !allow_url_credentials && contains_url_credential(rest) {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "raw credentials are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
+        });
     }
 
     let host_lower = host.to_ascii_lowercase();
@@ -731,73 +730,23 @@ fn parse_validated_http_url_inner(
     })
 }
 
-fn validate_url_segments_no_raw_credentials(path: &str) -> Result<(), PluginError> {
-    for raw_segment in path.split('/') {
-        let segment = percent_decode_lossy(raw_segment);
-        let has_credential_param = segment.split(['/', ';', ',', '&']).any(|part| {
-            part.split_once('=')
-                .is_some_and(|(key, val)| is_credential_url_param(key) && !val.is_empty())
-        });
-        if has_credential_param || contains_raw_credential_word(&segment) {
-            return Err(PluginError::InvalidField {
-                field: "http.url",
-                reason: "raw credentials are forbidden in endpoint URL paths; pass secrets via headers using ${secret:...}",
+/// Returns `true` when the path, query, or fragment of an endpoint URL carries a credential, either
+/// as a sensitive `name=value` pair or as text shaped like a known token.
+fn contains_url_credential(path_query_fragment: &str) -> bool {
+    percent_decode(path_query_fragment)
+        .split(['/', '?', '#', '&', ';', ','])
+        .any(|part| {
+            let is_credential_pair = part.split_once('=').is_some_and(|(name, value)| {
+                !value.is_empty()
+                    && (name.eq_ignore_ascii_case("key") || is_sensitive_key_name(name))
             });
-        }
-    }
-    Ok(())
+            is_credential_pair || contains_raw_credential_word(part)
+        })
 }
 
-fn is_credential_url_param(name: &str) -> bool {
-    name.eq_ignore_ascii_case("key") || is_sensitive_key_name(name)
-}
-
-/// Decodes `%XX` escapes once, as a server would, so escaped credentials cannot evade validation.
-/// Malformed escapes are kept verbatim and invalid UTF-8 is replaced.
-fn percent_decode_lossy(text: &str) -> String {
-    let mut out = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&byte, after)) = rest.split_first() {
-        if byte == b'%'
-            && let [hi, lo, tail @ ..] = after
-            && let (Some(hi), Some(lo)) = (hex_nibble(*hi), hex_nibble(*lo))
-        {
-            out.push((hi << 4) | lo);
-            rest = tail;
-        } else {
-            out.push(byte);
-            rest = after;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    char::from(byte)
-        .to_digit(16)
-        .and_then(|digit| u8::try_from(digit).ok())
-}
-
-fn validate_url_query_no_raw_credentials(query: &str) -> Result<(), PluginError> {
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
-        if is_credential_url_param(&percent_decode_lossy(raw_key)) && !raw_val.is_empty() {
-            return Err(PluginError::InvalidField {
-                field: "http.url",
-                reason: "raw credential query parameters are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
-            });
-        }
-        if looks_like_raw_credential_value(&percent_decode_lossy(raw_val)) {
-            return Err(PluginError::InvalidField {
-                field: "http.url",
-                reason: "raw credential tokens are forbidden in endpoint URL query strings",
-            });
-        }
-    }
-    Ok(())
+/// Decodes `%XX` escapes once, as a server would, so escaping cannot hide text from validation.
+fn percent_decode(text: &str) -> Cow<'_, str> {
+    percent_encoding::percent_decode_str(text).decode_utf8_lossy()
 }
 
 /// Validates an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
@@ -1099,44 +1048,13 @@ const DISTINCT_RAW_CREDENTIAL_PREFIXES: &[&str] = &[
 ];
 
 fn looks_like_raw_credential_value(text: &str) -> bool {
-    AMBIGUOUS_RAW_CREDENTIAL_PREFIXES
+    if AMBIGUOUS_RAW_CREDENTIAL_PREFIXES
         .iter()
         .chain(DISTINCT_RAW_CREDENTIAL_PREFIXES)
         .any(|prefix| text.contains(prefix))
-        || has_literal_auth_scheme(text)
-}
-
-/// Like [`looks_like_raw_credential_value`], for text made of ordinary words such as URL path
-/// segments: ambiguous prefixes only count at the start of a word, and the Slovak locale `sk-SK`
-/// (also the start of voice ids such as `sk-SK-LukasNeural`) does not count.
-fn contains_raw_credential_word(text: &str) -> bool {
-    let starts_ambiguous_credential = |prefix: &str| {
-        text.match_indices(prefix).any(|(start, _)| {
-            let word = text.get(start..).unwrap_or("");
-            let at_word_start = !text
-                .get(..start)
-                .unwrap_or("")
-                .ends_with(|c: char| c.is_ascii_alphanumeric());
-            let is_slovak_locale = word
-                .get(..5)
-                .is_some_and(|locale| locale.eq_ignore_ascii_case("sk-SK"))
-                && !word
-                    .get(5..)
-                    .unwrap_or("")
-                    .starts_with(|c: char| c.is_ascii_alphanumeric());
-            at_word_start && !is_slovak_locale
-        })
-    };
-    AMBIGUOUS_RAW_CREDENTIAL_PREFIXES
-        .iter()
-        .any(|prefix| starts_ambiguous_credential(prefix))
-        || DISTINCT_RAW_CREDENTIAL_PREFIXES
-            .iter()
-            .any(|prefix| text.contains(prefix))
-        || has_literal_auth_scheme(text)
-}
-
-fn has_literal_auth_scheme(text: &str) -> bool {
+    {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
     if let Some(after) = lower.strip_prefix("bearer ") {
         let trimmed = after.trim();
@@ -1151,6 +1069,41 @@ fn has_literal_auth_scheme(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Counterpart of [`looks_like_raw_credential_value`] for decoded URL parts, which are ordinary
+/// words: an ambiguous prefix counts at the start of a word, or anywhere when a long token follows.
+fn contains_raw_credential_word(text: &str) -> bool {
+    DISTINCT_RAW_CREDENTIAL_PREFIXES
+        .iter()
+        .any(|prefix| text.contains(prefix))
+        || text.to_ascii_lowercase().contains("bearer ")
+        || AMBIGUOUS_RAW_CREDENTIAL_PREFIXES.iter().any(|prefix| {
+            text.match_indices(prefix).any(|(start, _)| {
+                let (before, word) = text.split_at(start);
+                let starts_word = !before.ends_with(|c: char| c.is_ascii_alphanumeric());
+                (starts_word && !starts_with_slovak_locale(word)) || contains_long_token(word)
+            })
+        })
+}
+
+/// Matches the locale `sk-SK`, alone or leading a voice id such as `sk-SK-LukasNeural`.
+fn starts_with_slovak_locale(word: &str) -> bool {
+    let mut parts = word.split(|c: char| !c.is_ascii_alphanumeric());
+    parts.next().is_some_and(|lang| lang == "sk")
+        && parts
+            .next()
+            .is_some_and(|region| region.eq_ignore_ascii_case("SK"))
+}
+
+/// Unbroken runs of 16+ letters and digits are random tokens, not words or UUID groups.
+fn contains_long_token(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| {
+            run.len() >= 16
+                && run.bytes().any(|b| b.is_ascii_digit())
+                && run.bytes().any(|b| b.is_ascii_alphabetic())
+        })
 }
 
 /// Returns `true` when `name` resembles a credential-bearing header, env var, or parameter key.
@@ -1518,15 +1471,21 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_url_credential_checks_cover_names_fragments_and_auth_schemes() {
+    fn endpoint_url_credential_check_covers_every_url_part() {
         for bad_url in [
             "https://api.example.com/v1/token=abc123/gen",
             "https://api.example.com/v1/gen;api%5Fkey=abc123",
             "https://api.example.com/v1%2Fsk-raw1234567890/gen",
             "https://api.example.com/v1/my-sk-raw1234567890/gen",
+            "https://api.example.com/v1/botsk-live-raw1234567890abcd/gen",
+            "https://api.example.com/v1/sk-SK-raw1234567890abcd/gen",
+            "https://api.example.com/v1/sk-SKraw1234567890/gen",
             "https://api.example.com/v1/botAIzaRaw1234567890/gen",
             "https://api.example.com/v1/Bearer%20abc123/gen",
             "https://api.example.com/v1/gen?api%5Fkey=abc123",
+            "https://api.example.com/v1/gen?format=png;api_key=abc123",
+            "https://api.example.com/v1/gen?sk-raw1234567890",
+            "https://api.example.com/v1/gen?ghp_raw1234567890=1",
             "https://api.example.com/v1/gen#sk-raw1234567890",
             "https://api.example.com/v1/gen#access_token=abc123",
         ] {
@@ -1535,15 +1494,27 @@ mod tests {
                 "credential URL must be rejected: {bad_url}"
             );
         }
+        let glued_to_placeholder = sample_http_cfg(
+            "https://api.example.com/v1/submit",
+            "https://api.example.com/v1/jobs/{job_id}sk-live-raw1234567890abcd",
+        );
+        assert!(
+            glued_to_placeholder
+                .validate(HttpEndpointPolicy::strict())
+                .is_err()
+        );
     }
 
     #[test]
-    fn endpoint_url_paths_accept_slovak_locales_and_malformed_escapes() {
+    fn endpoint_urls_accept_ordinary_words_locales_and_malformed_escapes() {
         for good_url in [
             "https://api.example.com/sk-SK/v1/speech",
             "https://api.example.com/sk-sk/v1/speech",
-            // An expanded `{voice_id}` for a Slovak voice.
+            "https://api.example.com/v1/speech?language=sk-SK",
             "https://api.example.com/v1/text-to-speech/sk-SK-LukasNeural",
+            "https://api.example.com/v1/task-3f2b8c1e-5d47-4a90-9c11-0a1b2c3d4e5f/gen",
+            "https://api.example.com/v1/gen?mode=task-runs",
+            "https://api.example.com/v1/gen?style=basic%20sketch",
             "https://api.example.com/v1/modelver8_final/gen",
             "https://api.example.com/v1/100%/gen%2",
             "https://api.example.com/v1/%FF%FE/gen",
@@ -1551,14 +1522,6 @@ mod tests {
             validate_http_endpoint_url(good_url, HttpEndpointPolicy::strict())
                 .unwrap_or_else(|err| panic!("`{good_url}` must validate: {err}"));
         }
-        // Only the exact locale is exempt.
-        assert!(
-            validate_http_endpoint_url(
-                "https://api.example.com/v1/sk-SKraw1234567890/gen",
-                HttpEndpointPolicy::strict()
-            )
-            .is_err()
-        );
     }
 
     #[test]
