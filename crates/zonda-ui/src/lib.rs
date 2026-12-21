@@ -17,6 +17,8 @@ pub mod daemon;
 pub mod deliverables;
 mod deliverables_view;
 pub mod export;
+pub mod external_mcp;
+mod external_mcp_view;
 pub mod i18n;
 pub mod image_gen;
 pub mod inpaint_mask;

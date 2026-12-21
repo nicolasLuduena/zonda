@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zonda_acp::{
     ActiveWorkspaceContext, AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences,
-    ChatThreadSummary, FallbackPermissionPolicy, PermissionRequest, PromptCapabilities,
-    SessionConfigState,
+    ChatThreadSummary, ExternalMcpServer, FallbackPermissionPolicy, PermissionRequest,
+    PromptCapabilities, RedactedExternalMcpServer, SessionConfigState,
 };
 use zonda_doc::{
     ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
@@ -1057,6 +1057,59 @@ pub struct TranscriptCutResponse {
     pub base_revision: u64,
     pub revision: u64,
     pub diff: DocumentDiff,
+}
+
+/// Response returned by `GET /v1/external-mcp` (all header and env values redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpListResponse {
+    pub servers: Vec<RedactedExternalMcpServer>,
+}
+
+/// Request payload for `POST /v1/external-mcp/upsert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpUpsertRequest {
+    pub server: ExternalMcpServer,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub preserve_existing_secrets: bool,
+}
+
+/// Request payload for `POST /v1/external-mcp/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpToggleRequest {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Request payload for `POST /v1/external-mcp/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpDeleteRequest {
+    pub name: String,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/external-mcp/upsert` and `POST /v1/external-mcp/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpServerResponse {
+    pub server: RedactedExternalMcpServer,
+    pub servers: Vec<RedactedExternalMcpServer>,
+}
+
+/// Response returned by `POST /v1/external-mcp/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpDeleteResponse {
+    pub deleted: String,
+    pub servers: Vec<RedactedExternalMcpServer>,
 }
 
 /// Response returned by `GET /v1/secrets` (masked metadata only, never raw secret values).

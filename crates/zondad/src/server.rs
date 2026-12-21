@@ -18,7 +18,8 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use zonda_acp::{
-    ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits, TurnSnapshotContext,
+    AcpError, ActiveWorkspaceContext, ExternalMcpRegistry, RenderedSessionContext,
+    SessionContextLimits, TurnSnapshotContext,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage,
@@ -74,11 +75,13 @@ use crate::protocol::{
     ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
     ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse, ImageGenJobStartRequest, ImportMediaRequest, ImportMediaResponse,
-    InpaintMediaJobRequest, InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest,
-    MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest, MediaJobResponse,
-    MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
-    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    ExternalMcpDeleteRequest, ExternalMcpDeleteResponse, ExternalMcpListResponse,
+    ExternalMcpServerResponse, ExternalMcpToggleRequest, ExternalMcpUpsertRequest, HealthResponse,
+    ImageGenJobStartRequest, ImportMediaRequest, ImportMediaResponse, InpaintMediaJobRequest,
+    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
+    ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
     RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
     SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
@@ -289,6 +292,7 @@ pub(crate) struct AppState {
     project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
+    external_mcp_lock: Arc<Mutex<()>>,
     pub(crate) registry_lock: Arc<Mutex<()>>,
     pub(crate) security: SecurityState,
     active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
@@ -764,6 +768,9 @@ pub async fn start_daemon_with_http_policy(
                 }
 
                 let mut chat_manager = ChatManager::with_mcp_security(security.clone());
+                if let Ok(startup_cfg) = resolve_config_dir(thread_cfg_dir.clone()) {
+                    chat_manager = chat_manager.with_config_dir(startup_cfg);
+                }
                 if let Ok(agents_dir) = resolve_agents_dir(thread_cfg_dir.clone()) {
                     chat_manager = chat_manager.with_agents_dir(agents_dir);
                 }
@@ -785,6 +792,7 @@ pub async fn start_daemon_with_http_policy(
                     project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
+                    external_mcp_lock: Arc::new(Mutex::new(())),
                     registry_lock: Arc::new(Mutex::new(())),
                     security: security.clone(),
                     active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -880,6 +888,10 @@ pub async fn start_daemon_with_http_policy(
                     .route("/v1/chats/agent-status", post(handle_chat_agent_status))
                     .route("/v1/chats/agent-install", post(handle_chat_agent_install))
                     .route("/v1/chats/permission", post(handle_chat_permission))
+                    .route("/v1/external-mcp", get(handle_list_external_mcp))
+                    .route("/v1/external-mcp/upsert", post(handle_upsert_external_mcp))
+                    .route("/v1/external-mcp/toggle", post(handle_toggle_external_mcp))
+                    .route("/v1/external-mcp/delete", post(handle_delete_external_mcp))
                     .route("/v1/exports/start", post(handle_export_start))
                     .route("/v1/exports/list", post(handle_export_list))
                     .route("/v1/exports/get", post(handle_export_get))
@@ -2506,6 +2518,179 @@ async fn handle_chat_permission(
     Ok(Json(resp))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalMcpQuery {
+    config_dir: Option<String>,
+}
+
+fn has_project_file_in_ancestors(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        !ancestor.as_os_str().is_empty() && ancestor.join(PROJECT_FILE_NAME).exists()
+    })
+}
+
+fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), DaemonError> {
+    let err = || {
+        DaemonError::Acp(AcpError::InvalidExternalMcp {
+            field: "config_dir",
+            reason: "External MCP configuration cannot be stored inside a Project directory"
+                .to_string(),
+        })
+    };
+    let normalized: PathBuf = cfg_dir.components().collect();
+    let effective = if normalized.is_absolute() {
+        normalized
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(&normalized)
+    } else {
+        normalized
+    };
+    if has_project_file_in_ancestors(&effective) {
+        return Err(err());
+    }
+    if let Some(existing_ancestor) = effective
+        .ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+        && let Ok(canonical) = fs::canonicalize(existing_ancestor)
+        && has_project_file_in_ancestors(&canonical)
+    {
+        return Err(err());
+    }
+    Ok(())
+}
+
+fn resolve_external_mcp_config_dir(
+    state: &AppState,
+    req_override: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    let cfg_dir = state.resolve_effective_config_dir(req_override)?;
+    ensure_external_mcp_config_dir_not_project(&cfg_dir)?;
+    Ok(cfg_dir)
+}
+
+async fn mutate_external_mcp_registry<T, F>(
+    state: &AppState,
+    config_dir: Option<&str>,
+    op_label: &'static str,
+    mutate: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut ExternalMcpRegistry) -> Result<T, AcpError> + Send + 'static,
+{
+    let cfg_dir = resolve_external_mcp_config_dir(state, config_dir)?;
+    let out = {
+        let _lock = state.external_mcp_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<T, AcpError> {
+            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+            let result = mutate(&mut registry)?;
+            let _ = registry.save(&cfg_dir)?;
+            Ok(result)
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("external MCP {op_label} task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Acp(err)))?
+    };
+    state.chats.invalidate_idle_sessions().await;
+    Ok(out)
+}
+
+async fn handle_list_external_mcp(
+    State(state): State<AppState>,
+    Query(query): Query<ExternalMcpQuery>,
+) -> Result<Json<ExternalMcpListResponse>, ApiError> {
+    let cfg_dir = resolve_external_mcp_config_dir(&state, query.config_dir.as_deref())?;
+    let _lock = state.external_mcp_lock.lock().await;
+    let servers = tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
+        let registry = ExternalMcpRegistry::load(&cfg_dir)?;
+        Ok(registry.redacted_servers())
+    })
+    .await
+    .map_err(|err| {
+        ApiError(DaemonError::Transport {
+            reason: format!("external MCP list task failed: {err}"),
+        })
+    })?
+    .map_err(|err| ApiError(DaemonError::Acp(err)))?;
+    Ok(Json(ExternalMcpListResponse { servers }))
+}
+
+async fn handle_upsert_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
+    let req: ExternalMcpUpsertRequest = read_bounded_body_json(body).await?;
+    req.server.validate().map_err(DaemonError::Acp)?;
+    let server_to_upsert = req.server;
+    let preserve_existing_secrets = req.preserve_existing_secrets;
+
+    let (server, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "upsert",
+        move |registry| {
+            let redacted = if preserve_existing_secrets {
+                registry
+                    .upsert_preserving_secrets(server_to_upsert)?
+                    .redacted()
+            } else {
+                let redacted = server_to_upsert.redacted();
+                registry.upsert(server_to_upsert)?;
+                redacted
+            };
+            Ok((redacted, registry.redacted_servers()))
+        },
+    )
+    .await?;
+    Ok(Json(ExternalMcpServerResponse { server, servers }))
+}
+
+async fn handle_toggle_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
+    let req: ExternalMcpToggleRequest = read_bounded_body_json(body).await?;
+    let name = req.name;
+    let enabled = req.enabled;
+
+    let (server, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "toggle",
+        move |registry| {
+            let updated = registry.set_enabled(&name, enabled)?.redacted();
+            Ok((updated, registry.redacted_servers()))
+        },
+    )
+    .await?;
+    Ok(Json(ExternalMcpServerResponse { server, servers }))
+}
+
+async fn handle_delete_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpDeleteResponse>, ApiError> {
+    let req: ExternalMcpDeleteRequest = read_bounded_body_json(body).await?;
+    let name = req.name;
+
+    let (deleted, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "delete",
+        move |registry| {
+            let removed = registry.remove(&name)?;
+            Ok((removed.name, registry.redacted_servers()))
+        },
+    )
+    .await?;
+    Ok(Json(ExternalMcpDeleteResponse { deleted, servers }))
+}
+
 async fn handle_export_start(
     State(state): State<AppState>,
     body: Body,
@@ -3555,7 +3740,8 @@ impl IntoResponse for ApiError {
             | DaemonError::Acp(
                 AcpError::ThreadNotFound { .. }
                 | AcpError::HostNotFound { .. }
-                | AcpError::UnknownPermissionRequest { .. },
+                | AcpError::UnknownPermissionRequest { .. }
+                | AcpError::ExternalMcpNotFound { .. },
             ) => {
                 StatusCode::NOT_FOUND
             }
@@ -3604,6 +3790,9 @@ impl IntoResponse for ApiError {
             | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
+                | AcpError::InvalidExternalMcp { .. }
+                | AcpError::TooManyExternalMcpServers { .. }
+                | AcpError::MissingExternalMcpSecret { .. }
                 | AcpError::InvalidContext { .. }
                 | AcpError::InvalidThreadId { .. }
                 | AcpError::PathTraversal { .. }
@@ -3767,5 +3956,60 @@ mod tests {
 
         drop(g2);
         assert!(!active.lock().expect("lock").contains_key(&proj));
+    }
+
+    #[test]
+    fn external_mcp_config_dir_rejects_project_directories() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let proj_dir = tmp.path().join("my-project");
+        let (canonical_proj, _project) =
+            init_project_in_dir(&proj_dir, "Boundary Check", "2026-12-20T00:00:00Z")
+                .expect("init project");
+        let nested_zonda = canonical_proj.join(".zonda");
+        fs::create_dir_all(&nested_zonda).expect("mkdir .zonda");
+
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&canonical_proj).is_err(),
+            "Project root directory must be rejected as External MCP config_dir"
+        );
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&nested_zonda).is_err(),
+            "Directory directly inside a Project folder must be rejected as External MCP config_dir"
+        );
+
+        // Depth >= 2 existing and non-existent subdirectories inside a Project folder.
+        let deep_existing = canonical_proj.join("assets").join("mcp");
+        fs::create_dir_all(&deep_existing).expect("mkdir assets/mcp");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&deep_existing).is_err(),
+            "Existing depth >= 2 subdirectory inside a Project folder must be rejected"
+        );
+        let deep_nonexistent = canonical_proj
+            .join(".zonda")
+            .join("mcp")
+            .join("nested-nonexistent");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&deep_nonexistent).is_err(),
+            "Non-existent depth >= 2 subdirectory inside a Project folder must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_assets = tmp.path().join("sym-project-assets");
+            symlink(canonical_proj.join("assets"), &sym_assets).expect("symlink assets");
+            let through_symlink = sym_assets.join("nonexistent-mcp");
+            assert!(
+                ensure_external_mcp_config_dir_not_project(&through_symlink).is_err(),
+                "Non-existent child under symlink pointing into Project folder must be rejected"
+            );
+        }
+
+        let user_cfg = tmp.path().join("user-config");
+        fs::create_dir_all(&user_cfg).expect("mkdir user-config");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&user_cfg).is_ok(),
+            "Standalone user config directory must be accepted"
+        );
     }
 }

@@ -107,6 +107,9 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_mcp_create_brand_kit.rs`
 - `crates/zondad/tests/acceptance_mcp_project_lifecycle.rs`
 - `crates/zonda-ui/tests/acceptance_mcp_switch_project_ui.rs`
+- `crates/zonda-acp/tests/acceptance_external_mcp_registry.rs`
+- `crates/zondad/tests/acceptance_external_mcp_passthrough.rs`
+- `crates/zonda-ui/tests/acceptance_external_mcp_settings_ui.rs`
 - `crates/zonda-plugin/tests/acceptance_media_tool_generalized.rs`
 - `crates/zondad/tests/acceptance_secrets_and_media_jobs.rs`
 - `crates/zonda-ui/tests/acceptance_providers_and_media_jobs.rs`

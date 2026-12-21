@@ -44,6 +44,7 @@ use crate::chat::{
     ChatSessionConfigState, ChatThread, ChatThreadPreferences, ChatThreadSummary,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
+use crate::external_mcp::ExternalMcpServerEntry;
 use crate::skills::{SkillToggleScope, SkillsCatalog, validate_skill_id};
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
@@ -625,6 +626,53 @@ struct ChatPermissionAnswerWireResponse {
     #[allow(dead_code)]
     request_id: String,
     answered: bool,
+}
+
+/// Response returned by `GET /v1/external-mcp` (all header and env values redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpListResponse {
+    pub servers: Vec<ExternalMcpServerEntry>,
+}
+
+/// Response returned by `POST /v1/external-mcp/upsert` and `POST /v1/external-mcp/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpServerResponse {
+    pub server: ExternalMcpServerEntry,
+    pub servers: Vec<ExternalMcpServerEntry>,
+}
+
+/// Response returned by `POST /v1/external-mcp/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpDeleteResponse {
+    pub deleted: String,
+    pub servers: Vec<ExternalMcpServerEntry>,
+}
+
+#[derive(Serialize)]
+struct ExternalMcpUpsertBody<'a> {
+    server: &'a ExternalMcpServerEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preserve_existing_secrets: bool,
+}
+
+#[derive(Serialize)]
+struct ExternalMcpToggleBody<'a> {
+    name: &'a str,
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExternalMcpDeleteBody<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
 }
 
 /// Live workspace selection and playhead context forwarded to `zondad` with a chat prompt.
@@ -1822,6 +1870,102 @@ impl DaemonConnection {
         let skills = SkillsCatalog::from_skills_json(&raw)
             .map_err(|reason| DaemonError::MirrorApply { reason })?;
         Ok((brand_presets, social_copy, skills))
+    }
+
+    /// Lists user-scoped External MCP Servers via `GET /v1/external-mcp` (values redacted).
+    pub async fn list_external_mcp_servers(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpListResponse, DaemonError> {
+        let uri = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/external-mcp?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/external-mcp".to_string(),
+        };
+        self.request_no_body(Method::GET, &uri).await
+    }
+
+    /// Registers or updates an External MCP Server via `POST /v1/external-mcp/upsert`.
+    pub async fn upsert_external_mcp_server(
+        &self,
+        server: &ExternalMcpServerEntry,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        self.upsert_external_mcp_server_with_options(server, config_dir, false)
+            .await
+    }
+
+    /// Registers or updates an External MCP Server via `POST /v1/external-mcp/upsert`, optionally
+    /// preserving existing redacted headers/env entries when editing an existing server.
+    pub async fn upsert_external_mcp_server_with_options(
+        &self,
+        server: &ExternalMcpServerEntry,
+        config_dir: Option<&Path>,
+        preserve_existing_secrets: bool,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let body = ExternalMcpUpsertBody {
+            server,
+            config_dir: cfg_str,
+            preserve_existing_secrets,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/upsert", &body)
+            .await
+    }
+
+    /// Toggles an External MCP Server's enabled state via `POST /v1/external-mcp/toggle`.
+    pub async fn toggle_external_mcp_server(
+        &self,
+        name: &str,
+        enabled: bool,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let body = ExternalMcpToggleBody {
+            name,
+            enabled,
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/toggle", &body)
+            .await
+    }
+
+    /// Deletes an External MCP Server via `POST /v1/external-mcp/delete`.
+    pub async fn delete_external_mcp_server(
+        &self,
+        name: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpDeleteResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let body = ExternalMcpDeleteBody {
+            name,
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/delete", &body)
+            .await
     }
 
     /// Discovers built-in, global, and project-local Markdown Skills via `GET /v1/skills`.
@@ -5335,6 +5479,18 @@ pub enum BridgeCommand {
     ConsolidateMedia {
         media_ids: Vec<String>,
     },
+    FetchExternalMcpServers,
+    UpsertExternalMcpServer {
+        server: ExternalMcpServerEntry,
+        preserve_existing_secrets: bool,
+    },
+    ToggleExternalMcpServer {
+        name: String,
+        enabled: bool,
+    },
+    DeleteExternalMcpServer {
+        name: String,
+    },
     ListSecrets,
     SetSecret {
         key: String,
@@ -5574,6 +5730,21 @@ pub enum BridgeEvent {
         consolidated_count: usize,
         already_local_count: usize,
     },
+    ExternalMcpServersLoaded {
+        servers: Vec<ExternalMcpServerEntry>,
+    },
+    ExternalMcpServerUpserted {
+        server: ExternalMcpServerEntry,
+        servers: Vec<ExternalMcpServerEntry>,
+    },
+    ExternalMcpServerToggled {
+        server: ExternalMcpServerEntry,
+        servers: Vec<ExternalMcpServerEntry>,
+    },
+    ExternalMcpServerDeleted {
+        deleted: String,
+        servers: Vec<ExternalMcpServerEntry>,
+    },
     ActionError {
         kind: BridgeActionErrorKind,
         reason: String,
@@ -5604,6 +5775,7 @@ pub enum BridgeActionErrorKind {
     ImportMedia,
     RelinkMedia,
     ConsolidateMedia,
+    ExternalMcp,
     Secrets,
     MediaJob,
     ListMediaTools,
@@ -6762,6 +6934,80 @@ async fn handle_bridge_command(
                 ),
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ToggleSkill, err)
+                }
+            }
+        }
+        BridgeCommand::FetchExternalMcpServers => {
+            match c
+                .list_external_mcp_servers(Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServersLoaded {
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
+                }
+            }
+        }
+        BridgeCommand::UpsertExternalMcpServer {
+            server,
+            preserve_existing_secrets,
+        } => {
+            match c
+                .upsert_external_mcp_server_with_options(
+                    &server,
+                    Some(&paths.config_dir),
+                    preserve_existing_secrets,
+                )
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServerUpserted {
+                        server: resp.server,
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
+                }
+            }
+        }
+        BridgeCommand::ToggleExternalMcpServer { name, enabled } => {
+            match c
+                .toggle_external_mcp_server(&name, enabled, Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServerToggled {
+                        server: resp.server,
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
+                }
+            }
+        }
+        BridgeCommand::DeleteExternalMcpServer { name } => {
+            match c
+                .delete_external_mcp_server(&name, Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServerDeleted {
+                        deleted: resp.deleted,
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
                 }
             }
         }

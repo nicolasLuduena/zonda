@@ -57,6 +57,10 @@ use crate::export::{
     display_export_path, reveal_export_path_in_os, validate_reveal_export_path,
     view_export_drawer_with_overlays, view_export_trigger_button,
 };
+use crate::external_mcp::{
+    ExternalMcpDrawerState, ExternalMcpServerEntry, ExternalMcpTransport, ExternalMcpTransportKind,
+};
+use crate::external_mcp_view::{is_external_mcp_shortcut, view_external_mcp_drawer};
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::inpaint_mask::{
     InpaintMaskOverlayError, InpaintMaskOverlayState, append_inpaint_mask_overlay_children,
@@ -183,6 +187,7 @@ pub struct LaunchConfig {
     pub check_agents: bool,
     pub media_import_path: Option<PathBuf>,
     pub media_relink_path: Option<PathBuf>,
+    pub open_external_mcp: bool,
 }
 
 impl LaunchConfig {
@@ -331,6 +336,11 @@ impl LaunchConfig {
                         continue;
                     }
                 }
+                "--open-external-mcp" => {
+                    cfg.open_external_mcp = true;
+                    i += 1;
+                    continue;
+                }
                 _ => {}
             }
             i += 1;
@@ -401,6 +411,12 @@ pub(crate) struct ShellState {
     pub(crate) time_travel_label_input: TextEdit,
     export_drawer: ExportDrawerState,
     export_starts_pending: usize,
+    pub(crate) external_mcp: ExternalMcpDrawerState,
+    pub(crate) external_mcp_name_input: TextEdit,
+    pub(crate) external_mcp_endpoint_input: TextEdit,
+    pub(crate) external_mcp_args_input: TextEdit,
+    pub(crate) external_mcp_secret_key_input: TextEdit,
+    pub(crate) external_mcp_secret_value_input: TextEdit,
     pub(crate) providers_drawer: ProvidersDrawerState,
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
@@ -670,6 +686,12 @@ impl ShellState {
             time_travel_label_input: TextEdit::default(),
             export_drawer: ExportDrawerState::new(),
             export_starts_pending: 0,
+            external_mcp: ExternalMcpDrawerState::new(),
+            external_mcp_name_input: TextEdit::default(),
+            external_mcp_endpoint_input: TextEdit::default(),
+            external_mcp_args_input: TextEdit::default(),
+            external_mcp_secret_key_input: TextEdit::default(),
+            external_mcp_secret_value_input: TextEdit::default().secure(),
             providers_drawer: ProvidersDrawerState::new(),
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
@@ -767,6 +789,9 @@ impl ShellState {
         state.refresh_active_canvas();
         state.sync_copy_doc_editor(true);
         state.refresh_video_live_hud();
+        if config.open_external_mcp {
+            state.open_external_mcp_drawer();
+        }
         state
     }
 
@@ -1021,6 +1046,11 @@ impl ShellState {
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
+                if self.external_mcp.is_open() {
+                    self.external_mcp.set_busy(true);
+                    self.bridge
+                        .send_async(BridgeCommand::FetchExternalMcpServers);
+                }
                 self.bridge.send_async(BridgeCommand::ListSecrets);
                 if self.active_mirror.is_some() {
                     self.bridge.send_async(BridgeCommand::ListMediaJobs);
@@ -1072,6 +1102,8 @@ impl ShellState {
                 self.copy_doc_tx_in_flight = false;
                 self.pending_audio_synth = None;
                 self.restore_in_flight = false;
+                self.external_mcp.set_busy(false);
+                self.external_mcp_secret_value_input = TextEdit::default().secure();
                 self.force_sync_copy_doc_draft_from_input();
             }
             BridgeEvent::ProjectsUpdated {
@@ -1981,6 +2013,39 @@ impl ShellState {
                 };
                 self.smart_media_panel.set_notice(Some(notice));
             }
+            BridgeEvent::ExternalMcpServersLoaded { servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+            }
+            BridgeEvent::ExternalMcpServerUpserted { server, servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", server.name);
+                let notice = self.catalog.lookup_args("external-mcp-notice-saved", &args);
+                self.external_mcp.set_notice(Some(notice));
+                self.clear_external_mcp_form_inputs();
+            }
+            BridgeEvent::ExternalMcpServerToggled { server, servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", server.name);
+                let notice = self
+                    .catalog
+                    .lookup_args("external-mcp-notice-toggled", &args);
+                self.external_mcp.set_notice(Some(notice));
+            }
+            BridgeEvent::ExternalMcpServerDeleted { deleted, servers } => {
+                self.external_mcp.set_error(None);
+                self.external_mcp.set_servers(servers);
+                let mut args = FluentArgs::new();
+                args.set("name", deleted);
+                let notice = self
+                    .catalog
+                    .lookup_args("external-mcp-notice-removed", &args);
+                self.external_mcp.set_notice(Some(notice));
+            }
             BridgeEvent::ActionError { kind, reason } => {
                 if kind == BridgeActionErrorKind::ExportJob {
                     self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
@@ -2111,6 +2176,7 @@ impl ShellState {
                     BridgeActionErrorKind::ImportMedia => "media-import-failed",
                     BridgeActionErrorKind::RelinkMedia => "media-relink-failed",
                     BridgeActionErrorKind::ConsolidateMedia => "media-consolidate-failed",
+                    BridgeActionErrorKind::ExternalMcp => "external-mcp-action-failed",
                     BridgeActionErrorKind::Secrets => "providers-secrets-failed",
                     BridgeActionErrorKind::MediaJob | BridgeActionErrorKind::ListMediaTools => {
                         "media-jobs-action-failed"
@@ -2140,6 +2206,10 @@ impl ShellState {
                 }
                 self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
+                if kind == BridgeActionErrorKind::ExternalMcp {
+                    self.external_mcp.set_notice(None);
+                    self.external_mcp.set_error(Some(msg.clone()));
+                }
                 if matches!(
                     kind,
                     BridgeActionErrorKind::ImportMedia
@@ -3912,6 +3982,9 @@ impl ShellState {
         if self.time_travel.is_open() {
             self.time_travel.close();
         }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
@@ -3958,6 +4031,9 @@ impl ShellState {
         }
         if self.video_gen_drawer.is_open() {
             self.close_video_gen_drawer();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
         }
         self.providers_drawer.set_status_message(None);
         self.providers_drawer.set_error_message(None);
@@ -4107,6 +4183,9 @@ impl ShellState {
         if self.video_gen_drawer.is_open() {
             self.close_video_gen_drawer();
         }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
         self.image_gen_drawer.set_status_message(None);
         self.image_gen_drawer.set_error_message(None);
         self.image_gen_drawer.open();
@@ -4202,6 +4281,9 @@ impl ShellState {
         }
         if self.image_gen_drawer.is_open() {
             self.close_image_gen_drawer();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
         }
         let mut resolved_timed: Option<(String, bool, Ticks)> = None;
         if let Some(mirror) = self.active_mirror.as_ref() {
@@ -4359,14 +4441,22 @@ impl ShellState {
 
     fn build_current_palette_items(&self) -> Vec<crate::palette::PaletteItem> {
         let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        build_palette_items_for_workspace(
+        let mut items = build_palette_items_for_workspace(
             &self.catalog,
             self.command_registry.as_ref(),
             &self.recent_projects,
             active_dir,
             self.time_travel.snapshots(),
             self.image_gen_drawer.has_configured_tools(),
-        )
+        );
+        if !self.palette_input.text.trim().is_empty()
+            && !items
+                .iter()
+                .any(|item| item.action == PaletteAction::OpenExternalMcpSettings)
+        {
+            items.push(crate::palette::external_mcp_palette_item(&self.catalog));
+        }
+        items
     }
 
     fn refresh_palette_items(&mut self) {
@@ -4376,6 +4466,11 @@ impl ShellState {
 
     fn sync_palette_query(&mut self) -> bool {
         if self.palette.is_open() && self.palette_input.text != self.palette.query() {
+            let was_empty = self.palette.query().trim().is_empty();
+            let now_empty = self.palette_input.text.trim().is_empty();
+            if was_empty != now_empty {
+                self.refresh_palette_items();
+            }
             self.palette.set_query(&self.palette_input.text);
             return true;
         }
@@ -4388,6 +4483,9 @@ impl ShellState {
         }
         if self.time_travel.is_open() {
             self.time_travel.close();
+        }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
         }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
@@ -4619,6 +4717,9 @@ impl ShellState {
         if self.export_drawer.is_open() {
             self.close_export_drawer();
         }
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        }
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
@@ -4650,6 +4751,224 @@ impl ShellState {
         } else {
             self.open_time_travel_drawer(false, Some(tx));
         }
+    }
+
+    fn dispatch_external_mcp_command(&mut self, cmd: BridgeCommand) {
+        self.external_mcp.set_busy(true);
+        if self.headless {
+            if let Some(ev) = self.bridge.send_blocking(cmd, HEADLESS_ACTION_TIMEOUT) {
+                self.apply_bridge_event(ev);
+            } else {
+                self.external_mcp.set_busy(false);
+            }
+        } else {
+            self.bridge.send_async(cmd);
+        }
+    }
+
+    pub(crate) fn open_external_mcp_drawer(&mut self) {
+        if self.palette.is_open() {
+            self.close_palette();
+        }
+        if self.export_drawer.is_open() {
+            self.close_export_drawer();
+        }
+        if self.time_travel.is_open() {
+            self.time_travel.close();
+        }
+        if self.providers_drawer.is_open() {
+            self.close_providers_drawer();
+        }
+        if self.image_gen_drawer.is_open() {
+            self.close_image_gen_drawer();
+        }
+        if self.video_gen_drawer.is_open() {
+            self.close_video_gen_drawer();
+        }
+        self.external_mcp.open();
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        if matches!(self.status, DaemonStatus::Connected { .. }) {
+            self.dispatch_external_mcp_command(BridgeCommand::FetchExternalMcpServers);
+        }
+    }
+
+    pub(crate) fn close_external_mcp_drawer(&mut self) {
+        self.external_mcp.close();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+    }
+
+    pub(crate) fn toggle_external_mcp_drawer(&mut self) {
+        if self.external_mcp.is_open() {
+            self.close_external_mcp_drawer();
+        } else {
+            self.open_external_mcp_drawer();
+        }
+    }
+
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.palette.is_open() || self.has_open_drawer()
+    }
+
+    fn clear_external_mcp_form_inputs(&mut self) {
+        self.external_mcp_name_input = TextEdit::default();
+        self.external_mcp_endpoint_input = TextEdit::default();
+        self.external_mcp_args_input = TextEdit::default();
+        self.external_mcp_secret_key_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+        self.external_mcp.set_allow_insecure_loopback(false);
+    }
+
+    pub(crate) fn begin_edit_external_mcp_server(&mut self, entry: &ExternalMcpServerEntry) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.external_mcp
+            .set_allow_insecure_loopback(entry.allow_insecure_loopback);
+        self.external_mcp_name_input = TextEdit::default();
+        self.external_mcp_name_input.text = entry.name.clone();
+        self.external_mcp_endpoint_input = TextEdit::default();
+        self.external_mcp_args_input = TextEdit::default();
+        self.external_mcp_secret_key_input = TextEdit::default();
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+
+        match &entry.transport {
+            ExternalMcpTransport::Http { url, headers } => {
+                self.external_mcp
+                    .set_transport_kind(ExternalMcpTransportKind::Http);
+                self.external_mcp_endpoint_input.text = url.clone();
+                if let Some(first_key) = headers.keys().next() {
+                    self.external_mcp_secret_key_input.text = first_key.clone();
+                }
+            }
+            ExternalMcpTransport::Stdio { command, args, env } => {
+                self.external_mcp
+                    .set_transport_kind(ExternalMcpTransportKind::Stdio);
+                self.external_mcp_endpoint_input.text = command.clone();
+                self.external_mcp_args_input.text = args.join(" ");
+                if let Some(first_key) = env.keys().next() {
+                    self.external_mcp_secret_key_input.text = first_key.clone();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn trigger_upsert_external_mcp_server(&mut self) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        let name = self.external_mcp_name_input.text.trim().to_string();
+        let endpoint = self.external_mcp_endpoint_input.text.trim().to_string();
+        let secret_key = self.external_mcp_secret_key_input.text.trim().to_string();
+        if !self.external_mcp_secret_value_input.text.is_empty() && secret_key.is_empty() {
+            self.external_mcp.set_notice(None);
+            self.external_mcp.set_error(Some(
+                self.catalog.lookup("external-mcp-err-secret-key-required"),
+            ));
+            return;
+        }
+
+        let existing_server = self
+            .external_mcp
+            .servers()
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&name));
+        let existing_key_on_same_transport = existing_server.is_some_and(|srv| {
+            match (self.external_mcp.transport_kind(), &srv.transport) {
+                (ExternalMcpTransportKind::Http, ExternalMcpTransport::Http { headers, .. }) => {
+                    headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(&secret_key))
+                }
+                (ExternalMcpTransportKind::Stdio, ExternalMcpTransport::Stdio { env, .. }) => {
+                    env.contains_key(&secret_key)
+                }
+                _ => false,
+            }
+        });
+        if !secret_key.is_empty()
+            && self.external_mcp_secret_value_input.text.is_empty()
+            && !existing_key_on_same_transport
+        {
+            self.external_mcp.set_notice(None);
+            self.external_mcp.set_error(Some(
+                self.catalog
+                    .lookup("external-mcp-err-secret-value-required"),
+            ));
+            return;
+        }
+
+        let existing_enabled = existing_server.is_none_or(|s| s.enabled);
+        let preserve_existing_secrets = existing_server.is_some();
+
+        let secret_value = std::mem::take(&mut self.external_mcp_secret_value_input.text);
+        self.external_mcp_secret_value_input = TextEdit::default().secure();
+
+        let transport = match self.external_mcp.transport_kind() {
+            ExternalMcpTransportKind::Http => {
+                let mut headers = std::collections::BTreeMap::new();
+                if !secret_key.is_empty() && !secret_value.is_empty() {
+                    headers.insert(secret_key, secret_value);
+                }
+                ExternalMcpTransport::Http {
+                    url: endpoint,
+                    headers,
+                }
+            }
+            ExternalMcpTransportKind::Stdio => {
+                let args: Vec<String> = self
+                    .external_mcp_args_input
+                    .text
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                let mut env = std::collections::BTreeMap::new();
+                if !secret_key.is_empty() && !secret_value.is_empty() {
+                    env.insert(secret_key, secret_value);
+                }
+                ExternalMcpTransport::Stdio {
+                    command: endpoint,
+                    args,
+                    env,
+                }
+            }
+        };
+
+        let server = ExternalMcpServerEntry {
+            name,
+            enabled: existing_enabled,
+            transport,
+            allow_insecure_loopback: self.external_mcp.allow_insecure_loopback(),
+        };
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.dispatch_external_mcp_command(BridgeCommand::UpsertExternalMcpServer {
+            server,
+            preserve_existing_secrets,
+        });
+    }
+
+    pub(crate) fn trigger_toggle_external_mcp_server(&mut self, name: String, enabled: bool) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.dispatch_external_mcp_command(BridgeCommand::ToggleExternalMcpServer {
+            name,
+            enabled,
+        });
+    }
+
+    pub(crate) fn trigger_delete_external_mcp_server(&mut self, name: String) {
+        if !self.is_daemon_connected() || self.external_mcp.is_busy() {
+            return;
+        }
+        self.external_mcp.set_error(None);
+        self.external_mcp.set_notice(None);
+        self.dispatch_external_mcp_command(BridgeCommand::DeleteExternalMcpServer { name });
     }
 
     pub(crate) fn trigger_create_time_travel_checkpoint(&mut self) {
@@ -5050,14 +5369,14 @@ impl ShellState {
     pub(crate) fn has_open_drawer(&self) -> bool {
         self.time_travel.is_open()
             || self.export_drawer.is_open()
+            || self.external_mcp.is_open()
             || self.providers_drawer.is_open()
             || self.image_gen_drawer.is_open()
             || self.video_gen_drawer.is_open()
     }
 
     pub(crate) fn handle_global_copy_doc_save_shortcut(&mut self, ev: &KeyEvent) -> bool {
-        if !self.palette.is_open()
-            && !self.has_open_drawer()
+        if !self.has_blocking_modal()
             && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
             && is_copy_doc_save_shortcut(ev)
         {
@@ -5083,7 +5402,12 @@ impl ShellState {
             self.toggle_export_drawer();
             return true;
         }
-        if is_copy_doc_save_shortcut(ev) {
+        if is_external_mcp_shortcut(ev) {
+            tx.instant();
+            self.toggle_external_mcp_drawer();
+            return true;
+        }
+        if !self.has_blocking_modal() && is_copy_doc_save_shortcut(ev) {
             tx.instant();
             self.trigger_save_copy_doc();
             return true;
@@ -5162,6 +5486,9 @@ impl ShellState {
                 if self.active_mirror.is_some() {
                     self.toggle_safe_zones();
                 }
+            }
+            PaletteAction::OpenExternalMcpSettings => {
+                self.open_external_mcp_drawer();
             }
             PaletteAction::InsertShape { preset } => {
                 self.trigger_insert_shape_layer(preset);
@@ -5352,6 +5679,11 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
 
     // Close any open right-side drawer on Escape before background find/canvas controls.
     if !s.palette.is_open() && matches!(&ev.key, Key::Escape) {
+        if s.external_mcp.is_open() {
+            instant_tx!();
+            s.close_external_mcp_drawer();
+            return true;
+        }
         if s.video_gen_drawer.is_open() {
             instant_tx!();
             s.close_video_gen_drawer();
@@ -5378,8 +5710,7 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
             return true;
         }
     }
-    if !s.palette.is_open()
-        && !s.has_open_drawer()
+    if !s.has_blocking_modal()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
@@ -5387,8 +5718,7 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
         s.transcript_close_find();
         return true;
     }
-    if !s.palette.is_open()
-        && !s.has_open_drawer()
+    if !s.has_blocking_modal()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
         && !ev.mods.shift
@@ -5424,6 +5754,11 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
     if !s.palette.is_open() && is_video_gen_shortcut(ev) && s.active_mirror.is_some() {
         instant_tx!();
         s.toggle_video_gen_drawer();
+        return true;
+    }
+    if !s.palette.is_open() && is_external_mcp_shortcut(ev) {
+        instant_tx!();
+        s.toggle_external_mcp_drawer();
         return true;
     }
     if !s.palette.is_open() && is_export_shortcut(ev) {
@@ -5478,8 +5813,7 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
-    if !s.palette.is_open()
-        && !s.has_open_drawer()
+    if !s.has_blocking_modal()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -5497,8 +5831,7 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
             return true;
         }
     }
-    if !s.palette.is_open()
-        && !s.has_open_drawer()
+    if !s.has_blocking_modal()
         && !s.chat_composer_ui.has_open_popover()
         && (s.active_static_canvas.is_some() || s.video_playback.is_some())
     {
@@ -5539,8 +5872,7 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
             }
         }
     }
-    if !s.palette.is_open()
-        && !s.has_open_drawer()
+    if !s.has_blocking_modal()
         && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd
@@ -9071,6 +9403,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         let _ = view_export_drawer_with_overlays(&vm, cb, &s.kit, &mut overlays);
     }
 
+    if s.external_mcp.is_open() {
+        let _ = view_external_mcp_drawer(s, &mut overlays);
+    }
+
     if s.providers_drawer.is_open() {
         view_providers_drawer_with_overlays(s, &s.kit, &mut overlays);
     }
@@ -10806,6 +11142,222 @@ mod tests {
             reason: "offline".to_string(),
         });
         assert!(!state.copy_doc_tx_in_flight);
+    }
+
+    #[test]
+    fn external_mcp_edit_preserves_existing_secrets_case_insensitive_enabled_and_loopback() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".to_string(), "[REDACTED]".to_string());
+        headers.insert("X-Team-Id".to_string(), "[REDACTED]".to_string());
+        let existing = ExternalMcpServerEntry {
+            name: "Figma".to_string(),
+            enabled: false,
+            transport: ExternalMcpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers,
+            },
+            allow_insecure_loopback: true,
+        };
+        state.external_mcp.open();
+        state.external_mcp.set_servers(vec![existing.clone()]);
+
+        // 1. Begin edit populates form inputs and loopback toggle, leaving secret value blank.
+        state.begin_edit_external_mcp_server(&existing);
+        assert_eq!(state.external_mcp_name_input.text, "Figma");
+        assert_eq!(
+            state.external_mcp_endpoint_input.text,
+            "https://mcp.figma.example/v1"
+        );
+        assert_eq!(state.external_mcp_secret_key_input.text, "Authorization");
+        assert!(state.external_mcp_secret_value_input.text.is_empty());
+        assert!(state.external_mcp.allow_insecure_loopback());
+
+        // 2. Submitting with lowercase name + updated URL + blank secret value preserves disabled
+        //    state, loopback toggle, and avoids sending an empty secret overwrite.
+        state.external_mcp_name_input.text = "figma".to_string();
+        state.external_mcp_endpoint_input.text = "http://127.0.0.1:9001/mcp".to_string();
+        state.trigger_upsert_external_mcp_server();
+
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            BridgeCommand::UpsertExternalMcpServer {
+                server,
+                preserve_existing_secrets,
+            } => {
+                assert!(*preserve_existing_secrets);
+                assert_eq!(server.name, "figma");
+                assert!(
+                    !server.enabled,
+                    "editing disabled server with different casing must preserve enabled=false"
+                );
+                assert!(server.allow_insecure_loopback);
+                match &server.transport {
+                    ExternalMcpTransport::Http { url, headers } => {
+                        assert_eq!(url, "http://127.0.0.1:9001/mcp");
+                        assert!(
+                            headers.is_empty(),
+                            "blank secret value on existing key must not send empty overwrite"
+                        );
+                    }
+                    other => panic!("expected Http transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected UpsertExternalMcpServer, got {other:?}"),
+        }
+        state.external_mcp.set_busy(false);
+
+        // 3. Changing key name on existing server with blank secret value is rejected.
+        state.external_mcp_secret_key_input.text = "X-New-Header".to_string();
+        state.external_mcp_secret_value_input.text.clear();
+        state.trigger_upsert_external_mcp_server();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.external_mcp.error(),
+            Some(
+                state
+                    .catalog
+                    .lookup("external-mcp-err-secret-value-required")
+                    .as_str()
+            )
+        );
+
+        // 4. Creating a brand-new server with non-empty key and blank value is rejected.
+        state.external_mcp_name_input.text = "NewServer".to_string();
+        state.external_mcp_secret_key_input.text = "Authorization".to_string();
+        state.external_mcp_secret_value_input.text.clear();
+        state.trigger_upsert_external_mcp_server();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.external_mcp.error(),
+            Some(
+                state
+                    .catalog
+                    .lookup("external-mcp-err-secret-value-required")
+                    .as_str()
+            )
+        );
+
+        // 5. Blank secret key with non-empty value shows error WITHOUT clearing secret value input.
+        state.external_mcp_secret_key_input.text.clear();
+        state.external_mcp_secret_value_input.text = "Bearer keep-me-typed".to_string();
+        state.trigger_upsert_external_mcp_server();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.external_mcp.error(),
+            Some(
+                state
+                    .catalog
+                    .lookup("external-mcp-err-secret-key-required")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            state.external_mcp_secret_value_input.text,
+            "Bearer keep-me-typed"
+        );
+
+        // 6. Toggling loopback off and supplying a key submits with preserve_existing_secrets=false
+        //    and clears the secret input after dispatch.
+        state.external_mcp.set_allow_insecure_loopback(false);
+        state.external_mcp_endpoint_input.text = "https://mcp.new.example/v1".to_string();
+        state.external_mcp_secret_key_input.text = "Authorization".to_string();
+        state.trigger_upsert_external_mcp_server();
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            BridgeCommand::UpsertExternalMcpServer {
+                server,
+                preserve_existing_secrets,
+            } => {
+                assert!(!*preserve_existing_secrets);
+                assert!(server.enabled);
+                assert!(!server.allow_insecure_loopback);
+                match &server.transport {
+                    ExternalMcpTransport::Http { headers, .. } => {
+                        assert_eq!(
+                            headers.get("Authorization").map(String::as_str),
+                            Some("Bearer keep-me-typed")
+                        );
+                    }
+                    other => panic!("expected Http transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected UpsertExternalMcpServer, got {other:?}"),
+        }
+        assert!(state.external_mcp_secret_value_input.text.is_empty());
+    }
+
+    #[test]
+    fn external_mcp_drawer_fetches_servers_on_initial_connect_and_reconnect() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // Disconnect first, then open drawer while disconnected.
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "booting".to_string(),
+        });
+        state.open_external_mcp_drawer();
+        assert!(state.external_mcp.is_open());
+        assert!(!state.external_mcp.is_busy());
+        assert!(rec.drain_commands().is_empty());
+
+        // Connecting while drawer is open must fetch External MCP servers.
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 12345,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.external_mcp.is_busy());
+        let cmds = rec.drain_commands();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, BridgeCommand::FetchExternalMcpServers)),
+            "expected FetchExternalMcpServers on Connected, got {cmds:?}"
+        );
+
+        // Loading completes busy state; disconnect + reconnect must fetch again.
+        state.apply_bridge_event(BridgeEvent::ExternalMcpServersLoaded {
+            servers: Vec::new(),
+        });
+        assert!(!state.external_mcp.is_busy());
+
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon restarted".to_string(),
+        });
+        assert!(state.external_mcp.is_open());
+        assert!(!state.external_mcp.is_busy());
+
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 43,
+            port: 12346,
+            recent_projects: Vec::new(),
+            active_mirror: None,
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert!(state.external_mcp.is_busy());
+        let reconnect_cmds = rec.drain_commands();
+        assert!(
+            reconnect_cmds
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::FetchExternalMcpServers)),
+            "expected FetchExternalMcpServers on reconnect, got {reconnect_cmds:?}"
+        );
     }
 
     #[test]

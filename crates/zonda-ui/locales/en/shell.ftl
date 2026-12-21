@@ -738,6 +738,35 @@ inspector-tx-text-font-size = Update text font size
 inspector-tx-clip-opacity = Update clip opacity
 viewport-zoom-reset = Reset
 viewport-zoom-reset-tooltip = Reset canvas zoom and pan to fit (Mod+0)
+
+# A1 External MCP Servers Settings
+cmd-category-settings = Settings
+cmd-settings-external-mcp-title = External MCP Servers
+external-mcp-drawer-title = External MCP Servers
+external-mcp-empty = No External MCP Servers configured yet. Add an HTTPS or stdio server above to forward it in ACP sessions.
+external-mcp-add-heading = Add External MCP Server
+external-mcp-name-label = Server name
+external-mcp-transport-http = HTTP
+external-mcp-transport-stdio = Stdio
+external-mcp-url-label = Server URL (https://…)
+external-mcp-command-label = Executable command
+external-mcp-args-label = Arguments (space-separated)
+external-mcp-secret-key-label = Header / Env variable name
+external-mcp-secret-value-label = Value or secret reference (e.g. ${ "{" }env:KEY{ "}" })
+external-mcp-add-btn = Add server
+external-mcp-toggle-enabled = Enabled
+external-mcp-toggle-disabled = Disabled
+external-mcp-edit-btn = Edit
+external-mcp-remove-btn = Remove
+external-mcp-close-btn = Close
+external-mcp-loopback-label = Allow insecure HTTP on loopback
+external-mcp-err-secret-key-required = Enter a header or environment variable name when providing a secret value.
+external-mcp-err-secret-value-required = Enter a value or secret reference for this header or environment variable.
+external-mcp-notice-saved = Saved External MCP Server: { $name }
+external-mcp-notice-toggled = Updated External MCP Server: { $name }
+external-mcp-notice-removed = Removed External MCP Server: { $name }
+external-mcp-action-failed = External MCP update failed: { $reason }
+
 layers-kind-shape = Shape
 layers-kind-shape-label = Shape layer
 layers-toolbar-add-shape = + Shape

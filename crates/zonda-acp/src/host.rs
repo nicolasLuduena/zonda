@@ -12,8 +12,11 @@ pub use zonda_proto::{
 };
 use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
 
-use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
+use crate::external_mcp::{
+    is_shell_interpreter, validate_https_url, validate_loopback_http_url_str,
+    validate_stdio_command_no_traversal,
+};
 use crate::profile::{McpServerConfig, McpTransport};
 
 /// Object-safe boxed future returned by [`AgentHost`] methods (zero external async-trait crate).
@@ -1888,6 +1891,8 @@ pub fn build_zonda_mcp_server_config(
         });
     }
 
+    validate_loopback_http_url(url)?;
+
     let mut headers = BTreeMap::new();
     headers.insert(
         "Authorization".to_string(),
@@ -1906,7 +1911,8 @@ pub fn build_zonda_mcp_server_config(
 }
 
 /// Validates an [`McpServerConfig`] before passing it to an external ACP agent in `session/new`,
-/// enforcing ADR-0002 loopback-only HTTP endpoints and header safety.
+/// enforcing HTTPS or loopback-only HTTP endpoints, header safety, and no shell
+/// interpreters in `Stdio` commands.
 pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError> {
     if cfg.name.trim().is_empty() || cfg.name.chars().any(char::is_control) {
         return Err(AcpError::InvalidProfile {
@@ -1917,7 +1923,20 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
 
     match &cfg.transport {
         McpTransport::Http { url, headers } => {
-            validate_loopback_http_url(url)?;
+            if url.starts_with("https://") {
+                validate_https_url(url).map_err(|reason| AcpError::InvalidProfile {
+                    field: "mcp_server.url",
+                    reason,
+                })?;
+            } else if url.starts_with("http://") {
+                validate_loopback_http_url(url)?;
+            } else {
+                return Err(AcpError::InvalidProfile {
+                    field: "mcp_server.url",
+                    reason: "MCP HTTP URL must use `https://` or loopback `http://`",
+                });
+            }
+            let mut seen_headers = std::collections::BTreeSet::new();
             for (k, v) in headers {
                 if k.trim().is_empty()
                     || k.chars()
@@ -1926,6 +1945,12 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
                     return Err(AcpError::InvalidProfile {
                         field: "mcp_server.headers",
                         reason: "HTTP header name is invalid",
+                    });
+                }
+                if !seen_headers.insert(k.to_ascii_lowercase()) {
+                    return Err(AcpError::InvalidProfile {
+                        field: "mcp_server.headers",
+                        reason: "duplicate HTTP header name",
                     });
                 }
                 if v.chars().any(char::is_control) {
@@ -1938,13 +1963,22 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
             Ok(())
         }
         McpTransport::Stdio { command, args, env } => {
-            if command.trim().is_empty() || command.contains('\0') {
+            if command.trim().is_empty()
+                || command.contains('\0')
+                || command.chars().any(char::is_control)
+            {
                 return Err(AcpError::InvalidProfile {
                     field: "mcp_server.command",
-                    reason: "stdio MCP command cannot be empty or contain NUL bytes",
+                    reason: "stdio MCP command cannot be empty or contain control/NUL characters",
                 });
             }
-            validate_no_traversal(Path::new(command))?;
+            validate_stdio_command_no_traversal(command)?;
+            if is_shell_interpreter(command) {
+                return Err(AcpError::InvalidProfile {
+                    field: "mcp_server.command",
+                    reason: "shell interpreters and command wrappers are forbidden for stdio MCP commands",
+                });
+            }
             for arg in args {
                 if arg.contains('\0') {
                     return Err(AcpError::InvalidProfile {
@@ -1967,67 +2001,8 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
 }
 
 fn validate_loopback_http_url(url: &str) -> Result<(), AcpError> {
-    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
-        return Err(AcpError::InvalidProfile {
-            field: "mcp_server.url",
-            reason: "MCP HTTP URL cannot be empty or contain whitespace/control characters",
-        });
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err(AcpError::InvalidProfile {
-            field: "mcp_server.url",
-            reason: "MCP HTTP URL must use loopback `http://` scheme (ADR-0002)",
-        });
-    };
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => {
-            let Some(auth) = rest.get(..idx) else {
-                return Err(AcpError::InvalidProfile {
-                    field: "mcp_server.url",
-                    reason: "malformed MCP HTTP URL authority",
-                });
-            };
-            let Some(p) = rest.get(idx..) else {
-                return Err(AcpError::InvalidProfile {
-                    field: "mcp_server.url",
-                    reason: "malformed MCP HTTP URL path",
-                });
-            };
-            (auth, p)
-        }
-        None => (rest, "/"),
-    };
-
-    if authority.contains('@') || path.is_empty() {
-        return Err(AcpError::InvalidProfile {
-            field: "mcp_server.url",
-            reason: "MCP HTTP URL authority must not contain userinfo",
-        });
-    }
-
-    let is_loopback = if let Some(after_v6) = authority.strip_prefix("[::1]:") {
-        parse_nonzero_port(after_v6)
-    } else if let Some(after_v4) = authority.strip_prefix("127.0.0.1:") {
-        parse_nonzero_port(after_v4)
-    } else if let Some((host, port_str)) = authority.split_once(':') {
-        host.eq_ignore_ascii_case("localhost") && parse_nonzero_port(port_str)
-    } else {
-        false
-    };
-
-    if !is_loopback {
-        return Err(AcpError::InvalidProfile {
-            field: "mcp_server.url",
-            reason: "MCP HTTP URL must target loopback (127.0.0.1, localhost, or [::1]) with explicit port",
-        });
-    }
-
-    Ok(())
-}
-
-fn parse_nonzero_port(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.bytes().all(|b| b.is_ascii_digit())
-        && raw.parse::<u16>().is_ok_and(|port| port > 0)
+    validate_loopback_http_url_str(url).map_err(|reason| AcpError::InvalidProfile {
+        field: "mcp_server.url",
+        reason,
+    })
 }

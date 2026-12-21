@@ -5,6 +5,7 @@ use crate::daemon::{
     CommandArgSpec, CommandRegistryResponse, RegistryEntry, SearchableProject, TimeTravelSnapshot,
     TimeTravelSnapshotKind,
 };
+use crate::external_mcp::PALETTE_CMD_EXTERNAL_MCP_ID;
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::inpaint_mask::PALETTE_CMD_INPAINT_MASK_OVERLAY_ID;
 use crate::layers::QuickShapePreset;
@@ -45,6 +46,7 @@ pub enum PaletteAction {
     ApplyPlatformPreset { preset_id: String },
     ReloadPlugins,
     ToggleSafeZones,
+    OpenExternalMcpSettings,
     InsertShape { preset: QuickShapePreset },
     OpenProviders,
     OpenImageGen,
@@ -580,10 +582,12 @@ pub fn build_palette_items_for_workspace(
         });
     }
 
-    // 5. Local studio drawer action: Providers & API Keys. Included offline and whenever a
-    // Project is open (omitted only when connected with no active project so the empty-workspace
-    // palette snapshot remains clean; Mod+Shift+K still opens the drawer in all states).
+    // 5. Local studio drawer actions: External MCP Servers and Providers & API Keys / AI tools.
+    // Included offline and whenever a Project is open (omitted only when connected with no active
+    // project so the empty-workspace palette snapshot remains clean; shortcuts and non-empty
+    // queries still surface them).
     if include_workspace_actions {
+        items.push(external_mcp_palette_item(catalog));
         items.push(PaletteItem {
             id: PALETTE_CMD_OPEN_PROVIDERS_ID.to_string(),
             title: catalog.lookup("providers-open-button"),
@@ -697,6 +701,30 @@ pub fn build_palette_items_for_workspace(
     }
 
     items
+}
+
+/// Builds the localized Command Palette item for opening the External MCP Servers settings drawer.
+pub(crate) fn external_mcp_palette_item(catalog: &I18nCatalog) -> PaletteItem {
+    PaletteItem {
+        id: PALETTE_CMD_EXTERNAL_MCP_ID.to_string(),
+        title: catalog.lookup("cmd-settings-external-mcp-title"),
+        category: catalog.lookup("cmd-category-settings"),
+        subtitle: None,
+        shortcut: Some(format_shortcut_display("Mod+,")),
+        keywords: vec![
+            "mcp".to_string(),
+            "external".to_string(),
+            "server".to_string(),
+            "servers".to_string(),
+            "settings".to_string(),
+            "servidores".to_string(),
+            "externos".to_string(),
+            "configuracion".to_string(),
+            "configuración".to_string(),
+        ],
+        enabled: true,
+        action: PaletteAction::OpenExternalMcpSettings,
+    }
 }
 
 fn arg_default(args: &[CommandArgSpec], name: &str) -> Option<String> {
@@ -1081,14 +1109,20 @@ mod tests {
         let mut state = PaletteState::new();
         state.open(initial_items);
 
-        // Initially `project.create` is disabled (offline), so `locale.switch:en` sorts at index 0.
+        // Initially `project.create` is disabled (offline), so `settings.external_mcp` sorts at
+        // index 0 and `locale.switch:en` at index 1. Select `locale.switch:en` explicitly.
+        assert_eq!(
+            state.selected_item().map(|i| i.id.as_str()),
+            Some(PALETTE_CMD_EXTERNAL_MCP_ID)
+        );
+        state.move_down();
         assert_eq!(
             state.selected_item().map(|i| i.id.as_str()),
             Some("locale.switch:en")
         );
 
         // When daemon commands arrive enabling `project.create`, it sorts ahead of `locale.switch:en`,
-        // but selection must follow `locale.switch:en` by ID rather than silently switching to create.
+        // shifting its index down, but selection must follow `locale.switch:en` by ID.
         let mut refreshed = build_palette_items(&catalog, None, &[], None);
         if let Some(create) = refreshed.iter_mut().find(|i| i.id == "project.create") {
             create.enabled = true;
