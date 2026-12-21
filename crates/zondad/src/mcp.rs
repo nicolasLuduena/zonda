@@ -1075,11 +1075,16 @@ impl AgentHost for DaemonAgentHost {
                         )
                     });
             if let Some(ref cached_file_name) = deterministic_file_name {
-                let maybe_existing = verify_existing_child_within_root(&qa_dir, cached_file_name)
-                    .map_err(|err| AcpError::HostRejected {
-                        reason: err.to_string(),
-                    })?;
-                if let Some(canonical_cached) = maybe_existing
+                let candidate = qa_dir.join(cached_file_name);
+                // Reject symlinks (including intra-cache symlinks) before trusting a cached file;
+                // treat them as a cache miss so the subsequent atomic temp+rename replaces the
+                // symlink itself without touching its target.
+                let is_regular_non_symlink = fs::symlink_metadata(&candidate).is_ok_and(|meta| {
+                    !meta.file_type().is_symlink() && meta.file_type().is_file()
+                });
+                if is_regular_non_symlink
+                    && let Ok(Some(canonical_cached)) =
+                        verify_existing_child_within_root(&qa_dir, cached_file_name)
                     && canonical_cached.is_file()
                 {
                     let canonical_cached_bg = canonical_cached.clone();
@@ -1277,12 +1282,36 @@ impl EvaluatedRenderTarget {
 }
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_IHDR_TAG: &[u8; 4] = b"IHDR";
+const PNG_MIN_HEADER_BYTES: usize = 24;
+
+/// Parses PNG signature and IHDR width/height from the first 24 bytes BEFORE full RGBA
+/// decompression so oversized/mismatched PNGs (e.g., an 8192×8192 bomb) never allocate pixel RAM.
+fn parse_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < PNG_MIN_HEADER_BYTES || !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
+    if ihdr_len != 13 || bytes.get(12..16) != Some(PNG_IHDR_TAG.as_slice()) {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
 
 fn load_validated_cached_png(
     path: &Path,
     expected_width: u32,
     expected_height: u32,
 ) -> Option<(usize, String, Option<String>)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
     let png_bytes = read_bounded_file(
         path,
         ParseLimits {
@@ -1291,7 +1320,8 @@ fn load_validated_cached_png(
         },
     )
     .ok()?;
-    if !png_bytes.starts_with(PNG_SIGNATURE) {
+    let (ihdr_width, ihdr_height) = parse_png_ihdr_dimensions(&png_bytes)?;
+    if ihdr_width != expected_width || ihdr_height != expected_height {
         return None;
     }
     let decoded = decode_png_bytes(&png_bytes).ok()?;
@@ -3277,5 +3307,345 @@ mod tests {
         assert!(disk_after_mismatch.starts_with(PNG_SIGNATURE));
         let decoded2 = decode_png_bytes(&disk_after_mismatch).expect("decode overwritten png");
         assert_eq!((decoded2.width, decoded2.height), (64, 48));
+    }
+
+    /// Builds a valid, spec-compliant 8-bit grayscale all-zero PNG of arbitrary `(width, height)`
+    /// using fixed-Huffman DEFLATE RLE in O(width*height / 258) time and ~20 KiB RAM so unit tests
+    /// can exercise genuine 8192×8192 solid PNGs without allocating a 256 MiB RGBA buffer.
+    fn build_valid_solid_zero_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let crc_start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[crc_start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        struct BitWriter {
+            buf: Vec<u8>,
+            acc: u32,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    buf: Vec::new(),
+                    acc: 0,
+                    bits: 0,
+                }
+            }
+            fn push_lsb(&mut self, value: u32, count: u8) {
+                self.acc |= value << self.bits;
+                self.bits += count;
+                while self.bits >= 8 {
+                    self.buf.push((self.acc & 0xFF) as u8);
+                    self.acc >>= 8;
+                    self.bits -= 8;
+                }
+            }
+            fn push_msb(&mut self, value: u32, count: u8) {
+                for i in (0..count).rev() {
+                    self.push_lsb((value >> i) & 1, 1);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.bits > 0 {
+                    self.buf.push((self.acc & 0xFF) as u8);
+                }
+                self.buf
+            }
+        }
+
+        // Raw PNG image stream for 1-bit grayscale (color type 0, bit_depth 1): each row has 1
+        // filter byte (0) followed by `ceil(width / 8)` zero pixel bytes (~53 KiB for 8192×8192).
+        let row_bytes = 1 + u64::from(width.div_ceil(8));
+        let total_raw: u64 = row_bytes * u64::from(height);
+        let mut zlib = Vec::new();
+        zlib.extend_from_slice(&[0x78, 0x01]); // zlib header: deflate, 32K window, FCHECK valid
+
+        let mut bw = BitWriter::new();
+        bw.push_lsb(1, 1); // BFINAL = 1
+        bw.push_lsb(1, 2); // BTYPE = 01 (fixed Huffman)
+
+        // Emit one literal 0 (fixed Huffman code 0b0011_0000, 8 bits MSB), then repeat length-258
+        // distance-1 matches (symbol 285 = 0b1100_0101 [8 bits MSB], dist 0 = 0b00000 [5 bits MSB]).
+        bw.push_msb(0b0011_0000, 8);
+        let mut remaining = total_raw - 1;
+        while remaining >= 258 {
+            bw.push_msb(0b1100_0101, 8);
+            bw.push_msb(0, 5);
+            remaining -= 258;
+        }
+        for _ in 0..remaining {
+            bw.push_msb(0b0011_0000, 8);
+        }
+        bw.push_msb(0, 7); // end-of-block symbol 256
+        zlib.extend_from_slice(&bw.finish());
+
+        // Adler-32 of `total_raw` zero bytes: s1 = 1, s2 = (total_raw % 65521) as u32 (mod 65521).
+        let s1: u32 = 1;
+        let s2: u32 = (total_raw % 65_521) as u32;
+        let adler32: u32 = (s2 << 16) | s1;
+        zlib.extend_from_slice(&adler32.to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(PNG_SIGNATURE);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // bit_depth=1, color_type=0 (grayscale)
+        push_chunk(&mut png, PNG_IHDR_TAG, &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[tokio::test]
+    async fn render_frame_rejects_8192x8192_cached_png_via_ihdr_before_decode_and_rerenders() {
+        use zonda_doc::{
+            ColorRgba, Composition, Deliverable, ExportFormat, Page, Project, save_project_dir,
+        };
+        use zonda_engine::ProjectEngine;
+
+        // Sanity-check that our helper produces a genuinely decodable PNG on a small image.
+        let tiny_valid = build_valid_solid_zero_png(4, 4);
+        let tiny_decoded = decode_png_bytes(&tiny_valid).expect("4x4 helper PNG must decode");
+        assert_eq!((tiny_decoded.width, tiny_decoded.height), (4, 4));
+
+        // Build a genuine 8192×8192 solid PNG (~20 KiB compressed, 256 MiB if decompressed to RGBA).
+        let bomb_png = build_valid_solid_zero_png(8_192, 8_192);
+        assert!(
+            bomb_png.len() < 128 * 1024,
+            "8192x8192 solid PNG should compress well under 128 KiB (got {} bytes)",
+            bomb_png.len()
+        );
+        assert_eq!(parse_png_ihdr_dimensions(&bomb_png), Some((8_192, 8_192)));
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::create_dir_all(&proj_dir).expect("create proj");
+
+        let mut project = Project::new("IHDR Guard", "2026-12-20T00:00:00Z").expect("project");
+        project.compositions.insert(
+            "comp-small".to_string(),
+            Composition {
+                id: "comp-small".to_string(),
+                name: "Small".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 48,
+                        background: ColorRgba::from_u8(20, 40, 80, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-small".to_string(),
+            Deliverable {
+                id: "deliv-small".to_string(),
+                name: "Small PNG".to_string(),
+                composition_id: "comp-small".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 48,
+                copy_docs: Vec::new(),
+            },
+        );
+        save_project_dir(&proj_dir, &project).expect("save project");
+
+        let canonical_dir = fs::canonicalize(&proj_dir).expect("canonical project");
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("ihdr-snap"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let target = RenderFrameTarget::Page { page_index: 0 };
+        let file_name = build_snapshot_qa_png_filename(
+            &snap.snapshot_id,
+            &snap.payload_sha256,
+            "deliv-small",
+            target,
+            false,
+        );
+        let qa_dir = canonical_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(QA_CACHE_DIR_NAME);
+        fs::create_dir_all(&qa_dir).expect("create qa dir");
+        let cached_path = qa_dir.join(&file_name);
+        fs::write(&cached_path, &bomb_png).expect("write 8192x8192 png");
+
+        // Pre-decode IHDR check must reject immediately without decoding 256 MiB RGBA.
+        assert!(
+            load_validated_cached_png(&cached_path, 64, 48).is_none(),
+            "load_validated_cached_png must reject 8192x8192 PNG via IHDR before decoding"
+        );
+
+        let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));
+        let res = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-small".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id),
+                },
+            )
+            .await
+            .expect("render_frame must reject 8192x8192 cached PNG and re-render cleanly");
+        assert_eq!((res.width, res.height), (64, 48));
+        let disk_after = fs::read(&cached_path).expect("read re-rendered png");
+        assert_eq!(parse_png_ihdr_dimensions(&disk_after), Some((64, 48)));
+        let decoded = decode_png_bytes(&disk_after).expect("decode re-rendered png");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn render_frame_ignores_and_atomically_replaces_intra_cache_symlink() {
+        use std::os::unix::fs::symlink;
+        use zonda_doc::{
+            ColorRgba, Composition, Deliverable, ExportFormat, Page, Project, save_project_dir,
+        };
+        use zonda_engine::ProjectEngine;
+        use zonda_render::RgbaImageBuffer;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::create_dir_all(&proj_dir).expect("create proj");
+
+        let mut project = Project::new("Symlink Guard", "2026-12-20T00:00:00Z").expect("project");
+        project.compositions.insert(
+            "comp-sym".to_string(),
+            Composition {
+                id: "comp-sym".to_string(),
+                name: "Sym".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 32,
+                        height: 24,
+                        background: ColorRgba::from_u8(20, 40, 80, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-sym".to_string(),
+            Deliverable {
+                id: "deliv-sym".to_string(),
+                name: "Sym PNG".to_string(),
+                composition_id: "comp-sym".to_string(),
+                format: ExportFormat::Png,
+                width: 32,
+                height: 24,
+                copy_docs: Vec::new(),
+            },
+        );
+        save_project_dir(&proj_dir, &project).expect("save project");
+
+        let canonical_dir = fs::canonicalize(&proj_dir).expect("canonical project");
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("sym-snap"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let target = RenderFrameTarget::Page { page_index: 0 };
+        let file_name = build_snapshot_qa_png_filename(
+            &snap.snapshot_id,
+            &snap.payload_sha256,
+            "deliv-sym",
+            target,
+            false,
+        );
+        let qa_dir = canonical_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(QA_CACHE_DIR_NAME);
+        fs::create_dir_all(&qa_dir).expect("create qa dir");
+
+        // Place a valid red 32×24 sibling PNG inside `.zonda/cache/qa/` and point the snapshot's
+        // cache path to it via an intra-cache symlink.
+        let red_pixels = [255u8, 0, 0, 255].repeat(32 * 24);
+        let red_png = encode_png_bytes(
+            &RgbaImageBuffer::new(32, 24, red_pixels).expect("red rgba"),
+        )
+        .expect("encode red png");
+        let sibling_path = qa_dir.join("sibling-target.png");
+        fs::write(&sibling_path, &red_png).expect("write sibling png");
+
+        let cached_path = qa_dir.join(&file_name);
+        symlink(&sibling_path, &cached_path).expect("create intra-cache symlink");
+        assert!(
+            fs::symlink_metadata(&cached_path)
+                .expect("symlink meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            load_validated_cached_png(&cached_path, 32, 24).is_none(),
+            "load_validated_cached_png must reject symlinks"
+        );
+
+        let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));
+        let res = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-sym".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id),
+                },
+            )
+            .await
+            .expect("render_frame must treat intra-cache symlink as miss and replace atomically");
+        assert_eq!((res.width, res.height), (32, 24));
+
+        // Cache path is now a real non-symlink file with the blue snapshot pixels.
+        let new_meta = fs::symlink_metadata(&cached_path).expect("replaced file meta");
+        assert!(!new_meta.file_type().is_symlink() && new_meta.file_type().is_file());
+        let replaced_decoded =
+            decode_png_bytes(&fs::read(&cached_path).expect("read replaced")).expect("decode");
+        assert_eq!(
+            &replaced_decoded.pixels[0..4],
+            &[20, 40, 80, 255],
+            "replaced cache file must hold the real rendered snapshot, not the symlinked red sibling"
+        );
+
+        // Symlink target must remain completely untouched (atomic temp+rename replaced the link).
+        let sibling_after =
+            decode_png_bytes(&fs::read(&sibling_path).expect("read sibling")).expect("decode");
+        assert_eq!(
+            &sibling_after.pixels[0..4],
+            &[255, 0, 0, 255],
+            "atomic replacement of intra-cache symlink must never clobber the symlink target"
+        );
     }
 }

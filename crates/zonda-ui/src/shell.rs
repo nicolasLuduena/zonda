@@ -1662,9 +1662,10 @@ impl ShellState {
                         if is_after {
                             self.turn_compare_after_pixels = Some((key, pixels));
                         }
-                        if self.is_turn_compare_ready() {
+                        if self.is_turn_compare_ready()
+                            && self.turn_compare.active().is_some_and(|s| s.error.is_none())
+                        {
                             self.turn_compare.set_loading(false);
-                            self.turn_compare.set_error(None);
                         }
                     }
                 }
@@ -1722,6 +1723,7 @@ impl ShellState {
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
+                self.dismiss_turn_compare();
                 self.smart_media_panel.set_error(None);
                 let display_name = Path::new(&media.asset_path)
                     .file_name()
@@ -1757,6 +1759,7 @@ impl ShellState {
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
+                self.dismiss_turn_compare();
                 self.smart_media_panel.set_error(None);
                 let notice = if relinked_count > 0 {
                     let mut args = FluentArgs::new();
@@ -1788,6 +1791,7 @@ impl ShellState {
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
                 self.error_banner = None;
+                self.dismiss_turn_compare();
                 self.smart_media_panel.set_error(None);
                 let notice = if consolidated_count > 0 {
                     let mut args = FluentArgs::new();
@@ -3361,6 +3365,34 @@ impl ShellState {
         true
     }
 
+    /// Returns `(before_pixels, optional_after_pixels)` ONLY when Compare mode is active with
+    /// `error.is_none()`, `before_pixels` matches the active target, and (when comparing an older
+    /// turn whose `post_revision != live_revision`) `after_pixels` also matches the active target.
+    /// Returning `None` on partial older-turn failure prevents painting `after_pixels` over the
+    /// live canvas (which would mislabel the live revision as "Before").
+    fn resolved_turn_compare_pixels(&self) -> Option<(&Pixels, Option<&Pixels>)> {
+        let session = self.turn_compare.active()?;
+        if session.error.is_some() {
+            return None;
+        }
+        let (deliverable_id, target) = self.active_compare_render_target()?;
+        let (_, before_pixels) = self.turn_compare_before_pixels.as_ref().filter(|(k, _)| {
+            k.snapshot_id == session.snapshot_link.pre_snapshot_id
+                && k.deliverable_id == deliverable_id
+                && k.target == target
+        })?;
+        if self.turn_compare_needs_after_snapshot(&session.snapshot_link) {
+            let (_, after_pixels) = self.turn_compare_after_pixels.as_ref().filter(|(k, _)| {
+                k.snapshot_id == session.snapshot_link.post_snapshot_id
+                    && k.deliverable_id == deliverable_id
+                    && k.target == target
+            })?;
+            Some((before_pixels, Some(after_pixels)))
+        } else {
+            Some((before_pixels, None))
+        }
+    }
+
     fn video_viewport_transform(&self) -> Option<CanvasViewportTransform> {
         let video = self.video_playback.as_ref()?;
         let slot_rect = self.video_viewport_rect?;
@@ -3401,8 +3433,7 @@ impl ShellState {
                         .values()
                         .find(|d| d.composition_id == active.composition_id)
                         .map(|d| d.id.clone())
-                })
-                .or_else(|| project.deliverables.keys().next().cloned())?;
+                })?;
             return Some((
                 deliverable_id,
                 SnapshotRenderTarget::Page {
@@ -3427,8 +3458,7 @@ impl ShellState {
                         .values()
                         .find(|d| d.composition_id == comp_id)
                         .map(|d| d.id.clone())
-                })
-                .or_else(|| project.deliverables.keys().next().cloned())?;
+                })?;
             return Some((
                 deliverable_id,
                 SnapshotRenderTarget::Tick {
@@ -7239,7 +7269,6 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
         .h_full()
         .clip_rounded(0.0);
 
-    let active_target = s.active_compare_render_target();
     let needs_after_snapshot = s.turn_compare_needs_after_snapshot(&session.snapshot_link);
 
     let (slot_w, maybe_layout) = match vp_opt {
@@ -7267,17 +7296,8 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
         let aw = layout.after_clip_rect[2];
         let ah = layout.after_clip_rect[3];
 
-        if let Some((ref deliverable_id, target)) = active_target {
-            if bw > 0.5
-                && cw > 0.5
-                && ch > 0.5
-                && let Some((_, pixels)) =
-                    s.turn_compare_before_pixels.as_ref().filter(|(k, _)| {
-                        k.snapshot_id == session.snapshot_link.pre_snapshot_id
-                            && k.deliverable_id == *deliverable_id
-                            && k.target == target
-                    })
-            {
+        if let Some((before_pixels, after_pixels)) = s.resolved_turn_compare_pixels() {
+            if bw > 0.5 && cw > 0.5 && ch > 0.5 {
                 overlay = overlay.child(
                     el().key("viewport-compare-before-clip")
                         .absolute(local_bx, local_by)
@@ -7287,7 +7307,7 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
                             el().key("viewport-compare-before-image")
                                 .absolute(local_cx - local_bx, local_cy - local_by)
                                 .size(cw, ch)
-                                .pixels_fit(pixels, SurfaceFit::Fill),
+                                .pixels_fit(before_pixels, SurfaceFit::Fill),
                         ),
                 );
             }
@@ -7296,12 +7316,7 @@ fn view_turn_compare_overlay(s: &ShellState, vp_opt: Option<CanvasViewportTransf
                 && aw > 0.5
                 && cw > 0.5
                 && ch > 0.5
-                && let Some((_, pixels)) =
-                    s.turn_compare_after_pixels.as_ref().filter(|(k, _)| {
-                        k.snapshot_id == session.snapshot_link.post_snapshot_id
-                            && k.deliverable_id == *deliverable_id
-                            && k.target == target
-                    })
+                && let Some(pixels) = after_pixels
             {
                 overlay = overlay.child(
                     el().key("viewport-compare-after-clip")
@@ -10772,6 +10787,10 @@ mod tests {
             Some(pre_err.as_str()),
             "receiving the other snapshot must not wipe the recorded error"
         );
+        assert!(
+            state.resolved_turn_compare_pixels().is_none(),
+            "partial older-turn failure (pre failed, post succeeded) must never paint after_pixels over the live canvas"
+        );
 
         // Case 2: `post` succeeds first, then `pre` fails — error must be visible and loading false.
         state.dismiss_turn_compare();
@@ -10789,6 +10808,10 @@ mod tests {
         let session = state.turn_compare.active().expect("active");
         assert!(session.loading);
         assert!(session.error.is_none());
+        assert!(
+            state.resolved_turn_compare_pixels().is_none(),
+            "while pre is still loading, after_pixels alone must not paint over the live canvas"
+        );
 
         state.apply_bridge_event(BridgeEvent::SnapshotFrameRenderFailed {
             project_dir: proj_dir.clone(),
@@ -10800,10 +10823,14 @@ mod tests {
         let session = state.turn_compare.active().expect("active");
         assert!(!session.loading);
         assert!(session.error.is_some());
+        assert!(
+            state.resolved_turn_compare_pixels().is_none(),
+            "once pre fails after post succeeded, Compare overlay must not paint partial pixels"
+        );
 
         // Case 3: `post` fails first, then `pre` succeeds — error must stay visible and loading false.
         state.dismiss_turn_compare();
-        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
         let _ = rec.drain_commands();
         state.apply_bridge_event(BridgeEvent::SnapshotFrameRenderFailed {
             project_dir: proj_dir.clone(),
@@ -10821,9 +10848,9 @@ mod tests {
             .expect("post failure recorded");
 
         state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
-            project_dir: proj_dir,
+            project_dir: proj_dir.clone(),
             snapshot_id: "snap-000001".to_string(),
-            deliverable_id: deliv_id,
+            deliverable_id: deliv_id.clone(),
             target,
             width: 2,
             height: 2,
@@ -10832,6 +10859,172 @@ mod tests {
         let session = state.turn_compare.active().expect("active");
         assert!(!session.loading);
         assert_eq!(session.error.as_deref(), Some(post_err.as_str()));
+        assert!(
+            state.resolved_turn_compare_pixels().is_none(),
+            "partial older-turn failure (post failed, pre succeeded) must not paint partial pixels"
+        );
+
+        // Case 4: Both `pre` and `post` succeed with no error — both pixels resolve cleanly.
+        state.dismiss_turn_compare();
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        let _ = rec.drain_commands();
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000001".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![64; 16],
+        });
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir,
+            snapshot_id: "snap-000002".to_string(),
+            deliverable_id: deliv_id,
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![192; 16],
+        });
+        let (_before_px, after_px) = state
+            .resolved_turn_compare_pixels()
+            .expect("both pre and post ready with no error must resolve");
+        assert!(
+            after_px.is_some(),
+            "older turn must include after_pixels once both frames succeed"
+        );
+    }
+
+    #[test]
+    fn active_compare_render_target_returns_none_for_orphaned_composition_and_media_events_dismiss_compare()
+    {
+        let mut project =
+            Project::new("Orphan Comp Compare", "2026-12-20T00:00:00Z").expect("proj");
+        project.compositions.insert(
+            "comp-linked".to_string(),
+            Composition {
+                id: "comp-linked".to_string(),
+                name: "Linked".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "p1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: ColorRgba::from_u8(10, 20, 30, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.compositions.insert(
+            "comp-orphan".to_string(),
+            Composition {
+                id: "comp-orphan".to_string(),
+                name: "Orphan".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "p2".to_string(),
+                        name: "Orphan Slide".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: ColorRgba::from_u8(40, 50, 60, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-linked".to_string(),
+            Deliverable {
+                id: "deliv-linked".to_string(),
+                name: "Linked PNG".to_string(),
+                composition_id: "comp-linked".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 64,
+                copy_docs: Vec::new(),
+            },
+        );
+
+        let proj_dir = PathBuf::from("/tmp/zonda-orphan-comp-compare");
+        let mirror = ReadOnlyMirror::from_parts(proj_dir.clone(), 2, project.clone());
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.refresh_active_canvas();
+        let _ = rec.drain_commands();
+
+        // Point the static canvas at the orphaned composition: must return `None`, NEVER pick
+        // `deliv-linked` (an unrelated Deliverable).
+        state
+            .active_static_canvas
+            .as_mut()
+            .expect("static canvas")
+            .composition_id = "comp-orphan".to_string();
+        assert_eq!(
+            state.active_compare_render_target(),
+            None,
+            "orphaned Composition must not fall back to an unrelated Deliverable"
+        );
+
+        // Verify MediaImported, MediaRelinked, and MediaConsolidated all dismiss Compare mode.
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        };
+        let media = zonda_doc::SmartMedia {
+            id: "media-1".to_string(),
+            kind: zonda_doc::MediaKind::Image,
+            storage: zonda_doc::MediaStorage::CopiedAsset,
+            asset_path: "assets/photo.png".to_string(),
+            sha256: "0".repeat(64),
+            size_bytes: 128,
+            width: 64,
+            height: 64,
+            duration: None,
+        };
+
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.apply_bridge_event(BridgeEvent::MediaImported {
+            mirror: ReadOnlyMirror::from_parts(proj_dir.clone(), 3, project.clone()),
+            ws_live: true,
+            command_registry: None,
+            media,
+        });
+        assert!(
+            !state.turn_compare.is_active(),
+            "MediaImported must dismiss active Compare overlay"
+        );
+
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        assert!(state.turn_compare.is_active());
+        state.apply_bridge_event(BridgeEvent::MediaRelinked {
+            mirror: ReadOnlyMirror::from_parts(proj_dir.clone(), 4, project.clone()),
+            ws_live: true,
+            command_registry: None,
+            relinked_count: 1,
+            remaining_missing_count: 0,
+        });
+        assert!(
+            !state.turn_compare.is_active(),
+            "MediaRelinked must dismiss active Compare overlay"
+        );
+
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        assert!(state.turn_compare.is_active());
+        state.apply_bridge_event(BridgeEvent::MediaConsolidated {
+            mirror: ReadOnlyMirror::from_parts(proj_dir, 5, project),
+            ws_live: true,
+            command_registry: None,
+            consolidated_count: 1,
+            already_local_count: 0,
+        });
+        assert!(
+            !state.turn_compare.is_active(),
+            "MediaConsolidated must dismiss active Compare overlay"
+        );
     }
 
     #[test]

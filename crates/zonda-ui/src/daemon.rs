@@ -1523,29 +1523,22 @@ impl DaemonConnection {
             mime_type: Some("image/png".to_string()),
             sha256: None,
         };
-        let safe_path = crate::chat::resolve_safe_preview_path(project_dir, &preview_ref)
-            .map_err(|err| DaemonError::MirrorApply {
-                reason: err.to_string(),
-            })?;
-        let png_bytes = read_bounded_file(
-            &safe_path,
-            ParseLimits {
-                max_bytes: 16 * 1024 * 1024,
-                max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
-            },
-        )?;
-        let decoded = decode_png_bytes(&png_bytes).map_err(|err| DaemonError::MirrorApply {
-            reason: err.to_string(),
-        })?;
-        if decoded.width != resp.width || decoded.height != resp.height {
-            return Err(DaemonError::MirrorApply {
-                reason: format!(
-                    "decoded snapshot PNG dimensions {}x{} do not match reported {}x{}",
-                    decoded.width, decoded.height, resp.width, resp.height
-                ),
-            });
-        }
-        Ok((decoded.width, decoded.height, decoded.pixels))
+        let project_dir_owned = project_dir.to_path_buf();
+        let expected_width = resp.width;
+        let expected_height = resp.height;
+        tokio::task::spawn_blocking(move || {
+            let safe_path =
+                crate::chat::resolve_safe_preview_path(&project_dir_owned, &preview_ref).map_err(
+                    |err| DaemonError::MirrorApply {
+                        reason: err.to_string(),
+                    },
+                )?;
+            decode_validated_snapshot_png(&safe_path, expected_width, expected_height)
+        })
+        .await
+        .map_err(|err| DaemonError::MirrorApply {
+            reason: format!("snapshot PNG decode worker failed: {err}"),
+        })?
     }
 
     /// Atomically undoes a mutating chat turn back to its pre-turn snapshot
@@ -5246,6 +5239,26 @@ impl DaemonBridge {
                                     );
                                     continue;
                                 }
+                                if let BridgeCommand::RenderSnapshotFrame {
+                                    snapshot_id,
+                                    deliverable_id,
+                                    target,
+                                } = req.cmd
+                                {
+                                    spawn_render_snapshot_frame_task(
+                                        conn.clone(),
+                                        active_mirror
+                                            .as_ref()
+                                            .map(|m| m.project_dir().to_path_buf()),
+                                        snapshot_id,
+                                        deliverable_id,
+                                        target,
+                                        Arc::clone(&inbox_bg),
+                                        Arc::clone(&waker_bg),
+                                        req.reply,
+                                    );
+                                    continue;
+                                }
                                 let (response_ev, transport_lost) = handle_bridge_command(
                                     &mut conn,
                                     &paths,
@@ -7519,6 +7532,132 @@ enum ChatAgentTask {
     Install,
 }
 
+/// Validates the 24-byte PNG signature and IHDR dimensions against both the reported dimensions
+/// and safe preview bounds BEFORE invoking RGBA decompression so oversized PNGs cannot allocate
+/// unbounded pixel buffers.
+fn decode_validated_snapshot_png(
+    safe_path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<(u32, u32, Vec<u8>), DaemonError> {
+    let png_bytes = read_bounded_file(
+        safe_path,
+        ParseLimits {
+            max_bytes: 16 * 1024 * 1024,
+            max_depth: DEFAULT_MAX_PROTO_JSON_DEPTH,
+        },
+    )?;
+    let (ihdr_width, ihdr_height) =
+        crate::chat::validate_png_ihdr_bounds(&png_bytes).map_err(|err| {
+            DaemonError::MirrorApply {
+                reason: err.to_string(),
+            }
+        })?;
+    if ihdr_width != expected_width || ihdr_height != expected_height {
+        return Err(DaemonError::MirrorApply {
+            reason: format!(
+                "snapshot PNG IHDR dimensions {ihdr_width}x{ihdr_height} do not match reported {expected_width}x{expected_height}"
+            ),
+        });
+    }
+    let decoded = decode_png_bytes(&png_bytes).map_err(|err| DaemonError::MirrorApply {
+        reason: err.to_string(),
+    })?;
+    if decoded.width != expected_width || decoded.height != expected_height {
+        return Err(DaemonError::MirrorApply {
+            reason: format!(
+                "decoded snapshot PNG dimensions {}x{} do not match reported {}x{}",
+                decoded.width, decoded.height, expected_width, expected_height
+            ),
+        });
+    }
+    Ok((decoded.width, decoded.height, decoded.pixels))
+}
+
+/// Renders and decodes a historical snapshot frame on its own task so Compare mode never blocks
+/// the `DaemonBridge` command queue or WebSocket stream.
+#[allow(clippy::too_many_arguments)]
+fn spawn_render_snapshot_frame_task(
+    conn: Option<DaemonConnection>,
+    project_dir: Option<PathBuf>,
+    snapshot_id: String,
+    deliverable_id: String,
+    target: SnapshotRenderTarget,
+    inbox: Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: SharedWaker,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+) {
+    tokio::spawn(async move {
+        let ev = run_render_snapshot_frame_task(
+            conn.as_ref(),
+            project_dir,
+            snapshot_id,
+            deliverable_id,
+            target,
+        )
+        .await;
+        match reply {
+            Some(reply_tx) => {
+                if let Err(
+                    mpsc::TrySendError::Full(unsent) | mpsc::TrySendError::Disconnected(unsent),
+                ) = reply_tx.try_send(ev)
+                {
+                    push_event(&inbox, &waker, unsent);
+                }
+            }
+            None => push_event(&inbox, &waker, ev),
+        }
+    });
+}
+
+async fn run_render_snapshot_frame_task(
+    conn: Option<&DaemonConnection>,
+    project_dir: Option<PathBuf>,
+    snapshot_id: String,
+    deliverable_id: String,
+    target: SnapshotRenderTarget,
+) -> BridgeEvent {
+    let Some(c) = conn else {
+        return BridgeEvent::SnapshotFrameRenderFailed {
+            project_dir: project_dir.unwrap_or_default(),
+            snapshot_id,
+            deliverable_id,
+            target,
+            reason: "zondad is not connected".to_string(),
+        };
+    };
+    let Some(project_dir) = project_dir else {
+        return BridgeEvent::SnapshotFrameRenderFailed {
+            project_dir: PathBuf::new(),
+            snapshot_id,
+            deliverable_id,
+            target,
+            reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+        };
+    };
+    match c
+        .render_snapshot_frame_rgba(&project_dir, &deliverable_id, target, &snapshot_id)
+        .await
+    {
+        Ok((width, height, rgba)) => BridgeEvent::SnapshotFrameRendered {
+            project_dir,
+            snapshot_id,
+            deliverable_id,
+            target,
+            width,
+            height,
+            rgba,
+        },
+        Err(err) => BridgeEvent::SnapshotFrameRenderFailed {
+            project_dir,
+            snapshot_id,
+            deliverable_id,
+            target,
+            reason: err.to_string(),
+        },
+    }
+}
+
 /// Checks or installs an agent on its own task and reports the result as an event. The daemon
 /// launches the agent and waits for its handshake before answering, and an install downloads
 /// it first, so this must not hold up the command queue or the WebSocket stream.
@@ -8294,5 +8433,50 @@ mod tests {
         .await
         .expect_err("transport error must propagate");
         assert!(matches!(transport_err, DaemonError::Transport { .. }));
+    }
+
+    #[test]
+    fn decode_validated_snapshot_png_rejects_oversized_or_mismatched_ihdr_before_decode() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // Craft a minimal 24-byte PNG signature + IHDR claiming 8192×8192 (exceeding max pixel
+        // bounds AND mismatching 64×48) with no IDAT at all: pre-decode IHDR check must reject it
+        // immediately before touching the PNG decoder.
+        let mut fake_8k_ihdr = Vec::new();
+        fake_8k_ihdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_8k_ihdr.extend_from_slice(&13u32.to_be_bytes());
+        fake_8k_ihdr.extend_from_slice(b"IHDR");
+        fake_8k_ihdr.extend_from_slice(&8_192u32.to_be_bytes());
+        fake_8k_ihdr.extend_from_slice(&8_192u32.to_be_bytes());
+        fake_8k_ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let bomb_path = tmp.path().join("bomb-8192.png");
+        fs::write(&bomb_path, &fake_8k_ihdr).expect("write fake 8k ihdr");
+
+        assert!(
+            decode_validated_snapshot_png(&bomb_path, 64, 48).is_err(),
+            "8192x8192 PNG must be rejected by IHDR check before decode"
+        );
+        assert!(
+            decode_validated_snapshot_png(&bomb_path, 8_192, 8_192).is_err(),
+            "8192x8192 PNG exceeding max pixel bounds must be rejected even if reported dimensions match"
+        );
+
+        // A valid 2×2 PNG whose IHDR dimensions mismatch reported 4×4 must also fail via IHDR.
+        let valid_2x2 = zonda_render::encode_png_bytes(
+            &zonda_render::RgbaImageBuffer::new(2, 2, [10, 20, 30, 255].repeat(4))
+                .expect("2x2 rgba"),
+        )
+        .expect("encode 2x2 png");
+        let valid_path = tmp.path().join("valid-2x2.png");
+        fs::write(&valid_path, &valid_2x2).expect("write 2x2 png");
+
+        assert!(
+            decode_validated_snapshot_png(&valid_path, 4, 4).is_err(),
+            "mismatched IHDR dimensions must be rejected"
+        );
+        let (w, h, rgba) =
+            decode_validated_snapshot_png(&valid_path, 2, 2).expect("matching 2x2 png must decode");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 2 * 2 * 4);
     }
 }

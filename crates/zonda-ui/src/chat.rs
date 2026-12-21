@@ -1086,7 +1086,7 @@ fn has_png_extension(path: &Path) -> bool {
 
 /// Inspects the 24-byte PNG signature and IHDR header BEFORE invoking the decoder so crafted
 /// dimension-bomb PNGs (e.g., 65535×65535) are rejected before allocating pixel buffers.
-fn validate_png_ihdr_bounds(bytes: &[u8]) -> Result<(u32, u32), ChatPreviewError> {
+pub(crate) fn validate_png_ihdr_bounds(bytes: &[u8]) -> Result<(u32, u32), ChatPreviewError> {
     if bytes.len() < PNG_MIN_HEADER_BYTES {
         return Err(ChatPreviewError::Decode {
             reason: "PNG file is shorter than 24-byte signature + IHDR header".to_string(),

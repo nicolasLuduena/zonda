@@ -115,6 +115,9 @@ impl ActiveThreadRuntime {
 #[derive(Default)]
 pub struct ChatManager {
     threads: Mutex<BTreeMap<(PathBuf, String), Arc<ActiveThreadRuntime>>>,
+    /// Per-project gate serializing `send_prompt` startup arming against `POST /v1/chats/undo-turn`
+    /// so an active-turn check + snapshot restore cannot race a concurrently starting prompt.
+    project_turn_gates: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
     mcp_security: Option<SecurityState>,
     /// Where Zonda installs agents; `None` means it neither installs nor looks for its own.
     agents_dir: Option<PathBuf>,
@@ -213,6 +216,19 @@ impl ChatManager {
                 state.mutation_count = state.mutation_count.saturating_add(1);
             }
         }
+    }
+
+    /// Returns the per-project mutex used to serialize prompt turn-start arming against
+    /// `POST /v1/chats/undo-turn`. Lock ordering invariant:
+    /// `turn_start_lock` -> `project_turn_gate` -> `session_lock` -> leaf locks.
+    pub(crate) async fn project_turn_gate(&self, canonical_project: &Path) -> Arc<Mutex<()>> {
+        let mut gates = self.project_turn_gates.lock().await;
+        if let Some(existing) = gates.get(canonical_project) {
+            return Arc::clone(existing);
+        }
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(canonical_project.to_path_buf(), Arc::clone(&gate));
+        gate
     }
 
     async fn get_or_insert_runtime(
@@ -740,6 +756,17 @@ impl ChatManager {
         // Serialize concurrent send_prompt setup on the same thread without blocking cancel_turn.
         let _start_guard = runtime.turn_start_lock.lock().await;
 
+        // Serialize turn registration and `turn_mutation` arming against `POST /v1/chats/undo-turn`
+        // on the same project. Released immediately after `turn_mutation` is armed so slow ACP
+        // subprocess startup or streaming never holds the per-project gate.
+        let project_gate = self.project_turn_gate(canonical_project).await;
+        let project_gate_guard = project_gate.lock().await;
+        {
+            let key = (canonical_project.to_path_buf(), req.thread_id.clone());
+            let mut map = self.threads.lock().await;
+            map.entry(key).or_insert_with(|| Arc::clone(&runtime));
+        }
+
         // Check in-flight status before doing anything else.
         {
             let mut in_flight = runtime.in_flight.lock().await;
@@ -839,6 +866,7 @@ impl ChatManager {
                 mutation_count: 0,
             });
         }
+        drop(project_gate_guard);
 
         // Ensure live ACP subprocess session and start the prompt; roll back the saved turn if
         // spawning, encoding attachments, or sending `session/prompt` fails so no dangling
@@ -1156,6 +1184,17 @@ impl ChatManager {
             let mut map = self.threads.lock().await;
             for key in removable {
                 let _ = map.remove(&key);
+            }
+            let still_has_threads = map.keys().any(|(proj, _)| proj == canonical_project);
+            drop(map);
+            if !still_has_threads {
+                let mut gates = self.project_turn_gates.lock().await;
+                if gates
+                    .get(canonical_project)
+                    .is_some_and(|gate| Arc::strong_count(gate) == 1)
+                {
+                    let _ = gates.remove(canonical_project);
+                }
             }
         }
     }
@@ -2115,21 +2154,48 @@ fn persist_terminal_turn(store: &ChatStore, thread_id: &str, turn: ChatTurn) -> 
                         // If even the compact error message exceeded the 4 MiB boundary,
                         // strip optional fields and shorten prompt/error cleanly so the
                         // Failed state still persists without retaining a stale receipt.
-                        turn_to_save.snapshot_link = None;
-                        turn_to_save.diff_summary = None;
                         turn_to_save.attachments.clear();
                         turn_to_save.error =
                             Some("turn output exceeded chat file size limit".to_string());
                         truncate_utf8_in_place(&mut turn_to_save.prompt, 128);
-                        upsert_turn(&mut persisted, turn_to_save);
+                        upsert_turn(&mut persisted, turn_to_save.clone());
                         persisted.updated_at = now_rfc3339();
-                        if let Err(retry_err) = store.save_thread(&persisted) {
-                            eprintln!(
-                                "zondad error: failed to persist fallback failed turn for thread `{thread_id}`: {retry_err}"
-                            );
-                            return Some(format!(
-                                "{reason} (fallback persistence failed: {retry_err})"
-                            ));
+                        if store.save_thread(&persisted).is_err() {
+                            // Near the hard file-size ceiling (e.g. a Running turn saved within a
+                            // few bytes of the cap), adding error/stop_reason/completed_at fields
+                            // can still overflow. Shrink to a minimal Failed turn (strictly
+                            // smaller than Running because `"failed"` is shorter than `"running"`
+                            // and all optional fields are omitted), and as a last resort prune
+                            // oldest historical turns so a Running turn is never stranded on disk.
+                            turn_to_save.prompt.clear();
+                            turn_to_save.error = None;
+                            turn_to_save.stop_reason = None;
+                            turn_to_save.completed_at = None;
+                            upsert_turn(&mut persisted, turn_to_save.clone());
+                            persisted.updated_at = now_rfc3339();
+
+                            let mut saved = store.save_thread(&persisted);
+                            while saved.is_err() && persisted.turns.len() > 1 {
+                                if let Some(drop_idx) = persisted
+                                    .turns
+                                    .iter()
+                                    .position(|t| t.turn_id != turn_to_save.turn_id)
+                                {
+                                    persisted.turns.remove(drop_idx);
+                                    persisted.updated_at = now_rfc3339();
+                                    saved = store.save_thread(&persisted);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Err(retry_err) = saved {
+                                eprintln!(
+                                    "zondad error: failed to persist fallback failed turn for thread `{thread_id}`: {retry_err}"
+                                );
+                                return Some(format!(
+                                    "{reason} (fallback persistence failed: {retry_err})"
+                                ));
+                            }
                         }
                     }
                     Some(reason)
@@ -2385,5 +2451,180 @@ mod tests {
             *mut_guard = None;
         }
         assert!(!manager.has_active_turn_for_project(&proj).await);
+    }
+
+    #[tokio::test]
+    async fn project_turn_gate_serializes_undo_turn_against_concurrent_send_prompt_startup() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let canonical = std::fs::canonicalize(tmp.path()).expect("canonical tempdir");
+        let store = ChatStore::new(&canonical).expect("store");
+        let thread = ChatThread::new(
+            "thread-gate-race".to_string(),
+            canonical.to_string_lossy().into_owned(),
+            AgentProfileKind::Mock,
+            Some("Gate Race".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        store.save_thread(&thread).expect("seed thread");
+
+        let manager = Arc::new(ChatManager::new());
+
+        // Simulate `handle_chat_undo_turn` holding the per-project gate across its active-turn
+        // check and `restore_snapshot`.
+        let gate = manager.project_turn_gate(&canonical).await;
+        let undo_guard = gate.lock().await;
+        assert!(
+            !manager.has_active_turn_for_project(&canonical).await,
+            "idle project must pass active-turn check before restore_snapshot"
+        );
+
+        let (ws_tx, _) = broadcast::channel(8);
+        let mgr_bg = Arc::clone(&manager);
+        let proj_bg = canonical.clone();
+        let prompt_task = tokio::spawn(async move {
+            let req = ChatPromptRequest {
+                project_dir: proj_bg.to_string_lossy().into_owned(),
+                thread_id: "thread-gate-race".to_string(),
+                prompt: "concurrent prompt while undo-turn restores".to_string(),
+                profile: Some(AgentProfileKind::Mock),
+                program: Some("/nonexistent-zonda-acp-binary-for-gate-test".to_string()),
+                args: None,
+                attachments: Vec::new(),
+                workspace_context: None,
+            };
+            mgr_bg.send_prompt(&proj_bg, &req, ws_tx).await
+        });
+
+        // Yield while `undo_guard` is held: `send_prompt` must block on `project_turn_gate`
+        // BEFORE persisting a Running turn, arming `turn_mutation`, or spawning ACP.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let during_undo = store.load_thread("thread-gate-race").expect("load thread");
+        assert!(
+            during_undo.turns.is_empty(),
+            "send_prompt must not persist a Running turn while undo-turn holds project_turn_gate"
+        );
+        assert!(
+            manager
+                .active_turn_context(&canonical, "thread-gate-race")
+                .await
+                .is_none(),
+            "send_prompt must not arm turn_mutation while undo-turn holds project_turn_gate"
+        );
+
+        // Release the undo-turn gate so `send_prompt` can proceed (and roll back on missing binary).
+        drop(undo_guard);
+        let prompt_res = prompt_task.await.expect("join prompt task");
+        assert!(
+            prompt_res.is_err(),
+            "nonexistent ACP binary should fail cleanly after passing gate"
+        );
+        assert!(
+            !manager.has_active_turn_for_project(&canonical).await,
+            "rolled-back send_prompt must leave no active turn"
+        );
+    }
+
+    #[test]
+    fn persist_terminal_turn_fits_failed_state_at_4mib_minus_10_bytes_cap() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = ChatStore::new(tmp.path()).expect("default 4 MiB store");
+        let mut thread = ChatThread::new(
+            "thread-4mib-edge".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+            AgentProfileKind::Mock,
+            Some("4 MiB Edge".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+
+        // Seed an earlier historical turn + a Running turn with a short prompt, then pad the
+        // historical turn so the persisted thread sits literally 10 bytes below the 4 MiB cap
+        // (`DEFAULT_MAX_CHAT_FILE_BYTES - 10`).
+        let historical_turn = ChatTurn {
+            turn_id: "turn-1".to_string(),
+            turn_index: 1,
+            prompt: "history".to_string(),
+            attachments: Vec::new(),
+            status: TurnStatus::Completed,
+            stop_reason: Some(StopReason::EndTurn),
+            assistant_text: String::new(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: None,
+            snapshot_link: None,
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: Some("2026-12-20T00:00:01Z".to_string()),
+        };
+        let running_turn = ChatTurn {
+            turn_id: "turn-2".to_string(),
+            turn_index: 2,
+            prompt: "hi".to_string(),
+            attachments: Vec::new(),
+            status: TurnStatus::Running,
+            stop_reason: None,
+            assistant_text: String::new(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: None,
+            snapshot_link: None,
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:02Z".to_string(),
+            completed_at: None,
+        };
+        thread.turns.push(historical_turn);
+        thread.turns.push(running_turn.clone());
+
+        let base_bytes = serde_json::to_string_pretty(&thread)
+            .expect("serialize base")
+            .len()
+            + 1;
+        let pad_len = DEFAULT_MAX_CHAT_FILE_BYTES - 10 - base_bytes;
+        thread.turns[0].assistant_text = "x".repeat(pad_len);
+
+        let exact_bytes = serde_json::to_string_pretty(&thread)
+            .expect("serialize padded")
+            .len()
+            + 1;
+        assert_eq!(exact_bytes, DEFAULT_MAX_CHAT_FILE_BYTES - 10);
+        store
+            .save_thread(&thread)
+            .expect("seed Running turn at 4 MiB - 10 bytes");
+
+        // Attempt to persist a completed turn with receipt/output that overflows 4 MiB.
+        let mut oversized_turn = running_turn;
+        oversized_turn.status = TurnStatus::Completed;
+        oversized_turn.stop_reason = Some(StopReason::EndTurn);
+        oversized_turn.assistant_text = "done".to_string();
+        oversized_turn.completed_at = Some("2026-12-20T00:00:05Z".to_string());
+        oversized_turn.snapshot_link = Some(TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        });
+
+        let persist_err = persist_terminal_turn(&store, "thread-4mib-edge", oversized_turn);
+        assert!(
+            persist_err.is_some(),
+            "overflowing turn must report persist_error"
+        );
+
+        let reloaded = store
+            .load_thread("thread-4mib-edge")
+            .expect("fallback failed turn must persist under 4 MiB without stranding Running");
+        let saved = reloaded
+            .turns
+            .iter()
+            .find(|t| t.turn_id == "turn-2")
+            .expect("turn-2 must still exist");
+        assert_eq!(
+            saved.status,
+            TurnStatus::Failed,
+            "Running turn saved within 10 bytes of 4 MiB cap must never be stranded as Running"
+        );
+        assert_eq!(saved.snapshot_link, None);
+        assert_eq!(saved.diff_summary, None);
     }
 }

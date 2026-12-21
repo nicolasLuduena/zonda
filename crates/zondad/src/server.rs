@@ -2604,6 +2604,8 @@ async fn handle_chat_undo_turn(
     };
     link.validate()?;
 
+    let project_gate = state.chats.project_turn_gate(&canonical_dir).await;
+    let _project_gate_guard = project_gate.lock().await;
     let mut session = session_lock.lock().await;
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
     if state.chats.has_active_turn_for_project(&canonical_dir).await {
@@ -2623,6 +2625,7 @@ async fn handle_chat_undo_turn(
         diff: diff.clone(),
     });
     drop(session);
+    drop(_project_gate_guard);
 
     Ok(Json(TxResponse {
         project_dir: project_dir_str,
@@ -3191,7 +3194,6 @@ mod tests {
     #[tokio::test]
     async fn capture_post_turn_snapshot_creates_no_orphan_when_pre_snapshot_missing_or_unreadable() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let rt_dir = tmp.path().join("rt");
         let cfg_dir = tmp.path().join("cfg");
         let proj_root = tmp.path().join("projects");
         let (canonical_dir, _proj) = init_project_in_dir(
@@ -3233,7 +3235,6 @@ mod tests {
             ws_tx,
             shutdown_tx,
         };
-        let _ = rt_dir;
 
         // Missing, traversal, nonexistent, and non-advancing pre_turn_snapshot_id must all return
         // None without creating any orphan snapshot in `.zonda/history.db`.
